@@ -273,9 +273,17 @@ pub fn Parser(comptime config: types.Config) type {
                 self.current = self.peeked;
                 self.tokens = self.after_peek;
                 self.has_peek = false;
+                if (self.current.truncated and self.pool.truncated == null) self.pool.truncated = .{
+                    .start = self.current.start - self.current.prefix,
+                    .len = self.current.end + self.current.suffix - (self.current.start - self.current.prefix),
+                };
                 return;
             }
             self.current = try self.tokens.next();
+            if (self.current.truncated and self.pool.truncated == null) self.pool.truncated = .{
+                .start = self.current.start - self.current.prefix,
+                .len = self.current.end + self.current.suffix - (self.current.start - self.current.prefix),
+            };
         }
 
         /// The token after `current`, without consuming anything.

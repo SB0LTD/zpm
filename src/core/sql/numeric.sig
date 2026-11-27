@@ -67,6 +67,26 @@ fn insensitive(a: []const u8, b: []const u8) bool {
     return true;
 }
 
+/// The digits of a 0x / 0o / 0b integer after its prefix (PostgreSQL 16+
+/// numeric_in): `(_?digit)+`. Values beyond 512 bits are a capacity error.
+fn nonDecimal(text: []const u8, base: u512) Error!u512 {
+    var value: u512 = 0;
+    var index: usize = 0;
+    if (text.len == 0) return error.InvalidTextRepresentation;
+    while (index < text.len) : (index += 1) {
+        if (text[index] == '_') {
+            index += 1;
+            if (index == text.len) return error.InvalidTextRepresentation;
+        }
+        const byte = lower(text[index]);
+        const digit: u512 = if (byte >= '0' and byte <= '9') byte - '0' else if (byte >= 'a' and byte <= 'f') byte - 'a' + 10 else return error.InvalidTextRepresentation;
+        if (digit >= base) return error.InvalidTextRepresentation;
+        if (value > (std.math.maxInt(u512) - digit) / base) return error.NumericCapacity;
+        value = value * base + digit;
+    }
+    return value;
+}
+
 fn digitEstimate(bits: usize) usize {
     return (bits * 1233) >> 12;
 }
@@ -222,6 +242,11 @@ pub fn Ops(comptime digits: usize) type {
             }
             const rest = text[index..];
             if (insensitive(rest, "infinity") or insensitive(rest, "inf")) return .{ .special = if (negative) .ninf else .pinf };
+            if (rest.len >= 2 and rest[0] == '0') {
+                const marker = lower(rest[1]);
+                if (marker == 'x' or marker == 'o' or marker == 'b')
+                    return make(try nonDecimal(rest[2..], if (marker == 'x') 16 else if (marker == 'o') 8 else 2), 0, negative);
+            }
             var value: u512 = 0;
             var significant: usize = 0;
             var fraction: usize = 0;
@@ -259,7 +284,10 @@ pub fn Ops(comptime digits: usize) type {
                     index += 1;
                 }
                 const exponent_start = index;
-                while (index < text.len and types.digit(text[index])) : (index += 1) {
+                while (index < text.len) : (index += 1) {
+                    // PostgreSQL 16+: single underscores between exponent digits.
+                    if (text[index] == '_' and index > exponent_start and index + 1 < text.len and types.digit(text[index + 1])) continue;
+                    if (!types.digit(text[index])) break;
                     exponent = exponent * 10 + (text[index] - '0');
                     if (exponent > 1000) return error.NumericValueOutOfRange;
                 }

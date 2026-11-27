@@ -641,9 +641,13 @@ pub fn Ast(comptime config: types.Config) type {
             /// 5), checked against the session's database before binding.
             catalog_refs: [catalog_ref_capacity]Ident = undefined,
             catalog_ref_len: usize = 0,
+            /// The first identifier the lexer clipped to NAMEDATALEN - 1
+            /// bytes, as written (the 42622 notice).
+            truncated: ?Span = null,
 
             pub fn reset(self: *Pool) void {
                 self.window_len=0;
+                self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
                 self.complex = false;

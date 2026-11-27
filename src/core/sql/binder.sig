@@ -5819,7 +5819,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
-                    } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8)) {
+                    } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
                         // (no NUMERIC capacity limit for 1e100::float8).
