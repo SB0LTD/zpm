@@ -250,6 +250,9 @@ pub const Keyword = enum {
     datemultirange,
     tsmultirange,
     tstzmultirange,
+    // NATIONAL CHARACTER [VARYING] / NCHAR [VARYING] (F421, wave 5).
+    national,
+    nchar,
 };
 
 /// Words that cannot be unquoted identifiers.

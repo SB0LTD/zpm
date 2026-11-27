@@ -219,7 +219,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // user, the object, has_column_privilege's column, then the privilege
     // text; bit i of `integer` marks argument i as an OID or a number.
     has_table_privilege, has_column_privilege, has_any_column_privilege, has_schema_privilege,
-    has_sequence_privilege, has_type_privilege, pg_has_role };
+    has_sequence_privilege, has_type_privilege, pg_has_role,
+    // Wave 5 (text-json-time): width_bucket(operand, low, high, count), the
+    // hyperbolic functions and the remaining degree-based trigonometry.
+    width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial };
 
 /// xml_call variants (xml_eval.sig).
 pub const XmlFn = enum(u8) {
@@ -322,7 +325,8 @@ pub fn immutableBuiltin(func: Func) bool {
         .quote_ident, .quote_literal => true,
         .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
-        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
         .extract, .date_part, .date_trunc, .date_bin, .age, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
         .overlaps, .aggregate_pair, .normalize, .is_normalized, .mysql_date_add => true,
         .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
@@ -357,7 +361,8 @@ pub fn strictFunction(func: Func) bool {
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
-        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
         .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
         .to_date, .to_number, .to_timestamp, .aggregate_pair, .normalize, .is_normalized => true,
         .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper => true,
@@ -429,11 +434,14 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     // Multirange aggregates (B11 wave 4): collecting, not ordered-set.
     range_agg, range_intersect_agg,
     // XMLAGG (B11 wave 4): collecting.
-    xmlagg };
+    xmlagg,
+    // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
+    // fixed-size transition like min/max, not collecting.
+    any_value };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {
-    return @intFromEnum(agg) >= @intFromEnum(Agg.array_agg);
+    return @intFromEnum(agg) >= @intFromEnum(Agg.array_agg) and agg != .any_value;
 }
 
 /// Ordered-set and hypothetical-set aggregates (WITHIN GROUP).

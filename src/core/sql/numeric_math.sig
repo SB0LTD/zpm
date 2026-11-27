@@ -611,10 +611,13 @@ pub const Doubles = struct {
     }
 
     pub fn ln(x: f64) Error!f64 {
+        // log(1) is exactly zero (the fixed-point difference is not).
+        if (x == 1) return 0;
         return nearest(try lnFixed(x), 0);
     }
 
     pub fn log10(x: f64) Error!f64 {
+        if (x == 1) return 0;
         const numerator = try lnFixed(x);
         return nearest(@divTrunc(numerator * pow10_big[w], try lnTen(w)), 0);
     }

@@ -2056,6 +2056,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .pg_lsn, .xid8, .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .inet, .cidr, .macaddr, .point, .box, .xml, .jsonpath, .tsvector, .tsquery => true,
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => true,
+                .national, .nchar => true,
                 else => false,
             };
         }
@@ -2313,7 +2314,13 @@ pub fn Parser(comptime config: types.Config) type {
                 .datemultirange => .{ .ty = .datemultirange },
                 .tsmultirange => .{ .ty = .tsmultirange },
                 .tstzmultirange => .{ .ty = .tstzmultirange },
-                .character, .char => blk: {
+                .character, .char, .nchar => blk: {
+                    const varying = try self.takeWord("VARYING");
+                    break :blk .{ .ty = if (varying) .varchar else .bpchar, .typmod = try self.characterLength(!varying) };
+                },
+                // NATIONAL CHARACTER / NATIONAL CHAR [VARYING] (F421).
+                .national => blk: {
+                    if (!try self.takeWord("CHARACTER")) try self.expectWord("CHAR");
                     const varying = try self.takeWord("VARYING");
                     break :blk .{ .ty = if (varying) .varchar else .bpchar, .typmod = try self.characterLength(!varying) };
                 },
@@ -4261,7 +4268,8 @@ pub fn Parser(comptime config: types.Config) type {
             const lparen = after.kind == .symbol and after.symbol == .lparen;
             return (token.isWord("DOUBLE") and after.isWord("PRECISION")) or
                 ((token.isWord("TIMESTAMP") or token.isWord("TIME")) and (after.isWord("WITH") or after.isWord("WITHOUT"))) or
-                ((token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BIT")) and after.isWord("VARYING")) or
+                ((token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BIT") or token.isWord("NCHAR")) and after.isWord("VARYING")) or
+                (token.isWord("NATIONAL") and (after.isWord("CHARACTER") or after.isWord("CHAR"))) or (lparen and token.isWord("NCHAR")) or
                 (lparen and (token.isWord("NUMERIC") or token.isWord("DECIMAL") or token.isWord("TIMESTAMP") or token.isWord("TIMESTAMPTZ") or
                 token.isWord("TIME") or token.isWord("TIMETZ") or token.isWord("VARCHAR") or token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BPCHAR") or
                 token.isWord("BIT") or token.isWord("VARBIT")));
@@ -4818,7 +4826,7 @@ pub fn Parser(comptime config: types.Config) type {
                 "array_agg", "string_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
                 "json_agg_strict", "jsonb_agg_strict", "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique",
                 "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
-                "percentile_cont", "percentile_disc", "mode", "xmlagg" }) |word| {
+                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value" }) |word| {
                 if (types.keyword(raw, word)) return true;
             }
             return false;
@@ -5863,6 +5871,18 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.expectSymbol(.rparen);
                     return target;
                 }
+                // National character constant N'...' (scan.l xnstart): an
+                // NCHAR-typed literal, bpchar without a length.
+                if (token.len == 1 and wordIs(self.source, token, "n") and self.tokens.dialect == .postgres) {
+                    const after = try self.peek();
+                    if (after.kind == .string and after.form == .standard and after.start == token.end + 1) {
+                        try self.advance();
+                        const literal = self.current;
+                        try self.advance();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .bpchar, .typmod = -1, .a = inner });
+                    }
+                }
                 // Bit-string constant B'...' (the quote follows the B directly):
                 // BIT without a typmod, read by bit_in.
                 if (token.len == 1 and wordIs(self.source, token, "b")) {
@@ -5881,10 +5901,13 @@ pub fn Parser(comptime config: types.Config) type {
                     if (after.kind == .string or multiwordType(token, after)) {
                         const target = try self.typeName();
                         if (self.current.kind != .string) return error.Syntax;
+                        // CHAR 'x' without a length is unrestricted (gram.y
+                        // ConstCharacter), unlike a bpchar column's char(1).
+                        const unrestricted = target.ty == .bpchar and self.previous_end > 0 and self.source[self.previous_end - 1] != ')';
                         const literal = self.current;
                         try self.advance();
                         const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
-                        return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = target.typmod, .a = inner });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = if (unrestricted) -1 else target.typmod, .a = inner });
                     }
                 }
                 // XMLEXISTS(path PASSING [BY {REF|VALUE}] document [BY {REF|VALUE}])

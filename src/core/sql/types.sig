@@ -626,6 +626,9 @@ pub const Error = error{
     /// SQLSTATE 42P15: a CREATE SCHEMA element names another schema
     /// (ddl-alter, wave 5).
     InvalidSchemaDefinition,
+    /// SQLSTATE 2201G: width_bucket count, bounds or NaN operands (wave 5
+    /// text-json-time).
+    InvalidArgumentForWidthBucket,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent

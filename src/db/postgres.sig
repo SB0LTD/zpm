@@ -2860,6 +2860,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "TransactionCapacity") or equal(name, "TransactionLogCapacity")) return "53200";
     if (equal(name, "StorageUnavailable") or equal(name, "StorageFailure") or equal(name, "FileWriteFailed") or equal(name, "FileSyncFailed") or equal(name, "FileTruncateFailed") or equal(name, "WriterPoisoned")) return "58030";
     if (equal(name, "Syntax")) return "42601";
+    if (equal(name, "InvalidArgumentForWidthBucket")) return "2201G";
     if (equal(name, "UnsupportedStatement") or equal(name, "UnsupportedMessage") or equal(name, "UnsupportedProtocol") or equal(name, "UnsupportedEncoding") or equal(name, "UnsupportedBinaryType")) return "0A000";
     return null;
 }

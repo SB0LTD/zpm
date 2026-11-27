@@ -3866,6 +3866,10 @@ pub fn Exec(comptime config: types.Config) type {
                             if ((agg.kind == .min and order < 0) or (agg.kind == .max and order > 0)) acc.value = input.*;
                         }
                     },
+                    // any_value keeps the first non-null input.
+                    .any_value => if (acc.value == .null_value) {
+                        acc.value = input.*;
+                    },
                     .bool_and => acc.flag = (acc.flag orelse true) and input.boolean,
                     .bool_or => acc.flag = (acc.flag orelse false) or input.boolean,
                     .bit_and, .bit_or, .bit_xor => {
@@ -3993,7 +3997,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const pair = sumsYY(&state);
                         return if (aggregate_stats.regression(kind, acc.count, acc.sx, acc.sxx, sumY(&state).*, pair[0], pair[1])) |result| .{ .float8 = result } else .null_value;
                     },
-                    .min, .max => return acc.value,
+                    .min, .max, .any_value => return acc.value,
                     else => {},
                 }
                 if (acc.count == 0) return .null_value;

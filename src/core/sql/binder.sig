@@ -1868,6 +1868,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "gcd", .func = .gcd },                   .{ .name = "lcm", .func = .lcm },
                 .{ .name = "scale", .func = .scale },               .{ .name = "min_scale", .func = .min_scale },
                 .{ .name = "trim_scale", .func = .trim_scale },
+                .{ .name = "sinh", .func = .sinh },                 .{ .name = "cosh", .func = .cosh },
+                .{ .name = "tanh", .func = .tanh },                 .{ .name = "asinh", .func = .asinh },
+                .{ .name = "acosh", .func = .acosh },               .{ .name = "atanh", .func = .atanh },
+                .{ .name = "tand", .func = .tand },                 .{ .name = "cotd", .func = .cotd },
+                .{ .name = "asind", .func = .asind },               .{ .name = "acosd", .func = .acosd },
+                .{ .name = "atand", .func = .atand },               .{ .name = "atan2d", .func = .atan2d },
+                .{ .name = "factorial", .func = .factorial },
                 // Date/time functions (B11).
                 .{ .name = "extract", .func = .extract },           .{ .name = "date_part", .func = .date_part },
                 .{ .name = "date_trunc", .func = .date_trunc },     .{ .name = "age", .func = .age },
@@ -2079,6 +2086,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "array_agg", .agg = .array_agg },        .{ .name = "string_agg", .agg = .string_agg },
                 .{ .name = "range_agg", .agg = .range_agg },        .{ .name = "range_intersect_agg", .agg = .range_intersect_agg },
                 .{ .name = "xmlagg", .agg = .xmlagg },
+                .{ .name = "any_value", .agg = .any_value },
                 .{ .name = "json_agg", .agg = .json_agg },          .{ .name = "jsonb_agg", .agg = .jsonb_agg },
                 .{ .name = "json_object_agg", .agg = .json_object_agg }, .{ .name = "jsonb_object_agg", .agg = .jsonb_object_agg },
                 // The strict and unique variants (wave 4 text-json).
@@ -2375,6 +2383,8 @@ pub fn Binder(comptime config: types.Config) type {
                 arg_ty = context.node(arg).ty;
                 if (arg_ty == .unknown) switch (kind) {
                     .count, .min, .max => try coerce(context, arg, .text),
+                    // anyelement cannot be resolved from unknown (42804).
+                    .any_value => return error.TypeMismatch,
                     .bool_and, .bool_or => try coerce(context, arg, .boolean),
                     // Every overload is numeric: float8 is preferred.
                     .stddev_pop, .stddev_samp, .var_pop, .var_samp => try coerce(context, arg, .float8),
@@ -2461,6 +2471,8 @@ pub fn Binder(comptime config: types.Config) type {
                     else => return error.UndefinedFunction,
                 },
                 .bool_and, .bool_or => if (arg_ty == .boolean) .boolean else return error.UndefinedFunction,
+                // any_value(anyelement): the input type.
+                .any_value => arg_ty,
                 .stddev_pop, .stddev_samp, .var_pop, .var_samp => switch (arg_ty) {
                     .int2, .int4, .int8, .numeric => .numeric,
                     .float4, .float8 => .float8,
@@ -3104,6 +3116,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => try typeMathFunction(context, n, count),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => try typeTemporalFunction(context, n, count),
                 .tds_dateadd => {
                     if (context.dialect != .tds or count != 2) return error.UnsupportedStatement;
@@ -3140,7 +3153,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
                 .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove => try typeArrayFunction(context, n, count),
                 .array_position, .array_positions, .array_replace, .trim_array, .array_fill, .array_reverse, .array_sort, .array_sample, .array_shuffle,
-                .string_to_array, .array_width_bucket, .array_set => try typeArrayFunction(context, n, count),
+                .string_to_array, .array_set => try typeArrayFunction(context, n, count),
+                // width_bucket(operand, low, high, count) is the numeric /
+                // float8 form; two arguments are the thresholds-array form.
+                .array_width_bucket => if (count == 4) {
+                    n.func = .width_bucket;
+                    try typeMathFunction(context, n, count);
+                } else try typeArrayFunction(context, n, count),
                 .ext_op => return,
                 .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc => try typeExtFunction(context, n, count),
                 .geo_call => try typeGeometryFunction(context, n, count),
@@ -4385,6 +4404,14 @@ pub fn Binder(comptime config: types.Config) type {
                 .div => try bindSignature(context, n, &[_]T{ .numeric, .numeric }, .numeric, true),
                 .scale, .min_scale => try bindSignature(context, n, &[_]T{.numeric}, .int4, true),
                 .trim_scale => try bindSignature(context, n, &[_]T{.numeric}, .numeric, true),
+                .width_bucket => {
+                    // width_bucket(float8|numeric x3, int4) -> int4.
+                    const ty = try floatOrNumeric(context, n);
+                    try bindSignature(context, n, &[_]T{ ty, ty, ty, .int4 }, .int4, true);
+                },
+                .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand => try bindSignature(context, n, &[_]T{.float8}, .float8, true),
+                .atan2d => try bindSignature(context, n, &[_]T{ .float8, .float8 }, .float8, true),
+                .factorial => try bindSignature(context, n, &[_]T{.int8}, .numeric, true),
                 else => unreachable,
             }
         }

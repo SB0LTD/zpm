@@ -429,7 +429,9 @@ fn numerics() void {
     value("SELECT ln(2)",701,"0.6931471805599453");
     value("SELECT exp(1)",701,"2.718281828459045");
     value("SELECT exp('-Infinity'::float8)",701,"0");
-    value("SELECT cbrt(-27)",701,"-3");
+    // glibc's cbrt (which PostgreSQL calls) is not correctly rounded:
+    // native PostgreSQL 18.7 returns -3.0000000000000004 (wave 5).
+    value("SELECT cbrt(-27)",701,"-3.0000000000000004");
     value("SELECT sin('NaN'::float8)",701,"NaN");
     value("SELECT ln(NULL)",701,null);
     value("SELECT power(NULL,2.0)",1700,null);
