@@ -7508,7 +7508,7 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (!O.visible(o, s) or o.owner != old) continue;
                 switch (o.kind) {
-                    .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
                     else => continue,
                 }
@@ -7672,6 +7672,9 @@ pub fn Database(comptime config: Config) type {
                 if (!O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
                 switch (o.kind) {
                     .domain, .enum_type, .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
+                    // A collation after the relations: what still uses it
+                    // belongs to another role (2BP01, or dropped by CASCADE).
+                    .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
                     .large_object => try self.unlinkLargeObject(slot, index, s, s),
                     else => {},
                 }
@@ -7752,7 +7755,7 @@ pub fn Database(comptime config: Config) type {
             }
             for (&self.catalog_objects.items) |*o| {
                 if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
-                if (CO.userType(o.kind) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                if ((CO.userType(o.kind) or o.kind == .collation) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
                 if (o.kind == .server) {
                     if (self.catalog_objects.byOid(.fdw, o.target, snap)) |fdw| {
                         if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return error.DependentObjects;
@@ -7772,6 +7775,19 @@ pub fn Database(comptime config: Config) type {
                 if (cast.live and cast.function == oid and cast.stamp.visible(snap)) try self.dropObject(slot, .cast, position, snap);
             }
             try self.dropObject(slot, .routine, index, snap);
+        }
+
+        /// DROP of a collation the roles own: its remaining dependents
+        /// (DROP COLLATION's), the collation and its comment.
+        fn dropOwnedCollation(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const oid = self.catalog_objects.items[index].oid;
+            if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+            try self.dropCollationDependents(slot, oid, cascade, snap);
+            const current = self.routineSnapshot(slot, true);
+            const at = self.catalog_objects.byOid(.collation, oid, current) orelse return;
+            try self.reserveWrites(slot, 1);
+            self.objectDelete(slot, at, current);
+            try self.dropObjectsOf(slot, oid, current);
         }
 
         /// DROP of a type, statistics object, publication, server or wrapper
