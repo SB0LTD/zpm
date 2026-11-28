@@ -639,6 +639,9 @@ pub fn WorkOf(comptime n: usize) type {
         wr_bar: [n]u3 = undefined,
         rd_gen: [n]u32 = undefined,
         wr_gen: [n]u32 = undefined,
+        /// The first instruction that waits on an instruction's writes
+        /// (maxInt: none in its block).
+        first_wait: [n]u32 = undefined,
     };
 }
 pub const Work = WorkOf(MAX_INSTRS);
@@ -654,10 +657,17 @@ const View = struct {
     wr_bar: []u3,
     rd_gen: []u32,
     wr_gen: []u32,
+    first_wait: []u32,
     fn of(w: anytype) View {
-        return .{ .sm = w.sm, .uses = &w.uses, .cycle = &w.cycle, .need_rd = &w.need_rd, .need_wr = &w.need_wr, .rd_bar = &w.rd_bar, .wr_bar = &w.wr_bar, .rd_gen = &w.rd_gen, .wr_gen = &w.wr_gen };
+        return .{ .sm = w.sm, .uses = &w.uses, .cycle = &w.cycle, .need_rd = &w.need_rd, .need_wr = &w.need_wr, .rd_bar = &w.rd_bar, .wr_bar = &w.wr_bar, .rd_gen = &w.rd_gen, .wr_gen = &w.wr_gen, .first_wait = &w.first_wait };
     }
 };
+
+/// A result waited on this many instructions or more after its producer
+/// is a late one (a load a loop issues for its next turn): late results
+/// share scoreboards among themselves, so the near ones' waits, on the
+/// other scoreboards, do not wait for them too.
+pub const LATE: u32 = 64;
 
 /// An instruction's control field, and the NOPs that follow it (for a
 /// stall over 15 cycles: each NOP has its own stall).
@@ -674,12 +684,16 @@ const Bars = struct {
     /// The latest producer's index and cycle.
     last: [BARS]u32 = .{0} ** BARS,
     last_cycle: [BARS]u32 = .{0} ** BARS,
+    /// Every producer on it a late one (LATE), and the first instruction
+    /// that waits on any of them.
+    late: [BARS]bool = .{false} ** BARS,
+    first_wait: [BARS]u32 = .{0} ** BARS,
 
     fn held(b: *const Bars, bar: u3, gen: u32) bool {
         return bar != sm120.Control.NONE and b.gen[bar] == gen and b.count[bar] > 0;
     }
 
-    fn take(b: *Bars, j: u32, cycle: u32, read: bool) struct { bar: u3, gen: u32 } {
+    fn take(b: *Bars, j: u32, cycle: u32, read: bool, late: bool, first_wait: u32) struct { bar: u3, gen: u32 } {
         // A read's scoreboard (an instruction's sources read late, given
         // back within tens of cycles) is READ_BAR, shared by every read
         // and never by a result: on a shared one, a write after a read
@@ -690,19 +704,45 @@ const Bars = struct {
         if (read) {
             pick = READ_BAR;
         } else {
-            for (0..READ_BAR) |k| {
-                if (b.count[k] == 0) {
-                    pick = k;
-                    break;
+            // A late result shares a scoreboard only late ones hold that
+            // are first waited for about when it is (a loop's loads for its
+            // next turn, waited for together at its end), so the near
+            // results keep the others: a block's waits on its shared memory
+            // and tensor ops then never wait for the next block's loads
+            // from memory.
+            if (late) {
+                for (0..READ_BAR) |k| {
+                    const near_k = if (b.first_wait[k] > first_wait) b.first_wait[k] - first_wait else first_wait - b.first_wait[k];
+                    if (b.count[k] > 0 and b.late[k] and near_k < LATE) {
+                        pick = k;
+                        break;
+                    }
                 }
             }
             if (pick == BARS) {
-                // all held: share the most recent producer's
-                pick = 0;
-                for (1..READ_BAR) |k| {
-                    if (b.last[k] > b.last[pick]) pick = k;
+                for (0..READ_BAR) |k| {
+                    if (b.count[k] == 0) {
+                        pick = k;
+                        break;
+                    }
                 }
             }
+            if (pick == BARS) {
+                // all held: share the most recent producer's (a near
+                // result: of the scoreboards near ones hold, where any do)
+                for (0..READ_BAR) |k| {
+                    if (!late and b.late[k]) continue;
+                    if (pick == BARS or b.last[k] > b.last[pick]) pick = k;
+                }
+                if (pick == BARS) {
+                    pick = 0;
+                    for (1..READ_BAR) |k| {
+                        if (b.last[k] > b.last[pick]) pick = k;
+                    }
+                }
+            }
+            b.late[pick] = late and (b.count[pick] == 0 or b.late[pick]);
+            b.first_wait[pick] = if (b.count[pick] == 0) first_wait else @min(b.first_wait[pick], first_wait);
         }
         b.count[pick] += 1;
         b.last[pick] = j;
@@ -713,14 +753,20 @@ const Bars = struct {
     fn free(b: *Bars, bar: usize) void {
         b.gen[bar] += 1;
         b.count[bar] = 0;
+        b.late[bar] = false;
     }
 };
 
 const Pass1 = struct {
     w: *const View,
+    /// The instruction whose hazards these are.
+    j: u32,
     fn mark(self: Pass1, h: Hazard) void {
         if (!h.need.sb) return;
-        if (h.which == .rd) self.w.need_rd[h.first] = true else self.w.need_wr[h.first] = true;
+        if (h.which == .rd) self.w.need_rd[h.first] = true else {
+            self.w.need_wr[h.first] = true;
+            self.w.first_wait[h.first] = @min(self.w.first_wait[h.first], self.j);
+        }
     }
 };
 
@@ -754,12 +800,14 @@ pub fn schedule(ins: []const sm120.Instr, out: []Slot, work: anytype) Error!void
         w.need_wr[i] = false;
         w.rd_bar[i] = sm120.Control.NONE;
         w.wr_bar[i] = sm120.Control.NONE;
+        w.first_wait[i] = std.math.maxInt(u32);
     }
     const uses = w.uses[0..n];
-    // Pass 1: which instructions' reads and writes are waited on.
+    // Pass 1: which instructions' reads and writes are waited on (and the
+    // first that waits on each one's writes).
     var start: usize = 0;
     for (0..n) |j| {
-        hazards(uses, start, j, Pass1{ .w = w }, Pass1.mark);
+        hazards(uses, start, j, Pass1{ .w = w, .j = @intCast(j) }, Pass1.mark);
         if (uses[j].branch or uses[j].ends) start = j + 1;
     }
     // Pass 2: scoreboards, waits and cycles, in order.
@@ -786,13 +834,14 @@ pub fn schedule(ins: []const sm120.Instr, out: []Slot, work: anytype) Error!void
         }
         var c = sm120.Control{ .wait = wait };
         if (w.need_rd[j]) {
-            const t = bars.take(@intCast(j), min, true);
+            const t = bars.take(@intCast(j), min, true, false, 0);
             w.rd_bar[j] = t.bar;
             w.rd_gen[j] = t.gen;
             c.read = t.bar;
         }
         if (w.need_wr[j]) {
-            const t = bars.take(@intCast(j), min, false);
+            const late = w.first_wait[j] != std.math.maxInt(u32) and w.first_wait[j] - j >= LATE;
+            const t = bars.take(@intCast(j), min, false, late, w.first_wait[j]);
             w.wr_bar[j] = t.bar;
             w.wr_gen[j] = t.gen;
             c.write = t.bar;

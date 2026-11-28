@@ -2844,13 +2844,36 @@ fn CtxOf(comptime St: type) type {
                     } else i += 1;
                 }
                 const sz: u8 = if (w.cls[u] == .p) 1 else w.size[u];
-                const r = findRun(&used, sz) orelse return error.TooManyRegs;
+                const r = c.copyHint(u, &used) orelse findRun(&used, sz) orelse return error.TooManyRegs;
                 w.phys[u] = r;
                 for (0..sz) |j| setBit(&used, r + @as(u8, @intCast(j)));
                 if (n_active == active.len) return error.TooManyRegs;
                 active[n_active] = u;
                 n_active += 1;
             }
+        }
+
+        /// A copy coalesced: unit `u`, one register made by an unguarded
+        /// MOV of a register whose last read that MOV is, takes the
+        /// register (free again: its interval ended there), so the MOV is
+        /// MOV Rx, Rx and goes (emitText). A bit cast between f32 and the
+        /// integers (KIR's mov) costs nothing then. A guarded MOV keeps its
+        /// old value where the guard is false: not coalesced.
+        fn copyHint(c: *const Ctx, u: u16, used: *const [4]u64) ?u8 {
+            const w = c.w;
+            if (w.cls[u] != .r or w.size[u] != 1) return null;
+            const pos = w.first[u];
+            if (pos >= w.n_mi) return null;
+            const m = &w.mi[pos];
+            if (m.kind != .inst or m.guard != .none or m.nd != 1 or m.n != 2 or !std.mem.eql(u8, m.op, "MOV")) return null;
+            if (m.o[0] != .reg or w.lead[m.o[0].reg.v] != u) return null;
+            const from = m.o[1];
+            if (from != .reg or from.reg.neg or from.reg.abs or from.reg.half != 0) return null;
+            const s = w.lead[from.reg.v];
+            if (s == u or w.cls[s] != .r or w.size[s] != 1 or w.last[s] != pos) return null;
+            const p = w.phys[s];
+            if ((used[p >> 6] >> @intCast(p & 63)) & 1 != 0) return null;
+            return p;
         }
 
         /// The most scratch predicates an instruction needs: its distinct
@@ -2986,7 +3009,10 @@ fn CtxOf(comptime St: type) type {
                         t.str(":\n");
                         continue;
                     },
-                    .inst => {},
+                    // (a copy into its own register: nothing to do; a
+                    // coalesced one, copyHint's)
+                    .inst => if (m.guard == .none and m.nd == 1 and m.n == 2 and std.mem.eql(u8, m.op, "MOV") and m.o[0] == .reg and m.o[1] == .reg and
+                        !m.o[1].reg.neg and !m.o[1].reg.abs and m.o[1].reg.half == 0 and c.physOf(m.o[0].reg.v) == c.physOf(m.o[1].reg.v)) continue,
                 }
                 // predicates in registers: read through P6 (and P5), written
                 // through P6
