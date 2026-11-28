@@ -190,6 +190,10 @@ fn recorded() !void {
     try steps(&views_steps);
     try sameState(&.{ "SELECT c.relname, a.attname, a.attcollation < 16384, CASE WHEN a.attcollation < 16384 THEN a.attcollation END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN ('v', 'v3', 'v4', 'v6', 'ct2', 'ct3', 'lk', 'mv') AND a.attnum > 0 ORDER BY 1, 2", "SELECT * FROM v ORDER BY n" });
     reset();
+    try steps(&misc_steps);
+    try sameState(&catalog_probes);
+    try sameState(&.{"SELECT objoid >= 16384, description FROM pg_description WHERE classoid = 3456 ORDER BY 2"});
+    reset();
     try steps(&ctype_steps);
     try sameState(&.{ "SELECT upper(l), lower(l), initcap(b), l ILIKE '%É%' FROM ct" });
 }
@@ -848,4 +852,27 @@ const views_steps = [_]Step{
     .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name = 'v6'", .want = "a|POSIX" },
     .{ .sql = "CREATE MATERIALIZED VIEW mv AS SELECT a COLLATE \"POSIX\" AS x FROM cc", .want = "" },
     .{ .sql = "SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'mv'::regclass AND attnum > 0", .want = "x|951" },
+};
+
+const misc_steps = [_]Step{
+    .{ .sql = "CREATE COLLATION mc (locale = 'C')", .want = "" },
+    .{ .sql = "CREATE SCHEMA s", .want = "" },
+    .{ .sql = "CREATE COLLATION s.sc (locale = 'POSIX')", .want = "" },
+    .{ .sql = "COMMENT ON COLLATION mc IS 'my collation'", .want = "" },
+    .{ .sql = "COMMENT ON COLLATION s.sc IS 'schema collation'", .want = "" },
+    .{ .sql = "COMMENT ON COLLATION nosuch IS 'x'", .want = "!UndefinedObject" },
+    .{ .sql = "SELECT obj_description(c.oid, 'pg_collation') FROM pg_collation c WHERE c.collname IN ('mc', 'sc') ORDER BY 1", .want = "my collation;schema collation" },
+    .{ .sql = "SELECT d.description FROM pg_description d JOIN pg_collation c ON c.oid = d.objoid WHERE d.classoid = 'pg_collation'::regclass AND c.oid >= 16384 ORDER BY 1", .want = "my collation;schema collation" },
+    .{ .sql = "COMMENT ON COLLATION mc IS NULL", .want = "" },
+    .{ .sql = "SELECT count(*) FROM pg_description WHERE classoid = 'pg_collation'::regclass AND objoid >= 16384", .want = "1" },
+    .{ .sql = "DROP SCHEMA s CASCADE", .want = "" },
+    .{ .sql = "SELECT count(*) FROM pg_description WHERE classoid = 'pg_collation'::regclass AND objoid >= 16384", .want = "0" },
+    .{ .sql = "COMMENT ON COLLATION mc IS 'again'", .want = "" },
+    .{ .sql = "DROP COLLATION mc", .want = "" },
+    .{ .sql = "SELECT count(*) FROM pg_description WHERE classoid = 'pg_collation'::regclass AND objoid >= 16384", .want = "0" },
+    .{ .sql = "CREATE TABLE u(a text)", .want = "" },
+    .{ .sql = "SELECT grantee, object_schema, object_name, object_type, privilege_type, is_grantable FROM information_schema.usage_privileges WHERE object_type = 'COLLATION' AND object_schema <> 'pg_catalog'", .want = "" },
+    .{ .sql = "CREATE COLLATION mc2 (locale = 'C.UTF-8')", .want = "" },
+    .{ .sql = "SELECT grantee, object_schema, object_name, object_type, privilege_type, is_grantable FROM information_schema.usage_privileges WHERE object_type = 'COLLATION' AND object_schema <> 'pg_catalog'", .want = "PUBLIC|public|mc2|COLLATION|USAGE|NO" },
+    .{ .sql = "SELECT count(*) FROM information_schema.role_usage_grants WHERE object_type = 'COLLATION' AND object_schema <> 'pg_catalog'", .want = "1" },
 };

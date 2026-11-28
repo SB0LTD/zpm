@@ -851,8 +851,8 @@ pub fn Eval(comptime config: types.Config) type {
 
         /// The catalog OID named by obj_description's second argument.
         fn catalogClass(name: []const u8) ?u32 {
-            const names = [_][]const u8{ "pg_class", "pg_namespace", "pg_authid", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_publication", "pg_policy", "pg_largeobject" };
-            const oids = [_]u32{ 1259, 2615, 1260, 2328, 1417, 6104, 3256, 2613 };
+            const names = [_][]const u8{ "pg_class", "pg_namespace", "pg_authid", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_publication", "pg_policy", "pg_largeobject", "pg_collation" };
+            const oids = [_]u32{ 1259, 2615, 1260, 2328, 1417, 6104, 3256, 2613, 3456 };
             for (names, oids) |known, oid| if (types.same(known, name)) return oid;
             return null;
         }
