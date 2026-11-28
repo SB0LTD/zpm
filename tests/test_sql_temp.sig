@@ -594,6 +594,7 @@ const durable_scenario = [_]Step{
         .{ 0, "INSERT INTO keep VALUES (1, 'a'), (2, 'b')", "C:INSERT 0 2" },
         .{ 0, "CREATE SEQUENCE keep_s", "C:CREATE SEQUENCE" },
         .{ 0, "CREATE FUNCTION mark_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v || '+'; RETURN NEW; END $$", "C:CREATE FUNCTION" },
+        .{ 0, "CREATE FUNCTION mark_stmt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$", "C:CREATE FUNCTION" },
         // Work on temporary objects alone publishes nothing
         .{ 1, "\\mark", "" },
         .{ 1, "CREATE TEMP TABLE only_t (a int PRIMARY KEY, v text)", "C:CREATE TABLE" },
@@ -608,6 +609,14 @@ const durable_scenario = [_]Step{
         .{ 1, "GRANT SELECT ON only_t TO PUBLIC", "C:GRANT" },
         .{ 1, "CREATE TRIGGER only_mark BEFORE INSERT ON only_t FOR EACH ROW EXECUTE FUNCTION mark_v()", "C:CREATE TRIGGER" },
         .{ 1, "INSERT INTO only_t VALUES (4, 'w')", "C:INSERT 0 1" },
+        .{ 1, "CREATE TRIGGER only_ref AFTER INSERT ON only_t REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION mark_stmt()", "C:CREATE TRIGGER" },
+        .{ 1, "CREATE CONSTRAINT TRIGGER only_ct AFTER INSERT ON only_t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION mark_stmt()", "C:CREATE TRIGGER" },
+        .{ 1, "BEGIN", "C:BEGIN" },
+        .{ 1, "INSERT INTO only_t VALUES (6, 'v')", "C:INSERT 0 1" },
+        .{ 1, "COMMIT", "C:COMMIT" },
+        .{ 1, "SELECT tgname FROM pg_trigger WHERE tgrelid = 'only_t'::regclass ORDER BY 1", "T:tgname;only_ct;only_mark;only_ref C:SELECT 3" },
+        .{ 1, "DROP TRIGGER only_ref ON only_t", "C:DROP TRIGGER" },
+        .{ 1, "DROP TRIGGER only_ct ON only_t", "C:DROP TRIGGER" },
         .{ 1, "ALTER TABLE only_t ENABLE ROW LEVEL SECURITY", "C:ALTER TABLE" },
         .{ 1, "CREATE POLICY only_p ON only_t USING (a < 10)", "C:CREATE POLICY" },
         .{ 1, "CREATE TEMP SEQUENCE only_s START 5", "C:CREATE SEQUENCE" },
@@ -616,20 +625,20 @@ const durable_scenario = [_]Step{
         .{ 1, "ALTER SEQUENCE only_s INCREMENT BY 2", "C:ALTER SEQUENCE" },
         .{ 1, "SELECT nextval('only_s')", "T:nextval;22 C:SELECT 1" },
         .{ 1, "CREATE TEMP VIEW only_v AS SELECT a, v FROM only_t", "C:CREATE VIEW" },
-        .{ 1, "SELECT a, v, d FROM only_t ORDER BY a", "T:a,v,d;1|x|7;2|Y|7;4|w+|7 C:SELECT 3" },
+        .{ 1, "SELECT a, v, d FROM only_t ORDER BY a", "T:a,v,d;1|x|7;2|Y|7;4|w+|7;6|v+|7 C:SELECT 4" },
         .{ 1, "BEGIN", "C:BEGIN" },
         .{ 1, "INSERT INTO only_t VALUES (5, 'q')", "C:INSERT 0 1" },
         .{ 1, "SAVEPOINT p", "C:SAVEPOINT" },
         .{ 1, "TRUNCATE only_t", "C:TRUNCATE TABLE" },
         .{ 1, "ROLLBACK TO p", "C:ROLLBACK" },
-        .{ 1, "SELECT count(*) FROM only_v", "T:count;4 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM only_v", "T:count;5 C:SELECT 1" },
         .{ 1, "COMMIT", "C:COMMIT" },
         .{ 1, "CREATE TEMP TABLE only_d (a int) ON COMMIT DELETE ROWS", "C:CREATE TABLE" },
         .{ 1, "BEGIN", "C:BEGIN" },
         .{ 1, "INSERT INTO only_d VALUES (1)", "C:INSERT 0 1" },
         .{ 1, "SELECT count(*) FROM only_d", "T:count;1 C:SELECT 1" },
         .{ 1, "COMMIT", "C:COMMIT" },
-        .{ 1, "CREATE TEMP TABLE only_x ON COMMIT DROP AS SELECT a FROM only_t", "C:SELECT 4" },
+        .{ 1, "CREATE TEMP TABLE only_x ON COMMIT DROP AS SELECT a FROM only_t", "C:SELECT 5" },
         .{ 1, "DROP POLICY only_p ON only_t", "C:DROP POLICY" },
         .{ 1, "DROP TRIGGER only_mark ON only_t", "C:DROP TRIGGER" },
         .{ 1, "DROP VIEW only_v", "C:DROP VIEW" },
@@ -680,7 +689,9 @@ fn twinRun(source: []const u8, want: []const u8) !void {
     try check(std.mem.eql(u8, got, want));
 }
 
-/// Temporary work publishes nothing, the session end publishes nothing,
+/// Temporary work publishes nothing (rows, DDL, indexes, sequences,
+/// comments, grants, policies, row and statement triggers, transition-table
+/// and deferred constraint triggers), the session end publishes nothing,
 /// and a transaction mixing permanent and temporary writes publishes the
 /// record of its permanent statements alone: the twin store runs only
 /// those (same durable history, so same OIDs and rowids).
@@ -699,13 +710,14 @@ fn durabilityScenario() !void {
     try twinRun("INSERT INTO keep VALUES (1, 'a'), (2, 'b')", "C:INSERT 0 2");
     try twinRun("CREATE SEQUENCE keep_s", "C:CREATE SEQUENCE");
     try twinRun("CREATE FUNCTION mark_v() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v || '+'; RETURN NEW; END $$", "C:CREATE FUNCTION");
+    try twinRun("CREATE FUNCTION mark_stmt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$", "C:CREATE FUNCTION");
     try twinRun("BEGIN", "C:BEGIN");
     try twinRun("INSERT INTO keep VALUES (3, 'c')", "C:INSERT 0 1");
     try twinRun("UPDATE keep SET v = v || '!' WHERE id <= 2", "C:UPDATE 2");
     try twinRun("SELECT nextval('keep_s')", "T:nextval;1 C:SELECT 1");
     try twinRun("DELETE FROM keep WHERE id = 1", "C:DELETE 1");
     try twinRun("COMMIT", "C:COMMIT");
-    try check(twin_commits == 5);
+    try check(twin_commits == 6);
     try steps(&durable_scenario);
     try sameOnReplica("SELECT id, v FROM keep ORDER BY id");
     try sameOnReplica("SELECT a FROM mix_c");
