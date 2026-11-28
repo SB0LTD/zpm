@@ -35,6 +35,7 @@ const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
+const FB = @import("functions_builtin.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -2215,6 +2216,273 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        // ---- B11 wave 7 (functions lane): functions_builtin.sig -------------
+
+        /// Parameter names of the wave-7 built-ins that have them (pg_proc
+        /// proargnames), for named notation.
+        fn builtinParams(f: FB.Fn) []const []const u8 {
+            return switch (f) {
+                .make_interval => &.{ "years", "months", "weeks", "days", "hours", "mins", "secs" },
+                .random => &.{ "min", "max" },
+                .random_normal => &.{ "mean", "stddev" },
+                .uuidv7 => &.{"shift"},
+                .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => &.{ "from_json", "path_elems" },
+                else => &.{},
+            };
+        }
+
+        /// Links `args` as the call's argument list.
+        fn linkBuiltinArgs(context: *const Context, n: *ast.Node, args: []const u16) void {
+            for (args, 0..) |arg, index| context.node(arg).next = if (index + 1 < args.len) args[index + 1] else none;
+            n.b = if (args.len == 0) none else args[0];
+        }
+
+        /// Result type, constness and the strict planned-NULL rule.
+        fn finishBuiltin(context: *const Context, n: *ast.Node, args: []const u16, result: ast.Type, strict: bool) void {
+            linkBuiltinArgs(context, n, args);
+            n.ty = result;
+            var constant = n.func != .builtin_volatile;
+            var planned = false;
+            for (args) |arg| {
+                constant = constant and isConstant(context, arg);
+                planned = planned or knownNull(context, arg);
+            }
+            n.constant = constant;
+            n.planned_null = strict and planned;
+            if (n.planned_null) context.pool.planned_nulls = true;
+        }
+
+        /// Converts each argument to its parameter type (implicit casts).
+        fn builtinSignature(context: *const Context, n: *ast.Node, args: []u16, params: []const ast.Type, result: ast.Type) Error!void {
+            if (args.len != params.len) return error.UndefinedFunction;
+            for (params, args) |target, arg| {
+                const ty = context.node(arg).ty;
+                if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
+            }
+            for (params, args) |target, *arg| arg.* = try convert(context, arg.*, target, -1, .implicit);
+            finishBuiltin(context, n, args, result, true);
+        }
+
+        /// A VARIADIC argument that is not an array (42804).
+        fn variadicNotArray(context: *const Context) Error {
+            return fail(context, error.TypeMismatch).message("VARIADIC argument must be an array", .{}).raise();
+        }
+
+        /// A wave-7 built-in call (B11 wave 7, functions lane): PostgreSQL's
+        /// pg_proc signatures, VARIADIC and named notation. `n.func` becomes
+        /// the call's volatility family, `n.integer` the Fn.
+        fn typeBuiltinScalar(context: *const Context, scope: *const Scope, n: *ast.Node, f: FB.Fn) Error!void {
+            if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
+            n.integer = @intFromEnum(f);
+            n.func = FB.funcOf(FB.volatility(f));
+            var args: [8]u16 = undefined;
+            var count: usize = 0;
+            var variadic = false;
+            // Named notation: the parameter slot of each named argument.
+            var slots: [8]u16 = undefined;
+            const params = builtinParams(f);
+            var named_count: usize = 0;
+            var item = n.b;
+            while (item != none) {
+                const next = context.node(item).next;
+                var value_id = item;
+                const wrapper = context.node(item).*;
+                if (wrapper.kind == .named_argument) {
+                    value_id = wrapper.a;
+                    if (wrapper.integer == 1) variadic = true;
+                    if (wrapper.name.len != 0) {
+                        const name = toName(context, wrapper.name);
+                        const position = for (params, 0..) |param, index| {
+                            if (types.same(param, name.slice())) break index;
+                        } else return error.UndefinedFunction;
+                        if (position < count - named_count) return error.UndefinedFunction;
+                        for (slots[0..named_count]) |slot| if (slot == position) return fail(context, error.Syntax).message("argument name \"{s}\" used more than once", .{name.slice()}).raise();
+                        if (named_count == slots.len) return error.UndefinedFunction;
+                        slots[named_count] = @intCast(position);
+                        named_count += 1;
+                    }
+                } else if (named_count != 0) return error.Syntax;
+                try typeExpr(context, scope, value_id);
+                if (count == args.len) return error.UndefinedFunction;
+                args[count] = value_id;
+                count += 1;
+                item = next;
+            }
+            if (named_count != 0) {
+                // Reorder into parameter order; missing parameters take
+                // their defaults (make_interval 0, random_normal 0 and 1).
+                var ordered: [8]u16 = @splat(none);
+                const positional = count - named_count;
+                for (args[0..positional], 0..) |arg, index| ordered[index] = arg;
+                for (slots[0..named_count], args[positional..count]) |slot, arg| ordered[slot] = arg;
+                var last: usize = 0;
+                for (ordered[0..params.len], 0..) |arg, index| {
+                    if (arg != none) last = index + 1;
+                }
+                const defaults = f == .make_interval or f == .random_normal;
+                const wanted = if (defaults) params.len else last;
+                for (ordered[0..wanted], 0..) |*arg, index| {
+                    if (arg.* != none) continue;
+                    if (!defaults) return error.UndefinedFunction;
+                    arg.* = try builtinDefault(context, f, index);
+                }
+                for (ordered[0..wanted], 0..) |arg, index| args[index] = arg;
+                count = wanted;
+            }
+            if (variadic) {
+                switch (f) {
+                    .format, .num_nulls, .num_nonnulls, .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => {},
+                    else => return error.UndefinedFunction,
+                }
+                n.integer |= FB.variadic_flag;
+            }
+            const T = ast.Type;
+            const text_array = types.arrayType(.text).?;
+            switch (f) {
+                .md5 => {
+                    if (count != 1) return error.UndefinedFunction;
+                    const ty = context.node(args[0]).ty;
+                    if (ty == .bytea) return builtinSignature(context, n, args[0..1], &[_]T{.bytea}, .text);
+                    return builtinSignature(context, n, args[0..1], &[_]T{.text}, .text);
+                },
+                .sha224, .sha256, .sha384, .sha512 => return builtinSignature(context, n, args[0..count], &[_]T{.bytea}, .bytea),
+                .encode => return builtinSignature(context, n, args[0..count], &[_]T{ .bytea, .text }, .text),
+                .decode => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .bytea),
+                .make_interval => {
+                    // Positional calls may stop early: the rest default to 0.
+                    if (count > 7) return error.UndefinedFunction;
+                    while (count < 7) : (count += 1) args[count] = try builtinDefault(context, f, count);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .int4, .int4, .int4, .int4, .int4, .int4, .float8 }, .interval);
+                },
+                .format => {
+                    if (count == 0) return error.UndefinedFunction;
+                    const first_ty = context.node(args[0]).ty;
+                    if (first_ty != .unknown and !value.castable(first_ty, .text, .implicit)) return error.UndefinedFunction;
+                    args[0] = try convert(context, args[0], .text, -1, .implicit);
+                    // Values print with their type's output function: the
+                    // text cast but for booleans (boolout 't', not 'true').
+                    if (variadic) {
+                        const last = count - 1;
+                        const ty = context.node(args[last]).ty;
+                        if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+                        if (ty != types.arrayType(.boolean).?) args[last] = try convert(context, args[last], text_array, -1, .explicit);
+                    } else for (args[1..count]) |*arg| {
+                        const ty = context.node(arg.*).ty;
+                        if (ty == .unknown) {
+                            try coerce(context, arg.*, .text);
+                        } else if (ty != .boolean) arg.* = try convert(context, arg.*, .text, -1, .explicit);
+                    }
+                    finishBuiltin(context, n, args[0..count], .text, false);
+                },
+                .num_nulls, .num_nonnulls => {
+                    if (count == 0) return error.UndefinedFunction;
+                    if (variadic) {
+                        const ty = context.node(args[count - 1]).ty;
+                        if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+                    } else for (args[0..count]) |arg| {
+                        if (context.node(arg).ty == .unknown) try coerce(context, arg, .text);
+                    }
+                    finishBuiltin(context, n, args[0..count], .int4, false);
+                },
+                .quote_nullable => {
+                    if (count != 1) return error.UndefinedFunction;
+                    const ty = context.node(args[0]).ty;
+                    if (ty != .unknown and !value.stringType(ty)) {
+                        // quote_nullable(anyelement) is STABLE.
+                        n.func = .builtin_stable;
+                        args[0] = try convert(context, args[0], .text, -1, .explicit);
+                    } else args[0] = try convert(context, args[0], .text, -1, .implicit);
+                    finishBuiltin(context, n, args[0..1], .text, false);
+                },
+                .array_to_json => {
+                    if (count != 1 and count != 2) return error.UndefinedFunction;
+                    const ty = context.node(args[0]).ty;
+                    if (ty == .unknown) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    if (!types.isArray(ty)) return error.UndefinedFunction;
+                    if (count == 2) {
+                        const flag_ty = context.node(args[1]).ty;
+                        if (flag_ty != .unknown and flag_ty != .boolean) return error.UndefinedFunction;
+                        args[1] = try convert(context, args[1], .boolean, -1, .implicit);
+                    }
+                    finishBuiltin(context, n, args[0..count], .json, true);
+                },
+                .json_typeof => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .text),
+                .json_array_length => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .int4),
+                .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => {
+                    const binary = f == .jsonb_extract_path or f == .jsonb_extract_path_text;
+                    const document: T = if (binary) .jsonb else .json;
+                    if (count < 2) return error.UndefinedFunction;
+                    const first_ty = context.node(args[0]).ty;
+                    if (first_ty != .unknown and !value.castable(first_ty, document, .implicit)) return error.UndefinedFunction;
+                    args[0] = try convert(context, args[0], document, -1, .implicit);
+                    if (variadic) {
+                        const last = count - 1;
+                        const ty = context.node(args[last]).ty;
+                        if (ty != .unknown and ty != text_array and !(types.isArray(ty) and value.castable(ty, text_array, .implicit))) return error.UndefinedFunction;
+                        args[last] = try convert(context, args[last], text_array, -1, .implicit);
+                    } else for (args[1..count]) |*arg| {
+                        const ty = context.node(arg.*).ty;
+                        if (ty != .unknown and !value.castable(ty, .text, .implicit)) return error.UndefinedFunction;
+                        arg.* = try convert(context, arg.*, .text, -1, .implicit);
+                    }
+                    const result: T = switch (f) {
+                        .jsonb_extract_path => .jsonb,
+                        .json_extract_path => .json,
+                        else => .text,
+                    };
+                    finishBuiltin(context, n, args[0..count], result, true);
+                },
+                .random => {
+                    if (count == 0) return finishBuiltin(context, n, args[0..0], .float8, true);
+                    if (count != 2) return error.UndefinedFunction;
+                    const left = context.node(args[0]).ty;
+                    const right = context.node(args[1]).ty;
+                    // random(int4, int4), random(int8, int8), random(numeric,
+                    // numeric): two untyped literals match all three.
+                    if (left == .unknown and right == .unknown) return error.AmbiguousFunction;
+                    var target: T = .int4;
+                    for ([_]T{ left, right }) |ty| switch (ty) {
+                        .unknown, .int2, .int4 => {},
+                        .int8 => {
+                            if (target == .int4) target = .int8;
+                        },
+                        .numeric => target = .numeric,
+                        else => return error.UndefinedFunction,
+                    };
+                    return builtinSignature(context, n, args[0..2], &[_]T{ target, target }, target);
+                },
+                .random_normal => {
+                    if (count > 2) return error.UndefinedFunction;
+                    while (count < 2) : (count += 1) args[count] = try builtinDefault(context, f, count);
+                    return builtinSignature(context, n, args[0..2], &[_]T{ .float8, .float8 }, .float8);
+                },
+                .setseed => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
+                .gen_random_uuid => return builtinSignature(context, n, args[0..count], &[_]T{}, .uuid),
+                .uuidv7 => {
+                    if (count == 0) return builtinSignature(context, n, args[0..0], &[_]T{}, .uuid);
+                    return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .uuid);
+                },
+                .uuid_extract_version => return builtinSignature(context, n, args[0..count], &[_]T{.uuid}, .int2),
+                .uuid_extract_timestamp => return builtinSignature(context, n, args[0..count], &[_]T{.uuid}, .timestamptz),
+                .pg_sleep => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
+                .pg_sleep_for => return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .void),
+                .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
+                .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
+                .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
+                _ => return error.UndefinedFunction,
+            }
+        }
+
+        /// A defaulted parameter's value: 0 (int4, or float8 for
+        /// make_interval's secs and random_normal's mean), random_normal's
+        /// stddev 1.
+        fn builtinDefault(context: *const Context, f: FB.Fn, index: usize) Error!u16 {
+            const one = f == .random_normal and index == 1;
+            const literal = try context.pool.add(.{ .kind = .int_literal, .integer = if (one) 1 else 0, .ty = .int4, .constant = true });
+            const float = (f == .make_interval and index == 6) or f == .random_normal;
+            return if (float) try convert(context, literal, .float8, -1, .implicit) else literal;
+        }
+
         fn functionName(context: *const Context, n: *const ast.Node) ast.Func {
             const name = toName(context, n.name);
             const table = [_]struct { name: []const u8, func: ast.Func }{
@@ -3311,6 +3579,10 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return bindRoutineCall(context, n, count);
             }
+            // B11 wave 7 (functions lane): md5, encode, format, random, ...
+            if (n.func == .none and n.window == none and !n.within_group and n.order == none) {
+                if (FB.lookup(toName(context, n.name).slice())) |f| return typeBuiltinScalar(context, scope, n, f);
+            }
             // Built by linkAggregateInput with typed members (B11).
             if (n.func == .aggregate_input) return;
             if (n.func == .json_query_function) return bindJsonQueryFunction(context, scope, n);
@@ -3406,6 +3678,8 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.func) {
                 // Select-list set-returning built-ins are typed when bound.
                 .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => {},
+                // Wave-7 built-ins are typed by typeBuiltinScalar.
+                .builtin_immutable, .builtin_stable, .builtin_volatile => {},
                 .grouping => {
                     if(!scope.aggregates) return error.GroupingError;
                     if(count==0 or count>31) return error.InvalidParameterValue;

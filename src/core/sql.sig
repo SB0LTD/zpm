@@ -3366,6 +3366,7 @@ pub fn Database(comptime config: Config) type {
                 tx.deferred_checks = false;
                 tx.statement_checks = false;
                 tx.constraints_all = null;
+                tx.xid_assigned = false;
                 tx.constraint_mode_count = 0;
                 tx.trigger_handled = @splat(0);
                 tx.isolation = .read_committed;
@@ -19747,6 +19748,8 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.views = .{ .ptr = self, .rows = &viewRows, .sequence_rows = &sequenceRows };
             self.session_hook = .{ .ptr = self, .call = &sessionCall };
             self.session.engine = &self.session_hook;
+            // random() / setseed() (B11 wave 7, functions lane).
+            self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
@@ -22626,6 +22629,16 @@ pub fn Database(comptime config: Config) type {
                 .my_temp_schema => return .{ .integer = self.ownTempNamespace() },
                 .other_temp_schema => return .{ .integer = @intFromBool(x >= 0 and x <= 0xffffffff and self.otherTempNamespace(@intCast(x))) },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
+                .xact_id => {
+                    // B11 wave 7 (functions lane): the transaction's epoch,
+                    // unique and increasing within one server run, offset so
+                    // that the first id is FirstNormalTransactionId (3).
+                    const tx = &self.txs[slot];
+                    if (!tx.active) return error.NoActiveTransaction;
+                    if (flags & 1 != 0 and !tx.xid_assigned and tx.write_len == 0) return .{ .null_value = true };
+                    tx.xid_assigned = true;
+                    return .{ .integer = @as(i64, tx.epoch) + 2 };
+                },
                 .current_setting => {
                     const length = self.settingText(slot, a, out) catch |err| {
                         if (err == error.UndefinedSetting and flags & 1 != 0) return .{ .null_value = true };

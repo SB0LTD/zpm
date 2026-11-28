@@ -255,7 +255,12 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
     // regprocedure input and output, to_regprocedure (B11 wave 6).
-    to_regprocedure, regprocedure_in, regprocedure_out };
+    to_regprocedure, regprocedure_in, regprocedure_out,
+    // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
+    // sha*, encode, decode, format, make_interval, random, gen_random_uuid,
+    // ... `integer` holds a functions_builtin.Fn (bits 0-7) and flags; the
+    // member is the function's pg_proc.provolatile.
+    builtin_immutable, builtin_stable, builtin_volatile };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -340,6 +345,8 @@ pub fn jsonFunction(func: Func) bool {
 pub fn canRepeatFunction(func: Func) bool {
     return switch (func) {
         .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // STABLE wave-7 built-ins repeat within a statement.
+        .builtin_stable => true,
         else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
             func == .extract_tz or func == .date_part_tz or func == .date_trunc_tz or func == .overlaps_tz or
             func == .to_date or func == .to_number or func == .to_timestamp,
@@ -381,6 +388,7 @@ pub fn immutableBuiltin(func: Func) bool {
         .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
         .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
+        .builtin_immutable => true,
         else => jsonFunction(func),
     };
 }

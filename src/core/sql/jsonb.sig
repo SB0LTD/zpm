@@ -687,6 +687,68 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             return null;
         }
 
+        /// jsonb_extract_path(jsonb, VARIADIC text[]) (B11 wave 7, functions
+        /// lane): the value at the evaluated path steps; null when a step
+        /// is NULL or the path is absent. No steps select the root.
+        pub fn pathSteps(bytes: []const u8, steps: []const ?[]const u8) ?usize {
+            var at: usize = 0;
+            for (steps) |maybe| {
+                const step = maybe orelse return null;
+                at = switch (@as(Tag, @enumFromInt(bytes[at]))) {
+                    .object => subField(bytes, at, step) orelse return null,
+                    .array => subElement(bytes, at, step) orelse return null,
+                    else => return null,
+                };
+            }
+            return at;
+        }
+
+        /// json_extract_path[_text](json, VARIADIC text[]) (B11 wave 7,
+        /// functions lane): as extractJsonControlled's path selector over
+        /// evaluated steps; false for SQL NULL (a NULL step, an absent
+        /// member, or JSON null requested as text).
+        pub fn extractJsonSteps(text: []const u8, steps: []const ?[]const u8, as_text: bool, out: *Buffer, control: ?*types.ExecutionControl) Error!bool {
+            var span = try rawDocument(text, control);
+            for (steps) |maybe| {
+                const step = maybe orelse return false;
+                span = if (text[span.start] == '{') (try rawField(text, span, step, control)) orelse return false
+                    else if (text[span.start] == '[') (try rawElement(text, span, pathIndex(step) orelse return false, control)) orelse return false
+                    else return false;
+            }
+            out.len = 0;
+            if (as_text and text[span.start] == 'n') return false;
+            if (as_text and text[span.start] == '"') {
+                var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
+                try parser.string(true);
+                const length = out.len - 2;
+                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                out.len = length;
+            } else try out.append(text[span.start..span.end]);
+            return true;
+        }
+
+        /// json_array_length over JSON text (B11 wave 7, functions lane):
+        /// 22023 for an object or a scalar (`scalar` tells which).
+        pub fn jsonArrayLength(text: []const u8, control: ?*types.ExecutionControl, scalar_root: *bool) Error!?i64 {
+            const span = try rawDocument(text, control);
+            if (text[span.start] != '[') {
+                scalar_root.* = text[span.start] != '{';
+                return null;
+            }
+            var scan: Parser = .{ .text = text, .at = span.start + 1, .out = null, .control = control };
+            var count: i64 = 0;
+            scan.skip();
+            while (scan.peek() != ']') {
+                try scan.parseValue(true);
+                count += 1;
+                scan.skip();
+                if (scan.peek() == ']') break;
+                scan.at += 1;
+                scan.skip();
+            }
+            return count;
+        }
+
         /// #> over a '{a,b,...}' text-array literal; null when absent.
         pub fn path(bytes: []const u8, literal: []const u8) Error!?usize {
             var items: [32][]const u8 = undefined;

@@ -1,0 +1,272 @@
+//! B12 wave 7 functions lane (production readiness): built-ins (U-08),
+//! JSON set-returning functions (U-13), extensions (U-11), index operator
+//! classes and access methods (U-07), unique partial and expression indexes
+//! (U-10) and full-text ranking (U-30).
+//!
+//! Each section runs on a fresh database and reports its own failures.
+//! Expected values come from native PostgreSQL 18.7 (C.UTF-8, TimeZone
+//! UTC), recorded by the lane's oracle scripts.
+const std=@import("std");const sql=@import("sql");
+const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=128,.result_rows=128,.nulls_first_ascending=false});
+var db:DB=.{};var r:DB.Result=.{};
+var assertions:usize=0;var failures:usize=0;var section:[]const u8="";
+
+fn fail(source:[]const u8,comptime fmt:[]const u8,args:anytype) void {
+    failures+=1;
+    std.debug.print("[{s}] {s}: ",.{section,source});
+    std.debug.print(fmt++"\n",args);
+}
+fn check(source:[]const u8,ok:bool) void {
+    assertions+=1;
+    if(!ok) fail(source,"assertion failed",.{});
+}
+fn run(source:[]const u8) bool {
+    db.execute(source,&r) catch |err| {fail(source,"{s}",.{@errorName(err)});return false;};
+    return true;
+}
+fn formatted(cell:*const DB.Cell,buffer:[]u8) ![]const u8 {
+    return DB.Io.format(cell,false,&db.session,buffer);
+}
+fn cellIs(source:[]const u8,row_index:usize,column:usize,wanted:?[]const u8) void {
+    assertions+=1;
+    if(row_index>=r.row_count or column>=r.column_count) return fail(source,"no cell {d},{d} in {d}x{d}",.{row_index,column,r.row_count,r.column_count});
+    const cell=&r.rows[row_index].cells[column];
+    if(wanted) |text| {
+        if(cell.*==.null_value) return fail(source,"NULL, expected {s}",.{text});
+        var buffer:[DB.Io.format_bytes]u8=undefined;
+        const actual=formatted(cell,&buffer) catch |err| return fail(source,"format {s}",.{@errorName(err)});
+        if(!std.mem.eql(u8,text,actual)) fail(source,"column {d}: '{s}', expected '{s}'",.{column,actual,text});
+    } else if(cell.*!=.null_value) {
+        var buffer:[DB.Io.format_bytes]u8=undefined;
+        fail(source,"expected NULL, got '{s}'",.{formatted(cell,&buffer) catch ""});
+    }
+}
+/// One row, one column: type OID and formatted value (null for SQL NULL).
+fn value(source:[]const u8,oid:u32,wanted:?[]const u8) void {
+    if(!run(source)) return;
+    assertions+=1;
+    if(r.row_count!=1 or r.column_count!=1) return fail(source,"shape {d}x{d}",.{r.row_count,r.column_count});
+    assertions+=1;
+    if(sql.typeOid(r.column_types[0])!=oid) return fail(source,"type oid {d}, expected {d}",.{sql.typeOid(r.column_types[0]),oid});
+    cellIs(source,0,0,wanted);
+}
+/// One row: every column's formatted value.
+fn row(source:[]const u8,wanted:[]const ?[]const u8) void {
+    if(!run(source)) return;
+    assertions+=1;
+    if(r.row_count!=1 or r.column_count!=wanted.len) return fail(source,"shape {d}x{d}",.{r.row_count,r.column_count});
+    for(wanted,0..) |text,index| cellIs(source,0,index,text);
+}
+/// Rows of a result, each `|`-joined.
+fn rows(source:[]const u8,wanted:[]const []const u8) void {
+    if(!run(source)) return;
+    assertions+=1;
+    if(r.row_count!=wanted.len) return fail(source,"{d} rows, expected {d}",.{r.row_count,wanted.len});
+    for(wanted,0..) |line,index| {
+        var joined:[1024]u8=undefined;var len:usize=0;
+        for(0..r.column_count) |column| {
+            if(column!=0) {joined[len]='|';len+=1;}
+            const cell=&r.rows[index].cells[column];
+            if(cell.*==.null_value) continue;
+            var buffer:[DB.Io.format_bytes]u8=undefined;
+            const text=formatted(cell,&buffer) catch "?";
+            @memcpy(joined[len..][0..text.len],text);len+=text.len;
+        }
+        assertions+=1;
+        if(!std.mem.eql(u8,joined[0..len],line)) fail(source,"row {d}: '{s}', expected '{s}'",.{index,joined[0..len],line});
+    }
+}
+/// The statement fails with `wanted` (and PostgreSQL's message when given).
+fn rejects(source:[]const u8,wanted:anyerror,message:?[]const u8) void {
+    assertions+=1;
+    if(db.execute(source,&r)) |_| {
+        return fail(source,"accepted, expected {s}",.{@errorName(wanted)});
+    } else |err| {
+        if(err!=wanted) return fail(source,"{s}, expected {s}",.{@errorName(err),@errorName(wanted)});
+        if(message) |text| {
+            assertions+=1;
+            const actual=if(db.messages.describes(err)) db.messages.text(.message) else "";
+            if(!std.mem.eql(u8,actual,text)) fail(source,"message '{s}', expected '{s}'",.{actual,text});
+        }
+    }
+}
+fn setup(statements:[]const []const u8) void {
+    for(statements) |statement| _=run(statement);
+}
+
+// Deterministic test hooks: a counter-driven entropy source and a clock
+// that advances a millisecond per reading.
+var entropy_counter:u8=0;
+fn testEntropy(out:[]u8) bool {
+    for(out) |*byte| {entropy_counter+%=37;byte.*=entropy_counter;}
+    return true;
+}
+var fake_us:i64=838_000_000_000_000;
+fn testClock() ?i64 {
+    fake_us+=1000;
+    return fake_us;
+}
+fn begin(name:[]const u8) usize {
+    section=name;db=.{};r=.{};
+    db.session.entropy=&testEntropy;
+    db.session.clock=&testClock;
+    return failures;
+}
+fn report(name:[]const u8,before:usize) void {
+    std.debug.print("section {s}: {s}\n",.{name,if(failures==before) "pass" else "FAIL"});
+}
+
+// ---- U-08: hashes and encodings ----------------------------------------------
+
+fn hashes() void {
+    const before=begin("hashes");
+    value("SELECT md5('a')",25,"0cc175b9c0f1b6a831c399e269772661");
+    value("SELECT md5('')",25,"d41d8cd98f00b204e9800998ecf8427e");
+    value("SELECT md5('\\x00ff'::bytea)",25,"d07d34efac6328007ad67c7e0a985e00");
+    value("SELECT md5(NULL)",25,null);
+    value("SELECT sha224('abc')",17,"\\x23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7");
+    value("SELECT sha256('abc'::bytea)",17,"\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    value("SELECT sha384('')",17,"\\x38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+    value("SELECT sha512('abc')",17,"\\xddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    rejects("SELECT sha256('abc'::text)",error.UndefinedFunction,null);
+    value("SELECT encode(sha256('a'),'hex')",25,"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
+    value("SELECT encode('\\x0001ff'::bytea,'hex')",25,"0001ff");
+    value("SELECT encode('hello'::bytea,'base64')",25,"aGVsbG8=");
+    value("SELECT encode('\\x00'::bytea,'escape')",25,"\\000");
+    value("SELECT encode('a\\\\b'::bytea,'ESCAPE')",25,"a\\\\b");
+    value("SELECT encode(repeat('x',60)::bytea,'base64')",25,"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4\neHh4");
+    value("SELECT decode('0001FF','hex')",17,"\\x0001ff");
+    value("SELECT decode('aGVsbG8=','base64')",17,"\\x68656c6c6f");
+    value("SELECT decode('a\\134b\\000','escape')",17,"\\x615c6200");
+    value("SELECT decode('  aGVs bG8= ','base64')",17,"\\x68656c6c6f");
+    rejects("SELECT decode('abc','hex')",error.InvalidParameterValue,"invalid hexadecimal data: odd number of digits");
+    rejects("SELECT decode('zz','hex')",error.InvalidParameterValue,"invalid hexadecimal digit: \"z\"");
+    rejects("SELECT decode('a','base64')",error.InvalidParameterValue,"invalid base64 end sequence");
+    rejects("SELECT decode('a===','base64')",error.InvalidParameterValue,"unexpected \"=\" while decoding base64 sequence");
+    rejects("SELECT decode('a!','base64')",error.InvalidParameterValue,"invalid symbol \"!\" found while decoding base64 sequence");
+    rejects("SELECT encode('a','foo')",error.InvalidParameterValue,"unrecognized encoding: \"foo\"");
+    rejects("SELECT decode('a','base64url')",error.InvalidParameterValue,"unrecognized encoding: \"base64url\"");
+    report("hashes",before);
+}
+
+// ---- U-08: format(), quoting, counting -----------------------------------------
+
+fn formats() void {
+    const before=begin("format");
+    row("SELECT format('%s|%I|%L','a b','A b','it''s'), format('%L',NULL), format('%s',NULL), format('%I','abc')",&.{"a b|\"A b\"|'it''s'","NULL","","abc"});
+    row("SELECT format('%2$s %1$s','a','b'), format('%-5s|','ab'), format('%5s|','ab'), format('%*s|',4,'x'), format('%-*s|',4,'x')",&.{"b a","ab   |","   ab|","   x|","x   |"});
+    row("SELECT format('|%1$*2$s|','foo',10,'bar'), format('|%*s|%s|',4,'a','b'), format('|%3$*2$s|','a',5,'c'), format('%s',1.5::float8), format('%L',true)",&.{"|       foo|","|   a|b|","|    c|","1.5","'t'"});
+    rejects("SELECT format('|%*2$s|','x',3)",error.InvalidParameterValue,"too few arguments for format()");
+    row("SELECT format('%%'), format('abc'), format(NULL), format('%s %s',1,2.5), format('%s',ARRAY[1,2]), format('%s',true)",&.{"%","abc",null,"1 2.5","{1,2}","t"});
+    row("SELECT format('%s %3$s',1,2,3), format('%1$s %s',1,2)",&.{"1 3","1 2"});
+    row("SELECT format('%s',VARIADIC ARRAY['a','b']), format('%2$s',VARIADIC ARRAY['a','b'])",&.{"a","b"});
+    value("SELECT format('%s,%s',VARIADIC ARRAY[1,2])",25,"1,2");
+    value("SELECT format('%*s|',-3,'x')",25,"x  |");
+    rejects("SELECT format('%s')",error.InvalidParameterValue,"too few arguments for format()");
+    rejects("SELECT format('%x',1)",error.InvalidParameterValue,"unrecognized format() type specifier \"x\"");
+    rejects("SELECT format('%0$s',1)",error.InvalidParameterValue,"format specifies argument 0, but arguments are numbered from 1");
+    rejects("SELECT format('%1$',1)",error.InvalidParameterValue,"unterminated format() type specifier");
+    rejects("SELECT format('abc%')",error.InvalidParameterValue,"unterminated format() type specifier");
+    rejects("SELECT format('%I',NULL)",error.NullValueNotAllowed,"null values cannot be formatted as an SQL identifier");
+    row("SELECT quote_nullable(NULL), quote_nullable('a''b'), quote_nullable(42), quote_nullable('a\\b')",&.{"NULL","'a''b'","'42'","E'a\\\\b'"});
+    row("SELECT num_nulls(1,NULL,'a'::text), num_nonnulls(1,NULL,2), num_nulls(VARIADIC ARRAY[1,NULL]), num_nulls(VARIADIC NULL::int[])",&.{"1","2","1",null});
+    rejects("SELECT num_nulls()",error.UndefinedFunction,null);
+    report("format",before);
+}
+
+// ---- U-08: intervals, JSON helpers ---------------------------------------------
+
+fn intervalsJson() void {
+    const before=begin("intervals-json");
+    row("SELECT make_interval(1,2,3,4,5,6,7.5), make_interval(days => 10), make_interval(), make_interval(secs => 1.25), make_interval(hours=>-1)",&.{"1 year 2 mons 25 days 05:06:07.5","10 days","00:00:00","00:00:01.25","-01:00:00"});
+    value("SELECT make_interval(1, months => 2)",1186,"1 year 2 mons");
+    rejects("SELECT make_interval(2147483647)",error.DatetimeFieldOverflow,null);
+    row("SELECT array_to_json(ARRAY[1,2]), array_to_json(ARRAY[[1,2],[3,4]]), array_to_json(ARRAY['a','b\"']), array_to_json(ARRAY[1,2],true), array_to_json('{}'::int[]), array_to_json(ARRAY[NULL::int])",&.{"[1,2]","[[1,2],[3,4]]","[\"a\",\"b\\\"\"]","[1,\n 2]","[]","[null]"});
+    row("SELECT json_typeof('1'), json_typeof('\"a\"'), json_typeof('{}'), json_typeof('[]'), json_typeof('null'), json_typeof(' true '), json_typeof(NULL)",&.{"number","string","object","array","null","boolean",null});
+    row("SELECT json_array_length('[1,2,[3]]'), jsonb_array_length('[]')",&.{"3","0"});
+    rejects("SELECT json_array_length('{}')",error.InvalidParameterValue,"cannot get array length of a non-array");
+    rejects("SELECT json_array_length('1')",error.InvalidParameterValue,"cannot get array length of a scalar");
+    row("SELECT jsonb_extract_path('{\"a\":{\"b\":[1,2]}}','a','b','1'), jsonb_extract_path_text('{\"a\":{\"b\":\"x\"}}','a','b'), json_extract_path('{\"a\": {\"b\" : 1 } }','a'), json_extract_path_text('{\"a\":\"x\\ny\"}','a'), jsonb_extract_path('{\"a\":1}','b')",&.{"2","x","{\"b\" : 1 }","x\ny",null});
+    row("SELECT jsonb_extract_path('{\"a\":1}', VARIADIC ARRAY['a']), jsonb_extract_path('{\"a\":1}', NULL), jsonb_extract_path('[1,2]','-1')",&.{"1",null,"2"});
+    rejects("SELECT jsonb_extract_path('{\"a\":1}')",error.UndefinedFunction,null);
+    report("intervals-json",before);
+}
+
+// ---- U-08: random, UUIDs, sleeping, transaction ids ------------------------------
+
+fn randoms() void {
+    const before=begin("random");
+    _=run("SELECT setseed(0.5)");
+    row("SELECT random(), random(), random()",&.{"0.9851677175347999","0.825301858027981","0.12974610012450416"});
+    _=run("SELECT setseed(0)");
+    value("SELECT random()",701,"0.8702553105818676");
+    _=run("SELECT setseed(-1)");
+    value("SELECT random()",701,"0.725656831544149");
+    _=run("SELECT setseed(1)");
+    value("SELECT random()",701,"0.3978842227698167");
+    rejects("SELECT setseed(1.5)",error.InvalidParameterValue,"setseed parameter 1.5 is out of allowed range [-1,1]");
+    rejects("SELECT setseed(2)",error.InvalidParameterValue,"setseed parameter 2 is out of allowed range [-1,1]");
+    rejects("SELECT setseed(-1.0000001)",error.InvalidParameterValue,"setseed parameter -1 is out of allowed range [-1,1]");
+    _=run("SELECT setseed(0.25)");
+    row("SELECT random(1,10), random(-5,5), random(1::bigint,1000000000000)",&.{"4","-2","168944648232"});
+    _=run("SELECT setseed(0.25)");
+    value("SELECT random_normal()",701,"-0.6426370410475342");
+    rejects("SELECT random(10,1)",error.InvalidParameterValue,"lower bound must be less than or equal to upper bound");
+    rejects("SELECT random(1.5,'NaN')",error.InvalidParameterValue,"upper bound cannot be NaN");
+    row("SELECT random(5,5), random(5.0,5.0)",&.{"5","5.0"});
+    value("SELECT pg_typeof(random(1.5,2.25))",2206,"numeric");
+    value("SELECT random() < 1.0 AND random() >= 0",16,"t");
+    value("SELECT pg_typeof(setseed(0.1))",2206,"void");
+    // gen_random_uuid / uuidv7: version and variant bits, monotonic v7.
+    row("SELECT length(gen_random_uuid()::text), uuid_extract_version(gen_random_uuid()), uuid_extract_version(uuidv4()), uuid_extract_version(uuidv7())",&.{"36","4","4","7"});
+    value("SELECT uuidv7() < uuidv7()",16,"t");
+    value("SELECT uuidv7('1 day') > uuidv7()",16,"t");
+    row("SELECT uuid_extract_version('00000000-0000-0000-0000-000000000000'), uuid_extract_timestamp('017f22e2-79b0-7cc3-98c4-dc0c0c07398f')",&.{null,"2022-02-22 19:22:22+00"});
+    row("SELECT uuid_extract_version('5a7f8e4c-0000-1000-8000-000000000000'), uuid_extract_timestamp('5a7f8e4c-0000-1000-8000-000000000000'), uuid_extract_version('5a7f8e4c-0000-1000-c000-000000000000')",&.{"1","1582-10-15 00:02:31.830894+00",null});
+    // A column default: one value per row.
+    setup(&.{"CREATE TABLE u(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), n int)","INSERT INTO u(n) VALUES (1),(2),(3)"});
+    value("SELECT count(DISTINCT id) FROM u",20,"3");
+    value("SELECT count(*) FROM u WHERE uuid_extract_version(id) = 4",20,"3");
+    // No strong random source: XX000 as PostgreSQL without one.
+    db.session.entropy=null;
+    rejects("SELECT gen_random_uuid()",error.InternalError,"could not generate random values");
+    db.session.entropy=&testEntropy;
+    row("SELECT pg_sleep(0), pg_sleep(-1), pg_sleep(NULL), pg_typeof(pg_sleep(0))",&.{"","",null,"void"});
+    row("SELECT pg_sleep(0.01), pg_sleep_for('10 ms'), pg_sleep_until('2000-01-01 00:00:00+00')",&.{"","",""});
+    row("SELECT pg_typeof(txid_current()), pg_typeof(pg_current_xact_id()), txid_current_if_assigned() IS NULL",&.{"bigint","xid8","f"});
+    row("SELECT txid_current_if_assigned() IS NULL, txid_current() = txid_current(), txid_current_if_assigned() IS NOT NULL, pg_current_xact_id()::text::bigint = txid_current()",&.{"t","t","t","t"});
+    report("random",before);
+}
+
+// ---- U-08: the built-ins in DDL (defaults, generated columns, indexes, views) --
+
+fn builtinDdl() void {
+    const before=begin("builtin-ddl");
+    setup(&.{
+        "CREATE TABLE t4(id uuid DEFAULT gen_random_uuid(), a text, h text GENERATED ALWAYS AS (md5(a)) STORED, j jsonb)",
+        "CREATE INDEX t4_md5 ON t4 (md5(a))",
+        "CREATE VIEW v4 AS SELECT md5(a) AS m, encode(sha256(a::bytea),'hex') AS s, format('%s-%s', a, 1) AS f, random() AS r FROM t4",
+        "CREATE VIEW v5 AS SELECT jsonb_extract_path_text(j,'k') AS k FROM t4",
+        "INSERT INTO t4(a, j) VALUES ('x','{\"k\":\"v\"}')",
+    });
+    rows("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid='t4'::regclass ORDER BY adnum",&.{"gen_random_uuid()","md5(a)"});
+    rows("SELECT column_name, column_default, generation_expression FROM information_schema.columns WHERE table_name='t4' ORDER BY ordinal_position",&.{"id|gen_random_uuid()|","a||","h||md5(a)","j||"});
+    value("SELECT pg_get_indexdef('t4_md5'::regclass)",25,"CREATE INDEX t4_md5 ON public.t4 USING btree (md5(a))");
+    row("SELECT h, (SELECT k FROM v5) FROM t4",&.{"9dd4e461268c8034f5c8564e155c67a6","v"});
+    value("SELECT count(*) FROM t4 WHERE md5(a) = '9dd4e461268c8034f5c8564e155c67a6'",20,"1");
+    value("SELECT pg_get_viewdef('v4'::regclass)",25," SELECT md5(a) AS m,\n    encode(sha256((a)::bytea), 'hex'::text) AS s,\n    format('%s-%s'::text, a, 1) AS f,\n    random() AS r\n   FROM t4;");
+    rows("SELECT proname, provolatile, proisstrict, prorettype FROM pg_proc WHERE proname IN ('md5','gen_random_uuid','format','setseed','uuidv7') ORDER BY oid",&.{"setseed|v|t|2278","md5|i|t|25","md5|i|t|25","gen_random_uuid|v|t|2950","format|s|f|25","format|s|f|25","uuidv7|v|t|2950","uuidv7|v|t|2950"});
+    report("builtin-ddl",before);
+}
+
+pub fn main(init:std.process.Init) !void {
+    hashes();
+    formats();
+    intervalsJson();
+    randoms();
+    builtinDdl();
+    var buffer:[160]u8=undefined;
+    const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
+    try std.Io.File.stdout().writeStreamingAll(init.io,line);
+    if(failures!=0) return error.FunctionsContractFailed;
+}

@@ -118,6 +118,19 @@ pub const Session = struct {
     /// Domain coercion (domains lane, B11 wave 6; set by the Database for
     /// each statement); null rejects version-2 domains (0A000).
     domains: ?*const DomainHook = null,
+    /// B11 wave 7 (functions lane). The operating system's cryptographic
+    /// random source (gen_random_uuid, uuidv7, gen_random_bytes, gen_salt,
+    /// and the first seed of random()): fills every byte and returns true,
+    /// or false when no strong random value is available (XX000 "could not
+    /// generate random values", as PostgreSQL without a strong source).
+    /// Set by the Store from its embedder (RAMSQL: the entropy package).
+    entropy: ?*const fn (out: []u8) bool = null,
+    /// Suspends the calling thread for about `microseconds` (pg_sleep);
+    /// null makes pg_sleep wait on `clock` instead.
+    sleep: ?*const fn (microseconds: u64) void = null,
+    /// The session's pg_prng state (random, setseed; set by the Database
+    /// for each statement); null rejects them (0A000).
+    prng: ?*@import("pg_prng.sig").State = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -267,7 +280,11 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     collation_name,
     // The session's temporary schema OID and whether `x` is another
     // session's temporary schema (B11 wave 5, F531).
-    my_temp_schema, other_temp_schema };
+    my_temp_schema, other_temp_schema,
+    // B11 wave 7 (functions lane): the running transaction's id
+    // (txid_current, pg_current_xact_id; flags 1: only when already
+    // assigned, else null_value).
+    xact_id };
 
 pub fn routineOid(session: *const Session, input: []const u8, strict: bool) Error!?u32 {
     if (types.same(input, "-")) return 0;
