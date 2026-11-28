@@ -95,9 +95,10 @@ pub const Report = struct {
         return .{ .report = if (self.active and self.err == err) self else null, .err = err };
     }
 
-    /// Whether the record describes `err` and has a primary message.
+    /// Whether the record describes `err` (its primary message may be
+    /// empty: the error's fixed text then applies, with these fields).
     pub fn describes(self: *const Report, err: anyerror) bool {
-        return self.active and @as(anyerror, self.err) == err and self.spans[@intFromEnum(Field.message)].len != 0;
+        return self.active and @as(anyerror, self.err) == err;
     }
 
     pub fn text(self: *const Report, field: Field) []const u8 {

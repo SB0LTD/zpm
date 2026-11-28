@@ -1033,6 +1033,15 @@ pub fn Binder(comptime config: types.Config) type {
             return fail(context, error.TableExists).message("relation \"{s}\" already exists", .{name}).raise();
         }
 
+        /// The statement position of an error a callback described.
+        fn amendAt(context: *const Context, err: Error, offset: usize) Error {
+            const report = context.report orelse return err;
+            if (!report.active or report.err != err) return err;
+            if (context.stored_source_start != 0 and offset >= context.stored_source_start) return err;
+            report.at(offset);
+            return err;
+        }
+
         /// The first byte of an identifier as written (its opening quote).
         fn identStart(ident: ast.Ident) usize {
             return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
@@ -7354,7 +7363,7 @@ pub fn Binder(comptime config: types.Config) type {
             const qualifier = schema orelse return namespace;
             const direct = context.stored_source_start == 0 or qualifier.span.start < context.stored_source_start;
             if (direct) if (context.namespace_usage) |usage| {
-                try usage.check(usage.ptr, context.session.role, namespace, context.snapshot);
+                usage.check(usage.ptr, context.session.role, namespace, context.snapshot) catch |err| return amendAt(context, err, identStart(qualifier));
             };
             return namespace;
         }
@@ -12570,7 +12579,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const plain = plainTableDefinition(create);
                     if (postgres_acl) {
                         const privilege = context.namespace_create.?;
-                        try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, plain);
+                        privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, plain) catch |err| {
+                            if (create.schema) |qualifier| return amendAt(context, err, identStart(qualifier));
+                            return err;
+                        };
                     }
                     if (context.catalog.findIn(namespace, table_name.slice(), context.snapshot) != null) {
                         const described = relationExists(context, table_name.slice(), create.if_not_exists);
@@ -14382,7 +14394,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if ((constraint.kind == .unique or constraint.kind == .primary) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
             }
-            if (!unique) return error.InvalidForeignKey;
+            if (!unique) return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
             for (entry.keyColumns(), entry.refColumns()) |child, key| {
                 const a = types.typeOfData(columns[child].data_type);
                 const b = types.typeOfData(parent_columns[key].data_type);

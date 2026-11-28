@@ -1116,7 +1116,7 @@ pub fn Database(comptime config: Config) type {
                 var authority = snap;
                 authority.csn = self.csn;
                 if (self.catalog_objects.schemaUsage(role, namespace, self.schemaOwner(schema, authority), authority)) return;
-                return error.InsufficientPrivilege;
+                return self.denied("permission denied for schema {s}", .{schema.name.slice()});
             }
         }
 
@@ -1130,16 +1130,16 @@ pub fn Database(comptime config: Config) type {
             // pg_database_owner; user schemas to their owner.
             if (namespace == CO.public_namespace) {
                 if (self.catalog_objects.schemaPrivilegeMask(role, namespace, CO.role_pg_database_owner, authority) & CO.priv_create != 0) return;
-                return error.InsufficientPrivilege;
+                return self.denied("permission denied for schema {s}", .{self.namespaceName(namespace)});
             }
-            if (namespace < change_log.first_oid) return error.InsufficientPrivilege;
+            if (namespace < change_log.first_oid) return self.denied("permission denied for schema {s}", .{self.namespaceName(namespace)});
             for (&self.schemas) |*schema| {
                 if (!schema.live or schema.oid != namespace) continue;
                 if (schema.dead_csn != 0) return error.UndefinedSchema;
                 if (schema.private_usage and self.catalog_objects.schemaPrivilegeMask(role, namespace, self.schemaOwner(schema, authority), authority) & CO.priv_create != 0) return;
                 break;
             }
-            return error.InsufficientPrivilege;
+            return self.denied("permission denied for schema {s}", .{self.namespaceName(namespace)});
         }
 
         fn bindNamespaceUsage(pointer: *const anyopaque, role: u32, namespace: u32, snap: Snapshot) Error!void {
@@ -1312,7 +1312,7 @@ pub fn Database(comptime config: Config) type {
                     // A detached read context resolves like the default path
                     // (the store runs them only with such paths).
                     const namespace = if (direct)
-                        (if (qualified != null) try db.namespaceForUsage(session.role, qualified, snap) else if (session == &db.session) try db.pathRelation(session.role, name.slice(), snap) else if (session.public_schema_on_path) try db.namespaceForUsage(session.role, null, snap) else null)
+                        (if (qualified != null) db.namespaceForUsage(session.role, qualified, snap) catch |err| return db.amendPosition(err, item.schema.?.span.start - @intFromBool(item.schema.?.quoted)) else if (session == &db.session) try db.pathRelation(session.role, name.slice(), snap) else if (session.public_schema_on_path) try db.namespaceForUsage(session.role, null, snap) else null)
                     else
                         namespaceFor(catalog, qualified, snap);
                     // A stored definition names its relations by text: one
@@ -2321,6 +2321,12 @@ pub fn Database(comptime config: Config) type {
         /// NOTICEs binding decided on (IF [NOT] EXISTS skips), sent once
         /// the statement is bound.
         pending_notices: B.PendingNotices = .{},
+        /// DROP ... CASCADE: `drop cascades to ...` lines of the objects the
+        /// running statement removes besides its targets (sent as one
+        /// NOTICE when it succeeds).
+        cascade_count: usize = 0,
+        cascade_used: usize = 0,
+        cascade_bytes: [config.message_bytes]u8 = undefined,
 
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
@@ -2823,6 +2829,8 @@ pub fn Database(comptime config: Config) type {
             self.notice_record = .{};
             self.unique_hit = .primary;
             self.pending_notices.clear();
+            self.cascade_count = 0;
+            self.cascade_used = 0;
             // GRANT / REVOKE scratch (privileges lane) carries nothing over.
             self.privilege_scratch.column_count = 0;
             // A logical copy has fresh session/execution state. In particular,
@@ -3608,6 +3616,7 @@ pub fn Database(comptime config: Config) type {
                 return legacy(options.mode, err);
             };
             result.recordIdentities();
+            self.flushCascade();
             // DEFERRABLE constraints in IMMEDIATE mode and the foreign keys
             // a row could not satisfy yet: end of statement.
             self.deferredCheck(slot, start, true, true) catch |err| {
@@ -3912,7 +3921,7 @@ pub fn Database(comptime config: Config) type {
                     // CreateSchemaCommand: CREATE on the database, then the
                     // right to become the owner (no giveaway).
                     if (!self.privilegedRole(snap)) {
-                        if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return error.InsufficientPrivilege;
+                        if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return self.denied("permission denied for database {s}", .{self.session.database});
                         if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
                     }
                     try self.createSchema(slot, create.name, owner, snap);
@@ -4684,12 +4693,15 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     if (seq.namespace != drop.oid or seq.owner != 0) continue;
-                    if (!drop.cascade) return error.DependentObjects;
+                    if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
+                    self.noteCascade("sequence {s}.{s}", .{ schema.name.slice(), seq.name.slice() });
                     try self.dropSequence(slot, found.slot, current);
                     continue;
                 }
                 if (self.tables[found.slot].namespace != drop.oid) continue;
-                if (!drop.cascade) return error.DependentObjects;
+                if (self.tables[found.slot].pending_drop) continue;
+                if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
+                self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])});
                 _ = try self.dropTable(slot, found.slot, true, current);
             }
             if (drop.cascade) {
@@ -9959,11 +9971,46 @@ pub fn Database(comptime config: Config) type {
         // -- privileges and row security of ordinary statements ---------------
 
         fn needTable(self: *const Self, table_slot: usize, wanted: u32, snap: Snapshot) Error!void {
-            if (!self.catalog_objects.tablePrivileges(self.session.role, self.tables[table_slot].oid, wanted, snap)) return error.InsufficientPrivilege;
+            if (!self.catalog_objects.tablePrivileges(self.session.role, self.tables[table_slot].oid, wanted, snap)) return self.relationDenied(table_slot);
         }
 
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
-            if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) return error.InsufficientPrivilege;
+            if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) {
+                const table = &self.tables[table_slot];
+                return self.denied("must be owner of {s} {s}", .{ relationKindName(table.relkind), table.name.slice() });
+            }
+        }
+
+        /// The statement position of an error a const query described.
+        fn amendPosition(self: *const Self, err: Error, offset: usize) Error {
+            const mutable: *Self = @constCast(self);
+            _ = mutable.amendFailure(err).position(offset);
+            return err;
+        }
+
+        /// A privilege check (a const query) describing its 42501: the
+        /// diagnostics record is the Database's own mutable state.
+        fn denied(self: *const Self, comptime format: []const u8, args: anytype) Error {
+            const mutable: *Self = @constCast(self);
+            return mutable.raiseWith(error.InsufficientPrivilege).message(format, args).raise();
+        }
+
+        /// aclcheck_error's `permission denied for table t` (view,
+        /// materialized view, sequence, foreign table).
+        fn relationDenied(self: *const Self, table_slot: usize) Error {
+            const table = &self.tables[table_slot];
+            return self.denied("permission denied for {s} {s}", .{ relationKindName(table.relkind), table.name.slice() });
+        }
+
+        fn relationKindName(relkind: u8) []const u8 {
+            return switch (relkind) {
+                'v' => "view",
+                'm' => "materialized view",
+                'S' => "sequence",
+                'f' => "foreign table",
+                'i', 'I' => "index",
+                else => "table",
+            };
         }
 
         /// The current role has the privileges of a sequence's owner.
@@ -9982,7 +10029,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.tablePrivileges(role, oid, CO.priv_select, snap)) return;
             for (0..self.tables[table_slot].column_count) |column| {
                 if (column >= config.columns or !reads.isSet(column)) continue;
-                if (self.catalog_objects.columnGrantMask(role, oid, column, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+                if (self.catalog_objects.columnGrantMask(role, oid, column, snap) & CO.priv_select == 0) return self.relationDenied(table_slot);
             }
         }
 
@@ -9996,9 +10043,9 @@ pub fn Database(comptime config: Config) type {
             for (0..table.column_count) |column| {
                 if (!listed[column]) continue;
                 any = true;
-                if (self.catalog_objects.columnGrantMask(role, table.oid, column, snap) & privilege == 0) return error.InsufficientPrivilege;
+                if (self.catalog_objects.columnGrantMask(role, table.oid, column, snap) & privilege == 0) return self.relationDenied(table_slot);
             }
-            if (!any and !self.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, privilege, snap)) return error.InsufficientPrivilege;
+            if (!any and !self.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, privilege, snap)) return self.relationDenied(table_slot);
         }
 
         /// checkFkeyPermissions: REFERENCES on every referenced column (on
@@ -10121,9 +10168,9 @@ pub fn Database(comptime config: Config) type {
                 // the schema's owner, ALTER the sequence's.
                 .create_sequence => if (self.dialect != .postgres) return error.InsufficientPrivilege,
                 .drop_sequence => |seq_slot| {
-                    if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return error.InsufficientPrivilege;
+                    if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[seq_slot].name.slice()});
                 },
-                .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return error.InsufficientPrivilege,
+                .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[alter.slot].name.slice()}),
                 else => {},
             }
         }
@@ -10290,14 +10337,14 @@ pub fn Database(comptime config: Config) type {
         fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
-                if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+                if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
                 return ast.none;
             }
             const table = &db.tables[found.slot];
             if (!db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
-                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return error.InsufficientPrivilege;
+                if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
                 workspace.column_reads.checked.set(found.slot);
             }
             if (table.relkind != 'r' and table.relkind != 'p') return ast.none;
@@ -12063,7 +12110,8 @@ pub fn Database(comptime config: Config) type {
             if (kind == .lastval) {
                 if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last)) return error.SequenceNotReady;
                 // SELECT or USAGE on the sequence (privileges lane).
-                if (self.sequencePrivileges(try self.sequenceByOid(session.last), self.session.role, self.seq_snap) & (CO.priv_select | CO.priv_usage) == 0) return error.InsufficientPrivilege;
+                const last = try self.sequenceByOid(session.last);
+                if (self.sequencePrivileges(last, self.session.role, self.seq_snap) & (CO.priv_select | CO.priv_usage) == 0) return self.denied("permission denied for sequence {s}", .{self.seqs[last].name.slice()});
                 return session.currval(session.last) orelse error.SequenceNotReady;
             }
             if (kind == .regclass) return self.regclassOid(name, called);
@@ -12077,7 +12125,7 @@ pub fn Database(comptime config: Config) type {
                 .setval => CO.priv_update,
                 else => 0,
             };
-            if (needed != 0 and self.sequencePrivileges(index, self.session.role, self.seq_snap) & needed == 0) return error.InsufficientPrivilege;
+            if (needed != 0 and self.sequencePrivileges(index, self.session.role, self.seq_snap) & needed == 0) return self.denied("permission denied for sequence {s}", .{seq.name.slice()});
             const tx = &self.txs[self.seq_slot];
             // nextval/setval write the sequence: 25006 in a READ ONLY transaction.
             if (kind != .currval and tx.active and tx.read_only) return error.ReadOnlyTransaction;
@@ -14179,10 +14227,14 @@ pub fn Database(comptime config: Config) type {
                 for (other.depends[0..other.depend_count]) |oid| depends = depends or oid == table.oid;
                 var references = false;
                 for (other.constraints[0..other.constraint_count]) |*constraint| references = references or (constraint.kind == .foreign and constraint.ref_oid == table.oid);
-                if ((depends or references) and !cascade) return error.DependentObjects;
+                if ((depends or references) and !cascade) return self.dropRestricted(index, relations[0..relation_count]);
                 if (depends) {
+                    self.noteCascade("{f}", .{self.relationLabel(other)});
                     _ = try self.dropTable(slot, found.slot, true, snap);
                 } else if (references) {
+                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                        if (constraint.kind == .foreign and constraint.ref_oid == table.oid) self.noteCascade("constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(other) });
+                    }
                     const context = self.bindContext("", .standard, snap);
                     var alter = B.identityAlter(&context, found.slot);
                     var kept: usize = 0;
@@ -14517,14 +14569,18 @@ pub fn Database(comptime config: Config) type {
                 if (!depends) continue;
                 var columns_used: B.ColumnUsage = .{ .table = alter.table };
                 try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
-                var dropped = false;
+                var dropped: ?usize = null;
                 for (0..source.column_count) |column| {
                     if (!columns_used.used[column]) continue;
                     if (retyped[column]) return error.UnsupportedStatement;
-                    if (!kept[column]) dropped = true;
+                    if (!kept[column] and dropped == null) dropped = column;
                 }
-                if (!dropped) continue;
-                if (!alter.drop_cascade) return error.DependentObjects;
+                const column = dropped orelse continue;
+                const column_name = source.columns[column].name.slice();
+                if (!alter.drop_cascade) return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
+                    .detail("{f} depends on column {s} of {f}", .{ self.relationLabel(view), column_name, self.relationLabel(source) })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
             }
         }
@@ -14692,9 +14748,11 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 const cells = S.borrowVersionRow(table, version, &row_scratch);
                 for (0..table.column_count) |column| {
-                    if (alter.check_not_null[column] and cells[column] == .null_value) return error.NotNullViolation;
+                    if (alter.check_not_null[column] and cells[column] == .null_value)
+                        return self.raiseWith(error.NotNullViolation).message("column \"{s}\" of relation \"{s}\" contains null values", .{ table.columns[column].name.slice(), table.name.slice() })
+                            .schema(self.namespaceName(table.namespace)).table(table.name.slice()).column(table.columns[column].name.slice()).raise();
                 }
-                try D.checkRow(&ctx, table, &checks, cells);
+                D.checkRow(&ctx, table, &checks, cells) catch |err| return self.addedCheckFailure(err, table);
                 // An added EXCLUDE constraint over the existing rows.
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .exclusion or !alter.check_constraint[position]) continue;
@@ -15131,6 +15189,116 @@ pub fn Database(comptime config: Config) type {
             self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
             _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(constraint.name.slice());
             return err;
+        }
+
+        /// ATRewriteTable's 23514 for a CHECK added over existing rows.
+        noinline fn addedCheckFailure(self: *Self, err: Error, table: *const S.Table) Error {
+            if (err != error.CheckViolation or !self.messages.active or self.messages.err != err) return err;
+            var name: Name = .{};
+            const constraint = self.messages.text(.constraint);
+            name.len = @min(constraint.len, name.bytes.len);
+            @memcpy(name.bytes[0..name.len], constraint[0..name.len]);
+            return self.raiseWith(err).message("check constraint \"{s}\" of relation \"{s}\" is violated by some row", .{ name.slice(), table.name.slice() })
+                .schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name.slice()).raise();
+        }
+
+        // ---- dependent objects (messages lane) -------------------------------
+
+        /// getObjectDescription of a relation: its kind and name, schema
+        /// qualified outside public.
+        const RelationLabel = struct {
+            kind: []const u8,
+            schema: []const u8,
+            name: []const u8,
+
+            pub fn format(self: RelationLabel, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                try writer.writeAll(self.kind);
+                try writer.writeByte(' ');
+                if (self.schema.len != 0) {
+                    try writer.writeAll(self.schema);
+                    try writer.writeByte('.');
+                }
+                try writer.writeAll(self.name);
+            }
+        };
+
+        fn relationLabel(self: *const Self, table: *const S.Table) RelationLabel {
+            return .{ .kind = relationKindName(table.relkind), .schema = if (table.namespace == catalog_module.public_namespace) "" else self.namespaceName(table.namespace), .name = table.name.slice() };
+        }
+
+        /// One `drop cascades to ...` line of the running DROP.
+        fn noteCascade(self: *Self, comptime format: []const u8, args: anytype) void {
+            if (self.cascade_used >= self.cascade_bytes.len) return;
+            var writer: std.Io.Writer = .fixed(self.cascade_bytes[self.cascade_used..]);
+            if (self.cascade_count != 0) writer.writeByte('\n') catch {};
+            writer.print("drop cascades to " ++ format, args) catch {};
+            self.cascade_used += messages.utf8Complete(self.cascade_bytes[self.cascade_used..][0..writer.end]);
+            self.cascade_count += 1;
+        }
+
+        /// reportDependentObjects' NOTICE: the one object, or the count
+        /// with every line in DETAIL.
+        fn flushCascade(self: *Self) void {
+            defer {
+                self.cascade_count = 0;
+                self.cascade_used = 0;
+            }
+            if (self.cascade_count == 0) return;
+            const lines = self.cascade_bytes[0..self.cascade_used];
+            if (self.cascade_count == 1) return self.notice(.notice).message("{s}", .{lines}).send();
+            self.notice(.notice).message("drop cascades to {d} other objects", .{self.cascade_count}).detail("{s}", .{lines}).send();
+        }
+
+        /// reportDependentObjects' 2BP01 for DROP TABLE / VIEW without
+        /// CASCADE: every dependent in DETAIL.
+        noinline fn dropRestricted(self: *Self, index: usize, relations: []const K.Found) Error {
+            const table = &self.tables[index];
+            const label = self.relationLabel(table);
+            _ = self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{label})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+            var first = true;
+            for (relations) |found| {
+                if (found.kind == 'S' or found.slot == index) continue;
+                const other = &self.tables[found.slot];
+                if (other.pending_drop or (other.parent == table.oid and other.partition.bound != .none)) continue;
+                var depends = other.parent == table.oid;
+                for (other.depends[0..other.depend_count]) |oid| depends = depends or oid == table.oid;
+                if (depends) {
+                    if (!first) self.messages.append(.detail, "\n");
+                    first = false;
+                    self.messages.appendPrint(.detail, "{f} depends on {f}", .{ self.relationLabel(other), label });
+                }
+                for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid != table.oid) continue;
+                    if (!first) self.messages.append(.detail, "\n");
+                    first = false;
+                    self.messages.appendPrint(.detail, "constraint {s} on {f} depends on {f}", .{ constraint.name.slice(), self.relationLabel(other), label });
+                }
+            }
+            return error.DependentObjects;
+        }
+
+        /// The same for DROP SCHEMA: its tables and sequences.
+        noinline fn schemaRestricted(self: *Self, schema_oid: u32, schema_name: []const u8, relations: []const K.Found) Error {
+            _ = self.raiseWith(error.DependentObjects).message("cannot drop schema {s} because other objects depend on it", .{schema_name})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+            var first = true;
+            for (relations) |found| {
+                if (found.kind == 'S') {
+                    const seq = &self.seqs[found.slot];
+                    if (seq.namespace != schema_oid or seq.owner != 0) continue;
+                    if (!first) self.messages.append(.detail, "\n");
+                    first = false;
+                    self.messages.appendPrint(.detail, "sequence {s}.{s} depends on schema {s}", .{ schema_name, seq.name.slice(), schema_name });
+                    continue;
+                }
+                const table = &self.tables[found.slot];
+                if (table.namespace != schema_oid) continue;
+                if (!first) self.messages.append(.detail, "\n");
+                first = false;
+                self.messages.appendPrint(.detail, "{f} depends on schema {s}", .{ self.relationLabel(table), schema_name });
+            }
+            return error.DependentObjects;
         }
 
         // ---- exclusion constraints -----------------------------------------
@@ -16186,6 +16354,8 @@ pub fn Database(comptime config: Config) type {
             self.messageStorage();
             self.session.report = &self.messages;
             self.pending_notices.clear();
+            self.cascade_count = 0;
+            self.cascade_used = 0;
             // A statement starts with the whole XML scratch region free.
             self.xml_region = .{ .bytes = &self.xml_backing };
             self.session.xml_scratch = &self.xml_region;
@@ -18647,7 +18817,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.messages.describes(err)) {
                     const report = &self.messages;
                     if (report.sqlstate()) |code| out.state = code[0..5].*;
-                    R.setText(&out.message, report.text(.message));
+                    if (report.text(.message).len != 0) R.setText(&out.message, report.text(.message));
                     R.setText(&out.detail, report.text(.detail));
                     R.setText(&out.hint, report.text(.hint));
                     R.setText(&out.schema, report.text(.schema));
@@ -19782,6 +19952,11 @@ pub fn Database(comptime config: Config) type {
         /// DROP FUNCTION / PROCEDURE: the routine with the given argument
         /// types (or the only one of that name); triggers using a function
         /// are 2BP01 unless CASCADE drops them.
+        /// aclcheck_error for EXECUTE: `permission denied for function f`.
+        fn routineDenied(self: *const Self, routine: *const RC.Routine) Error {
+            return self.denied("permission denied for {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", routine.name.slice() });
+        }
+
         fn ownsRoutine(self: *const Self, routine: *const RC.Routine, snap: Snapshot) bool {
             return self.catalog_objects.superuser(self.session.role, snap) or self.catalog_objects.memberOf(self.session.role, routine.owner, true, snap);
         }
@@ -20188,7 +20363,7 @@ pub fn Database(comptime config: Config) type {
             const chosen = best orelse return if (function) error.WrongObjectType else error.UndefinedFunction;
             if (ambiguous) return error.AmbiguousFunction;
             const routine = &self.objects.routines[chosen];
-            if (!self.canExecuteRoutine(routine, snap)) return error.InsufficientPrivilege;
+            if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const param_count = RC.callParams(routine, true, &params);
             // Output arguments of a CALL inside a routine must be
             // variables: they receive the results (42601 otherwise).
@@ -20333,7 +20508,7 @@ pub fn Database(comptime config: Config) type {
             const args: [*]V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
             const routine = &self.objects.routines[index];
-            if (!self.canExecuteRoutine(routine, self.routine_snap)) return error.InsufficientPrivilege;
+            if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             for (0..count) |position| {
                 if (defaulted & (@as(u64, 1) << @intCast(position)) != 0) args[position] = try self.routineDefault(routine, position);
@@ -20350,7 +20525,7 @@ pub fn Database(comptime config: Config) type {
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
             const routine = &self.objects.routines[index];
-            if (!self.canExecuteRoutine(routine, self.routine_snap)) return error.InsufficientPrivilege;
+            if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
             for (0..count) |position| {
@@ -20441,7 +20616,7 @@ pub fn Database(comptime config: Config) type {
             const out: *V.Cell = @ptrCast(@alignCast(out_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
             const routine = &self.objects.routines[index];
-            if (!self.canExecuteRoutine(routine, self.routine_snap)) return error.InsufficientPrivilege;
+            if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
             for (0..count) |position| {
@@ -21351,7 +21526,7 @@ pub fn Database(comptime config: Config) type {
             const routine_index = function orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[routine_index];
             if (routine.return_oid != tg.trigger_oid or routine.kind != 'f') return error.InvalidObjectDefinition;
-            if (!self.canExecuteRoutine(routine, snap)) return error.InsufficientPrivilege;
+            if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
             if (when.len != 0) try self.validateRecordCondition(table_index, when, kind, row, true);
