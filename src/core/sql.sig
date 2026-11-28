@@ -16267,9 +16267,18 @@ pub fn Database(comptime config: Config) type {
                     const table = &self.tables[index];
                     if (table.relkind != 'r' and table.relkind != 'm') return error.WrongObjectType;
                     if (self.hasChildren(table.oid, snap)) return error.UnsupportedStatement;
-                    const owner = self.catalog_objects.owner(table.oid, snap);
+                    // vacuum_is_permitted_for_relation (PostgreSQL 17+): the
+                    // database owner or MAINTAIN on the relation; otherwise a
+                    // WARNING and the relation is skipped.
                     const role = self.session.role;
-                    if (role != CO.bootstrap_role and !self.catalog_objects.memberOf(role, owner, true, snap)) return error.InsufficientPrivilege;
+                    const permitted = self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
+                        self.catalog_objects.superuser(role, snap) or
+                        self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
+                    if (!permitted) {
+                        self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
+                        self.outcome = .{ .command = if (spec.operation == .vacuum) .vacuum else .analyze, .noop = true };
+                        return;
+                    }
                     try self.lockTable(slot, index, .share_update_exclusive);
                     if (spec.operation == .analyze) {
                         try self.analyzeTable(table);
@@ -16440,18 +16449,24 @@ pub fn Database(comptime config: Config) type {
                     'r', 'p', 'v' => {},
                     else => return error.WrongObjectType,
                 }
+                // LockTableAclCheck (privileges lane, wave 6): the named
+                // relation with the current user's privileges.
+                if (!self.lockAllowed(found.slot, lock.mode, self.session.role, snap)) return error.InsufficientPrivilege;
                 var members: [config.tables]usize = undefined;
                 members[0] = found.slot;
                 var count: usize = 1;
                 // A view locks every relation its query reads, recursively
-                // (and their children), in the same mode (ddl-dml, wave 4).
+                // (and their children), in the same mode (ddl-dml, wave 4);
+                // each with its view owner's privileges (LockViewRecurse).
                 if (found.kind == 'v') {
                     var next: usize = 0;
                     while (next < count) : (next += 1) {
                         const member = &self.tables[members[next]];
                         if (member.relkind != 'v') continue;
+                        const view_owner = self.catalog_objects.owner(member.oid, snap);
                         for (member.depends[0..member.depend_count]) |oid| {
                             const base = self.visibleTableSlot(oid, snap) orelse continue;
+                            if (!self.lockAllowed(base, lock.mode, view_owner, snap)) return error.InsufficientPrivilege;
                             var known = false;
                             for (members[0..count]) |existing| known = known or existing == base;
                             if (known or count == members.len) continue;
@@ -16475,6 +16490,17 @@ pub fn Database(comptime config: Config) type {
                 }
                 for (members[0..count]) |member| try self.lockTableMode(slot, member, mode, lock.nowait);
             }
+        }
+
+        /// LockTableAclCheck: MAINTAIN, UPDATE, DELETE or TRUNCATE permit
+        /// any mode, SELECT up to ACCESS SHARE, INSERT up to ROW EXCLUSIVE
+        /// (table privileges only; children are not checked).
+        fn lockAllowed(self: *const Self, table_slot: usize, mode: ast.TableLockMode, role: u32, snap: Snapshot) bool {
+            if (role == CO.bootstrap_role or self.catalog_objects.superuser(role, snap)) return true;
+            var wanted: u32 = CO.priv_maintain | CO.priv_update | CO.priv_delete | CO.priv_truncate;
+            if (@intFromEnum(mode) <= @intFromEnum(ast.TableLockMode.access_share)) wanted |= CO.priv_select;
+            if (@intFromEnum(mode) <= @intFromEnum(ast.TableLockMode.row_exclusive)) wanted |= CO.priv_insert;
+            return self.catalog_objects.tablePrivilegeMask(role, self.tables[table_slot].oid, snap) & wanted != 0;
         }
 
         /// DECLARE: runs the query under the statement snapshot and keeps its
