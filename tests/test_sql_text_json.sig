@@ -448,8 +448,9 @@ fn jsonFeatures() !void {
     try rejects("SELECT jsonb_path_query_first('1', '$.keyvalue()')", error.SqlJsonObjectNotFound);
     try rejects("SELECT jsonb_path_exists('\"x\"', '$ ? (@ like_regex \"(\")')", error.InvalidRegularExpression);
     try rejects("SELECT jsonb_path_query_first('\"2024-01-01\"', '$.date()')", error.UnsupportedStatement);
-    // JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string type: 0A000 here.
-    try rejects("SELECT JSON_ARRAYAGG(1 RETURNING text)", error.UnsupportedStatement);
+    // JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string type (wave 5; the
+    // text-json-time contract covers lengths and bytea).
+    try rows("SELECT JSON_ARRAYAGG(1 RETURNING text)", "[1]");
 
     // Path evaluation, like_regex and constructors are budgeted.
     try controlled("SELECT jsonb_path_query_array('[\"aab\", \"ab\", \"b\", \"aaab\"]', '$[*] ? (@ like_regex \"^(a|aa)*b$\")')", "[\"aab\", \"ab\", \"b\", \"aaab\"]");

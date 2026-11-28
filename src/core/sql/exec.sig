@@ -3950,6 +3950,16 @@ pub fn Exec(comptime config: types.Config) type {
                 return Io.parse(.numeric, -1, digits[index..], self.session);
             }
 
+            /// JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string type: the
+            /// json text, length-checked like an assignment (22001); bytea
+            /// takes its UTF-8 bytes.
+            fn jsonReturning(self: *Query, cell: V.Cell, agg: *const B.Agg) Error!V.Cell {
+                if (cell == .null_value or agg.ty == .json or agg.ty == .jsonb) return cell;
+                if (agg.ty == .bytea) return .{ .bytea = cell.text };
+                const converted = try Io.cast(cell, .json, agg.ty, -1, self.session);
+                return Io.applyTypmod(converted, agg.ty, agg.typmod);
+            }
+
             fn finishAggregate(self: *Query, agg: *const B.Agg, acc: *const Accumulator) Error!V.Cell {
                 if (ast.collectingAggregate(agg.kind)) return error.UnsupportedStatement;
                 switch (agg.kind) {
@@ -4067,9 +4077,13 @@ pub fn Exec(comptime config: types.Config) type {
                 const C = collect_module.Collect(config);
                 const hypothetical = @intFromEnum(agg.kind) >= @intFromEnum(ast.Agg.hypothetical_rank);
                 var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                // Rows that reached the transition (after FILTER): a strict
+                // JSON aggregate over only skipped NULLs is [] / {  }.
+                var passed: usize = 0;
                 for (first..end) |position| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, self.work.refs[order + position]);
                     if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
+                    passed += 1;
                     const slot = try self.cells(width);
                     for (members[direct..][0..width], 0..) |id, column| self.work.cells[slot + column] = try E.eval(&ctx, id);
                     const first_cell = &self.work.cells[slot];
@@ -4137,8 +4151,14 @@ pub fn Exec(comptime config: types.Config) type {
                     .string_agg => return C.stringAgg(sorted, agg.ty == .bytea, self.session),
                     .range_agg, .range_intersect_agg => return types_ext_eval.TypesExt(config, E).rangeAggregate(sorted.cells, sorted.handles, agg.kind == .range_agg, agg.ty, self.session),
                     .xmlagg => return types_ext_eval.TypesExt(config, E).xmlAggregate(sorted.cells, sorted.handles, self.session),
-                    .json_agg, .jsonb_agg => return C.jsonAgg(sorted, node_ty(self, members[0]), agg.kind == .jsonb_agg, self.session),
-                    .json_object_agg, .jsonb_object_agg => return C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session),
+                    .json_agg, .jsonb_agg => {
+                        if (rows.count == 0 and passed != 0) return self.jsonReturning(try Io.parse(if (agg.kind == .jsonb_agg) .jsonb else .json, -1, "[]", self.session), agg);
+                        return self.jsonReturning(try C.jsonAgg(sorted, node_ty(self, members[0]), agg.kind == .jsonb_agg, self.session), agg);
+                    },
+                    .json_object_agg, .jsonb_object_agg => {
+                        if (rows.count == 0 and passed != 0) return self.jsonReturning(try Io.parse(if (agg.kind == .jsonb_object_agg) .jsonb else .json, -1, if (agg.kind == .jsonb_object_agg) "{}" else "{  }", self.session), agg);
+                        return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session), agg);
+                    },
                     .percentile_cont, .percentile_disc => {
                         const percentile = try C.fraction(&direct_values[0]) orelse return .null_value;
                         if (agg.kind == .percentile_disc) return C.percentileDisc(sorted, percentile);

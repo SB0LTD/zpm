@@ -5418,7 +5418,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// NULL] [RETURNING type]) and JSON_OBJECTAGG(key VALUE|: value
         /// [NULL|ABSENT ON NULL] [WITH|WITHOUT UNIQUE [KEYS]] [RETURNING
         /// type]): aggregate calls named so, `integer` bit 0 ABSENT ON
-        /// NULL, bit 1 WITH UNIQUE KEYS, bit 2 RETURNING jsonb.
+        /// NULL, bit 1 WITH UNIQUE KEYS, bit 2 RETURNING jsonb, bit 3
+        /// RETURNING another type (in cast_type / typmod; wave 5).
         fn jsonAggregate(self: *Self, name: ast.Ident, object: bool) Error!u16 {
             var flags: i64 = if (object) 0 else 1;
             const node = try self.pool.add(.{ .kind = .function, .name = name });
@@ -5442,7 +5443,11 @@ pub fn Parser(comptime config: types.Config) type {
                 switch (type_spec.ty) {
                     .json => {},
                     .jsonb => flags |= 4,
-                    else => return error.UnsupportedStatement,
+                    else => {
+                        flags |= 8;
+                        self.pool.nodes[node].cast_type = type_spec.ty;
+                        self.pool.nodes[node].typmod = type_spec.typmod;
+                    },
                 }
                 _ = try self.jsonFormat();
             }

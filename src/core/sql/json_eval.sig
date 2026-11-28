@@ -509,7 +509,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (jsonb_result) return JB.jsonbOf(&out, session);
             const cell = try JB.jsonOf(&out);
             if (n.ty == .json or n.ty == .text) return cell;
-            return Io.cast(cell, .text, n.ty, n.typmod, session);
+            // RETURNING varchar(n) / char(n): an over-long result is 22001.
+            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
         }
 
         /// PASSING values (json_table_passing nodes from `first`) as a

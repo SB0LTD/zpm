@@ -625,7 +625,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Agg = struct { kind: ast.Agg, arg: u16, filter: u16, distinct: bool, arg_ty: ast.Type, ty: ast.Type,
             /// JSON aggregates (wave 4 text-json): bit 0 strict (ABSENT ON
             /// NULL), bit 1 unique keys.
-            variant: u8 = 0 };
+            variant: u8 = 0,
+            /// The result typmod (JSON_ARRAYAGG ... RETURNING varchar(n)).
+            typmod: i32 = -1 };
 
         /// One FROM item of a plan, joined to the items before it.
         pub const Source = struct {
@@ -2049,6 +2051,11 @@ pub fn Binder(comptime config: types.Config) type {
             return .none;
         }
 
+        fn isJsonConstructorName(context: *const Context, n: *const ast.Node) bool {
+            const name = toName(context, n.name).slice();
+            return types.same(name, "json_arrayagg") or types.same(name, "json_objectagg");
+        }
+
         fn jsonAggregate(kind: ast.Agg) bool {
             return kind == .json_agg or kind == .jsonb_agg or kind == .json_object_agg or kind == .jsonb_object_agg;
         }
@@ -2363,6 +2370,19 @@ pub fn Binder(comptime config: types.Config) type {
             if (ast.orderedSetAggregate(kind)) return error.WrongObjectType;
             if (ast.collectingAggregate(kind)) {
                 const variant: i64 = if (jsonAggregate(kind)) jsonAggregateVariant(context, n) else 0;
+                // JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string type or
+                // bytea: the json result coerced like an assignment (22001
+                // beyond a length); other types have no cast from json.
+                var returning_ty: ast.Type = .unknown;
+                var returning_typmod: i32 = -1;
+                if (jsonAggregate(kind) and n.integer & 8 != 0 and isJsonConstructorName(context, n)) {
+                    returning_ty = n.cast_type;
+                    returning_typmod = n.typmod;
+                    switch (returning_ty) {
+                        .text, .varchar, .bpchar, .bytea => {},
+                        else => return error.CannotCoerce,
+                    }
+                }
                 const result = try typeCollectAggregate(context, &inner, n, kind);
                 n.integer = variant;
                 try aggregateInput(context, &inner, n, if (kind == .string_agg or kind == .json_object_agg or kind == .jsonb_object_agg) 2 else 1);
@@ -2375,8 +2395,8 @@ pub fn Binder(comptime config: types.Config) type {
                 n.agg = kind;
                 n.a = n.b;
                 n.b = none;
-                n.ty = result;
-                n.typmod = -1;
+                n.ty = if (returning_ty != .unknown) returning_ty else result;
+                n.typmod = returning_typmod;
                 n.constant = false;
                 if (scope.saw_aggregate) |flag| flag.* = true;
                 return;
@@ -9396,7 +9416,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == config.columns) return error.StatementTooComplex;
-            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant };
+            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod };
             p.agg_count += 1;
             return p.agg_count - 1;
         }
