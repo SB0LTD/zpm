@@ -11379,7 +11379,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!collation.collatable(n.ty)) return .{};
                 return switch (n.collation_state) {
                     .implicit, .explicit, .conflict => .{ .oid = n.collation, .state = n.collation_state },
-                    else => if (n.collation == collation.no_collation) .{} else .{ .oid = collation.typeCollation(n.ty), .state = .implicit },
+                    // An untyped literal has no collation of its own (unknown's
+                    // typcollation is 0): it reports none, not an implicit none.
+                    else => if (n.collation == collation.no_collation or collation.typeCollation(n.ty) == collation.none_oid) .{} else .{ .oid = collation.typeCollation(n.ty), .state = .implicit },
                 };
             }
             const oid = planColumnCollation(context, p, column, p.tys[column]);
