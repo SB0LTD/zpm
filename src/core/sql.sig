@@ -15690,13 +15690,21 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .domain_constraint or !O.visible(o, snapshot)) continue;
                 const domain = self.catalog_objects.byOid(.domain, o.target, snapshot) orelse continue;
+                const not_null = o.flags & CO.domain_constraint_not_null != 0;
+                var reference: [48]u8 = undefined;
+                // PostgreSQL 18's column order (catalog lane), with native
+                // 18.7's values for domain constraints: local, no keys or
+                // operators, and conbin only for CHECK.
                 try sink.add(&.{
                     intCell(o.oid), nameCell(o.name.slice()), intCell(self.catalog_objects.items[domain].target),
-                    .{ .pg_internal_char = if (o.flags & CO.domain_constraint_not_null != 0) 'n' else 'c' },
+                    .{ .pg_internal_char = if (not_null) 'n' else 'c' },
                     boolCell(false), boolCell(false), boolCell(true), boolCell(o.flags & CO.domain_constraint_not_valid == 0),
                     intCell(0), intCell(o.target), intCell(0), intCell(0), intCell(0),
-                    .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, boolCell(false), boolCell(true),
+                    .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
+                    boolCell(true), intCell(0), boolCell(false), boolCell(false),
                     .null_value, .null_value,
+                    .null_value, .null_value, .null_value, .null_value, .null_value,
+                    if (not_null) .null_value else try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", o.oid)),
                 });
             }
         }
