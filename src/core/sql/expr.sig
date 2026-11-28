@@ -496,7 +496,11 @@ pub fn Eval(comptime config: types.Config) type {
                 fn f(out: *[64]u8, position: *usize, value: i64) void {
                     var digits: [24]u8 = undefined;
                     var index: usize = digits.len;
-                    var magnitude: u64 = @intCast(@max(value, 0));
+                    if (value < 0) {
+                        out[position.*] = '-';
+                        position.* += 1;
+                    }
+                    var magnitude: u64 = @abs(value);
                     while (true) {
                         index -= 1;
                         digits[index] = @intCast('0' + magnitude % 10);
@@ -510,9 +514,10 @@ pub fn Eval(comptime config: types.Config) type {
                 .numeric => if (typmod >= 4) {
                     const packed_value = typmod - 4;
                     append(&buffer, &at, "numeric(");
-                    number(&buffer, &at, packed_value >> 16);
+                    number(&buffer, &at, (packed_value >> 16) & 0xffff);
                     append(&buffer, &at, ",");
-                    number(&buffer, &at, packed_value & 0xffff);
+                    // An 11-bit signed scale (B12 wave 7, RB-25).
+                    number(&buffer, &at, ((packed_value & 0x7ff) ^ 1024) - 1024);
                     append(&buffer, &at, ")");
                     return textCell(buffer[0..at]);
                 },

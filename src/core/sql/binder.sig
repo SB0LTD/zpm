@@ -3487,8 +3487,10 @@ pub fn Binder(comptime config: types.Config) type {
                         .current_time => .timetz,
                         else => .timestamptz,
                     };
-                    // Volatile clocks are still row-independent.
-                    n.constant = true;
+                    // The transaction and statement clocks are row-independent;
+                    // clock_timestamp() reads the clock at every call, as
+                    // PostgreSQL's volatile one does (B12 wave 7, RB-34).
+                    n.constant = n.func != .clock_timestamp;
                 },
                 .jsonb_typeof, .jsonb_array_length => {
                     if (count != 1) return error.UndefinedFunction;
@@ -3582,6 +3584,9 @@ pub fn Binder(comptime config: types.Config) type {
                         const ty = context.node(argument).ty;
                         if (ty == .unknown) try coerce(context, argument, .int4) else if (!value.integral(ty) and ty != .oid) return error.UndefinedFunction;
                     }
+                    // format_type(oid, integer): no implicit bigint -> integer,
+                    // so the typmod always fits int4 (B12 wave 7, RB-10).
+                    if (context.node(second).ty == .int8) return error.UndefinedFunction;
                     n.ty = .text;
                     n.constant = isConstant(context, first) and isConstant(context, second);
                 },
@@ -9360,6 +9365,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (select.order[0..select.order_count]) |*key| {
                 var id = key.expr;
                 const n = context.node(id);
+                try integerConstant(context, n, "ORDER BY");
                 // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
                 if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
                 if (n.kind == .int_literal) {
@@ -10885,8 +10891,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// (42804). Constants fold now (negative: 2201W / 2201X, NULL: no
         /// limit / zero offset); the rest is evaluated at execution.
         fn bindCounts(context: *const Context, scope: *Scope, q: *const Ast.Select, p: *Plan) Error!void {
-            for ([_]u16{ q.offset_expr, q.limit_expr }, 0..) |id, position| {
-                if (id == none) continue;
+            for ([_]u16{ q.offset_expr, q.limit_expr }, 0..) |raw, position| {
+                if (raw == none) continue;
+                var id = raw;
                 const is_limit = position == 1;
                 var inner = scope.*;
                 inner.aggregates = false;
@@ -10899,7 +10906,12 @@ pub fn Binder(comptime config: types.Config) type {
                 const ty = context.node(id).ty;
                 if (ty == .unknown) {
                     try coerce(context, id, .int8);
-                } else if (!value.integral(ty)) return error.TypeMismatch;
+                } else if (!value.integral(ty)) {
+                    // coerce_to_specific_type: an assignment cast to bigint
+                    // (LIMIT 1.5 is LIMIT 2; B12 wave 7, RB-33).
+                    if (!value.castable(ty, .int8, .assignment)) return error.TypeMismatch;
+                    id = try convert(context, id, .int8, -1, .assignment);
+                }
                 if (try foldableScalar(context, id)) {
                     const cell = try generatedValue(context, id);
                     // ExecLimit: row count cannot be null in FETCH ... WITH TIES.
@@ -10915,6 +10927,21 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.window_count != 0) return error.UnsupportedStatement;
                 if (is_limit) p.limit_expr = id else p.offset_expr = id;
             }
+        }
+
+        /// checkNameSpaceConflicts (parse_relation.c, B12 wave 7, RB-35): two
+        /// FROM items of one query level with the same name are 42712, unless
+        /// both are unaliased relations of different schemas.
+        fn nameConflict(scope: *const Scope, rel: *const Relation, index: usize) bool {
+            if (rel.name.len == 0) return false;
+            for (scope.rels[0..index]) |*other| {
+                if (!std.mem.eql(u8, other.name.slice(), rel.name.slice())) continue;
+                const relations = !rel.aliased and !other.aliased and rel.namespace != 0 and other.namespace != 0 and
+                    (rel.table != null or rel.view != null or rel.plan != none) and (other.table != null or other.view != null or other.plan != none);
+                if (relations and rel.namespace != other.namespace) continue;
+                return true;
+            }
+            return false;
         }
 
         fn correlatedSublink(context: *const Context, id: u16) bool {
@@ -11103,8 +11130,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ORDER BY / DISTINCT ON item: a position, an output column name,
         /// or an input expression.
-        fn orderRef(context: *const Context, scope: *const Scope, p: *const Plan, id: u16) Error!OrderRef {
+        fn orderRef(context: *const Context, scope: *const Scope, p: *const Plan, id: u16, clause: []const u8) Error!OrderRef {
             const n = context.node(id);
+            try integerConstant(context, n, clause);
             // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
             if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
             if (n.kind == .int_literal) {
@@ -11199,8 +11227,21 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// GROUP BY item: a target position, an input expression, or (when
         /// no input column has the name) an output alias.
+        /// findTargetlistEntrySQL92: a constant item must be an integer
+        /// position; any other constant (a decimal, a number past bigint, a
+        /// string, NULL, a boolean) is 42601 (B12 wave 7, RB-35).
+        fn integerConstant(context: *const Context, n: *const ast.Node, clause: []const u8) Error!void {
+            if (n.collate_clause) return;
+            switch (n.kind) {
+                .decimal_literal, .text_literal, .null_literal, .bool_literal => {},
+                else => return,
+            }
+            return fail(context, error.Syntax).message("non-integer constant in {s}", .{clause}).raise();
+        }
+
         fn groupKey(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16) Error!u16 {
             const n = context.node(id);
+            try integerConstant(context, n, "GROUP BY");
             var key = id;
             if (n.kind == .int_literal) {
                 if (n.integer < 1 or n.integer > q.count) return error.InvalidColumnReference;
@@ -12620,6 +12661,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
+                if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
                 scope.rels[index] = rel;
                 scope.rel_count = index + 1;
                 plans.items[id].sources[index] = source;
@@ -12701,9 +12743,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             scope.windows=true;
             var order_refs: [config.columns]OrderRef = undefined;
-            for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr);
+            for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr, "ORDER BY");
             var on_refs: [config.columns]OrderRef = undefined;
-            for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id);
+            for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id, "DISTINCT ON");
             // Preserve diagnostics before lowering, separately for each output.
             // Child plans are validated later, after output demand is known.
             if(!context.describe_only) {

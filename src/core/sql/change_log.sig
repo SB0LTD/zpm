@@ -645,6 +645,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// Name, format version, columns and (version 2) namespace and
         /// constraints of a table definition.
+        /// A definition text's u16 length prefix: a Config with text_bytes
+        /// past 65535 fails the DDL (54000) instead of truncating the length
+        /// of a record replay would then reject (B12 wave 7, RB-10).
+        fn shortLength(len: usize) Error!u16 {
+            if (len > 0xffff) return error.ProgramLimitExceeded;
+            return @intCast(len);
+        }
+
         pub fn encodeDefinition(writer: *Writer, table: *const S.Table) Error!void {
             var v9 = false;
             for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type);
@@ -667,7 +675,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(i32, column.typmod);
                 try writer.int(u8, @as(u8, @intFromBool(column.not_null)) | (@as(u8, @intFromBool(column.primary_key)) << 1) | (@as(u8, @intFromEnum(column.default_kind)) << 2) | (@as(u8, @intFromBool(column.virtual)) << 5));
                 const text = column.expression.slice();
-                try writer.int(u16, @intCast(text.len));
+                try writer.int(u16, try shortLength(text.len));
                 try writer.bytes(text);
                 if (v6 and text.len != 0) try writer.int(u32, column.default_oid);
             }
@@ -681,7 +689,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, constraint.column_count);
                 try writer.bytes(constraint.keyColumns());
                 const text = constraint.expression.slice();
-                try writer.int(u16, @intCast(text.len));
+                try writer.int(u16, try shortLength(text.len));
                 try writer.bytes(text);
                 switch (constraint.kind) {
                     .foreign => {
@@ -707,7 +715,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, index.include_count);
                 try writer.bytes(index.includes[0..index.include_count]);
                 for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
-                    try writer.int(u16, @intCast(text.len));
+                    try writer.int(u16, try shortLength(text.len));
                     try writer.bytes(text);
                 }
             }
@@ -3200,6 +3208,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
             }
             try validate(db, record, scratch, image);
+            // A replayed csn past the last one would wrap (RB-10).
+            if (comptime @TypeOf(image) != BaseImageRecord) if (db.csn == 0xffff_ffff_ffff_ffff) return error.InvalidChangeRecord;
             // Validated: the remaining errors are unreachable invariants.
             const csn = if (comptime @TypeOf(image) == BaseImageRecord) image.csn else db.csn + 1;
             if (scratch.large_pages.active) db.large_pages.?.replayStart(db.csn);

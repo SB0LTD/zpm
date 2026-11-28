@@ -2454,7 +2454,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn typmodNumber(self: *Self) Error!i32 {
             var negative = false;
             if (try self.takeSymbol(.minus)) negative = true;
-            if (self.current.kind != .integer or self.current.integer > 100000) return error.Syntax;
+            // gram.y's Iconst: any int4; the type checks its own range
+            // (numeric(100001) is 22023, not 42601; B12 wave 7, RB-35).
+            if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
             const value: i32 = @intCast(self.current.integer);
             try self.advance();
             return if (negative) -value else value;
@@ -3713,6 +3715,7 @@ pub fn Parser(comptime config: types.Config) type {
                     limited = true;block.limit_present=true;
                     if (self.tokens.dialect == .mysql and self.current.kind == .integer and (try self.peek()).symbol == .comma) {
                         if (offset_seen) return error.Syntax;
+                        if (self.current.integer > 0x7fff_ffff_ffff_ffff) return error.IntegerOverflow;
                         block.offset = self.current.integer;
                         block.offset_present = true;
                         offset_seen = true;
@@ -3720,7 +3723,7 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.advance();
                         self.last_native_syntax = self.current.start;
                         try self.advance();
-                        if (self.current.kind != .integer) return error.Syntax;
+                        if (self.current.kind != .integer or self.current.integer > 0x7fff_ffff_ffff_ffff) return if (self.current.kind != .integer) error.Syntax else error.IntegerOverflow;
                         block.limit = self.current.integer;
                         try self.advance();
                     } else if (!(try self.takeWord("ALL")) and !(self.mode != .standard and try self.takeWord("NULL"))) {
@@ -4494,6 +4497,10 @@ pub fn Parser(comptime config: types.Config) type {
                 return error.IntegerOverflow;
             }
             if (self.current.kind != .integer) return error.Syntax;
+            // A bigint count (22003 "bigint out of range" beyond it): a u64
+            // past maxInt(i64) would also alias LIMIT ALL's sentinel and
+            // overflow the deparser's i64 (B12 wave 7, RB-10).
+            if (self.current.integer > 0x7fff_ffff_ffff_ffff and !(minus and self.current.integer == 0x8000_0000_0000_0000)) return error.IntegerOverflow;
             value.* = self.current.integer;
             try self.advance();
             if (parenthesized) try self.expectSymbol(.rparen);

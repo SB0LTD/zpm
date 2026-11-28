@@ -857,9 +857,13 @@ pub fn toDate(parsed: Parsed) Error!i32 {
 pub fn toLocalTimestamp(parsed: Parsed) Error!i64 {
     const days: i64 = try toDate(parsed);
     const time = ((parsed.hour * 60 + parsed.minute) * 60 + parsed.second) * temporal.usecs_per_second + parsed.usec;
-    const total = days * temporal.usecs_per_day + time;
-    if (!temporal.validTimestamp(total)) return error.DatetimeFieldOverflow;
-    return total;
+    // A date past 294276 overflows the microsecond count: tm2timestamp's
+    // 22008, checked before the multiply (B12 wave 7, RB-10).
+    const day_us = @mulWithOverflow(days, temporal.usecs_per_day);
+    if (day_us[1] != 0) return error.DatetimeFieldOverflow;
+    const total = @addWithOverflow(day_us[0], time);
+    if (total[1] != 0 or !temporal.validTimestamp(total[0])) return error.DatetimeFieldOverflow;
+    return total[0];
 }
 
 // ---- number templates ---------------------------------------------------

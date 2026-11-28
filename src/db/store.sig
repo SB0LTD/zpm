@@ -2296,6 +2296,8 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.checkExecutionTimeout() catch |err| {
                     self.terminal(implicit);
+                    // statement_timeout's text, not a user's cancel (RB-33).
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
                     return err;
                 };
                 // DISCARD ALL resets this connection's settings too (RESET

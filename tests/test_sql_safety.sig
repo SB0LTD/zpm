@@ -22,7 +22,7 @@ const workers = @import("worker_thread");
 
 const DB = sql.Database(.{ .tables = 24, .columns = 20, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 16, .schemas = 12, .expr_nodes = 1024, .catalog_objects = 64, .relations = 8,
-    .subqueries = 16, .work_rows = 128, .result_rows = 64, .table_indexes = 8, .routines = 16, .routine_depth = 64, .routine_bytes = 2048,
+    .subqueries = 16, .work_rows = 2048, .result_rows = 64, .table_indexes = 8, .routines = 16, .routine_depth = 64, .routine_bytes = 2048,
     .advisory_locks = 16 });
 
 var assertions: usize = 0;
@@ -191,9 +191,10 @@ fn stackDepth() !void {
 var worker_outcome: [64]u8 = undefined;
 var worker_outcome_len: usize = 0;
 
+var worker_result: DB.Result = .{};
+
 fn deepOnWorker(_: ?*anyopaque) void {
-    var result: DB.Result = .{};
-    const name: []const u8 = if (db.execute("SELECT walk(63)", &result)) |_| "accepted" else |err| @errorName(err);
+    const name: []const u8 = if (db.execute("SELECT walk(63)", &worker_result)) |_| "accepted" else |err| @errorName(err);
     @memcpy(worker_outcome[0..name.len], name);
     worker_outcome_len = name.len;
 }
@@ -390,6 +391,141 @@ fn limits() !void {
     try run("RESET search_path");
 }
 
+// ---- RB-20, RB-25, RB-33, RB-34, RB-35 -----------------------------------------
+
+var ticks: i64 = 631152000000000;
+fn tick() ?i64 {
+    ticks += 1000;
+    return ticks;
+}
+
+fn errorShapes() !void {
+    reset();
+    try run("CREATE TABLE two (a int PRIMARY KEY)");
+    try run("INSERT INTO two VALUES (1), (2), (3)");
+    // RB-33: LIMIT / OFFSET take an assignment cast to bigint.
+    try expect("SELECT a FROM two ORDER BY a LIMIT 1.5", "1;2");
+    try expect("SELECT a FROM two ORDER BY a LIMIT 1.5::float8", "1;2");
+    try expect("SELECT a FROM two ORDER BY a OFFSET 1.5", "3");
+    try rejects("SELECT a FROM two LIMIT 'x'::text", "TypeMismatch");
+    // Engine errors no site described carry PostgreSQL-style text.
+    try rejects("SELECT a FROM two ORDER BY a LIMIT 1 OFFSET -1", "InvalidRowCountInResultOffset");
+    // RB-35: checkNameSpaceConflicts.
+    try rejects("SELECT * FROM two, two", "DuplicateAlias");
+    try same(field(error.DuplicateAlias, .message), "table name \"two\" specified more than once");
+    try rejects("SELECT * FROM two JOIN two ON true", "DuplicateAlias");
+    try expect("SELECT count(*) FROM two t, two", "9");
+    try expect("SELECT count(*) FROM two x, two y", "9");
+    // RB-35: a constant ORDER BY / GROUP BY / DISTINCT ON item must be an
+    // integer position.
+    try rejects("SELECT a FROM two ORDER BY 99999999999999999999", "Syntax");
+    try same(field(error.Syntax, .message), "non-integer constant in ORDER BY");
+    try rejects("SELECT a FROM two ORDER BY 1.5", "Syntax");
+    try rejects("SELECT 1 ORDER BY NULL", "Syntax");
+    try rejects("SELECT 1 ORDER BY true", "Syntax");
+    try rejects("SELECT 1 ORDER BY 'x'", "Syntax");
+    try rejects("SELECT DISTINCT ON (1.5) a FROM two", "Syntax");
+    try same(field(error.Syntax, .message), "non-integer constant in DISTINCT ON");
+    try rejects("SELECT 1 GROUP BY 1.5", "Syntax");
+    try same(field(error.Syntax, .message), "non-integer constant in GROUP BY");
+    try expect("SELECT 1 ORDER BY 1.5::numeric", "1");
+    try expect("SELECT a FROM two ORDER BY 1 DESC", "3;2;1");
+    // RB-35: an unterminated DO body is scan.l's 42601.
+    try rejects("DO $$ BEGIN", "Syntax");
+    try same(field(error.Syntax, .message), "unterminated dollar-quoted string at or near \"$$ BEGIN\"");
+    // RB-35: a typmod beyond the type's range is the type's 22023.
+    try rejects("SELECT 1::numeric(100001)", "InvalidParameterValue");
+    try rejects("SELECT 1::numeric(1001)", "InvalidParameterValue");
+    try rejects("SELECT 1::numeric(5,-1001)", "InvalidParameterValue");
+    try rejects("SELECT 1::numeric(99999999999)", "Syntax");
+    // RB-25: a negative scale prints signed (information_schema keeps
+    // PostgreSQL's unsigned field, 2046).
+    try run("CREATE TABLE ns (a numeric(5,-2))");
+    try expect("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ns'::regclass AND attnum = 1", "numeric(5,-2)");
+    try expect("SELECT numeric_scale, numeric_precision FROM information_schema.columns WHERE table_name = 'ns'", "2046|5");
+    try run("CREATE VIEW nv AS SELECT a::numeric(7,-3) AS b FROM ns");
+    try expect("SELECT pg_get_viewdef('nv')", " SELECT (a)::numeric(7,-3) AS b\n   FROM ns;");
+    // RB-34: advisory locks return void; clock_timestamp() advances per call.
+    try expect("SELECT pg_typeof(pg_advisory_lock(7)), pg_advisory_unlock(7)", "void|t");
+    db.session.clock = &tick;
+    try expect("SELECT count(DISTINCT c) FROM (SELECT clock_timestamp() c FROM two) s", "3");
+    try expect("SELECT clock_timestamp() < clock_timestamp()", "t");
+    db.session.clock = null;
+}
+
+/// RB-10: client-reachable undefined behaviour the code audit found.
+fn undefinedBehaviour() !void {
+    reset();
+    // A LIMIT / OFFSET count past bigint is 22003, as PostgreSQL's; the
+    // largest one deparses.
+    try rejects("SELECT 1 LIMIT 9223372036854775808", "IntegerOverflow");
+    try rejects("SELECT 1 OFFSET 9223372036854775808", "IntegerOverflow");
+    try rejects("SELECT 1 LIMIT 18446744073709551615", "IntegerOverflow");
+    try run("CREATE VIEW lim AS SELECT 1 AS one LIMIT 9223372036854775807 OFFSET 9223372036854775807");
+    try rows("SELECT pg_get_viewdef('lim')", " SELECT 1 AS one\n OFFSET '9223372036854775807'::bigint\n LIMIT '9223372036854775807'::bigint;");
+    // to_timestamp past the timestamp range: 22008 before the multiply.
+    try rejects("SELECT to_timestamp('300000-01-01', 'YYYY-MM-DD')", "DatetimeFieldOverflow");
+    try rejects("SELECT to_timestamp('5874897-12-31', 'YYYY-MM-DD')", "DatetimeFieldOverflow");
+    // format_type(oid, integer): a bigint typmod is 42883.
+    try rejects("SELECT format_type(1186, 2147483648)", "UndefinedFunction");
+    try rows("SELECT format_type(1186, -1), format_type(1700, 2147483647)", "interval|numeric(32767,-5)");
+    // has_type_privilege on OID 0 (no u32 underflow).
+    try rows("SELECT has_type_privilege(0, 'USAGE') IS NULL", "t");
+}
+
+/// RB-20: every system view's rows match its width (an emitter that
+/// disagrees now fails with InternalError instead of overwriting the next
+/// row), checked after creating one object of each kind.
+fn catalogWidths() !void {
+    reset();
+    const setup = [_][]const u8{
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.p (id int PRIMARY KEY, n text NOT NULL DEFAULT 'x' CHECK (n <> ''), v numeric(7,2) UNIQUE)",
+        "CREATE TABLE app.c (id int PRIMARY KEY, p int REFERENCES app.p (id))",
+        "CREATE INDEX c_p ON app.c (p)",
+        "CREATE VIEW app.pv AS SELECT id, n FROM app.p",
+        "CREATE SEQUENCE app.s",
+        "CREATE FUNCTION app.f(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$",
+        "CREATE FUNCTION app.tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+        "CREATE TRIGGER t_p BEFORE INSERT ON app.p FOR EACH ROW EXECUTE FUNCTION app.tf()",
+        "CREATE RULE r_c AS ON DELETE TO app.c DO NOTHING",
+        "CREATE ROLE reader",
+        "GRANT SELECT ON app.p TO reader",
+        "ALTER TABLE app.p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pol ON app.p FOR SELECT USING (id > 0)",
+        "COMMENT ON TABLE app.p IS 'parents'",
+        "CREATE DOMAIN app.pos AS int CHECK (VALUE > 0)",
+        "CREATE TYPE app.mood AS ENUM ('sad', 'ok')",
+        "CREATE TYPE app.pair AS (a int, b text)",
+        "CREATE COLLATION app.cc (locale = 'C')",
+        "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.p",
+        "SELECT lo_create(4242)",
+        "BEGIN", "DECLARE cur CURSOR WITH HOLD FOR SELECT 1", "COMMIT",
+    };
+    for (setup) |statement| db.execute(statement, &result_storage) catch {};
+    const names = @typeInfo(sql.CatalogView).@"enum".field_names;
+    var checked: usize = 0;
+    inline for (names) |view_name| {
+        var text: [160]u8 = undefined;
+        var outcome: ?anyerror = null;
+        for ([_][]const u8{ "pg_catalog", "information_schema" }) |schema| {
+            const statement = try std.fmt.bufPrint(&text, "SELECT count(*) FROM {s}.{s}", .{ schema, view_name });
+            if (db.execute(statement, &result_storage)) |_| {
+                outcome = null;
+                checked += 1;
+                break;
+            } else |err| outcome = err;
+        }
+        if (outcome) |err| {
+            std.debug.print("view {s}: {s}\n", .{ view_name, @errorName(err) });
+            if (err == error.InternalError) std.debug.print("view {s}: row width mismatch\n", .{view_name});
+            try check(err != error.InternalError);
+        }
+    }
+    std.debug.print("catalog views checked: {d}\n", .{checked});
+    try check(checked > 130);
+}
+
 pub fn main() !void {
     try stackDepth();
     try replayableValues();
@@ -397,5 +533,8 @@ pub fn main() !void {
     try sequences();
     try wrongResults();
     try limits();
+    try errorShapes();
+    try undefinedBehaviour();
+    try catalogWidths();
     std.debug.print("contract-sql-safety: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

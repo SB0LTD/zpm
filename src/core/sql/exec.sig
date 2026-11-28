@@ -221,7 +221,9 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn add(self: *RowSink, cells: []const V.Cell) Error!void {
                 try self.query.session.checkpoint();
-                std_assert(cells.len == self.width);
+                // An emitter whose row disagrees with its view's width would
+                // write into the next workspace row (B12 wave 7, RB-20).
+                if (cells.len != self.width) return error.InternalError;
                 if (self.projection) |projection| {
                     if (self.list.count >= projection.wanted) return;
                     projection.context.tuple[0] = cells.ptr;
@@ -285,7 +287,8 @@ pub fn Exec(comptime config: types.Config) type {
                 try self.session.checkpoint();
                 const at = try self.refs(1);
                 if (list.count == 0) list.start = at;
-                std_assert(list.start + list.count == at);
+                // A list grows contiguously (RB-10: an error, not UB).
+                if (list.start + list.count != at) return error.InternalError;
                 self.work.refs[at] = handle;
                 list.count += 1;
             }
@@ -1053,7 +1056,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try self.session.checkpoint();
                 const at = try self.refs(out.width);
                 if (out.count == 0) out.start = at;
-                std_assert(out.start + out.count * out.width == at);
+                if (out.start + out.count * out.width != at) return error.InternalError;
                 for (0..previous.width) |position| {
                     self.work.refs[at + position] = if (index) |i| self.work.refs[previous.start + i * previous.width + position] else absent;
                 }
@@ -5962,10 +5965,6 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
         };
-
-        fn std_assert(ok: bool) void {
-            if (!ok) unreachable;
-        }
 
         /// `(a, b) IN (SELECT x, y ...)` over the subquery's rows `list`
         /// (B11 wave 5): a row matches when every field is equal; a row

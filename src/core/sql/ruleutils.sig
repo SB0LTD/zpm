@@ -155,9 +155,11 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
         R.NUMERIC => if (typmod >= 4) {
             const packed_value = typmod - 4;
             try out.add("numeric(");
-            try out.number(packed_value >> 16);
+            try out.number((packed_value >> 16) & 0xffff);
             try out.byte(',');
-            try out.number(packed_value & 0xffff);
+            // The scale is an 11-bit signed field (PostgreSQL 15+ negative
+            // scales; B12 wave 7, RB-25).
+            try out.number(((packed_value & 0x7ff) ^ 1024) - 1024);
             return out.byte(')');
         },
         R.VARCHAR, R.BPCHAR => if (typmod >= 4) {
@@ -1652,12 +1654,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (block.offset_present) {
                 try printer.keyword(" OFFSET ", -indent_std, indent_std, 0);
-                try printer.out.number(@intCast(block.offset));
+                try countText(&printer, block.offset);
             }
             if (block.limit_present) {
                 try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
-                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try printer.out.number(@intCast(block.limit));
+                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
             }
+        }
+
+        /// A LIMIT / OFFSET count (the parser keeps it within bigint):
+        /// get_const_expr prints an int4 bare and an int8 as '...'::bigint.
+        fn countText(printer: *Printer, count: u64) Error!void {
+            if (count > 0x7fff_ffff_ffff_ffff) return error.InternalError;
+            if (count <= 2147483647) return printer.out.number(@intCast(count));
+            try printer.out.byte('\'');
+            try printer.out.number(@intCast(count));
+            try printer.add("'::bigint");
         }
 
         fn orderOptions(self: *const Self, printer: *Printer, key: *const Ast.OrderKey) Error!void {

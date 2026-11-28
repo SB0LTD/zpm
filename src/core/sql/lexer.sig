@@ -591,6 +591,9 @@ pub const Tokenizer = struct {
                 return .{ .kind = .string, .form = .dollar, .start = start, .end = scan, .len = len, .prefix = delimiter.len, .suffix = delimiter.len };
             }
         }
+        // No closing delimiter: scan.l's "unterminated dollar-quoted string"
+        // (classifyFailure reads the scan having reached the end; RB-35).
+        self.position = source.len;
         return error.Syntax;
     }
 

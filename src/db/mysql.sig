@@ -351,16 +351,23 @@ pub fn Session(comptime DB: type) type {
                     .null_value => try writer.byte(0xfb),
                     .integer => |value| try writer.decimal(value),
                     .numeric => |*value| {
+                        const raw = value.coef();
+                        if (raw > ~@as(u128, 0)) return error.InvalidState;
+                        const coefficient: u128 = @intCast(raw);
                         if (self.result.column_types[column] == .numeric) {
-                            try writer.decimalMagnitude(@as(u128, @intCast(value.coef())), value.negative);
+                            try writer.decimalMagnitude(coefficient, value.negative);
                         } else {
-                            try writer.decimalMagnitude(@as(u64, @intCast(value.coef())), false);
+                            // BIGINT UNSIGNED: a non-negative u64 (RB-10).
+                            if (value.negative or coefficient > ~@as(u64, 0)) return error.InvalidState;
+                            try writer.decimalMagnitude(@as(u64, @intCast(coefficient)), false);
                         }
                     },
                     .boolean => |value| try writer.string(if (value) "1" else "0"),
                     .text => |*value| try writer.string(value.slice()),
-                    // textify() rendered every other type as text.
-                    else => unreachable,
+                    // textify() rendered every other type as text; a cell
+                    // that disagrees with its column is an engine bug, not
+                    // UB (B12 wave 7, RB-10).
+                    else => return error.InvalidState,
                 };
                 try writer.finish(start);
             }
