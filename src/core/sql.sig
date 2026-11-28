@@ -5834,18 +5834,37 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_default_acl.defaclacl of an entry: its items in aclitemsort
-        /// order.
-        fn defaultAclCell(self: *const Self, parent_index: usize, snapshot: Snapshot) Error!Cell {
+        /// order (each grantee once, all granted by the entry's role: by
+        /// grantee OID). No item array on the catalog-row stack.
+        noinline fn defaultAclCell(self: *const Self, parent_index: usize, snapshot: Snapshot) Error!Cell {
             const Acl = @import("sql/catalog_acl.sig").Acl(V);
-            var items: [O.capacity + 1]AclRules.Entry = undefined;
-            var acl: AclRules.Acl = .{ .items = &items };
-            try self.loadDefaultEntry(&acl, parent_index, snapshot);
-            sortDefaultAcl(&acl);
+            const parent = &self.catalog_objects.items[parent_index];
+            const objtype = parent.text[0];
+            const Item = struct { grantee: u32, privileges: u32, options: u32 };
+            const Next = struct {
+                /// The item with the smallest grantee above `after`.
+                fn after(db: *const Self, head: *const O.Object, kind_objtype: u8, previous: ?u32, s: Snapshot) ?Item {
+                    var best: ?Item = null;
+                    if (head.flags != 0 and (previous == null or head.target > previous.?))
+                        best = .{ .grantee = head.target, .privileges = head.flags, .options = head.grant_flags };
+                    for (&db.catalog_objects.items) |*row| {
+                        if (row.kind != .default_acl or row.oid != kind_objtype or row.target != head.target or row.sub != head.sub or !O.visible(row, s)) continue;
+                        if (previous != null and row.grantee <= previous.?) continue;
+                        if (best == null or row.grantee < best.?.grantee) best = .{ .grantee = row.grantee, .privileges = row.flags, .options = row.grant_flags };
+                    }
+                    return best;
+                }
+            };
+            var count: u32 = 0;
+            var previous: ?u32 = null;
+            while (Next.after(self, parent, objtype, previous, snapshot)) |item| : (previous = item.grantee) count += 1;
             var output: Text = .{};
-            var writer = try Acl.begin(&output, @intCast(acl.len));
+            var writer = try Acl.begin(&output, count);
             var letters: [2 * CO.acl_letters.len]u8 = undefined;
-            for (acl.entries()) |entry| {
-                try Acl.append(&writer, try self.aclRoleName(entry.grantee, snapshot), CO.aclLetters(entry.privileges, entry.options, &letters), try self.aclRoleName(entry.grantor, snapshot));
+            const grantor = try self.aclRoleName(parent.target, snapshot);
+            previous = null;
+            while (Next.after(self, parent, objtype, previous, snapshot)) |item| : (previous = item.grantee) {
+                try Acl.append(&writer, try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), grantor);
             }
             return .{ .array = output };
         }
@@ -7452,7 +7471,7 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn reassignRole(self: *Self, slot: u16, old: u32, new_owner: u32) Error!void {
+        noinline fn reassignRole(self: *Self, slot: u16, old: u32, new_owner: u32) Error!void {
             var s = self.routineSnapshot(slot, true);
             // Relations: tables, views, materialized views, partitions and
             // standalone sequences.
@@ -7628,7 +7647,9 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') {
                         if (views or self.seqs[found.slot].owner != 0 or !self.seqs[found.slot].live or self.seqs[found.slot].dead_csn != 0) continue;
                         if (std.mem.indexOfScalar(u32, roles, self.sequenceOwner(found.slot, s)) == null) continue;
-                        if (!self.ownedRelationLive(self.seqs[found.slot].oid, s)) continue;
+                        const seq = &self.seqs[found.slot];
+                        const current = self.catalog.findIn(seq.namespace, seq.name.slice(), s) orelse continue;
+                        if (current.kind != 'S' or current.slot != found.slot) continue;
                         try self.dropSequence(slot, found.slot, s);
                         continue;
                     }
@@ -7677,21 +7698,11 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn ownedRelationLive(self: *const Self, oid: u32, snap: Snapshot) bool {
-            var relations: [K.relation_rows]K.Found = undefined;
-            const count = self.catalog.visibleRelations(snap, &relations);
-            for (relations[0..count]) |found| {
-                if (found.kind == 'S' and self.seqs[found.slot].oid == oid) return true;
-                if (found.kind != 'S' and self.tables[found.slot].oid == oid) return true;
-            }
-            return false;
-        }
-
         /// RESTRICT: an object of another role that depends on one the
         /// roles own (a view reading it, a foreign key to it, a column of
         /// its type, a member of its schema, a trigger or a routine using
         /// it, a server of its wrapper) is 2BP01.
-        fn ownedDependents(self: *const Self, roles: []const u32, snap: Snapshot) Error!void {
+        noinline fn ownedDependents(self: *const Self, roles: []const u32, snap: Snapshot) Error!void {
             const Owned = struct {
                 fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
                     if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
@@ -10659,8 +10670,7 @@ pub fn Database(comptime config: Config) type {
                     for (&self.catalog_objects.items, 0..) |*entry, index| {
                         // Tables, sequences, types and schemas (wave 6).
                         if (entry.kind == .default_acl and entry.oid >= change_log.first_oid and O.visible(entry, snapshot)) {
-                            const acl = if (include_acl) try self.defaultAclCell(index, snapshot) else Cell.null_value;
-                            try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(@as(u32, @bitCast(entry.sub))), .{ .pg_internal_char = entry.text[0] }, acl });
+                            try self.defaultAclRow(index, include_acl, snapshot, sink);
                             continue;
                         }
                         if (!CO.defaultAcl(entry.kind) or entry.oid == 0 or !O.visible(entry, snapshot)) continue;
@@ -12170,8 +12180,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (view == .pg_language) {
                 try sink.add(&.{ intCell(operator_catalog.internal_language_oid), nameCell("internal"), intCell(CO.bootstrap_role), boolCell(false), boolCell(false), intCell(0), intCell(0), intCell(0), .null_value });
-                try sink.add(&.{ intCell(catalog_module.sql_language_oid), nameCell("sql"), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, CO.language_sql, CO.bootstrap_role, snapshot) });
-                try sink.add(&.{ intCell(catalog_module.plpgsql_language_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), boolCell(true), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, CO.language_plpgsql, CO.bootstrap_role, snapshot) });
+                try self.languageRow(CO.language_sql, snapshot, sink);
+                try self.languageRow(CO.language_plpgsql, snapshot, sink);
                 return true;
             }
             if (view == .pg_tablespace) {
@@ -12222,20 +12232,39 @@ pub fn Database(comptime config: Config) type {
                     // The current database's ACL lives in this store
                     // (privileges lane); another store's is not visible here.
                     const current = provider.use_session_database_name or types.same(entry.name, session_values.database);
-                    const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
-                    // The engine uses UTF-8, bytewise ordering and the default tablespace.
-                    // Rows do not have PostgreSQL physical transaction freeze horizons.
-                    try sink.add(&.{
-                        intCell(entry.oid), try objectTextCell(name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
-                        .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
-                        intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
-                        nameCell("C"), nameCell("C"), .null_value, .null_value,
-                        .null_value, .null_value, acl,
-                    });
+                    try self.databaseRow(entry, name, current, snapshot, sink);
                 }
                 return true;
             }
             return false;
+        }
+
+        /// One pg_database row (its own frame: the ACL cell and the row's
+        /// cells stay off the catalog-row path's stack).
+        noinline fn databaseRow(self: *const Self, entry: catalog_module.DatabaseCatalogRow, name: []const u8, current: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
+            // The engine uses UTF-8, bytewise ordering and the default tablespace.
+            // Rows do not have PostgreSQL physical transaction freeze horizons.
+            try sink.add(&.{
+                intCell(entry.oid), try objectTextCell(name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
+                .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
+                intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
+                nameCell("C"), nameCell("C"), .null_value, .null_value,
+                .null_value, .null_value, acl,
+            });
+        }
+
+        /// A trusted language's pg_language row with its lanacl.
+        noinline fn languageRow(self: *const Self, oid: u32, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const plpgsql = oid == CO.language_plpgsql;
+            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot) });
+        }
+
+        /// A pg_default_acl row of the default_acl kind (wave 6).
+        noinline fn defaultAclRow(self: *const Self, index: usize, include_acl: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const entry = &self.catalog_objects.items[index];
+            const acl = if (include_acl) try self.defaultAclCell(index, snapshot) else Cell.null_value;
+            try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(@as(u32, @bitCast(entry.sub))), .{ .pg_internal_char = entry.text[0] }, acl });
         }
 
         /// pg_type: pseudo-types, built-in types and their arrays, user types.
