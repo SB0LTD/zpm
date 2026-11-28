@@ -20,7 +20,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 12, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 1024, .catalog_objects = 64, .relations = 8,
-    .subqueries = 16, .work_rows = 128, .result_rows = 64 });
+    .subqueries = 16, .work_rows = 128, .result_rows = 64, .table_indexes = 8 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -183,6 +183,9 @@ fn recorded() !void {
     try sameState(&catalog_probes);
     reset();
     try steps(&derive_steps);
+    reset();
+    try steps(&indexes_steps);
+    try sameState(&.{ "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'u' ORDER BY 1", "SELECT a FROM u ORDER BY a COLLATE \"C\"" });
     reset();
     try steps(&ctype_steps);
     try sameState(&.{ "SELECT upper(l), lower(l), initcap(b), l ILIKE '%É%' FROM ct" });
@@ -787,4 +790,28 @@ const ctype_steps = [_]Step{
     .{ .sql = "SELECT substring('xÉy' COLLATE \"C\" from '[[:alpha:]]+'), substring('xÉy' from '[[:alpha:]]+')", .want = "x|xÉy" },
     .{ .sql = "SELECT 'ÉÉ' ~* '(é)\\1' COLLATE \"C\", 'ÉÉ' ~* '(é)\\1', 'éÉ' ~* '(é)\\1' COLLATE \"C\", 'éÉ' ~* '(é)\\1'", .want = "f|t|f|t" },
     .{ .sql = "SELECT upper('ﬀ' COLLATE lu), upper('ß'), upper('ß' COLLATE \"C\"), lower('İ'), lower('İ' COLLATE \"POSIX\")", .want = "ﬀ|ß|ß|i|İ" },
+    .{ .sql = "SELECT casefold('ABC'), casefold('ÉA'), casefold('ÉA' COLLATE \"C\"), casefold('ẞ'), casefold('ẞ' COLLATE \"POSIX\")", .want = "abc|éa|Éa|ß|ẞ" },
+    .{ .sql = "CREATE TABLE t(a text COLLATE \"C\", b text COLLATE \"POSIX\")", .want = "" },
+    .{ .sql = "INSERT INTO t VALUES ('X', 'Y')", .want = "" },
+    .{ .sql = "SELECT casefold(a || b) FROM t", .want = "!IndeterminateCollation" },
+    .{ .sql = "SELECT casefold(a) FROM t", .want = "x" },
+};
+
+const indexes_steps = [_]Step{
+    .{ .sql = "CREATE COLLATION mc (locale = 'C')", .want = "" },
+    .{ .sql = "CREATE TABLE u(a text, b text, n int)", .want = "" },
+    .{ .sql = "INSERT INTO u VALUES ('b', 'B', 1), ('A', 'a', 2)", .want = "" },
+    .{ .sql = "CREATE INDEX ui ON u(a COLLATE \"C\")", .want = "" },
+    .{ .sql = "CREATE INDEX ui2 ON u(a COLLATE \"C\" DESC)", .want = "" },
+    .{ .sql = "CREATE INDEX ui3 ON u((a || b) COLLATE \"POSIX\")", .want = "" },
+    .{ .sql = "CREATE INDEX ui5 ON u(a COLLATE \"default\")", .want = "" },
+    .{ .sql = "CREATE INDEX ui6 ON u(b COLLATE mc)", .want = "" },
+    .{ .sql = "CREATE INDEX ui7 ON u(n COLLATE \"C\")", .want = "!TypeMismatch" },
+    .{ .sql = "CREATE INDEX ui8 ON u(a COLLATE nosuch)", .want = "!UndefinedObject" },
+    .{ .sql = "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'u' ORDER BY 1", .want = "ui|CREATE INDEX ui ON public.u USING btree (a COLLATE \"C\");ui2|CREATE INDEX ui2 ON public.u USING btree (a COLLATE \"C\" DESC);ui3|CREATE INDEX ui3 ON public.u USING btree (((a || b)) COLLATE \"POSIX\");ui5|CREATE INDEX ui5 ON public.u USING btree (a);ui6|CREATE INDEX ui6 ON public.u USING btree (b COLLATE mc)" },
+    .{ .sql = "SELECT a FROM u WHERE a = 'b'", .want = "b" },
+    .{ .sql = "SELECT a FROM u ORDER BY a COLLATE \"C\"", .want = "A;b" },
+    .{ .sql = "DROP COLLATION mc", .want = "!DependentObjects" },
+    .{ .sql = "DROP COLLATION mc CASCADE", .want = "" },
+    .{ .sql = "SELECT indexname FROM pg_indexes WHERE tablename = 'u' ORDER BY 1", .want = "ui;ui2;ui3;ui5" },
 };

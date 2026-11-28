@@ -11160,10 +11160,63 @@ pub fn Database(comptime config: Config) type {
 
         fn writeIndexKey(table: *const S.Table, column: u8, expressions: *[]const u8, text: *CatalogTextWriter) void {
             if (column == S.expression_key) {
+                const element = takeIndexExpression(expressions);
+                // `column COLLATE name` prints as written and `(expr)
+                // COLLATE name` as `((expr)) COLLATE name`, PostgreSQL's
+                // indcollation display (B11 wave 6).
+                if (indexCollateAt(element)) |at| {
+                    if (element[0] != '(') {
+                        text.add(element);
+                    } else {
+                        text.add("(");
+                        text.add(element[0..at]);
+                        text.add(")");
+                        text.add(element[at..]);
+                    }
+                    return;
+                }
                 text.add("(");
-                text.add(takeIndexExpression(expressions));
+                text.add(element);
                 text.add(")");
             } else text.ident(table.columns[column].name.slice());
+        }
+
+        /// Where ` COLLATE ` follows a stored index element's leading column
+        /// name or parenthesized expression, if it does.
+        fn indexCollateAt(element: []const u8) ?usize {
+            var at: usize = 0;
+            if (element.len != 0 and element[0] == '(') {
+                var depth: usize = 0;
+                var quoted: u8 = 0;
+                while (at < element.len) : (at += 1) {
+                    const byte = element[at];
+                    if (quoted != 0) {
+                        if (byte == quoted) quoted = 0;
+                        continue;
+                    }
+                    if (byte == '\'' or byte == '"') quoted = byte;
+                    if (byte == '(') depth += 1;
+                    if (byte == ')') {
+                        depth -= 1;
+                        if (depth == 0) {
+                            at += 1;
+                            break;
+                        }
+                    }
+                }
+            } else if (element.len != 0 and element[0] == '"') {
+                at = 1;
+                while (at < element.len and element[at] != '"') at += 1;
+                at += 1;
+            } else {
+                while (at < element.len and (types.letter(element[at]) or types.digit(element[at]) or element[at] == '_' or element[at] >= 0x80)) at += 1;
+            }
+            if (at == 0 or at > element.len) return null;
+            const rest = element[at..];
+            var space: usize = 0;
+            while (space < rest.len and rest[space] == ' ') space += 1;
+            if (space == 0 or rest.len < space + 8 or !types.keyword(rest[space..][0..7], "collate") or rest[space + 7] != ' ') return null;
+            return at;
         }
 
         fn postgresIndexDefinition(ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize {

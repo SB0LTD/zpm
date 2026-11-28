@@ -696,11 +696,19 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 if (out.count == config.columns) return error.ColumnCapacity;
                 var element: Ast.IndexElement = .{};
+                const open_at = self.tokenStart();
                 if (try self.takeSymbol(.lparen)) {
                     const start = self.tokenStart();
                     element.node = try self.expression();
                     element.expression = try self.storedSpan(start);
                     try self.expectSymbol(.rparen);
+                    // `(expr) COLLATE name` (B11 wave 6): an expression
+                    // element whose stored text keeps the clause.
+                    if (self.mode == .standard and self.rawWord("collate")) {
+                        try self.advance();
+                        _ = try self.collationName();
+                        element.expression = try self.storedSpan(open_at);
+                    }
                 } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
                     // index_elem's func_expr_windowless: `lower(t)` needs
                     // no extra parentheses (B11 wave 5).
@@ -709,6 +717,17 @@ pub fn Parser(comptime config: types.Config) type {
                     element.expression = try self.storedSpan(start);
                 } else {
                     element.column = try self.identifier();
+                    // `column COLLATE name` (B11 wave 6): stored as the
+                    // expression `column COLLATE name` (definitions keep no
+                    // per-key collation); COLLATE "default" is the column.
+                    if (self.mode == .standard and self.rawWord("collate")) {
+                        try self.advance();
+                        const value = try self.collationName();
+                        if (value.state != .explicit or value.value != collation_module.default_oid) {
+                            element.column = null;
+                            element.expression = try self.storedSpan(open_at);
+                        }
+                    }
                 }
                 if (try self.takeWord("DESC")) element.descending = true else _ = try self.takeWord("ASC");
                 if (try self.takeWord("NULLS")) {

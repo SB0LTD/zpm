@@ -1862,7 +1862,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
                 .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
                 // String functions (B11).
-                .{ .name = "lower", .func = .lower },               .{ .name = "upper", .func = .upper },
+                .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
                 .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
                 .{ .name = "char_length", .func = .char_length },   .{ .name = "character_length", .func = .char_length },
                 .{ .name = "octet_length", .func = .octet_length }, .{ .name = "bit_length", .func = .bit_length },
@@ -3185,7 +3185,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out => unreachable,
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
-                .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+                .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
@@ -4616,7 +4616,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeStringFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
             const T = ast.Type;
             switch (n.func) {
-                .lower, .upper, .initcap, .reverse, .quote_ident => try bindSignature(context, n, &[_]T{.text}, .text, true),
+                .lower, .upper, .initcap, .casefold, .reverse, .quote_ident => try bindSignature(context, n, &[_]T{.text}, .text, true),
                 .quote_literal => {
                     if (count != 1) return error.UndefinedFunction;
                     const from = argumentType(context, n, 0);
