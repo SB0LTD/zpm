@@ -360,6 +360,225 @@ fn runProgram(program: *const oracle.Program) !void {
     }
 }
 
+// ---- direct sections ----------------------------------------------------------
+
+/// The field `tag` of the first ErrorResponse (or NoticeResponse) in `bytes`.
+fn responseField(bytes: []const u8, kind: u8, tag: u8) ![]const u8 {
+    var at: usize = 0;
+    while (try nextFrame(bytes, &at)) |frame| {
+        if (frame.kind != kind) continue;
+        var offset: usize = 0;
+        while (offset < frame.body.len and frame.body[offset] != 0) {
+            const end = try zeroEnd(frame.body, offset + 1);
+            if (frame.body[offset] == tag) return frame.body[offset + 1 .. end];
+            offset = end + 1;
+        }
+        return "";
+    }
+    return error.MissingResponse;
+}
+
+fn frameCount(bytes: []const u8, kind: u8) !usize {
+    var at: usize = 0;
+    var count: usize = 0;
+    while (try nextFrame(bytes, &at)) |frame| count += @intFromBool(frame.kind == kind);
+    return count;
+}
+
+fn fresh() !void {
+    store = .{};
+    for (&conns, 0..) |*conn, index| conn.* = .{ .store = &store, .id = index + 1 };
+    wires = .{ .{}, .{} };
+    parked = .{ 0, 0 };
+    try startup(0);
+    try startup(1);
+}
+
+fn run(session: usize, source: []const u8) ![]const u8 {
+    return (try query(session, source)) orelse error.UnexpectedWait;
+}
+
+/// lock_timeout, statement_timeout and the deadlock victim through the
+/// wire (the store's clock drives the timers). Texts as native PostgreSQL
+/// 18.7 sends them; its DETAIL (process ids) and CONTEXT (heap tuple id)
+/// name things ZPM does not have.
+fn timers() !void {
+    try fresh();
+    const ms: i64 = 1000000;
+    _ = try run(0, "CREATE TABLE t (id int PRIMARY KEY, n int)");
+    _ = try run(0, "INSERT INTO t VALUES (1, 0), (2, 0)");
+    _ = try run(1, "SET lock_timeout = '200ms'");
+    _ = try run(0, "BEGIN");
+    _ = try run(0, "UPDATE t SET n = 1 WHERE id = 1");
+    store.now_ns = 1000 * ms;
+    try check((try query(1, "UPDATE t SET n = 2 WHERE id = 1")) == null);
+    store.now_ns = 1200 * ms;
+    var bytes = (try deliver(1, parked[1])) orelse return error.StillWaiting;
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "55P03"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "canceling statement due to lock timeout"));
+    _ = try run(1, "RESET lock_timeout");
+    _ = try run(1, "SET statement_timeout = 1000");
+    try check((try query(1, "UPDATE t SET n = 3 WHERE id = 1")) == null);
+    store.now_ns += 1000 * ms;
+    bytes = (try deliver(1, parked[1])) orelse return error.StillWaiting;
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "57014"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "canceling statement due to statement timeout"));
+    _ = try run(1, "SET statement_timeout = 0");
+    _ = try run(0, "COMMIT");
+    // The first waiter is the deadlock victim after deadlock_timeout.
+    _ = try run(0, "BEGIN");
+    _ = try run(1, "BEGIN");
+    _ = try run(0, "UPDATE t SET n = 10 WHERE id = 1");
+    _ = try run(1, "UPDATE t SET n = 20 WHERE id = 2");
+    store.now_ns = 5000 * ms;
+    try check((try query(0, "UPDATE t SET n = 11 WHERE id = 2")) == null);
+    store.now_ns = 5300 * ms;
+    try check((try query(1, "UPDATE t SET n = 21 WHERE id = 1")) == null);
+    store.now_ns = 6000 * ms;
+    bytes = (try deliver(0, parked[0])) orelse return error.StillWaiting;
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "40P01"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "deadlock detected"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'H'), "See server log for query details."));
+    bytes = (try deliver(1, parked[1])) orelse return error.StillWaiting;
+    try check((try frameCount(bytes, 'E')) == 0);
+    _ = try run(0, "ROLLBACK");
+    _ = try run(1, "ROLLBACK");
+}
+
+/// Notices past Config.notices (16 here) are dropped; the statement
+/// completes and the first ones arrive in order.
+fn noticeCapacity() !void {
+    try fresh();
+    const bytes = try run(0, "DO $$ DECLARE i int; BEGIN FOR i IN 1..40 LOOP RAISE NOTICE 'n%', i; END LOOP; END $$");
+    try check((try frameCount(bytes, 'N')) == 16);
+    try check((try frameCount(bytes, 'C')) == 1 and (try frameCount(bytes, 'E')) == 0);
+    try check(std.mem.eql(u8, try responseField(bytes, 'N', 'M'), "n1"));
+    // A notice longer than a text value (512 bytes here) is cut at a
+    // UTF-8 boundary instead of failing the statement.
+    const long = try run(0, "DO $$ BEGIN RAISE NOTICE 'xxx%', repeat('é', 255); END $$");
+    const text = try responseField(long, 'N', 'M');
+    try check(text.len == 511 and std.unicode.utf8ValidateSlice(text));
+    try check((try frameCount(long, 'C')) == 1);
+}
+
+/// The report itself: fields cut at UTF-8 boundaries, appends, positions,
+/// a SQLSTATE override and the cleared state.
+fn reportBounds() !void {
+    var bytes: [7]u8 = undefined;
+    var report: sql.messages.Report = .{ .bytes = &bytes };
+    _ = report.begin(error.PrimaryKeyViolation).message("{s}", .{"ééééé"}).state("23505").position(4);
+    try check(std.mem.eql(u8, report.text(.message), "ééé"));
+    try check(report.describes(error.PrimaryKeyViolation) and !report.describes(error.CheckViolation));
+    try check(std.mem.eql(u8, report.sqlstate().?, "23505") and report.position == 5);
+    report.append(.message, "x");
+    try check(std.mem.eql(u8, report.text(.message), "éééx"));
+    report.reset();
+    try check(!report.describes(error.PrimaryKeyViolation) and report.text(.message).len == 0);
+    var none: sql.messages.Report = .{};
+    _ = none.begin(error.Syntax).message("dropped", .{}).detail("dropped", .{});
+    try check(none.text(.message).len == 0 and none.text(.detail).len == 0);
+    try check(sql.messages.characterPosition("SELECT 'ü', x", 13) == 13);
+    try check(sql.messages.levenshtein("ab", "abc", 3) == 1 and sql.messages.levenshtein("kitten", "sitting", 3) == 3);
+}
+
+const Packet = struct {
+    bytes: [4096]u8 = undefined,
+    len: usize = 5,
+    fn init(tag: u8) Packet {
+        var p: Packet = .{};
+        p.bytes[0] = tag;
+        return p;
+    }
+    fn string(self: *Packet, text: []const u8) void {
+        @memcpy(self.bytes[self.len..][0..text.len], text);
+        self.bytes[self.len + text.len] = 0;
+        self.len += text.len + 1;
+    }
+    fn number16(self: *Packet, value: u16) void {
+        self.bytes[self.len] = @truncate(value >> 8);
+        self.bytes[self.len + 1] = @truncate(value);
+        self.len += 2;
+    }
+    fn number32(self: *Packet, value: u32) void {
+        put32(self.bytes[self.len..], value);
+        self.len += 4;
+    }
+    fn finish(self: *Packet) []const u8 {
+        put32(self.bytes[1..5], @intCast(self.len - 1));
+        return self.bytes[0..self.len];
+    }
+};
+
+fn extendedReply(source: []const u8) ![]const u8 {
+    var parse: Packet = .init('P');
+    parse.string("");
+    parse.string(source);
+    parse.number16(0);
+    var bind: Packet = .init('B');
+    bind.string("");
+    bind.string("");
+    bind.number16(0);
+    bind.number16(0);
+    bind.number16(0);
+    var execute: Packet = .init('E');
+    execute.string("");
+    execute.number32(0);
+    var sync: Packet = .init('S');
+    var total: usize = 0;
+    for ([_]*Packet{ &parse, &bind, &execute, &sync }) |packet| {
+        const frame = packet.finish();
+        @memcpy(packets[0][total..][0..frame.len], frame);
+        total += frame.len;
+    }
+    var consumed: usize = 0;
+    var written: usize = 0;
+    while (consumed < total) {
+        const reply = try wires[0].handle(&conns[0], packets[0][consumed..total], &output);
+        if (reply.consumed == 0) return error.PartialFrame;
+        if (reply.written > extended_out.len - written) return error.CanonicalCapacity;
+        @memcpy(extended_out[written..][0..reply.written], output[0..reply.written]);
+        consumed += reply.consumed;
+        written += reply.written;
+    }
+    return extended_out[0..written];
+}
+
+var extended_out: [16384]u8 = undefined;
+
+/// Extended protocol (Parse, Bind, Execute, Sync): an error's position
+/// counts in the statement text (native 18.7: `SELEC 1` P1, `  SELECT
+/// nope` P10) and the error precedes ReadyForQuery.
+fn extendedPositions() !void {
+    try fresh();
+    var bytes = try extendedReply("SELEC 1");
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "42601"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "syntax error at or near \"SELEC\""));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'P'), "1"));
+    try check((try frameCount(bytes, 'Z')) == 1);
+    bytes = try extendedReply("  SELECT nope");
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'C'), "42703"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'M'), "column \"nope\" does not exist"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'E', 'P'), "10"));
+}
+
+/// MySQL and TDS sessions share the engine errors with their own codes and
+/// receive no PostgreSQL notices.
+fn otherDialects() !void {
+    store = .{};
+    var mysql: Store.Connection = .{ .store = &store, .id = 1, .dialect = .mysql };
+    var result: DB.Result = .{};
+    try mysql.execute("CREATE TABLE m (a INT PRIMARY KEY)", &result);
+    try mysql.execute("CREATE TABLE IF NOT EXISTS m (a INT PRIMARY KEY)", &result);
+    try check(mysql.takeNotice() == null);
+    try mysql.execute("INSERT INTO m VALUES (1)", &result);
+    if (mysql.execute("INSERT INTO m VALUES (1)", &result)) |_| return error.DuplicateAccepted else |err| try check(err == error.PrimaryKeyViolation);
+    var postgres: Store.Connection = .{ .store = &store, .id = 2 };
+    try postgres.execute("CREATE TABLE IF NOT EXISTS m (a INT PRIMARY KEY)", &result);
+    const notice = postgres.takeNotice() orelse return error.MissingNotice;
+    try check(std.mem.eql(u8, notice.state, "42P07") and std.mem.eql(u8, notice.message, "relation \"m\" already exists, skipping"));
+    try check(postgres.takeNotice() == null);
+}
+
 pub fn main(init: std.process.Init) !void {
     for (&oracle.programs) |*program| {
         runProgram(program) catch |err| {
@@ -371,6 +590,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{d} statements differ from native PostgreSQL 18.7\n", .{mismatches});
         return error.MessagesContractFailed;
     }
+    try reportBounds();
+    try timers();
+    try noticeCapacity();
+    try extendedPositions();
+    try otherDialects();
     var summary: [160]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,
         "messages: {d} programs, {d} assertions\n", .{ oracle.programs.len, assertions }));

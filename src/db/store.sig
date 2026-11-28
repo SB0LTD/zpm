@@ -2082,7 +2082,7 @@ pub fn Store(comptime Raw: type) type {
                 const timeout = self.pendingTimeout() orelse return;
                 self.db().abortStatement(slot);
                 self.terminal(implicit);
-                return timeout;
+                return self.waitFailure(timeout);
             }
 
             fn resumeStatement(self: *Connection, source: []const u8, result: *Result) !void {
