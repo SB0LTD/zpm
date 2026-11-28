@@ -291,6 +291,7 @@ fn routineDiscovery() !void {
     db.abort(pending);
     try expect(acl, "{routine_owner=X/routine_owner,routine_guest=X/routine_owner}");
     try run("DROP FUNCTION discover_fn(INT)");
+    try run("REVOKE CREATE ON SCHEMA public FROM routine_owner");
     try run("DROP ROLE routine_owner");
     try run("DROP ROLE routine_guest");
 }
