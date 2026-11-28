@@ -8090,11 +8090,12 @@ pub fn Database(comptime config: Config) type {
         /// ALTER TYPE of an enum or a domain (domains lane, B11 wave 6): an
         /// enum's ADD VALUE [IF NOT EXISTS] [BEFORE | AFTER] and RENAME
         /// VALUE; RENAME TO, OWNER TO and SET SCHEMA of either. Attribute
-        /// actions need a composite type (42809). alterType sends them here.
+        /// actions look for a composite type's relation (42P01, as
+        /// PostgreSQL). alterType sends them here.
         noinline fn alterEnumOrDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, snap: Snapshot) Error!void {
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
-            if (change.form == .attributes) return error.WrongObjectType;
+            if (change.form == .attributes) return error.TableNotFound;
             if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null) {
                 // A domain: the shared identity forms (42809 for values).
                 const action: @FieldType(CO.AlterDomain, "action") = switch (change.form) {

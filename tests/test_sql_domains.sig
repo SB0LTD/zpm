@@ -534,6 +534,23 @@ fn collations() !void {
     try sameState(&.{"SELECT typname FROM pg_type WHERE typname IN ('dk','dn') ORDER BY 1"});
 }
 
+// ---- ALTER TYPE shared with composite types (wave 6 records lane) ------------
+
+fn alterTypeKinds() !void {
+    reset();
+    try run("CREATE TYPE mood AS ENUM ('a', 'b')");
+    try run("CREATE TYPE comp AS (x INT)");
+    try run("CREATE DOMAIN dm AS INT");
+    try rejects("ALTER TYPE mood ADD ATTRIBUTE y INT", error.TableNotFound);
+    try rejects("ALTER TYPE dm ADD ATTRIBUTE y INT", error.TableNotFound);
+    try rejects("ALTER TYPE comp ADD VALUE 'z'", error.WrongObjectType);
+    try rejects("ALTER TYPE comp RENAME VALUE 'a' TO 'b'", error.WrongObjectType);
+    try rejects("ALTER TYPE mood RENAME ATTRIBUTE a TO b", error.TableNotFound);
+    try rejects("ALTER TYPE dm ADD VALUE 'z'", error.WrongObjectType);
+    try rejects("ALTER TYPE nosuch ADD VALUE 'z'", error.UndefinedObject);
+    try rejects("ALTER TYPE mood OWNER TO PUBLIC", error.UndefinedObject);
+}
+
 // ---- DROP OWNED / REASSIGN OWNED (wave 6 privileges lane) --------------------
 
 fn owned() !void {
@@ -759,6 +776,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "usage", .run = &usage },
         .{ .name = "collations", .run = &collations },
         .{ .name = "owned", .run = &owned },
+        .{ .name = "alter type kinds", .run = &alterTypeKinds },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

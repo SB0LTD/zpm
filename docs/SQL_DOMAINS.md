@@ -86,8 +86,11 @@ record on a replica.
   no-op); an unknown neighbour or RENAME source 22023. A sort key is a
   64-bit number; inserting more than about 31 labels in a row between the
   same two neighbours exhausts it (54000).
-- ALTER TYPE RENAME TO, OWNER TO and SET SCHEMA work for enums and
-  domains; composite types stay 0A000 here (records lane).
+- ALTER TYPE RENAME TO, OWNER TO (the type's grants follow) and SET
+  SCHEMA work for enums and domains; one ALTER TYPE statement serves
+  composite types too (records lane's attribute forms). Attribute actions
+  on an enum or domain are 42P01 (PostgreSQL looks for a relation); ADD /
+  RENAME VALUE on a composite type or a domain is 42809.
 - Domains over enums and arrays of enums and domains (S092).
 
 ## Durability
@@ -109,7 +112,9 @@ record on a replica.
 ## Open
 
 - Routine arguments and results and PL/pgSQL variables of domain or enum
-  type stay 0A000 (routine signatures map user OIDs to composite types).
+  type stay 0A000 (routine signatures map user OIDs to composite types);
+  S211's probe stops there (`RETURNS money2`).
+- A domain over a table's row type is 42704 (domains name catalog types).
 - `information_schema.check_constraints.check_clause` shows the CHECK text
   as written (as for table CHECKs), not PostgreSQL's deparsed form with
   casts.
