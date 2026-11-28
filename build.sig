@@ -225,7 +225,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
     // B12 wave 7 (safety lane): stack depth, replayable values, single
     // evaluation, sequence CACHE and the audit's wrong-result findings.
-    _ = try addContract(ctx, test_sql, "contract-sql-safety", "tests/test_sql_safety.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_sql, "contract-sql-safety", "tests/test_sql_safety.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
     _ = try ctx.addModule("resource_budget", "src/core/resource_budget.sig");
     const test_resources = try ctx.addStep("test-resource-budget", "Execute machine-budget arithmetic and owned grant contracts", &noopStep);
     try ctx.addDependency(test_all, test_resources);

@@ -19,6 +19,8 @@
 const std = @import("std");
 const sql = @import("sql");
 const workers = @import("worker_thread");
+const pg_types = @import("pg_types");
+const Wire = pg_types.Types(DB.Result);
 
 const DB = sql.Database(.{ .tables = 24, .columns = 20, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 16, .schemas = 12, .expr_nodes = 1024, .catalog_objects = 64, .relations = 8,
@@ -453,6 +455,53 @@ fn errorShapes() !void {
     db.session.clock = null;
 }
 
+/// RB-32: value-input gaps (array bounds, to_char backslashes, binary
+/// numeric capacity).
+fn valueInputs() !void {
+    reset();
+    try rejects("SELECT '[2147483646:2147483647]={1,2}'::int[]", "ProgramLimitExceeded");
+    try rejects("SELECT '[2147483647:2147483647]={1}'::int[]", "ProgramLimitExceeded");
+    try rows("SELECT '[2147483645:2147483646]={1,2}'::int[]", "[2147483645:2147483646]={1,2}");
+    // parse_format: outside quotes only a backslash before a double quote
+    // escapes (PostgreSQL: a doubled backslash prints doubled).
+    try rows("SELECT to_char(timestamp '2020-01-02', 'YYYY\\\\MM'), to_char(timestamp '2020-01-02', 'YYYY\\MM')", "2020\\\\01|2020\\01");
+    try rows("SELECT to_char(timestamp '2020-01-02', 'YYYY\\\"MM'), to_char(timestamp '2020-01-02', '\"a\\\\b\"YYYY')", "2020\"01|a\\b2020");
+    // numeric_recv: a valid value past numeric_digits is 54000; a bad sign
+    // or digit is 22P03 (not 08P01).
+    var out: [256]u8 = undefined;
+    var big: [8 + 41 * 2]u8 = @splat(0);
+    big[1] = 41;
+    try check(Wire.literal(&big, 1700, 1, &out) == error.NumericCapacity);
+    var sign = [_]u8{ 0, 1, 0, 0, 0x12, 0x34, 0, 0, 0, 1 };
+    try check(Wire.literal(&sign, 1700, 1, &out) == error.InvalidBinaryRepresentation);
+    var digit = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10 };
+    try check(Wire.literal(&digit, 1700, 1, &out) == error.InvalidBinaryRepresentation);
+    var good = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x0f };
+    const len = try Wire.literal(&good, 1700, 1, &out);
+    try same(out[0..len], "'9999'::numeric");
+}
+
+/// RB-26: checkWellFormedRecursion (42P19), as PostgreSQL 18.7.
+fn recursion() !void {
+    reset();
+    const cases = [_]struct { sql: []const u8, message: []const u8 }{
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < (SELECT max(n) FROM t)) SELECT * FROM t", .message = "recursive reference to query \"t\" must not appear within a subquery" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE EXISTS (SELECT 1 FROM t WHERE false)) SELECT * FROM t", .message = "recursive reference to query \"t\" must not appear within a subquery" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT count(*)::int FROM t WHERE n < 3) SELECT * FROM t", .message = "aggregate functions are not allowed in a recursive query's recursive term" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT a.n+1 FROM t a, t b WHERE a.n < 3) SELECT * FROM t", .message = "recursive reference to query \"t\" must not appear more than once" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n+1 FROM (SELECT 1 x) s LEFT JOIN t ON true WHERE t.n < 3) SELECT * FROM t", .message = "recursive reference to query \"t\" must not appear within an outer join" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT n FROM t UNION ALL SELECT 1) SELECT * FROM t", .message = "recursive reference to query \"t\" must not appear within its non-recursive term" },
+        .{ .sql = "WITH RECURSIVE t(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM t) SELECT * FROM t", .message = "recursive query \"t\" does not have the form non-recursive-term UNION [ALL] recursive-term" },
+    };
+    for (cases) |case| {
+        try rejects(case.sql, "InvalidRecursion");
+        try same(field(error.InvalidRecursion, .message), case.message);
+    }
+    try expect("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n+1 FROM t LEFT JOIN (SELECT 1 x) s ON true WHERE t.n < 3) SELECT * FROM t", "1;2;3");
+    try expect("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < 3) SELECT * FROM t", "1;2;3");
+    try expect("WITH t(n) AS (SELECT 1) SELECT * FROM t, t u", "1|1");
+}
+
 /// RB-10: client-reachable undefined behaviour the code audit found.
 fn undefinedBehaviour() !void {
     reset();
@@ -535,6 +584,8 @@ pub fn main() !void {
     try limits();
     try errorShapes();
     try undefinedBehaviour();
+    try recursion();
+    try valueInputs();
     try catalogWidths();
     std.debug.print("contract-sql-safety: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

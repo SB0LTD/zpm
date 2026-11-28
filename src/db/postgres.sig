@@ -3549,6 +3549,7 @@ fn defaultMessage(name: []const u8) ?[]const u8 {
         .{ "UnsafeNewEnumValueUsage", "unsafe use of new value of enum type" },
         .{ "InvalidCursorDefinition", "cannot open query as cursor" },
         .{ "UnreplayableValue", "value cannot be written to the change log: replay would reject it" },
+        .{ "InvalidRecursion", "invalid recursion" },
     };
     for (texts) |entry| if (equal(entry[0], name)) return entry[1];
     return null;
@@ -3678,6 +3679,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidArgumentForXquery")) return "10608";
     if (equal(name, "InternalError")) return "XX000";
     if (equal(name, "UnreplayableValue")) return "XX000";
+    if (equal(name, "InvalidRecursion")) return "42P19";
     if (equal(name, "CollationMismatch")) return "42P21";
     if (equal(name, "IndeterminateCollation")) return "42P22";
     if (equal(name, "InvalidRegularExpression")) return "2201B";

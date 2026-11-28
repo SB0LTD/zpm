@@ -929,6 +929,8 @@ pub fn Binder(comptime config: types.Config) type {
             tie_key_count: usize = 0,
         };
 
+        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed };
+
         pub const CteDef = struct {
             name: V.Name = .{},
             plan: u16 = none,
@@ -937,6 +939,13 @@ pub fn Binder(comptime config: types.Config) type {
             recursive: bool = false,
             referenced: bool = false,
             references:usize=0,
+            /// checkWellFormedRecursion (B12 wave 7, RB-26): which part of
+            /// its own WITH RECURSIVE body is binding (a self-reference there
+            /// is 42P19), the sublink depth the recursive term starts at and
+            /// its self-references so far.
+            binding: RecursionPart = .none,
+            sublink_base: u16 = 0,
+            term_references: u16 = 0,
             // SEARCH / CYCLE (B11): columns appended after the `user_columns`
             // output columns of the recursive UNION plan (Exec.searchCycleCte).
             search: bool = false,
@@ -996,11 +1005,15 @@ pub fn Binder(comptime config: types.Config) type {
             /// Data-modifying WITH entries in statement order (B11).
             dml: [config.ctes]DmlBound = undefined,
             dml_len: usize = 0,
+            /// Sublinks (scalar, EXISTS, IN, ARRAY subqueries) being bound
+            /// around the current block (checkWellFormedRecursion).
+            sublink_depth: u16 = 0,
 
             pub fn reset(self: *Plans) void {
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
+                self.sublink_depth = 0;
             }
 
             fn add(self: *Plans) Error!u16 {
@@ -10291,7 +10304,10 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = context.plans orelse return error.UnsupportedStatement;
             if (n.kind == .in_subquery and context.node(n.a).kind == .row_constructor) return typeRowInSubquery(context, scope, n);
             if (n.kind == .in_subquery) try typeExpr(context, scope, n.a);
-            const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            plans.sublink_depth += 1;
+            const bound = bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            plans.sublink_depth -= 1;
+            const plan_id = try bound;
             n.integer = plan_id;
             const plan = &plans.items[plan_id];
             if (n.kind != .exists_subquery and plan.count != 1) return error.Syntax;
@@ -10375,6 +10391,29 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, name);
             if ((variables.transition_old.len != 0 and types.same(wanted.slice(), variables.transition_old.slice())) or
                 (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice()))) return error.UnsupportedStatement;
+        }
+
+        /// checkWellFormedRecursionWalker: a WITH RECURSIVE query refers to
+        /// itself once, in its recursive term, outside sublinks and outside
+        /// the nullable side of an outer join (42P19).
+        fn recursiveReference(context: *const Context, q: *const Ast.Select, index: usize, cte: u8) Error!void {
+            const plans = plansOf(context);
+            const def = &plans.ctes[cte];
+            const name = def.name.slice();
+            switch (def.binding) {
+                .none => return,
+                .non_recursive => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
+                .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
+                .recursive => {},
+            }
+            if (plans.sublink_depth > def.sublink_base) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
+            def.term_references += 1;
+            if (def.term_references > 1) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
+            // The nullable side of an outer join: this item LEFT / FULL
+            // joined, or a later item RIGHT / FULL joined to it.
+            var nullable = q.items[index].join == .left or q.items[index].join == .full;
+            for (q.items[index + 1 .. q.item_count]) |*later| nullable = nullable or later.join == .right or later.join == .full;
+            if (nullable) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
         }
 
         fn lookupCte(context: *const Context, env: ?*const CteEnv, ident: ast.Ident) ?u8 {
@@ -10600,7 +10639,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
                 if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
                 const plan_id = try plans.add();
-                const left = try bindPlan(context, body.left, parent, local, true);
+                // The non-recursive term sees the query only to reject a
+                // reference to it (42P19).
+                var self_env = local.*;
+                self_env.ids[self_env.count] = id;
+                self_env.count += 1;
+                plans.ctes[id].binding = .non_recursive;
+                const left = try bindPlan(context, body.left, parent, &self_env, true);
+                plans.ctes[id].binding = .none;
                 try resolveUnknown(context, left);
                 const l = &plans.items[left];
                 const p = &plans.items[plan_id];
@@ -10635,7 +10681,14 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     def.extras_pending = def.extra_count != 0;
                 }
+                plans.ctes[id].binding = .recursive;
+                plans.ctes[id].sublink_base = plans.sublink_depth;
+                plans.ctes[id].term_references = 0;
                 const right = try bindPlan(context, body.right, parent, &with_self, true);
+                plans.ctes[id].binding = .none;
+                // parseCheckAggregates: no aggregate in the recursive term.
+                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0)
+                    return fail(context, error.InvalidRecursion).message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
                 plans.ctes[id].extras_pending = false;
                 const r = &plans.items[right];
                 if (r.count != p.count) return error.Syntax;
@@ -10656,7 +10709,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             } else {
                 if (cte.search.present or cte.cycle.present) return error.Syntax;
-                const plan_id = try bindPlan(context, cte.query, parent, local, false);
+                // A WITH RECURSIVE query that is not `a UNION [ALL] b` must
+                // not refer to itself (42P19, checkWellFormedRecursion).
+                const malformed = q.recursive and body.set_op != .@"union";
+                var self_env = local.*;
+                if (malformed) {
+                    self_env.ids[self_env.count] = id;
+                    self_env.count += 1;
+                    plans.ctes[id].binding = .malformed;
+                }
+                const plan_id = try bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false);
+                plans.ctes[id].binding = .none;
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
             }
@@ -12612,6 +12675,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (plans.items[child].correlated) plans.items[id].correlated = true;
                 } else if (lookupCte(context, env, item.name)) |cte| {
+                    try recursiveReference(context, q, index, cte);
                     rel.cte = cte;
                     rel.plan = plans.ctes[cte].plan;
                     rel.name = plans.ctes[cte].name;

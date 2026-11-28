@@ -719,6 +719,9 @@ pub const Error = error{
     /// or read back differently; the statement fails instead of writing an
     /// unreplayable record (B12 wave 7, safety lane, RB-02).
     UnreplayableValue,
+    /// SQLSTATE 42P19: an ill-formed WITH RECURSIVE query (parse_cte.c's
+    /// checkWellFormedRecursion; B12 wave 7, RB-26).
+    InvalidRecursion,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
