@@ -84,6 +84,13 @@ pub const Config = struct {
     /// 64); RAMSQL sets 4096. Exceeding it is WriteSetCapacity (53200) with
     /// the statement rolled back.
     tx_writes: usize = 0,
+    /// Write sets are a caller-bound runtime budget (capacity lane, B12
+    /// wave 7): Database.bindWriteSets carves `entries` per transaction slot
+    /// from caller memory (writeSetBytes counts it), so a server sizes them
+    /// from its startup options instead of tx_writes. Until bound every
+    /// write is WriteSetCapacity (53200). tx_writes still sizes replay's
+    /// large-object page overlay.
+    external_write_sets: bool = false,
     /// Statement-scoped expression node pool inside Database.workspace.
     expr_nodes: usize = 512,
     /// Maximum parser nesting depth.
@@ -186,6 +193,12 @@ pub const Config = struct {
     /// (inline in the Database; 0 selects result_rows).
     cursors: usize = 4,
     cursor_rows: usize = 64,
+    /// Cursor rows, their rowids and value bytes are a caller-bound runtime
+    /// budget (capacity lane, B12 wave 7, LIM-14): Database.bindCursorMemory
+    /// carves them (cursorBytes counts them), so a server sizes the shared
+    /// cursor pool from its startup options instead of cursor_rows. Until
+    /// bound every DECLARE is SessionCapacity (54000).
+    external_cursors: bool = false,
     /// Placeholder (`prefix.name`) settings per session, and the bytes of
     /// an engine setting name or value (search_path, placeholders).
     custom_settings: usize = 4,
@@ -213,6 +226,16 @@ pub const Config = struct {
     notify_payload_bytes: usize = 256,
     /// Advisory-lock keys held or awaited at once (all sessions).
     advisory_locks: usize = 32,
+    /// Fair shares of the database-wide pools (capacity lane, B12 wave 7,
+    /// RB-15): row locks (per transaction), advisory locks and cursors
+    /// with their rows (per session). Once no more than pool / this many
+    /// entries are free, a holder that already has that many gets the
+    /// pool's capacity error (53200 row locks, 54000 advisory locks and
+    /// cursors) instead of taking the rest, so one client cannot deny the
+    /// others. A single client still reaches about (1 - 1/N) of a pool.
+    /// 0 (the default for embedded, single-client callers) disables the
+    /// reserve; RAMSQL serves many clients and sets 4.
+    pool_reserve_divisor: usize = 0,
     /// SERIALIZABLE transaction records (active, and committed ones that
     /// overlap an active one); 0 selects 2 x transactions.
     serializable_transactions: usize = 0,

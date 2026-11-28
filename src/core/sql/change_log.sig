@@ -1099,10 +1099,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Caller-owned replay overlay. Bounded by 2 x rows x tables live
         /// entries (rows touched from the database plus rows created by the
         /// record that are still alive) at <= 50% load. Reset is O(1).
+        /// Config.external_write_sets (capacity lane, B12 wave 7): a record
+        /// can hold as many rows as the runtime write sets allow, so the
+        /// overlay is caller-bound too (bindScratch, scratchBytes) and sized
+        /// from the largest transaction or table instead of Config.tx_writes.
         pub const Scratch = struct {
             epoch: u32 = 0,
-            rows: [overlay_capacity]RowEntry = @splat(.{}),
-            keys: [overlay_capacity]KeyEntry = @splat(.{}),
+            rows: if (external_overlay) []RowEntry else [overlay_capacity]RowEntry = if (external_overlay) &.{} else @splat(.{}),
+            keys: if (external_overlay) []KeyEntry else [overlay_capacity]KeyEntry = if (external_overlay) &.{} else @splat(.{}),
             tables: [config.tables]VTable = undefined,
             seqs: [config.sequences]VSeq = undefined,
             schemas: [config.schemas]VSchema = undefined,
@@ -1399,22 +1403,66 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         const mask = overlay_capacity - 1;
+        const external_overlay = config.external_write_sets;
 
-        fn rowHome(table: u8, rowid: u64) usize {
-            return storage.mix(rowid ^ (@as(u64, table) << 56)) & mask;
+        /// The overlay's power-of-two size minus one (bound, or inline).
+        inline fn maskOf(scratch: *const Scratch) usize {
+            return if (comptime external_overlay) scratch.rows.len - 1 else mask;
         }
 
-        fn keyHome(table: u8, hash: usize) usize {
-            return storage.mix(@as(u64, hash) ^ (@as(u64, table) << 56)) & mask;
+        fn rowHome(scratch: *const Scratch, table: u8, rowid: u64) usize {
+            return storage.mix(rowid ^ (@as(u64, table) << 56)) & maskOf(scratch);
+        }
+
+        fn keyHome(scratch: *const Scratch, table: u8, hash: usize) usize {
+            return storage.mix(@as(u64, hash) ^ (@as(u64, table) << 56)) & maskOf(scratch);
+        }
+
+        /// Overlay entries (rows and keys each) for records of up to
+        /// `entries` rows at most half full: a power of two.
+        fn scratchCapacity(entries: usize) Error!usize {
+            if (entries == 0 or entries > 0x7fffffff) return error.InvalidParameterValue;
+            var capacity: usize = 64;
+            while (capacity < entries * 4) capacity *= 2;
+            return capacity;
+        }
+
+        fn alignUp(value: usize, comptime alignment: usize) usize {
+            return (value + alignment - 1) & ~@as(usize, alignment - 1);
+        }
+
+        /// Bytes bindScratch needs for records of up to `entries` rows.
+        pub fn scratchBytes(entries: usize) Error!usize {
+            const capacity = try scratchCapacity(entries);
+            return capacity * (@sizeOf(RowEntry) + @sizeOf(KeyEntry)) + @alignOf(RowEntry) + @alignOf(KeyEntry);
+        }
+
+        /// Binds an external overlay (Config.external_write_sets) to caller
+        /// memory and clears it. `entries` is the largest record's row count:
+        /// the runtime write-set capacity, or a whole table for a rewrite.
+        pub fn bindScratch(scratch: *Scratch, bytes: []u8, entries: usize) Error!void {
+            if (comptime !external_overlay) @compileError("bindScratch requires external_write_sets");
+            const capacity = try scratchCapacity(entries);
+            if (bytes.len < try scratchBytes(entries)) return error.WorkspaceCapacity;
+            const base = @intFromPtr(bytes.ptr);
+            const rows_at = alignUp(base, @alignOf(RowEntry)) - base;
+            const keys_at = alignUp(base + rows_at + capacity * @sizeOf(RowEntry), @alignOf(KeyEntry)) - base;
+            const rows: [*]RowEntry = @ptrCast(@alignCast(bytes.ptr + rows_at));
+            const keys: [*]KeyEntry = @ptrCast(@alignCast(bytes.ptr + keys_at));
+            scratch.rows = rows[0..capacity];
+            scratch.keys = keys[0..capacity];
+            @memset(scratch.rows, .{});
+            @memset(scratch.keys, .{});
+            scratch.epoch = 0;
         }
 
         fn findRow(scratch: *Scratch, table: u8, rowid: u64) ?usize {
-            var position = rowHome(table, rowid);
+            var position = rowHome(scratch, table, rowid);
             while (true) {
                 const entry = &scratch.rows[position];
                 if (entry.epoch != scratch.epoch) return null;
                 if (entry.table == table and entry.rowid == rowid) return position;
-                position = (position + 1) & mask;
+                position = (position + 1) & maskOf(scratch);
             }
         }
 
@@ -1423,11 +1471,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 scratch.rows[position] = value;
                 return;
             }
-            var position = rowHome(value.table, value.rowid);
+            var position = rowHome(scratch, value.table, value.rowid);
             var probes: usize = 0;
-            while (scratch.rows[position].epoch == scratch.epoch) : (position = (position + 1) & mask) {
+            while (scratch.rows[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
                 probes += 1;
-                if (probes == overlay_capacity / 2) return error.ChangeRecordConflict;
+                if (probes == scratch.rows.len / 2) return error.ChangeRecordConflict;
             }
             scratch.rows[position] = value;
         }
@@ -1436,11 +1484,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var hole = start;
             var probe = start;
             while (true) {
-                probe = (probe + 1) & mask;
+                probe = (probe + 1) & maskOf(scratch);
                 const entry = scratch.rows[probe];
                 if (entry.epoch != scratch.epoch) break;
-                const distance_entry = (probe -% rowHome(entry.table, entry.rowid)) & mask;
-                if (((probe -% hole) & mask) <= distance_entry) {
+                const distance_entry = (probe -% rowHome(scratch, entry.table, entry.rowid)) & maskOf(scratch);
+                if (((probe -% hole) & maskOf(scratch)) <= distance_entry) {
                     scratch.rows[hole] = entry;
                     hole = probe;
                 }
@@ -1449,11 +1497,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         fn putKey(scratch: *Scratch, table: u8, hash: usize, rowid: u64) Error!void {
-            var position = keyHome(table, hash);
+            var position = keyHome(scratch, table, hash);
             var probes: usize = 0;
-            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & mask) {
+            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
                 probes += 1;
-                if (probes == overlay_capacity / 2) return error.ChangeRecordConflict;
+                if (probes == scratch.keys.len / 2) return error.ChangeRecordConflict;
             }
             scratch.keys[position] = .{ .epoch = scratch.epoch, .table = table, .hash = hash, .rowid = rowid };
         }
@@ -1462,11 +1510,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var hole = start;
             var probe = start;
             while (true) {
-                probe = (probe + 1) & mask;
+                probe = (probe + 1) & maskOf(scratch);
                 const entry = scratch.keys[probe];
                 if (entry.epoch != scratch.epoch) break;
-                const distance_entry = (probe -% keyHome(entry.table, entry.hash)) & mask;
-                if (((probe -% hole) & mask) <= distance_entry) {
+                const distance_entry = (probe -% keyHome(scratch, entry.table, entry.hash)) & maskOf(scratch);
+                if (((probe -% hole) & maskOf(scratch)) <= distance_entry) {
                     scratch.keys[hole] = entry;
                     hole = probe;
                 }
@@ -1475,8 +1523,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         fn removeKey(scratch: *Scratch, table: u8, hash: usize, rowid: u64) void {
-            var position = keyHome(table, hash);
-            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & mask) {
+            var position = keyHome(scratch, table, hash);
+            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
                 const entry = &scratch.keys[position];
                 if (entry.table == table and entry.hash == hash and entry.rowid == rowid) {
                     removeKeyAt(scratch, position);
@@ -1490,7 +1538,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// re-checking the same position visits every entry.
         fn purge(scratch: *Scratch, table: u8) void {
             var position: usize = 0;
-            while (position < overlay_capacity) {
+            while (position < scratch.rows.len) {
                 const entry = &scratch.rows[position];
                 if (entry.epoch == scratch.epoch and entry.table == table) {
                     removeRowAt(scratch, position);
@@ -1499,7 +1547,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 position += 1;
             }
             position = 0;
-            while (position < overlay_capacity) {
+            while (position < scratch.keys.len) {
                 const entry = &scratch.keys[position];
                 if (entry.epoch == scratch.epoch and entry.table == table) {
                     removeKeyAt(scratch, position);
@@ -2312,8 +2360,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
             }
             const hash = V.hash(key);
-            var position = keyHome(table, hash);
-            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & mask) {
+            var position = keyHome(scratch, table, hash);
+            while (scratch.keys[position].epoch == scratch.epoch) : (position = (position + 1) & maskOf(scratch)) {
                 const entry = &scratch.keys[position];
                 if (entry.table != table or entry.hash != hash or entry.rowid == exclude) continue;
                 const row = findRow(scratch, table, entry.rowid) orelse continue;
@@ -2345,12 +2393,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const count = try reader.int(u32);
             if (count != vt.live_rows) return error.ChangeRecordConflict;
             const rekey = if (vt.primary) |column| rewritten[column] else false;
-            for (&scratch.rows) |*entry| {
+            for (scratch.rows[0..]) |*entry| {
                 if (entry.epoch == scratch.epoch and entry.table == index) entry.rewritten = false;
             }
             if (rekey) {
                 var position: usize = 0;
-                while (position < overlay_capacity) {
+                while (position < scratch.keys.len) {
                     const entry = &scratch.keys[position];
                     if (entry.epoch == scratch.epoch and entry.table == index) {
                         removeKeyAt(scratch, position);
@@ -2435,10 +2483,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (count == 0 or count > config.tx_writes or (image.op != .insert and count != required))
                     return error.InvalidChangeRecord;
             }
+            // An unbound external overlay validates nothing (capacity lane).
+            if (comptime external_overlay) if (scratch.rows.len == 0) return error.WorkspaceCapacity;
             scratch.epoch +%= 1;
             if (scratch.epoch == 0) {
-                @memset(&scratch.rows, .{});
-                @memset(&scratch.keys, .{});
+                @memset(scratch.rows[0..], .{});
+                @memset(scratch.keys[0..], .{});
                 scratch.epoch = 1;
             }
             for (&scratch.tables, &db.tables) |*vt, *table| {

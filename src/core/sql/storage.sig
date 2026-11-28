@@ -84,6 +84,29 @@ pub const Snapshot = struct {
 /// Every committed version, nothing uncommitted.
 pub const committed_view: Snapshot = .{ .csn = 0xffffffffffffffff };
 
+/// The snapshots live readers can still read at (capacity lane, B12 wave 7,
+/// RB-13): their commit sequence numbers, ascending and distinct. A
+/// committed dead version lived over [creation, deletion) and is visible to
+/// a snapshot `s` exactly when creation <= s < deletion, so it can be
+/// reclaimed once no point falls in that interval, not only once it died
+/// before the oldest snapshot. One long REPEATABLE READ snapshot (pg_dump)
+/// then keeps the versions it can see, and a hot row's later versions stay
+/// reclaimable, so writers keep working.
+pub const Horizon = struct {
+    points: []const u64,
+
+    /// Some point sees a version that lived over [creation, deletion).
+    pub fn sees(self: Horizon, creation: u64, deletion: u64) bool {
+        var low: usize = 0;
+        var high: usize = self.points.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.points[middle] < creation) low = middle + 1 else high = middle;
+        }
+        return low < self.points.len and self.points[low] < deletion;
+    }
+};
+
 pub fn Storage(comptime config: types.Config) type {
     const V = types.Values(config);
     const KeyPrograms = index_key.Keys(config);
@@ -3309,6 +3332,52 @@ pub fn Storage(comptime config: types.Config) type {
                 freed += 1;
             }
             return freed;
+        }
+
+        /// Reclamation case 2 by snapshot intervals (capacity lane, RB-13):
+        /// a committed dead version no snapshot point can see.
+        pub fn vacuumIntervals(table: *Table, horizon: Horizon, first: usize, end: usize) usize {
+            var freed: usize = 0;
+            for (first..end) |index| {
+                const version = &table.versions[index];
+                if (version.rowLink() == 0) continue;
+                const deletion_csn = version.deletionCsn();
+                const creation_csn = version.creationCsn();
+                if (deletion_csn == 0 or creation_csn == 0 or horizon.sees(creation_csn, deletion_csn)) continue;
+                reclaimVersion(table, @intCast(index));
+                freed += 1;
+            }
+            return freed;
+        }
+
+        /// A committed dead version no snapshot point can see.
+        pub fn reclaimableAt(table: *const Table, version: u32, horizon: Horizon) bool {
+            const entry = &table.versions[version];
+            if (entry.rowLink() == 0) return false;
+            const deletion_csn = entry.deletionCsn();
+            const creation_csn = entry.creationCsn();
+            return deletion_csn != 0 and creation_csn != 0 and !horizon.sees(creation_csn, deletion_csn);
+        }
+
+        /// ensureVersions without reclamation: `count` new versions fit.
+        pub fn versionsFit(table: *const Table, count: usize) bool {
+            return freeVersions(table) >= count and indexRoom(table, count);
+        }
+
+        /// ensureVersions reclaiming by snapshot intervals.
+        pub fn ensureVersionsAt(table: *Table, count: usize, horizon: Horizon) Error!void {
+            if (versionsFit(table, count)) return;
+            _ = vacuumIntervals(table, horizon, 0, table.version_high);
+            if (freeVersions(table) < count) return error.VersionCapacity;
+            if (!indexRoom(table, count)) return error.IndexCapacity;
+        }
+
+        /// ensureRowSlot reclaiming by snapshot intervals.
+        pub fn ensureRowSlotAt(table: *Table, horizon: Horizon) Error!void {
+            if (table.row_high < table.rows.len) return;
+            if (table.row_used == table.rows.len) _ = vacuumIntervals(table, horizon, 0, table.version_high);
+            if (table.row_used == table.rows.len) return error.RowCapacity;
+            compact(table);
         }
 
         fn compact(table: *Table) void {

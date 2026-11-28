@@ -234,11 +234,16 @@ pub fn Locks(comptime config: types.Config) type {
         pub fn grantRow(self: *Self, table: usize, rowid: u64, slot: usize, mode: RowMode) Error!?Entry {
             if (self.holdsRow(table, rowid, slot, mode)) return null;
             const index = self.findRow(table, rowid) orelse blk: {
+                var free: usize = 0;
+                var chosen: ?usize = null;
                 for (&self.rows, 0..) |*entry, candidate| if (!entry.used) {
-                    entry.* = .{ .used = true, .table = @intCast(table), .rowid = rowid };
-                    break :blk candidate;
+                    free += 1;
+                    if (chosen == null) chosen = candidate;
                 };
-                return error.LockCapacity;
+                const candidate = chosen orelse return error.LockCapacity;
+                if (free <= row_reserve and self.rowsHeld(slot) >= row_reserve) return error.LockCapacity;
+                self.rows[candidate] = .{ .used = true, .table = @intCast(table), .rowid = rowid };
+                break :blk candidate;
             };
             const entry = &self.rows[index];
             for (entry.holders[0..entry.count]) |*holder| if (holder.slot == slot) {
@@ -250,6 +255,35 @@ pub fn Locks(comptime config: types.Config) type {
             entry.holders[entry.count] = .{ .slot = @intCast(slot), .mode = mode };
             entry.count += 1;
             return .{ .kind = .row, .table = @intCast(table), .mode = @intFromEnum(mode), .index = @intCast(index) };
+        }
+
+        /// Fair share (Config.pool_reserve_divisor, RB-15): row-lock entries
+        /// kept for transactions holding fewer than this many.
+        pub const row_reserve: usize = if (config.pool_reserve_divisor == 0) 0 else @max(1, config.row_locks / config.pool_reserve_divisor);
+        pub const advisory_reserve: usize = if (config.pool_reserve_divisor == 0) 0 else @max(1, config.advisory_locks / config.pool_reserve_divisor);
+
+        /// Row-lock entries `slot` holds.
+        pub fn rowsHeld(self: *const Self, slot: usize) usize {
+            var count: usize = 0;
+            for (&self.rows) |*entry| if (entry.used) {
+                for (entry.holders[0..entry.count]) |holder| if (holder.slot == slot) {
+                    count += 1;
+                    break;
+                };
+            };
+            return count;
+        }
+
+        /// Advisory keys `session` holds (session- or transaction-level).
+        pub fn advisoryHeld(self: *const Self, session: u64) usize {
+            var count: usize = 0;
+            for (&self.advisory) |*entry| if (entry.used) {
+                for (entry.holders[0..entry.count]) |holder| if (holder.session == session) {
+                    count += 1;
+                    break;
+                };
+            };
+            return count;
         }
 
         /// Undoes an in-place upgrade: the holder has its prior strength.
@@ -321,11 +355,16 @@ pub fn Locks(comptime config: types.Config) type {
         /// Returns the table index (for a transaction-level lock-list entry).
         pub fn grantAdvisory(self: *Self, key: AdvisoryKey, session: u64, slot: u16, xact: bool, exclusive: bool) Error!usize {
             const index = self.findAdvisory(key) orelse blk: {
+                var free: usize = 0;
+                var chosen: ?usize = null;
                 for (&self.advisory, 0..) |*entry, candidate| if (!entry.used) {
-                    entry.* = .{ .used = true, .key = key };
-                    break :blk candidate;
+                    free += 1;
+                    if (chosen == null) chosen = candidate;
                 };
-                return error.SessionCapacity;
+                const candidate = chosen orelse return error.SessionCapacity;
+                if (free <= advisory_reserve and self.advisoryHeld(session) >= advisory_reserve) return error.SessionCapacity;
+                self.advisory[candidate] = .{ .used = true, .key = key };
+                break :blk candidate;
             };
             const entry = &self.advisory[index];
             for (entry.holders[0..entry.count]) |*holder| {

@@ -32,6 +32,48 @@ pub fn Mvcc(comptime config: types.Config) type {
     return struct {
         pub const write_capacity: usize = if (config.tx_writes == 0) @max(config.rows_per_table * 2, 64) else config.tx_writes;
         pub const sub_capacity: usize = config.savepoints + 1;
+        /// Config.external_write_sets (capacity lane, B12 wave 7): every
+        /// slot's write set is a caller-bound runtime slice (bindWriteSets);
+        /// otherwise it is an inline array of write_capacity entries.
+        pub const WriteStore = if (config.external_write_sets) []Write else [write_capacity]Write;
+        const write_store_default: WriteStore = if (config.external_write_sets) &.{} else undefined;
+        const external_writes = config.external_write_sets;
+
+        /// Runtime write sets: each slot has its own base slice, and a few
+        /// shared bulk slices a transaction moves into (copying its entries;
+        /// positions stay valid) when its base is full. A bulk slice is held
+        /// until the transaction ends; with none free, or the bulk slice
+        /// full too, the write is WriteSetCapacity (53200).
+        pub const WritePool = struct {
+            bulk: []Write = &.{},
+            bulk_entries: usize = 0,
+            bulk_count: usize = 0,
+            used: [if (external_writes) config.transactions else 0]bool = @splat(false),
+
+            /// Moves `tx` into a free bulk slice with room for `extra` more.
+            pub fn grow(self: *WritePool, tx: *Tx, extra: usize) Error!void {
+                if (comptime !external_writes) return error.WriteSetCapacity;
+                if (tx.bulk != 0 or extra > self.bulk_entries or tx.write_len > self.bulk_entries - extra) return error.WriteSetCapacity;
+                for (self.used[0..self.bulk_count], 0..) |*used, index| if (!used.*) {
+                    const target = self.bulk[index * self.bulk_entries ..][0..self.bulk_entries];
+                    @memcpy(target[0..tx.write_len], tx.writes[0..tx.write_len]);
+                    used.* = true;
+                    tx.writes = target;
+                    tx.bulk = @intCast(index + 1);
+                    return;
+                };
+                return error.WriteSetCapacity;
+            }
+
+            /// The transaction ended: its bulk slice is free again.
+            pub fn release(self: *WritePool, tx: *Tx) void {
+                if (comptime !external_writes) return;
+                if (tx.bulk == 0) return;
+                self.used[tx.bulk - 1] = false;
+                tx.writes = tx.base;
+                tx.bulk = 0;
+            }
+        };
 
         /// `truncate`: the table's latest committed rows and our earlier
         /// writes were marked deleted in place with xmax = (this transaction,
@@ -79,7 +121,12 @@ pub fn Mvcc(comptime config: types.Config) type {
             epoch: u32 = 0,
             /// Command id of the most recent statement.
             cid: u32 = 0,
-            writes: [write_capacity]Write = undefined,
+            writes: WriteStore = write_store_default,
+            /// external_write_sets: the slot's own base slice, the bulk
+            /// slice it holds (index + 1, 0 none) and the database's pool.
+            base: if (external_writes) []Write else void = if (external_writes) &.{} else {},
+            bulk: u16 = 0,
+            pool: if (external_writes) ?*WritePool else void = if (external_writes) null else {},
             write_len: usize = 0,
             subs: [sub_capacity]Sub = undefined,
             sub_len: usize = 0,
@@ -150,7 +197,11 @@ pub fn Mvcc(comptime config: types.Config) type {
             }
 
             pub fn push(self: *Tx, entry: Write) Error!void {
-                if (self.write_len == write_capacity) return error.WriteSetCapacity;
+                if (self.write_len >= self.writes.len) {
+                    if (comptime !external_writes) return error.WriteSetCapacity;
+                    const pool = self.pool orelse return error.WriteSetCapacity;
+                    try pool.grow(self, 1);
+                }
                 self.writes[self.write_len] = entry;
                 self.write_len += 1;
             }
@@ -400,29 +451,30 @@ pub fn Mvcc(comptime config: types.Config) type {
         }
 
         /// Reclaims up to reclaim_budget superseded versions of a published
-        /// transaction that no pinned snapshot can still see.
-        pub fn reclaim(db: anytype, slot: usize, horizon: u64) void {
+        /// transaction that no pinned snapshot can still see: none of the
+        /// horizon's snapshot points falls in a version's lifetime (RB-13).
+        /// Large-object pages keep the oldest-snapshot rule.
+        pub fn reclaim(db: anytype, slot: usize, horizon: storage.Horizon) void {
             const tx = &db.txs[slot];
+            const oldest = horizon.points[0];
             var budget: usize = S.reclaim_budget;
             for (tx.writes[0..tx.write_len]) |entry| {
                 // A published TRUNCATE frees its table's dead versions at once.
                 if (entry.kind == .truncate or entry.kind == .refresh_rows) {
                     const table = &db.tables[entry.table];
-                    if (table.live and table.dead_csn == 0) _ = S.vacuum(table, horizon);
+                    if (table.live and table.dead_csn == 0) _ = S.vacuumIntervals(table, horizon, 0, table.version_high);
                     continue;
                 }
                 if (budget == 0) break;
                 if (entry.kind == .large_object_page) {
-                    db.large_pages.?.reclaimPrevious(entry.old, horizon);
+                    db.large_pages.?.reclaimPrevious(entry.old, oldest);
                     budget -= 1;
                     continue;
                 }
                 if (entry.kind != .update and entry.kind != .delete) continue;
                 const table = &db.tables[entry.table];
                 if (!table.live or table.dead_csn != 0) continue;
-                const version = &table.versions[entry.old];
-                const deletion_csn = version.deletionCsn();
-                if (version.rowLink() == 0 or deletion_csn == 0 or deletion_csn > horizon) continue;
+                if (!S.reclaimableAt(table, entry.old, horizon)) continue;
                 S.reclaimVersion(table, entry.old);
                 budget -= 1;
             }

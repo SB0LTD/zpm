@@ -332,6 +332,10 @@ pub fn Database(comptime config: Config) type {
         pub const index_node_words = S.node_words;
         pub const integralRowWords = S.integralRowWords;
         pub const ReplayScratch = C.Scratch;
+        /// Config.external_write_sets: the replay overlay is caller-bound,
+        /// sized for the largest record (capacity lane, B12 wave 7).
+        pub const replayScratchBytes = C.scratchBytes;
+        pub const bindReplayScratch = C.bindScratch;
         /// Table row type layouts held at once (records lane, B11 wave 6).
         const row_layout_ring = 4;
         const row_layout_bytes = config.columns * (1 + config.name_bytes + 8);
@@ -2232,6 +2236,8 @@ pub fn Database(comptime config: Config) type {
         seq_slot: u16 = 0,
         seq_snap: Snapshot = .{ .csn = 0 },
         txs: [config.transactions]M.Tx = @splat(.{}),
+        /// Bulk write-set slices (Config.external_write_sets, bindWriteSets).
+        write_pool: M.WritePool = .{},
         locks: L = .{},
         /// Table OIDs are first_oid + counter; never reused while committed.
         oid_counter: u32 = 0,
@@ -2621,6 +2627,127 @@ pub fn Database(comptime config: Config) type {
             }
             self.workspace.query.cells = cells;
             self.workspace.query.cell_high = cells.len;
+        }
+
+        /// Bytes bindCursorMemory needs for `rows` shared cursor rows, their
+        /// rowids and the pool's value area (Config.external_cursors).
+        /// Any region start works: the binding aligns inside the slack.
+        pub fn cursorBytes(rows: usize) Error!usize {
+            if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
+            var cursor: usize = 0;
+            _ = try appendLayout(&cursor, Sess.Row, rows);
+            _ = try appendLayout(&cursor, u64, rows);
+            _ = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
+            return cursor + @alignOf(Sess.Row);
+        }
+
+        /// Out-of-cell value bytes of the pool (catalog arrays and other
+        /// indirect values): the same area as the inline pool.
+        fn cursorValueBytes(rows: usize) Error!usize {
+            _ = rows;
+            return Sess.cursor_value_bytes;
+        }
+
+        /// Bind the shared cursor pool (Config.external_cursors) while no
+        /// cursor is open. The region must stay in place and not overlap
+        /// the database or its other bound storage.
+        pub fn bindCursorMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
+            if (comptime !config.external_cursors) @compileError("bindCursorMemory requires external_cursors");
+            if (bytes.len < try cursorBytes(rows)) return error.WorkspaceCapacity;
+            if (self.cursors.openCount() != 0) return error.InvalidParameterValue;
+            const base = @intFromPtr(bytes.ptr);
+            const skip = ((base + @alignOf(Sess.Row) - 1) & ~@as(usize, @alignOf(Sess.Row) - 1)) - base;
+            const aligned = bytes[skip..];
+            const required = try cursorBytes(rows) - @alignOf(Sess.Row);
+            var cursor: usize = 0;
+            const row_offset = try appendLayout(&cursor, Sess.Row, rows);
+            const rowid_offset = try appendLayout(&cursor, u64, rows);
+            const value_offset = try appendLayout(&cursor, u8, try cursorValueBytes(rows));
+            const region = try StorageSpan.of(aligned[0..required]);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) {
+                if (region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            }
+            if (comptime config.external_storage) {
+                if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+                for (&self.tables) |*table| inline for (storage_fields) |field| {
+                    if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
+                };
+            }
+            self.cursors.rows = try storageView(Sess.Row, aligned, row_offset, rows);
+            self.cursors.rowids = try storageView(u64, aligned, rowid_offset, rows);
+            self.cursors.value_backing = aligned[value_offset..][0 .. required - value_offset];
+            self.cursors.used_rows = 0;
+            self.cursors.value_used = 0;
+        }
+
+        /// Write-set entries the largest transaction can hold: the bound
+        /// runtime budget with Config.external_write_sets (a bulk slice when
+        /// one is bound), else Config.tx_writes.
+        pub fn writeSetCapacity(self: *const Self) usize {
+            if (comptime config.external_write_sets) {
+                if (self.write_pool.bulk_count != 0) return @max(self.txs[0].base.len, self.write_pool.bulk_entries);
+                return self.txs[0].base.len;
+            }
+            return self.txs[0].writes.len;
+        }
+
+        /// Runtime write sets (Config.external_write_sets): `entries` per
+        /// transaction slot, plus `bulk_count` shared slices of
+        /// `bulk_entries` that transactions outgrowing their own move into.
+        pub const WriteSetBudget = struct { entries: usize, bulk_entries: usize = 0, bulk_count: usize = 0 };
+
+        /// Bytes bindWriteSets needs for `budget`.
+        pub fn writeSetBytes(budget: WriteSetBudget) Error!usize {
+            if (budget.entries == 0 or budget.entries > 0x7fffffff or budget.bulk_entries > 0x7fffffff or
+                budget.bulk_count > config.transactions or (budget.bulk_count != 0 and budget.bulk_entries <= budget.entries))
+                return error.InvalidParameterValue;
+            const base = @mulWithOverflow(budget.entries, config.transactions);
+            const bulk = @mulWithOverflow(budget.bulk_entries, budget.bulk_count);
+            if (base[1] != 0 or bulk[1] != 0) return error.InvalidParameterValue;
+            const total = @addWithOverflow(base[0], bulk[0]);
+            if (total[1] != 0) return error.InvalidParameterValue;
+            const bytes = @mulWithOverflow(total[0], @sizeOf(M.Write));
+            if (bytes[1] != 0) return error.InvalidParameterValue;
+            return bytes[0];
+        }
+
+        /// Carve every transaction slot's write set and the bulk slices from
+        /// one caller-owned region (Config.external_write_sets). Only while
+        /// no transaction is active; the region and this database must stay
+        /// in place, and the region must not overlap the database or its
+        /// other bound storage.
+        pub fn bindWriteSets(self: *Self, bytes: []u8, budget: WriteSetBudget) Error!void {
+            if (comptime !config.external_write_sets) @compileError("bindWriteSets requires external_write_sets");
+            const required = try writeSetBytes(budget);
+            if (bytes.len < required) return error.WorkspaceCapacity;
+            for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
+            const entries = budget.entries;
+            const all = try storageView(M.Write, bytes, 0, entries * config.transactions + budget.bulk_entries * budget.bulk_count);
+            const region = try StorageSpan.of(all);
+            const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
+            if (region.overlaps(own)) return error.InvalidParameterValue;
+            if (comptime config.external_workspace) {
+                if (region.overlaps(try StorageSpan.of(self.workspace.query.cells))) return error.InvalidParameterValue;
+            }
+            if (comptime config.external_storage) {
+                if (region.overlaps(try StorageSpan.of(self.workspace.query.refs))) return error.InvalidParameterValue;
+                for (&self.tables) |*table| inline for (storage_fields) |field| {
+                    if (region.overlaps(try StorageSpan.of(@field(table, field)))) return error.InvalidParameterValue;
+                };
+            }
+            if (self.large_pages) |*pages| {
+                for (try largePageSpans(pages.backing())) |part| if (region.overlaps(part)) return error.InvalidParameterValue;
+            }
+            self.write_pool = .{ .bulk = all[entries * config.transactions ..], .bulk_entries = budget.bulk_entries, .bulk_count = budget.bulk_count };
+            for (&self.txs, 0..) |*tx, slot| {
+                tx.base = all[slot * entries ..][0..entries];
+                tx.writes = tx.base;
+                tx.write_len = 0;
+                tx.bulk = 0;
+                tx.pool = &self.write_pool;
+            }
         }
 
         pub fn bindWorkspaceMemory(self: *Self, bytes: []u8, rows: usize) Error!void {
@@ -3185,6 +3312,7 @@ pub fn Database(comptime config: Config) type {
                 tx.epoch = self.epoch;
                 tx.cid = 0;
                 tx.write_len = 0;
+                self.write_pool.release(tx);
                 tx.sub_len = 0;
                 tx.lock_len = 0;
                 tx.pin = null;
@@ -3330,7 +3458,7 @@ pub fn Database(comptime config: Config) type {
             var locks = prepared.locks;
             while (locks.next()) |lock| _ = try self.preparedTable(lock.table_oid);
             var reader = try C.PreparedReader.init(prepared.changes);
-            if (reader.remaining > M.write_capacity) return error.WriteSetCapacity;
+            if (reader.remaining > self.writeSetCapacity()) return error.WriteSetCapacity;
             var old: V.Row = .{};
             var new: V.Row = .{};
             while (try reader.next(&old, &new)) |change| {
@@ -3460,12 +3588,9 @@ pub fn Database(comptime config: Config) type {
             self.endSessionTransaction(slot, true);
             M.releaseLocks(self, slot, 0);
             self.free(slot);
-            if (wrote) {
-                const at = self.horizon();
-                M.reclaim(self, slot, at);
-                self.reclaimTables(at);
-            }
+            if (wrote) self.reclaimPublished(slot);
             tx.write_len = 0;
+            self.write_pool.release(tx);
             // The record (if any) carried every pending log-ahead value.
             tx.seq_dirty = .{};
             self.seq_carried = .{};
@@ -3477,6 +3602,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return;
             const tx = &self.txs[slot];
             M.abortSlice(self, slot, 0, 0);
+            self.write_pool.release(tx);
             self.seq_carried.merge(&tx.seq_dirty);
             tx.seq_dirty = .{};
             self.endSessionTransaction(slot, false);
@@ -4700,20 +4826,90 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// Reclamation horizon covers running bodies, parked statements and
-        /// COPY between messages. A pre-data lock wait may re-snapshot.
-        fn horizon(self: *const Self) u64 {
-            var out = self.csn;
+        /// Reclamation horizon: the oldest snapshot point (snapshotPoints).
+        noinline fn horizon(self: *const Self) u64 {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            return points.csns[0];
+        }
+
+        /// Snapshot points of every live reader (capacity lane, B12 wave 7,
+        /// RB-13), at most five per transaction slot plus the current csn.
+        const snapshot_point_capacity = config.transactions * 5 + 1;
+        pub const SnapshotPoints = struct {
+            csns: [snapshot_point_capacity]u64 = undefined,
+            len: usize = 0,
+
+            /// Keeps csns ascending and distinct (bounded by the slots).
+            fn add(self: *SnapshotPoints, csn: u64) void {
+                var at = self.len;
+                while (at > 0 and self.csns[at - 1] > csn) at -= 1;
+                if (at > 0 and self.csns[at - 1] == csn) return;
+                var index = self.len;
+                while (index > at) : (index -= 1) self.csns[index] = self.csns[index - 1];
+                self.csns[at] = csn;
+                self.len += 1;
+            }
+
+            pub fn horizon(self: *const SnapshotPoints) storage.Horizon {
+                return .{ .points = self.csns[0..self.len] };
+            }
+        };
+
+        /// Every snapshot a live reader can still read at: running bodies,
+        /// parked statements, COPY between messages, large-object
+        /// descriptors and REPEATABLE READ / SERIALIZABLE transaction
+        /// snapshots. A pre-data lock wait may re-snapshot. Any new kind of
+        /// held snapshot must be added here: horizon() derives from it.
+        fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
+            points.len = 0;
+            points.add(self.csn);
             for (&self.txs) |*tx| if (tx.active) {
-                if (tx.running_snap) |snap| out = @min(out, snap.csn);
-                if (tx.large_objects.min_csn) |csn| out = @min(out, csn);
-                if (tx.copy_table != null) out = @min(out, tx.copy_snap.csn);
-                if (transactionSnapshot(tx.isolation)) if (tx.snapshot_csn) |csn| {
-                    out = @min(out, csn);
-                };
-                if (!tx.fresh) if (tx.pin) |pin| { out = @min(out, pin.csn); };
+                if (tx.running_snap) |snap| points.add(snap.csn);
+                if (tx.large_objects.min_csn) |csn| points.add(csn);
+                if (tx.copy_table != null) points.add(tx.copy_snap.csn);
+                if (transactionSnapshot(tx.isolation)) if (tx.snapshot_csn) |csn| points.add(csn);
+                if (!tx.fresh) if (tx.pin) |pin| points.add(pin.csn);
             };
-            return out;
+        }
+
+        /// A free catalog object entry (RB-21 reclamation by intervals).
+        noinline fn allocateObject(self: *Self) Error!usize {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            return self.catalog_objects.allocateAt(points.horizon());
+        }
+
+        noinline fn reclaimPublished(self: *Self, slot: u16) void {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            M.reclaim(self, slot, points.horizon());
+            self.reclaimTables(points.csns[0]);
+        }
+
+        /// `count` new versions fit in a user table, reclaiming versions
+        /// no snapshot point sees when they do not (RB-13).
+        fn ensureTableVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
+            if (S.versionsFit(table, count)) return;
+            return self.reclaimForVersions(table, count);
+        }
+
+        noinline fn reclaimForVersions(self: *const Self, table: *S.Table, count: usize) Error!void {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            try S.ensureVersionsAt(table, count, points.horizon());
+        }
+
+        /// One new row slot fits in a user table (RB-13 reclamation).
+        fn ensureTableRowSlot(self: *const Self, table: *S.Table) Error!void {
+            if (table.row_high < table.rows.len) return;
+            return self.reclaimForRowSlot(table);
+        }
+
+        noinline fn reclaimForRowSlot(self: *const Self, table: *S.Table) Error!void {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            try S.ensureRowSlotAt(table, points.horizon());
         }
 
         fn reclaimTables(self: *Self, at: u64) void {
@@ -5117,7 +5313,7 @@ pub fn Database(comptime config: Config) type {
         /// Writes a new object version for the statement (writes reserved
         /// by the caller); `fresh_oid` takes the next OID.
         fn objectInsert(self: *Self, slot: u16, value: *O.Object, fresh_oid: bool, snap: Snapshot) Error!usize {
-            const index = try self.catalog_objects.allocate(self.horizon());
+            const index = try self.allocateObject();
             if (fresh_oid) {
                 if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
                 value.oid = change_log.first_oid + self.oid_counter;
@@ -5456,6 +5652,16 @@ pub fn Database(comptime config: Config) type {
             return visible;
         }
 
+        /// Large-object page writes: replay's page overlay is sized by
+        /// Config.tx_writes, so with runtime write sets a transaction that
+        /// writes pages stays within that many entries (WriteSetCapacity).
+        fn reserveLargePageWrites(self: *Self, slot: u16, count: usize) Error!void {
+            try self.reserveWrites(slot, count);
+            if (comptime config.external_write_sets) {
+                if (self.txs[slot].write_len + count > M.write_capacity) return error.WriteSetCapacity;
+            }
+        }
+
         fn addLargePageChange(self: *Self, slot: u16, page_change: large_object_pages.Pages.Change) void {
             const missing = large_object_pages.Pages.no_version;
             self.txs[slot].push(.{
@@ -5487,7 +5693,7 @@ pub fn Database(comptime config: Config) type {
             const already_locked = object.xmin_csn == 0 and snap.own(object.xmin);
             const replace_metadata = end > previous or !already_locked;
             const touched: usize = @intCast((end - 1) / size - offset / size + 1);
-            try self.reserveWrites(slot, touched + if (replace_metadata) @as(usize, 2) else 0);
+            try self.reserveLargePageWrites(slot, touched + if (replace_metadata) @as(usize, 2) else 0);
             if (replace_metadata) {
                 try object.setLargeObjectLength(@max(previous, end));
                 self.objectDelete(slot, index, original_snap);
@@ -5586,7 +5792,7 @@ pub fn Database(comptime config: Config) type {
                 if (used == 0) break;
                 if (used > large_object_pages.max_size - length) return error.InvalidParameterValue;
                 const pages = if (self.large_pages) |*backing| backing else return error.UnsupportedStatement;
-                try self.reserveWrites(slot, (used + page_size - 1) / page_size);
+                try self.reserveLargePageWrites(slot, (used + page_size - 1) / page_size);
                 var at: usize = 0;
                 while (at < used) : (at += page_size) {
                     const key: large_object_pages.Key = .{ .oid = oid, .page = @intCast((length + at) / page_size) };
@@ -5650,7 +5856,7 @@ pub fn Database(comptime config: Config) type {
 
             // Authoritative EOF lives in the catalog. Match pg_largeobject's
             // physical end marker as well, including at exact page boundaries.
-            try self.reserveWrites(slot, 3);
+            try self.reserveLargePageWrites(slot, 3);
             try object.setLargeObjectLength(end);
             self.objectDelete(slot, index, original_snap);
             _ = try self.objectInsert(slot, &object, false, original_snap);
@@ -5671,7 +5877,7 @@ pub fn Database(comptime config: Config) type {
             var cursor: large_object_pages.Pages.Cursor = .{};
             while (cursor.next(pages, snap)) |page| {
                 if (page.key.oid != oid or (keep_through != null and page.key.page <= keep_through.?)) continue;
-                try self.reserveWrites(slot, 1);
+                try self.reserveLargePageWrites(slot, 1);
                 if (try pages.stagePage(page.key, null, mutation)) |change| self.addLargePageChange(slot, change);
             }
         }
@@ -16977,8 +17183,11 @@ pub fn Database(comptime config: Config) type {
             }
         };
 
-        fn reserveWrites(self: *const Self, slot: u16, count: usize) Error!void {
-            if (M.write_capacity - self.txs[slot].write_len < count) return error.WriteSetCapacity;
+        fn reserveWrites(self: *Self, slot: u16, count: usize) Error!void {
+            const tx = &self.txs[slot];
+            if (tx.writes.len - @min(tx.write_len, tx.writes.len) >= count) return;
+            if (comptime config.external_write_sets) return self.write_pool.grow(tx, count);
+            return error.WriteSetCapacity;
         }
 
         /// The experimental heterogeneous banks are chosen in WAL order.
@@ -18650,7 +18859,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             try checkPendingLatePrimary(table);
             try self.reserveWrites(slot, 1);
-            try S.ensureVersions(table, 1, self.horizon());
+            try self.ensureTableVersions(table, 1);
             try S.admitVersion(table, cells[0..]);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, cells);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
@@ -19012,13 +19221,12 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             try checkPendingLatePrimary(table);
             try self.reserveWrites(slot, 1);
-            const at = self.horizon();
-            try S.ensureVersions(table, 1, at);
+            try self.ensureTableVersions(table, 1);
             try S.admitVersion(table, cells[0..]);
             // A statement suspended under a nested one may be scanning this
             // table: its row slots must not move (B11 wave 4).
             if (self.nested_depth != 0 and table.row_high >= table.rows.len and self.suspendedTable(table_index)) return error.RowCapacity;
-            try S.ensureRowSlot(table, at);
+            try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);
             table.next_rowid = @max(table.next_rowid, rowid + 1);
             const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid }, cells);
@@ -21639,12 +21847,13 @@ pub fn Database(comptime config: Config) type {
                         self.outcome = .{ .command = .analyze, .noop = true };
                         return;
                     }
-                    const horizon_csn = self.horizon();
+                    var points: SnapshotPoints = undefined;
+                    self.snapshotPoints(&points);
                     var first: usize = 0;
                     while (first < table.version_high) {
                         const count = @min(table.version_high - first, 256);
                         try self.session.checkpoints(count);
-                        _ = S.vacuumRange(table, horizon_csn, first, first + count);
+                        _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
                         first += count;
                     }
                     self.outcome = .{ .command = .vacuum, .noop = true };
@@ -21891,9 +22100,10 @@ pub fn Database(comptime config: Config) type {
             try self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode });
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
-            if (rows > Sess.cursor_row_capacity - self.cursors.used_rows) return error.SessionCapacity;
+            if (rows > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, rows)) return error.SessionCapacity;
             const columns = result.column_count;
-            var values: types.ValueBytes = .{ .bytes = &self.cursors.value_backing, .used = self.cursors.value_used };
+            var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             if (result.values.used > values.available().len) return error.SessionCapacity;
             for (0..rows) |row| {
@@ -27205,8 +27415,9 @@ pub fn Database(comptime config: Config) type {
                 .returned => |returned| returned.rows,
                 .result => |result| result.row_count,
             };
-            if (count > Sess.cursor_row_capacity - self.cursors.used_rows) return error.SessionCapacity;
-            var values: types.ValueBytes = .{ .bytes = &self.cursors.value_backing, .used = self.cursors.value_used };
+            if (count > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, count)) return error.SessionCapacity;
+            var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
             const value_base = values.used;
             for (0..count) |row| {
                 try self.session.checkpoint();
@@ -28513,13 +28724,15 @@ pub fn Database(comptime config: Config) type {
         /// Reclaims every dead version and empty row slot no pinned snapshot
         /// can still see.
         pub fn vacuum(self: *Self) usize {
-            const at = self.horizon();
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            const at = points.csns[0];
             var freed: usize = 0;
             for (&self.tables) |*table| if (table.live) {
-                freed += S.vacuum(table, at);
+                freed += S.vacuumIntervals(table, points.horizon(), 0, table.version_high);
             };
             self.reclaimTables(at);
-            freed += self.catalog_objects.vacuum(at);
+            freed += self.catalog_objects.vacuumIntervals(points.horizon());
             if (self.large_pages) |*pages| freed += pages.reclaim(at);
             return freed + self.catalog.vacuum(at);
         }
