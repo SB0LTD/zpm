@@ -3433,7 +3433,7 @@ pub fn Database(comptime config: Config) type {
         /// Merges the savepoint (and every newer one) into its parent.
         /// Returns the savepoint's depth (its index in the stack).
         pub fn release(self: *Self, slot: u16, name: []const u8) Error!usize {
-            const index = try self.findSavepoint(slot, name);
+            const index = self.findSavepoint(slot, name) catch |err| return self.raiseWith(err).message("savepoint \"{s}\" does not exist", .{name}).raise();
             self.txs[slot].sub_len = index;
             if (self.txs[slot].large_objects.used) self.txs[slot].large_objects.release(index);
             if (self.ownSession(slot)) |state| state.release(index);
@@ -3442,7 +3442,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Undoes everything after the savepoint, which stays established.
         pub fn rollbackTo(self: *Self, slot: u16, name: []const u8) Error!usize {
-            const index = try self.findSavepoint(slot, name);
+            const index = self.findSavepoint(slot, name) catch |err| return self.raiseWith(err).message("savepoint \"{s}\" does not exist", .{name}).raise();
             const tx = &self.txs[slot];
             const sub = tx.subs[index];
             M.abortSlice(self, slot, sub.write_start, sub.lock_start);
@@ -3683,7 +3683,7 @@ pub fn Database(comptime config: Config) type {
             defer self.workspace.view_check_count = 0;
             // Catalog objects (B11 wave 3); a READ ONLY transaction writes none (25006).
             if (parsed.* == .catalog_object) {
-                if (self.txs[slot].read_only) return error.ReadOnlyTransaction;
+                if (self.txs[slot].read_only) return self.readOnlyFailure(parsed);
                 return self.catalogObject(slot, original, &parsed.catalog_object, snap);
             }
             // CREATE / DROP INDEX CONCURRENTLY build like the plain forms
@@ -3739,7 +3739,7 @@ pub fn Database(comptime config: Config) type {
             try B.bindInto(&context, &statement_copy, &bound);
             self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
-            if (self.txs[slot].read_only and (explain == null or explain.?.analyze)) try readOnlyCheck(&bound, &self.workspace.plans);
+            if (self.txs[slot].read_only and (explain == null or explain.?.analyze)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
             if (view_owner) |owner| {
                 // The view's owner needs the privileges on the base relation.
                 const role = self.session.role;
@@ -13855,7 +13855,7 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (waits.any()) {
-                if (nowait) return error.LockNotAvailable;
+                if (nowait) return self.raiseWith(error.LockNotAvailable).message("could not obtain lock on relation \"{s}\"", .{self.tables[table].name.slice()}).raise();
                 if (tx.table_wait == null) {
                     self.wait_counter += 1;
                     self.setTableWait(slot, .{ .table = @intCast(table), .mode = mode, .seq = self.wait_counter });
@@ -13960,7 +13960,7 @@ pub fn Database(comptime config: Config) type {
                 switch (try db.target(self.slot, table_index, version, self.snap, self.mode, &waits)) {
                     .skip, .authored => return null,
                     .wait => switch (self.wait) {
-                        .nowait => return error.LockNotAvailable,
+                        .nowait => return db.raiseWith(error.LockNotAvailable).message("could not obtain lock on row in relation \"{s}\"", .{db.tables[table_index].name.slice()}).raise(),
                         .skip_locked => return null,
                         .block => return db.park(self.slot, waits),
                     },
@@ -15532,7 +15532,7 @@ pub fn Database(comptime config: Config) type {
         /// transaction's own check, which then sees this commit.
         pub fn deferredViolation(self: *Self, slot: u16) Error!void {
             // SERIALIZABLE: a doomed transaction or pivot cannot commit.
-            if (self.active(slot)) if (self.txs[slot].ssi) |index| try self.ssi.check(index);
+            if (self.active(slot)) if (self.txs[slot].ssi) |index| self.ssi.check(index) catch |err| return self.serializationFailure(err, "Reason code: Canceled on identification as a pivot, during commit attempt.");
             return self.deferredCheck(slot, 0, false, false);
         }
 
@@ -16983,15 +16983,43 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn ssiRead(self: *Self, slot: u16, table: usize) Error!void {
-            if (self.txs[slot].ssi) |index| try self.ssi.read(index, table);
+            if (self.txs[slot].ssi) |index| self.ssi.read(index, table) catch |err| return self.serializationFailure(err, null);
         }
 
         fn ssiWrite(self: *Self, slot: u16, table: usize) Error!void {
-            if (self.txs[slot].ssi) |index| try self.ssi.write(index, table);
+            if (self.txs[slot].ssi) |index| self.ssi.write(index, table) catch |err| return self.serializationFailure(err, null);
         }
 
         /// READ ONLY transactions (25006 before anything runs): only plain
         /// queries and SET CONSTRAINTS.
+        /// PreventCommandIfReadOnly: `cannot execute CREATE TABLE in a
+        /// read-only transaction` (25006), the command's tag named.
+        noinline fn readOnlyFailure(self: *Self, parsed: *const A.Statement) Error {
+            const tag: []const u8 = switch (parsed.*) {
+                .catalog_object => |*object| @tagName(object.*),
+                .select, .query => "select_for_update",
+                .truncate => "truncate_table",
+                .copy => "copy_from",
+                .refresh_view => "refresh_materialized_view",
+                .create_table => |*create| if (create.as_query != ast.none) "create_table_as" else "create_table",
+                .create_view => |*create| if (create.materialized) "create_materialized_view" else "create_view",
+                else => @tagName(parsed.*),
+            };
+            var text: [64]u8 = undefined;
+            const length = @min(tag.len, text.len);
+            for (tag[0..length], 0..) |byte, index| text[index] = if (byte == '_') ' ' else std.ascii.toUpper(byte);
+            return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute {s} in a read-only transaction", .{text[0..length]}).raise();
+        }
+
+        /// A SERIALIZABLE transaction's read/write dependency failure
+        /// (predicate.c's 40001, its reason code when known).
+        noinline fn serializationFailure(self: *Self, err: Error, detail: ?[]const u8) Error {
+            if (err != error.SerializationFailure) return err;
+            const builder = self.raiseWith(err).message("could not serialize access due to read/write dependencies among transactions", .{}).hint("The transaction might succeed if retried.", .{});
+            if (detail) |text| _ = builder.detail("{s}", .{text});
+            return err;
+        }
+
         fn readOnlyCheck(bound: *const B.Bound, plans: *const B.Plans) Error!void {
             switch (bound.*) {
                 .select => |*select| if (select.lock.strength != .none) return error.ReadOnlyTransaction,

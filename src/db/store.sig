@@ -1336,6 +1336,26 @@ pub fn Store(comptime Raw: type) type {
             /// and object names. Null: the error's fixed text applies.
             pub const ErrorReport = if (@hasDecl(Raw, "MessageReport")) Raw.MessageReport else void;
 
+            /// An error the session raises itself, described for the client
+            /// with PostgreSQL's text (messages lane).
+            fn described(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype) @TypeOf(err) {
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args);
+                return err;
+            }
+
+            /// A waiting statement's timer: PostgreSQL's lock_timeout,
+            /// statement_timeout and deadlock messages.
+            fn waitFailure(self: *Connection, err: anyerror) anyerror {
+                if (comptime !@hasDecl(Raw, "raiseWith")) return err;
+                if (err == error.LockNotAvailable) return self.described(error.LockNotAvailable, "canceling statement due to lock timeout", .{});
+                if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
+                if (err == error.DeadlockDetected) {
+                    _ = self.store.database.raiseWith(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
+                    return err;
+                }
+                return err;
+            }
+
             /// Forget the engine's error description (a protocol frame starts).
             pub fn clearMessages(self: *Connection) void {
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
@@ -1717,7 +1737,7 @@ pub fn Store(comptime Raw: type) type {
                     // undoes them).
                     .commit_chain, .rollback_chain => {
                         const explicit = self.in_transaction and !self.postgres_extended_implicit and !self.implicitSimpleQueryBlock();
-                        if (!explicit) return error.NoActiveTransaction;
+                        if (!explicit) return self.described(error.NoActiveTransaction, "{s} AND CHAIN can only be used in transaction blocks", .{if (command == .commit_chain) "COMMIT" else "ROLLBACK"});
                         if (comptime !has_engine_session) return error.UnsupportedStatement;
                         const failed = self.failed;
                         const modes = self.db().chainCharacteristics(self.tx.?, failed);
@@ -1770,7 +1790,7 @@ pub fn Store(comptime Raw: type) type {
                         }
                     },
                     .savepoint => |name| {
-                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return error.NoActiveTransaction;
+                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return self.described(error.NoActiveTransaction, "SAVEPOINT can only be used in transaction blocks", .{});
                         if (self.failed) return error.TransactionFailed;
                         try self.db().savepoint(self.tx.?, name.slice());
                         self.saved[self.saved_len] = .{ .current = self.settings, .base = self.base };
@@ -1779,14 +1799,14 @@ pub fn Store(comptime Raw: type) type {
                         result.command = .savepoint;
                     },
                     .release => |name| {
-                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return error.NoActiveTransaction;
+                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return self.described(error.NoActiveTransaction, "RELEASE SAVEPOINT can only be used in transaction blocks", .{});
                         if (self.failed) return error.TransactionFailed;
                         self.saved_len = try self.db().release(self.tx.?, name.slice());
                         result.clear(0);
                         result.command = .release;
                     },
                     .rollback_to => |name| {
-                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return error.NoActiveTransaction;
+                        if (!self.in_transaction or self.postgres_extended_implicit or self.implicitSimpleQueryBlock()) return self.described(error.NoActiveTransaction, "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", .{});
                         const depth = try self.db().rollbackTo(self.tx.?, name.slice());
                         self.rolled_back_to = depth;
                         self.settings = self.saved[depth].current;
@@ -2034,7 +2054,7 @@ pub fn Store(comptime Raw: type) type {
                 if (outcome) |err| {
                     self.db().abortStatement(slot);
                     self.terminal(implicit);
-                    return err;
+                    return self.waitFailure(err);
                 }
                 self.pending.wake_epoch = self.store.database.wake_epoch;
                 return error.WouldBlock;

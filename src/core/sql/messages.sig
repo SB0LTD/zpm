@@ -229,6 +229,35 @@ pub const Builder = struct {
     }
 };
 
+/// Whether a type's input function reports a bad input as PostgreSQL's
+/// `invalid input syntax for type T: "x"` / `value "x" is out of range
+/// for type T` (containers, JSON and XML report their own messages).
+pub fn scalarInput(ty: types.Type) bool {
+    return switch (ty) {
+        .int2, .int4, .int8, .oid, .xid, .numeric, .float4, .float8, .boolean, .uuid, .date, .time, .timetz,
+        .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8 => true,
+        else => false,
+    };
+}
+
+/// The input function's message for `input` rejected by type `ty`
+/// (int4in, numeric_in, float8in, date_in ...); other errors and types
+/// are left undescribed.
+pub fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+    if (!scalarInput(ty)) return;
+    const name = types.sqlTypeName(types.dataTypeOf(ty));
+    switch (err) {
+        error.InvalidTextRepresentation, error.InvalidDatetimeFormat => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ name, input }),
+        error.DatetimeFieldOverflow => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),
+        error.IntegerOverflow, error.NumericValueOutOfRange => {
+            if (ty == .float4 or ty == .float8) {
+                _ = report.begin(err).message("\"{s}\" is out of range for type {s}", .{ input, name });
+            } else _ = report.begin(err).message("value \"{s}\" is out of range for type {s}", .{ input, name });
+        },
+        else => {},
+    }
+}
+
 /// The longest prefix of `bytes` of at most `limit` bytes that ends on a
 /// UTF-8 character boundary.
 pub fn utf8Prefix(bytes: []const u8, limit: usize) usize {

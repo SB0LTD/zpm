@@ -1118,9 +1118,14 @@ pub fn Binder(comptime config: types.Config) type {
             return tableIndex(context.catalog, wanted.slice(), context.snapshot);
         }
 
+        /// A target column of the table (INSERT / UPDATE / COPY lists):
+        /// `column "c" of relation "t" does not exist` at its position.
         fn columnIndex(context: *const Context, entry: *const S.Table, ident: ast.Ident) Error!usize {
             const wanted = toName(context, ident);
-            return namedColumn(entry, wanted.slice());
+            return namedColumn(entry, wanted.slice()) catch |err| {
+                if (err == error.ColumnNotFound) return failAt(context, err, identStart(ident)).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted.slice(), entry.name.slice() }).raise();
+                return err;
+            };
         }
 
         fn namedColumn(entry: *const S.Table, wanted: []const u8) Error!usize {
@@ -1136,7 +1141,48 @@ pub fn Binder(comptime config: types.Config) type {
         fn coerce(context: *const Context, id: u16, target: ast.Type) Error!void {
             const n = context.node(id);
             if (n.ty != .unknown) return;
-            if (n.kind == .text_literal) {
+            if (n.kind == .text_literal) coerceLiteral(context, n, target) catch |err| return literalInputFailure(context, n, target, err);
+            n.ty = if (target == .unknown) .text else target;
+            // A resolved literal takes its type's collation (implicitly),
+            // as a Const of that type does (B11 wave 6).
+            if (!n.collate_clause and n.collation_state == .none and n.collation != collation.no_collation) {
+                n.collation = collation.typeCollation(n.ty);
+                n.collation_state = if (n.collation == collation.none_oid) .none else .implicit;
+            }
+        }
+
+        /// A literal the target type's input function rejects: its message
+        /// and the literal's statement position (messages lane).
+        noinline fn literalInputFailure(context: *const Context, n: *const ast.Node, target: ast.Type, err: Error) Error {
+            const report = context.report orelse return err;
+            const text = E.literalText(context.source, n.text);
+            messages.describeInput(report, err, target, text.slice());
+            if (report.active and report.err == err) {
+                const quote = quotedStart(context.source, n.text);
+                if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+            }
+            return err;
+        }
+
+        /// The first byte of a string literal as written (its prefix and
+        /// opening quote).
+        fn quotedStart(source: []const u8, quoted: lexer.Quoted) usize {
+            var start = quoted.start;
+            switch (quoted.form) {
+                .dollar => {
+                    if (start == 0) return 0;
+                    start -= 1;
+                    while (start > 0 and source[start - 1] != '$') start -= 1;
+                    return if (start > 0) start - 1 else 0;
+                },
+                .escape => return start -| 2,
+                .unicode => return start -| 3,
+                else => return start -| 1,
+            }
+        }
+
+        fn coerceLiteral(context: *const Context, n: *ast.Node, target: ast.Type) Error!void {
+            {
                 const text = E.literalText(context.source, n.text);
                 switch (target) {
                     .int2, .int4, .int8 => {
@@ -1162,13 +1208,6 @@ pub fn Binder(comptime config: types.Config) type {
                     // Validated now, converted again at evaluation.
                     else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target)) n.typmod else -1, text.slice(), context.session),
                 }
-            }
-            n.ty = if (target == .unknown) .text else target;
-            // A resolved literal takes its type's collation (implicitly),
-            // as a Const of that type does (B11 wave 6).
-            if (!n.collate_clause and n.collation_state == .none and n.collation != collation.no_collation) {
-                n.collation = collation.typeCollation(n.ty);
-                n.collation_state = if (n.collation == collation.none_oid) .none else .implicit;
             }
         }
 
@@ -3014,6 +3053,8 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) count += 1;
                 n.func = .none;
+                // A candidate exists after all: no argument error stands.
+                if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
                 try bindRoutineCall(context, n, count);
                 return setReturningCall(context, scope, n);
             };
@@ -5810,8 +5851,89 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
-            try typeExprKind(context, scope, id);
+            typeExprKind(context, scope, id) catch |err| return unresolvedCall(context, id, err);
             try deriveCollation(context, id);
+        }
+
+        /// A function or operator no candidate takes (42883): ParseFuncOrColumn's
+        /// `function f(integer) does not exist` and op_error's `operator
+        /// does not exist: text - integer`, with their HINT; an argument's
+        /// own error (described first) is kept.
+        noinline fn unresolvedCall(context: *const Context, id: u16, err: Error) Error {
+            if (err != error.UndefinedFunction) return err;
+            const report = context.report orelse return err;
+            if (report.active and report.err == err) return err;
+            const n = context.node(id);
+            switch (n.kind) {
+                .function => {
+                    if (n.name.len == 0) return err;
+                    const builder = failAt(context, err, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
+                    if (n.qualifier.len != 0) {
+                        _ = builder.message("function {s}.", .{toName(context, n.qualifier).slice()});
+                        report.append(.message, toName(context, n.name).slice());
+                    } else _ = builder.message("function {s}", .{toName(context, n.name).slice()});
+                    report.append(.message, "(");
+                    var item = n.b;
+                    var first = true;
+                    while (item != none) : (item = context.node(item).next) {
+                        if (!first) report.append(.message, ", ");
+                        first = false;
+                        report.append(.message, typeDisplayName(context.node(item).ty));
+                    }
+                    report.append(.message, ") does not exist");
+                    _ = builder.hint("No function matches the given name and argument types. You might need to add explicit type casts.", .{});
+                },
+                .binary => {
+                    const symbol = operatorSymbol(n.op) orelse return err;
+                    _ = fail(context, err).message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
+                        .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
+                },
+                .unary => {
+                    const symbol = operatorSymbol(n.op) orelse return err;
+                    _ = fail(context, err).message("operator does not exist: {s} {s}", .{ symbol, typeDisplayName(context.node(n.a).ty) })
+                        .hint("No operator matches the given name and argument type. You might need to add an explicit type cast.", .{});
+                },
+                else => {},
+            }
+            return err;
+        }
+
+        /// format_type_be's name of a bound type (`unknown` for an untyped
+        /// literal).
+        fn typeDisplayName(ty: ast.Type) []const u8 {
+            if (ty == .unknown) return "unknown";
+            return types.sqlTypeName(types.dataTypeOf(ty));
+        }
+
+        fn operatorSymbol(op: ast.Op) ?[]const u8 {
+            return switch (op) {
+                .add, .pos => "+",
+                .sub, .neg => "-",
+                .mul => "*",
+                .div => "/",
+                .mod => "%",
+                .concat => "||",
+                .eq => "=",
+                .ne => "<>",
+                .lt => "<",
+                .le => "<=",
+                .gt => ">",
+                .ge => ">=",
+                .bit_and => "&",
+                .bit_or => "|",
+                .bit_xor => "#",
+                .shift_left => "<<",
+                .shift_right => ">>",
+                .bit_not => "~",
+                .arrow => "->",
+                .arrow_text => "->>",
+                .path => "#>",
+                .path_text => "#>>",
+                .contains => "@>",
+                .contained => "<@",
+                .overlap => "&&",
+                else => null,
+            };
         }
 
         /// parse_collate.c (collation.sig): a COLLATE clause needs a

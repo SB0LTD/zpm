@@ -121,6 +121,18 @@ fn tags(bytes: []const u8, wanted: []const u8) !void {
     }
     try check((try frames.next()) == null);
 }
+/// `tags` with any NoticeResponse frames skipped (an IF NOT EXISTS that
+/// skips sends PostgreSQL's NOTICE first; contract-sql-messages checks it).
+fn tagsAfterNotices(bytes: []const u8, wanted: []const u8) !void {
+    var frames: Frames = .{ .bytes = bytes };
+    var position: usize = 0;
+    while (try frames.next()) |f| {
+        if (f.tag == 'N') continue;
+        try check(position < wanted.len and f.tag == wanted[position]);
+        position += 1;
+    }
+    try check(position == wanted.len);
+}
 fn state(bytes: []const u8, wanted: []const u8) !void {
     var f: Frames = .{ .bytes = bytes };
     const first = (try f.next()) orelse return error.MissingError;
@@ -1594,7 +1606,7 @@ fn completedStoreCommand(s: *StoreSession, db: *Store.Connection, source: []cons
     errdefer std.debug.print("{s} completion for {s}\n", .{ if (extended_query) "extended" else "simple", source });
     if (!extended_query) {
         const bytes = try storeQuery(s, db, source);
-        try tags(bytes, "CZ");
+        try tagsAfterNotices(bytes, "CZ");
         try commandTag(bytes, expected);
         return;
     }
@@ -1619,7 +1631,7 @@ fn completedStoreCommand(s: *StoreSession, db: *Store.Connection, source: []cons
     execute_packet.number32(0);
     const executed = try storeSend(s, db, &execute_packet);
     const bytes = store_output[0..executed.written];
-    try tags(bytes, "C");
+    try tagsAfterNotices(bytes, "C");
     try commandTag(bytes, expected);
 
     var sync_packet = Packet.init('S');

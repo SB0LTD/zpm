@@ -1736,12 +1736,12 @@ pub fn Eval(comptime config: types.Config) type {
                     if(argument==.null_value or scale==.null_value) return .null_value;
                     if(n.ty==.numeric) return .{.numeric=switch(n.func){
                         .abs=>Io.Numerics.absolute(&argument.numeric),.sign=>Io.Numerics.signum(&argument.numeric),
-                        .sqrt=>try Io.Numerics.sqrt(&argument.numeric),
+                        .sqrt=>Io.Numerics.sqrt(&argument.numeric) catch |err| return negativeRoot(ctx, err),
                         .ceil,.floor=>try Io.Numerics.directedInteger(&argument.numeric,n.func==.ceil),
                         .trunc=>try Io.Numerics.trunc(&argument.numeric,@intCast(scale.integer)),else=>unreachable}};
                     if(n.ty==.float4) return .{.float4=@abs(argument.float4)};
                     if(n.ty==.float8) return .{.float8=switch(n.func){
-                        .sqrt=>blk:{if(argument.float8<0) return error.InvalidArgumentForPowerFunction;break :blk @sqrt(argument.float8);},
+                        .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
                         .abs=>@abs(argument.float8),.ceil=>@ceil(argument.float8),.floor=>@floor(argument.float8),.trunc=>@trunc(argument.float8),
                         .sign=>if(argument.float8>0) @as(f64,1) else if(argument.float8<0) -1 else 0,else=>unreachable}};
                     if(argument.integer==(-0x7fffffffffffffff-1)) return error.IntegerOverflow;
@@ -2075,6 +2075,14 @@ pub fn Eval(comptime config: types.Config) type {
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
             return .{ .record = out };
+        }
+
+        /// dsqrt / numeric_sqrt of a negative number (messages lane).
+        noinline fn negativeRoot(ctx: *const Context, err: Error) Error {
+            if (err != error.InvalidArgumentForPowerFunction) return err;
+            const report = ctx.session.report orelse return err;
+            _ = report.begin(err).message("cannot take square root of a negative number", .{});
+            return err;
         }
 
         fn evalCompound(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {

@@ -1076,7 +1076,16 @@ pub fn Io(comptime config: types.Config) type {
             return .{ .numeric = value };
         }
 
+        /// A type's input function; a rejected input is described for the
+        /// client (messages lane) as PostgreSQL's input functions do.
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            return parseInput(ty, typmod, input, session) catch |err| {
+                if (session.report) |report| messages.describeInput(report, err, ty, input);
+                return err;
+            };
+        }
+
+        fn parseInput(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
             const cell: V.Cell = switch (ty) {
                 .int2, .int4, .int8 => .{ .integer = blk: {
                     const value = try expr.parseInteger(input, if (ty == .int2) .int4 else ty);
@@ -1349,7 +1358,32 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// Explicit, assignment or implicit cast of a value of type `from`.
+        /// A cast; an integer result out of its range is described for the
+        /// client (messages lane: int84, int42 ...).
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
+            return castValue(cell, from, to, typmod, session) catch |err| {
+                if (session.report) |report| castFailure(report, err, from, to);
+                return err;
+            };
+        }
+
+        fn castFailure(report: *messages.Report, err: Error, from: Type, to: Type) void {
+            if (err != error.NumericValueOutOfRange and err != error.IntegerOverflow) return;
+            // Text input reports the value (the input function's message).
+            switch (from) {
+                .text, .unknown, .varchar, .bpchar, .name => return,
+                else => {},
+            }
+            const text = switch (to) {
+                .int2 => "smallint out of range",
+                .int4 => "integer out of range",
+                .int8 => "bigint out of range",
+                else => return,
+            };
+            _ = report.begin(err).message("{s}", .{text});
+        }
+
+        fn castValue(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
             if (cell == .pg_internal_char) {

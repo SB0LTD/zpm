@@ -37,9 +37,39 @@ pub fn Dml(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            cell = try Io.applyTypmod(cell, types.typeOfData(column.data_type), column.typmod);
-            try V.validate(column, &cell);
+            cell = Io.applyTypmod(cell, types.typeOfData(column.data_type), column.typmod) catch |err| return storeFailure(session, column, err);
+            V.validate(column, &cell) catch |err| return storeFailure(session, column, err);
             return cell;
+        }
+
+        /// varchar(n) / bpchar(n) / numeric(p,s) / int2 / int4 coercion of
+        /// a stored value: PostgreSQL's 22001 and 22003 messages.
+        noinline fn storeFailure(session: *const value.Session, column: *const V.Column, err: Error) Error {
+            const report = session.report orelse return err;
+            switch (err) {
+                error.StringDataRightTruncation => switch (column.data_type) {
+                    .varchar => _ = report.begin(err).message("value too long for type character varying({d})", .{column.typmod - 4}),
+                    .bpchar => _ = report.begin(err).message("value too long for type character({d})", .{column.typmod - 4}),
+                    else => {},
+                },
+                error.NumericValueOutOfRange, error.IntegerOverflow => switch (column.data_type) {
+                    .numeric => if (column.typmod >= 4) {
+                        const precision: i32 = ((column.typmod - 4) >> 16) & 0xffff;
+                        const scale: i32 = (column.typmod - 4) & 0xffff;
+                        const digits = precision - scale;
+                        _ = report.begin(err).message("numeric field overflow", .{});
+                        if (digits > 0) {
+                            report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
+                        } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+                    },
+                    .smallint => _ = report.begin(err).message("smallint out of range", .{}),
+                    .integer32 => _ = report.begin(err).message("integer out of range", .{}),
+                    .integer => _ = report.begin(err).message("bigint out of range", .{}),
+                    else => {},
+                },
+                else => {},
+            }
+            return err;
         }
 
         /// Bound column defaults and generation expressions (binder), and the
