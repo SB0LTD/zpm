@@ -285,6 +285,9 @@ pub const Config = struct {
     xpath_nodes: usize = 256,
     xpath_depth: usize = 64,
     xml_bytes: usize = 65536,
+    /// Nesting of record values (B11 wave 6, records lane): a record whose
+    /// field is a record counts 2. Deeper is StatementTooComplex (54001).
+    record_depth: usize = 8,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -1624,6 +1627,8 @@ pub fn Values(comptime config: Config) type {
 
         /// Composite values of these cells (record.sig).
         pub const Records = @import("record.sig").Records(@This());
+        /// Nesting of record values (records lane).
+        pub const record_depth = config.record_depth;
 
         pub const Row = struct {
             cells: [config.columns]Cell = @splat(.null_value),

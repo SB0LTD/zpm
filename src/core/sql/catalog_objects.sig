@@ -2882,9 +2882,15 @@ pub fn Objects(comptime config: types.Config) type {
                     name_len + composite_field_header > fields.bytes.len) return error.InvalidChangeRecord;
                 const offset = bytes.len - fields.bytes.len;
                 const field = fields.next().?;
-                const data_type = types.typeFromOid(field.oid) orelse return error.InvalidChangeRecord;
-                if (data_type == .record) return error.InvalidChangeRecord;
-                if (!types.validTypeTypmod(config, data_type, field.typmod)) return error.InvalidChangeRecord;
+                // A composite field (records lane): an allocated type OID,
+                // typmod -1, checked live when the object applies.
+                if (types.typeFromOid(field.oid) == null) {
+                    if (field.oid < first_oid or field.oid > 0x7fffffff or field.typmod != -1) return error.InvalidChangeRecord;
+                } else {
+                    const data_type = types.typeFromOid(field.oid).?;
+                    if (data_type == .record) return error.InvalidChangeRecord;
+                    if (!types.validTypeTypmod(config, data_type, field.typmod)) return error.InvalidChangeRecord;
+                }
                 for (field.name) |byte| if (byte == 0) return error.InvalidChangeRecord;
                 var earlier: CompositeFields = .{ .bytes = bytes[0..offset] };
                 while (earlier.next()) |prior| if (types.same(prior.name, field.name)) return error.InvalidChangeRecord;
@@ -3028,6 +3034,18 @@ pub fn Objects(comptime config: types.Config) type {
                 return self.liveOid(.composite_type, oid);
             }
 
+            /// Whether a live composite type has a field of type `oid`
+            /// (records lane: nested composite types).
+            pub fn fieldUses(self: *const Overlay, oid: u32) bool {
+                for (&self.items) |*v| {
+                    if (!v.live or v.kind != .composite_type) continue;
+                    const object = asObject(v);
+                    var fields = object.compositeFields();
+                    while (fields.next()) |field| if (field.oid == oid) return true;
+                }
+                return false;
+            }
+
             /// Op 70 against the overlay. `ctx` answers objectTableLive,
             /// objectTableColumns, objectSequenceLive, objectSchemaLive and
             /// objectOidTaken for the record so far, and notes allocated OIDs
@@ -3040,6 +3058,13 @@ pub fn Objects(comptime config: types.Config) type {
                 if (userType(o.kind) and (self.userTypeNameTaken(o.target, o.name.slice()) or self.userTypeNameTaken(o.target, o.arrayName()) or
                     ctx.objectRelationNameTaken(o.target, o.name.slice()) or ctx.objectRelationNameTaken(o.target, o.arrayName()))) return error.ChangeRecordConflict;
                 if (o.kind == .composite_type and ctx.objectSequenceNameTaken(o.target, o.name.slice())) return error.ChangeRecordConflict;
+                // Composite fields name live composite or row types (records lane).
+                if (o.kind == .composite_type) {
+                    var nested = o.compositeFields();
+                    while (nested.next()) |field| {
+                        if (types.typeFromOid(field.oid) == null and !ctx.compositeLive(field.oid)) return error.ChangeRecordConflict;
+                    }
+                }
                 for (&self.items) |*v| {
                     if (!v.live) continue;
                     const existing = asObject(v);

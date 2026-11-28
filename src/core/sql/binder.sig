@@ -5280,7 +5280,12 @@ pub fn Binder(comptime config: types.Config) type {
             var item = row.b;
             while (item != none) : (item = context.node(item).next) {
                 const field_node = context.node(item);
-                if (field_node.kind == .row_constructor) return error.UnsupportedStatement;
+                // A nested row is a record value (records lane): a pair of
+                // them compares with the record operators.
+                if (field_node.kind == .row_constructor) {
+                    if (field_node.ty != .record) try bindRecordValue(context, scope, item);
+                    continue;
+                }
                 // A clone of a bound field retains its scope and plan IDs.
                 // Only unresolved fields need binding again (literals are
                 // idempotent; a bound subquery must not be rebound as syntax).
@@ -7536,8 +7541,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const pending = context.node(item);
                 if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, scope, item);
                 const field = context.node(item);
-                // Records of records are not representable (no nesting).
-                if (field.ty == .record) return error.UnsupportedStatement;
+                // A record field nests (records lane; depth checked when
+                // the value is built).
+                if (field.ty == .record and field.kind == .row_constructor) try anonymousFields(context, item);
                 if (field.ty == .void) return error.UndefinedFunction;
                 constant = constant and isConstant(context, item);
                 count += 1;
@@ -7552,10 +7558,21 @@ pub fn Binder(comptime config: types.Config) type {
         /// that carries the declared typmod (record evaluation reads it).
         fn fieldCast(context: *const Context, id: u16, target: ast.Type, typmod: i32, mode: value.Context) Error!u16 {
             const n = context.node(id);
+            // A composite field takes a record or an untyped literal of its
+            // type (records lane: nested records).
+            if (target == .record) {
+                if (n.ty != .record and n.ty != .unknown) return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
+                const converted = try convertRecord(context, id, .record, typmod, mode);
+                if (converted != id) return converted;
+                const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = .record, .typmod = typmod, .a = id, .ty = .record });
+                context.node(cast_id).constant = isConstant(context, id);
+                try context.pool.raise(cast_id, id);
+                return cast_id;
+            }
             if (n.ty == .unknown) {
                 try coerce(context, id, target);
             } else if (n.ty == .record) {
-                return error.UnsupportedStatement;
+                return convertRecord(context, id, target, -1, mode);
             } else if (n.ty != target and !value.castable(n.ty, target, mode)) {
                 return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
             }
@@ -7579,8 +7596,8 @@ pub fn Binder(comptime config: types.Config) type {
                 const item = link.*;
                 if (item == none) return error.CannotCoerce;
                 const next = context.node(item).next;
-                const data_type = types.typeFromOid(field.oid) orelse return error.UnsupportedStatement;
-                const converted = try fieldCast(context, item, types.typeOfData(data_type), field.typmod, mode);
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                const converted = try fieldCast(context, item, typed.ty, typed.typmod, mode);
                 context.node(item).next = none;
                 context.node(converted).next = next;
                 link.* = converted;
@@ -7712,6 +7729,9 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             if (left.typmod == right.typmod) {
+                // record_eq over anonymous records cannot compare an untyped
+                // field (42883; records lane).
+                if (left.typmod <= 0 and (untypedField(context, a.*) or untypedField(context, b.*))) return error.UndefinedFunction;
                 if (left.kind == .row_constructor) try anonymousFields(context, a.*);
                 if (right.kind == .row_constructor) try anonymousFields(context, b.*);
                 return;
@@ -7725,6 +7745,17 @@ pub fn Binder(comptime config: types.Config) type {
             if (right.typmod > 0 and left.kind == .row_constructor) return sameFieldTypes(context, a.*, @intCast(right.typmod));
             if (left.kind == .row_constructor) try anonymousFields(context, a.*);
             if (right.kind == .row_constructor) try anonymousFields(context, b.*);
+        }
+
+        /// Whether a row constructor has a field still of unknown type.
+        fn untypedField(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            if (n.kind != .row_constructor) return false;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).ty == .unknown) return true;
+            }
+            return false;
         }
 
         /// The type OID of a value type (a record: its composite type's).
@@ -7862,8 +7893,8 @@ pub fn Binder(comptime config: types.Config) type {
                 while (fields.next()) |field| : (index += 1) {
                     const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
                     if (!hit) continue;
-                    const data_type = types.typeFromOid(field.oid) orelse return error.UnsupportedStatement;
-                    return .{ .index = index, .ty = types.typeOfData(data_type), .typmod = field.typmod, .name = field.name };
+                    const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                    return .{ .index = index, .ty = typed.ty, .typmod = typed.typmod, .name = field.name };
                 }
                 return null;
             }
@@ -7909,8 +7940,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..routine.out_count) |index| {
                     const hit = if (name) |wanted| types.same(routine.out_names[index].slice(), wanted) else index == want;
                     if (!hit) continue;
-                    const data_type = types.typeFromOid(routine.out_oids[index]) orelse return error.UnsupportedStatement;
-                    return .{ .index = index, .ty = types.typeOfData(data_type), .typmod = routine.out_typmods[index], .name = routine.out_names[index].slice() };
+                    const typed = types.oidType(routine.out_oids[index], routine.out_typmods[index]) orelse return error.UnsupportedStatement;
+                    return .{ .index = index, .ty = typed.ty, .typmod = typed.typmod, .name = routine.out_names[index].slice() };
                 }
             }
             return null;

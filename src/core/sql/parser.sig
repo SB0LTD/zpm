@@ -438,7 +438,11 @@ pub fn Parser(comptime config: types.Config) type {
             return .{ .spec = spec, .end = end };
         }
 
-        pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize };
+        pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize,
+            /// A composite (or table row) type's `[schema.]name` (records
+            /// lane): spec is `record` until the caller resolves it.
+            user_name: ast.Ident = .{},
+            user_schema: ast.Ident = .{} };
 
         /// One composite attribute in a body already delimited by CREATE
         /// TYPE. Use the same built-in names, arrays and typmods as columns.
@@ -447,15 +451,22 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
             if (self.current.kind == .end) return null;
             const name = try self.identifier();
+            var out: CompositeFieldAt = .{ .name = name, .spec = undefined, .next = null };
             if (!typeWord(self.current) and !(try self.catalogTypeAhead())) {
-                if (self.current.kind == .word or self.current.kind == .quoted_word) return error.UnsupportedStatement;
-                return error.Syntax;
-            }
-            const spec = try self.typeName();
-            if (self.current.kind == .end) return .{ .name = name, .spec = spec, .next = null };
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                // A user type name (records lane: nested composite fields).
+                out.user_name = try self.identifier();
+                if (try self.takeSymbol(.dot)) {
+                    out.user_schema = out.user_name;
+                    out.user_name = try self.identifier();
+                }
+                out.spec = .{ .ty = .record };
+            } else out.spec = try self.typeName();
+            if (self.current.kind == .end) return out;
             if (!try self.takeSymbol(.comma)) return error.UnsupportedStatement;
             if (self.current.kind == .end) return error.Syntax;
-            return .{ .name = name, .spec = spec, .next = self.current.start - self.current.prefix };
+            out.next = self.current.start - self.current.prefix;
+            return out;
         }
 
         fn statement(self: *Self) Error!Ast.Statement {

@@ -2043,7 +2043,8 @@ pub fn Eval(comptime config: types.Config) type {
             while (item != none) : (item = node(ctx, item).next) {
                 const field = node(ctx, item);
                 const cell = try eval(ctx, item);
-                const typmod: i32 = switch (field.kind) {
+                // A record field keeps its composite type (records lane).
+                const typmod: i32 = if (field.ty == .record) field.typmod else switch (field.kind) {
                     .cast, .column => field.typmod,
                     else => -1,
                 };

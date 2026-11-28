@@ -6397,7 +6397,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .composite_fields => |field_span| {
                     object.split = object.text_len;
-                    try self.encodeCompositeFields(source[field_span.start..][0..field_span.len], object);
+                    try self.encodeCompositeFields(source[field_span.start..][0..field_span.len], object, snap);
                 },
             }
             try self.reserveWrites(slot, 1);
@@ -6410,7 +6410,7 @@ pub fn Database(comptime config: Config) type {
             try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
         }
 
-        fn encodeCompositeFields(self: *Self, source: []const u8, object: *O.Object) Error!void {
+        fn encodeCompositeFields(self: *Self, source: []const u8, object: *O.Object, snap: Snapshot) Error!void {
             var next: ?usize = 0;
             var used: usize = 0;
             while (next) |position| {
@@ -6418,6 +6418,21 @@ pub fn Database(comptime config: Config) type {
                 if (object.composite_field_count == config.columns) return error.ColumnCapacity;
                 const name = identName(source, field.name);
                 if (name.len > config.text_bytes) return error.NameCapacity;
+                if (field.user_name.len != 0) {
+                    // A composite or table row type field (B11 wave 6,
+                    // records lane): its OID, typmod -1.
+                    var user: R.UserType = .{ .name = identName(source, field.user_name) };
+                    if (field.user_schema.len != 0) {
+                        user.has_schema = true;
+                        user.schema = identName(source, field.user_schema);
+                    }
+                    const oid = (try self.dependedCompositeOid(&user, snap)) orelse return error.UndefinedObject;
+                    try self.needTypeUsage(oid, snap);
+                    try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = name.slice(), .oid = oid, .typmod = -1 });
+                    object.composite_field_count += 1;
+                    next = field.next;
+                    continue;
+                }
                 const data_type = types.dataTypeOf(field.spec.ty);
                 if (!types.validTypeTypmod(config, data_type, field.spec.typmod)) return error.UnsupportedStatement;
                 try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = name.slice(), .oid = types.typeOid(data_type), .typmod = field.spec.typmod });
@@ -6618,6 +6633,25 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Whether a composite type (other than the catalog entries in
+        /// `except`) has a field of type `oid`: a visible one or one another
+        /// transaction is creating (records lane).
+        fn typeFieldUsed(self: *const Self, oid: u32, except: []const usize, snap: Snapshot) bool {
+            var latest = snap;
+            latest.csn = self.csn;
+            for (&self.catalog_objects.items, 0..) |*object, index| {
+                if (object.kind != .composite_type or std.mem.indexOfScalar(usize, except, index) != null) continue;
+                // Visible, committed after the snapshot, or another
+                // transaction's pending creation; not one this one dropped.
+                const pending = object.used and object.xmin_csn == 0 and !snap.own(object.xmin);
+                if (!O.visible(object, latest) and !O.visible(object, snap) and !pending) continue;
+                if (object.xmax.epoch != 0 and snap.own(object.xmax)) continue;
+                var fields = object.compositeFields();
+                while (fields.next()) |field| if (field.oid == oid) return true;
+            }
+            return false;
+        }
+
         /// Whether a live table has a column of composite type `oid` (B11
         /// wave 5, composite lane).
         fn compositeTypeUsed(self: *const Self, oid: u32) bool {
@@ -6685,6 +6719,13 @@ pub fn Database(comptime config: Config) type {
                     found[count] = index;
                     count += 1;
                 }
+            }
+            // A composite type another composite type's field uses (records
+            // lane), unless the same statement drops that one too.
+            for (found[0..count]) |index| {
+                const object = &self.catalog_objects.items[index];
+                if (object.kind == .composite_type and self.typeFieldUsed(object.oid, found[0..count], snap))
+                    return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             try self.reserveWrites(slot, count);
             for (found[0..count]) |index| self.objectDelete(slot, index, snap);
@@ -12027,8 +12068,8 @@ pub fn Database(comptime config: Config) type {
                 var fields = object.compositeFields();
                 var ordinal: i64 = 1;
                 while (fields.next()) |field| : (ordinal += 1) {
-                    const data_type = types.typeFromOid(field.oid) orelse return error.UndefinedObject;
-                    try attributeRow(sink, relation, field.name, data_type, field.typmod, ordinal, .{});
+                    const typed = types.oidType(field.oid, field.typmod) orelse return error.UndefinedObject;
+                    try attributeRow(sink, relation, field.name, types.dataTypeOf(typed.ty), typed.typmod, ordinal, .{});
                 }
             }
         }
@@ -13876,7 +13917,7 @@ pub fn Database(comptime config: Config) type {
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
                 const row_type = row_types.rowTypeOf(table.oid);
-                if (self.rowTypeColumnUsed(slot, row_type, index) or self.routineUsesType(row_type, snap)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
+                if (self.rowTypeColumnUsed(slot, row_type, index) or self.routineUsesType(row_type, snap) or self.typeFieldUsed(row_type, &.{}, snap)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             // Owned identity sequences go with the table (DROP ... CASCADE of
             // the dependency), encoded before the table.
@@ -20095,7 +20136,8 @@ pub fn Database(comptime config: Config) type {
             while (fields.next()) |field| : (position += 1) {
                 if (position == cells.len) return error.InvalidFunctionDefinition;
                 const value = try self.castCell(cells[position], tys[position], field.oid, field.typmod);
-                try builder.append(types.typeFromOid(field.oid) orelse return error.UnsupportedStatement, field.typmod, &value);
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &value);
             }
             if (position != cells.len) return error.InvalidFunctionDefinition;
             return .{ .record = out };

@@ -523,13 +523,20 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // field its type OID u32, typmod i32 and value (no records).
                 .record => |*fields| {
                     const bytes = fields.slice();
-                    try writer.int(u8, 57);
+                    // Tag 49 (B11 wave 6, records lane): the same layout
+                    // with record fields (composite type OID or 2249, typmod,
+                    // a tag 57 / 49 value); flat records keep tag 57.
+                    var nested = false;
+                    var probe = V.Records.Reader.init(bytes);
+                    var seen: V.Records.Field = .{};
+                    while (probe.next(&seen)) nested = nested or seen.data_type == .record;
+                    try writer.int(u8, if (nested) 49 else 57);
                     try writer.int(u32, V.Records.typeOf(bytes));
                     try writer.int(u8, @intCast(V.Records.count(bytes)));
                     var reader = V.Records.Reader.init(bytes);
                     var item: V.Records.Field = .{};
                     while (reader.next(&item)) {
-                        try writer.int(u32, types.typeOid(item.data_type));
+                        try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else types.typeOid(item.data_type));
                         try writer.int(i32, item.typmod);
                         try encodeValue(writer, &item.cell);
                     }
@@ -1137,6 +1144,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     self.next_oid.* = @max(self.next_oid.*, oid + 1);
                 }
 
+                /// A live composite or table row type (records lane: the
+                /// fields of a composite type).
+                pub fn compositeLive(self: *const @This(), oid: u32) bool {
+                    return rowTypeLive(self.scratch, oid);
+                }
+
                 pub fn objectTableLive(self: *const @This(), oid: u32) bool {
                     return self.objectTableColumns(oid) != null;
                 }
@@ -1484,6 +1497,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 46 => .{ .macaddr8 = (try reader.take(8))[0..8].* },
                 40 => try decodeMultirange(reader),
                 57 => try decodeRecord(reader),
+                49 => try decodeNestedRecord(reader),
                 41 => blk: {
                     const len = try reader.int(u32);
                     if (len > config.text_bytes) return error.ChangeRecordConflict;
@@ -1620,6 +1634,73 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
                 V.validate(&member, &cell) catch return error.InvalidChangeRecord;
                 builder.append(data_type, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+            }
+            return .{ .record = out };
+        }
+
+        /// Value tag 49 (B11 wave 6, records lane): a record with record
+        /// fields. Each record field names a composite type OID with that
+        /// OID as its typmod, or `record` (2249) with typmod -1, and holds
+        /// NULL, a flat tag-57 record or another tag-49 record of that type
+        /// (any type for `record`). Decoded with an explicit stack of at
+        /// most record_depth levels into one output (no recursion).
+        noinline fn decodeNestedRecord(reader: *Reader) Error!V.Cell {
+            const type_oid = try reader.int(u32);
+            if (type_oid != types.record_oid and (type_oid < first_oid or type_oid > 0x7fffffff)) return error.InvalidChangeRecord;
+            var out: V.Text = .{};
+            var builder = V.Records.NestedBuilder.begin(&out, type_oid) catch return error.ChangeRecordConflict;
+            var remaining: [config.record_depth]usize = undefined;
+            remaining[0] = try reader.int(u8);
+            var depth: usize = 1;
+            while (depth != 0) {
+                if (remaining[depth - 1] == 0) {
+                    depth -= 1;
+                    if (depth != 0) builder.close() catch return error.ChangeRecordConflict;
+                    continue;
+                }
+                remaining[depth - 1] -= 1;
+                const field_oid = try reader.int(u32);
+                const typmod = try reader.int(i32);
+                const tag = if (reader.position < reader.bytes.len) reader.bytes[reader.position] else return error.InvalidChangeRecord;
+                if (types.typeFromOid(field_oid)) |data_type| {
+                    if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
+                    if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
+                    if (tag == 57 or tag == 49) return error.InvalidChangeRecord;
+                    const cell = (try decodeValue(reader)).cell;
+                    if (cell != .null_value and @as(V.CellTag, cell) != V.cellTag(data_type)) return error.InvalidChangeRecord;
+                    const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
+                    V.validate(&member, &cell) catch return error.InvalidChangeRecord;
+                    builder.append(data_type, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                    continue;
+                }
+                // A record field: its type and typmod agree.
+                if (field_oid == types.record_oid) {
+                    if (typmod != -1) return error.InvalidChangeRecord;
+                } else if (field_oid < first_oid or field_oid > 0x7fffffff or typmod != @as(i64, field_oid)) return error.InvalidChangeRecord;
+                switch (tag) {
+                    0 => {
+                        reader.position += 1;
+                        const nothing: V.Cell = .null_value;
+                        builder.append(.record, typmod, &nothing) catch return error.InvalidChangeRecord;
+                    },
+                    57 => {
+                        reader.position += 1;
+                        const cell = try decodeRecord(reader);
+                        if (field_oid != types.record_oid and V.Records.typeOf(cell.record.slice()) != field_oid) return error.InvalidChangeRecord;
+                        builder.append(.record, typmod, &cell) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                    },
+                    49 => {
+                        reader.position += 1;
+                        if (depth == config.record_depth) return error.InvalidChangeRecord;
+                        const nested_oid = try reader.int(u32);
+                        if (field_oid != types.record_oid and nested_oid != field_oid) return error.InvalidChangeRecord;
+                        if (nested_oid != types.record_oid and (nested_oid < first_oid or nested_oid > 0x7fffffff)) return error.InvalidChangeRecord;
+                        builder.open(typmod, nested_oid) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
+                        remaining[depth] = try reader.int(u8);
+                        depth += 1;
+                    },
+                    else => return error.InvalidChangeRecord,
+                }
             }
             return .{ .record = out };
         }
@@ -2358,7 +2439,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // Its row type outlives no column or routine (B11
                         // wave 6, records lane).
                         const row_type = @import("row_types.sig").rowTypeOf(scratch.tables[index].oid);
-                        if (compositeInUse(scratch, row_type) or RC.overlayUsesType(&scratch.objects, row_type)) return error.ChangeRecordConflict;
+                        if (compositeInUse(scratch, row_type) or RC.overlayUsesType(&scratch.objects, row_type) or scratch.object_overlay.fieldUses(row_type)) return error.ChangeRecordConflict;
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
                         const index = try findVTable(scratch, try reader.int(u32));
@@ -2693,7 +2774,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             }
                         }
                         // A composite type a live column uses stays (composite lane).
-                        if (key.kind == .composite_type and (compositeInUse(scratch, key.oid) or RC.overlayUsesType(&scratch.objects, key.oid))) return error.ChangeRecordConflict;
+                        if (key.kind == .composite_type and (compositeInUse(scratch, key.oid) or RC.overlayUsesType(&scratch.objects, key.oid) or scratch.object_overlay.fieldUses(key.oid))) return error.ChangeRecordConflict;
                         check_collations = check_collations or key.kind == .collation;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;

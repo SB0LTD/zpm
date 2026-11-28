@@ -12,9 +12,9 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false,
-    .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 2048, .routines = 32, .triggers = 2, .rules = 1, .casts = 4,
-    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 64 });
+const DB = sql.Database(.{ .tables = 24, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false,
+    .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 2048, .routines = 64, .triggers = 2, .rules = 1, .casts = 4,
+    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 96 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -411,11 +411,106 @@ fn compositeResults() !void {
     try sameState(&.{ "SELECT * FROM rb1(3)", "SELECT rb2(2)", "SELECT * FROM rd2()", "SELECT * FROM rc3()" });
 }
 
+// ---- nested records ------------------------------------------------------------
+
+/// Records of records: ROW(ROW(...)), composite types with composite fields,
+/// tables storing them, whole rows holding them, record_out / record_in quoting,
+/// comparisons (a nested pair compares as records) and SELECT INTO a record.
+fn nestedRecords() !void {
+    try expect("SELECT ROW(ROW(1,2),3)", "(\"(1,2)\",3)");
+    try expect("SELECT ROW(ROW(1,'a b'),'c\"d', NULL)", "(\"(1,\"\"a b\"\")\",\"c\"\"d\",)");
+    try expect("SELECT pg_typeof(ROW(ROW(1,2),3)), (ROW(ROW(1,2),3)).f1", "record|(1,2)");
+    try fails("SELECT ((ROW(ROW(1,2),3)).f1).f2", error.ColumnNotFound);
+    try expect("SELECT ROW(ROW(1,2),3)=ROW(ROW(1,2),3)", "t");
+    try expect("SELECT ROW(ROW(1,2),3) < ROW(ROW(1,3),0)", "t");
+    try expect("SELECT ROW(ROW(1,NULL::int),3) = ROW(ROW(1,NULL::int),3)", "t");
+    try expect("SELECT ROW(ROW(NULL,NULL)) IS NULL, ROW(ROW(NULL,NULL)) IS NOT NULL", "f|t");
+    try expect("SELECT row_to_json(ROW(ROW(1,2),3))", "{\"f1\":{\"f1\":1,\"f2\":2},\"f2\":3}");
+    try run("CREATE TYPE npt AS (x INT, y TEXT)");
+    try run("CREATE TYPE nwrap AS (p npt, n INT)");
+    try expect("SELECT ROW(ROW(1,'a'), 2)::nwrap", "(\"(1,a)\",2)");
+    try expect("SELECT (ROW(ROW(1,'a'), 2)::nwrap).p, ((ROW(ROW(1,'a'), 2)::nwrap).p).y", "(1,a)|a");
+    try expect("SELECT '(\"(5,q)\",7)'::nwrap", "(\"(5,q)\",7)");
+    try expect("SELECT ('(\"(5,q)\",7)'::nwrap).p.x", "5");
+    try expect("SELECT (('(\"(5,q)\",7)'::nwrap).p).x", "5");
+    try expect("SELECT '(\"(5,\"\"q r\"\")\",7)'::nwrap", "(\"(5,\"\"q r\"\")\",7)");
+    try expect("SELECT ROW(NULL, 3)::nwrap, ROW(NULL, 3)::nwrap IS NULL", "(,3)|f");
+    try expect("SELECT ROW(ROW(1,'a'), 2)::nwrap = ROW(ROW(1,'a'), 2)::nwrap, ROW(ROW(1,'a'), 2)::nwrap < ROW(ROW(1,'b'), 0)::nwrap", "t|t");
+    try expect("SELECT attname, atttypid = 'npt'::regtype FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'nwrap') ORDER BY attnum", "p|t;n|f");
+    try run("CREATE TABLE ntw(id INT, w nwrap)");
+    try run("INSERT INTO ntw VALUES (1, ROW(ROW(1,'a'),2)), (2, '(\"(3,b)\",4)'), (3, ROW(NULL, 5)), (4, NULL)");
+    try expect("SELECT * FROM ntw ORDER BY id", "1|(\"(1,a)\",2);2|(\"(3,b)\",4);3|(,5);4|NULL");
+    try expect("SELECT id, (w).p, ((w).p).x, (w).n FROM ntw ORDER BY id", "1|(1,a)|1|2;2|(3,b)|3|4;3|NULL|NULL|5;4|NULL|NULL|NULL");
+    try expect("SELECT ntw FROM ntw ORDER BY id", "(1,\"(\"\"(1,a)\"\",2)\");(2,\"(\"\"(3,b)\"\",4)\");(3,\"(,5)\");(4,)");
+    try expect("SELECT row_to_json(ntw) FROM ntw ORDER BY id", "{\"id\":1,\"w\":{\"p\":{\"x\":1,\"y\":\"a\"},\"n\":2}};{\"id\":2,\"w\":{\"p\":{\"x\":3,\"y\":\"b\"},\"n\":4}};{\"id\":3,\"w\":{\"p\":null,\"n\":5}};{\"id\":4,\"w\":null}");
+    try fails("DROP TYPE npt", error.DependentObjects);
+    try run("CREATE TABLE ninner(a INT, b TEXT)");
+    try run("CREATE TABLE nouter(id INT, r ninner)");
+    try run("INSERT INTO nouter VALUES (1, ROW(1,'x'))");
+    try expect("SELECT nouter FROM nouter", "(1,\"(1,x)\")");
+    try expect("SELECT row_to_json(nouter) FROM nouter", "{\"id\":1,\"r\":{\"a\":1,\"b\":\"x\"}}");
+    try run("CREATE TYPE nwrap2 AS (q ninner)");
+    try fails("DROP TABLE ninner", error.DependentObjects);
+    try run("CREATE FUNCTION nd4(OUT p npt, OUT q INT) LANGUAGE plpgsql AS $$BEGIN p := ROW(3,'w'); q := 4; END$$");
+    try expect("SELECT (nd4()).p, nd4()", "(3,w)|(\"(3,w)\",4)");
+    try run("CREATE FUNCTION nc5b() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN SELECT ROW(7,'w')::npt INTO r; RETURN r::text; END$$");
+    try expect("SELECT nc5b()", "(\"(7,w)\")");
+    try expect("SELECT ROW(ROW(ROW(ROW(ROW(ROW(ROW(ROW(1)))))))) ", "(\"(\"\"(\"\"\"\"(\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(1)\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\")\"\"\"\")\"\")\")");
+    try expect("SELECT ROW(ROW(ROW(ROW(ROW(ROW(ROW(1)))))))", "(\"(\"\"(\"\"\"\"(\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(1)\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\")\"\"\"\")\"\")\")");
+    try fails("SELECT ROW(ROW(1,NULL),3) = ROW(ROW(1,NULL),3)", error.UndefinedFunction);
+    try expect("SELECT ROW(1, ROW(2,3)) IN (ROW(1, ROW(2,3)), ROW(0, ROW(0,0)))", "t");
+    try expect("SELECT ROW(1, ROW(2,3)) IS DISTINCT FROM ROW(1, ROW(2,NULL::int))", "t");
+    try expect("SELECT ROW(ROW(1,2)) BETWEEN ROW(ROW(0,0)) AND ROW(ROW(5,5))", "t");
+    try run("CREATE FUNCTION nc5g() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN SELECT ROW(7,'w')::npt AS q INTO r; RETURN (r.q).y; END$$");
+    try expect("SELECT nc5g()", "w");
+    try run("CREATE FUNCTION nc5h() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN SELECT ROW(7,'w')::npt AS q, 5 AS n INTO r; RETURN r.n || (r.q).x; END$$");
+    try fails("SELECT nc5h()", error.UndefinedFunction);
+    try run("CREATE FUNCTION nc5i() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN r := ROW(7,'w')::npt; RETURN r.y; END$$");
+    try expect("SELECT nc5i()", "w");
+    try run("CREATE FUNCTION nc5j() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN SELECT 1 AS a, 'b' AS b INTO r; RETURN r::text; END$$");
+    try expect("SELECT nc5j()", "(1,b)");
+    try sameState(&.{ "SELECT * FROM ntw ORDER BY id", "SELECT nouter FROM nouter", "SELECT ROW(ROW(1,'a'), 2)::nwrap" });
+}
+
+// ---- change-log validation of nested records ---------------------------------
+
+/// Value tag 49 (a record with record fields): a record field's typmod is
+/// its composite type, the nested record is of that type, and a built-in
+/// field holds no record.
+fn nestedCorruption() !void {
+    var bytes: [4096]u8 = undefined;
+    const wrap = try typeOid("nwrap");
+    const inner = try typeOid("npt");
+    const used = try captured("INSERT INTO ntw VALUES (10, ROW(ROW(7,'q'),8))", &bytes);
+    const head = [_]u8{49} ++ le32(wrap) ++ [_]u8{2} ++ le32(inner);
+    const at = find(bytes[0..used], &head) orelse return error.RecordTagMissing;
+    const typmod = at + head.len;
+    const nested = typmod + 4;
+    // The field's typmod must be its composite type.
+    bytes[typmod..][0..4].* = le32(0xffffffff);
+    try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
+    bytes[typmod..][0..4].* = le32(inner);
+    // The nested record must be of the field's type.
+    try check(bytes[nested] == 57);
+    bytes[nested + 1 ..][0..4].* = le32(wrap);
+    try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
+    bytes[nested + 1 ..][0..4].* = le32(inner);
+    // A built-in field type cannot hold a record.
+    bytes[at + 6 ..][0..4].* = le32(23);
+    try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
+    bytes[at + 6 ..][0..4].* = le32(inner);
+    try replica.applyChangeRecord(bytes[0..used], &scratch);
+    records_applied += 1;
+    try sameState(&.{"SELECT id, w FROM ntw ORDER BY id"});
+}
+
 fn contract() !void {
     try rowTypes();
     try tableTypeUses();
     try variables();
     try compositeResults();
+    try nestedRecords();
+    try nestedCorruption();
 }
 
 pub fn main(init: std.process.Init) !void {
