@@ -496,7 +496,10 @@ pub fn Parser(comptime config: types.Config) type {
             return id;
         }
 
-        pub const TypeAt = struct { spec: TypeSpec, end: usize };
+        pub const TypeAt = struct { spec: TypeSpec, end: usize,
+            /// A PL/pgSQL declaration's domain (or domain array type) OID
+            /// (B11 wave 6, domain-routines lane); 0 for others.
+            domain: u32 = 0 };
 
         /// A type name starting at `start` (routine argument and variable
         /// declarations); returns it and the offset after it.

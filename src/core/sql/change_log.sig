@@ -1136,7 +1136,26 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 pub fn compositeLive(self: @This(), oid: u32) bool {
                     return rowTypeLive(self.scratch, oid);
                 }
+
+                /// A live type a routine signature may name: a composite or
+                /// row type, a domain or enum type or an array type of one
+                /// (B11 wave 6, domain-routines lane).
+                pub fn userTypeLive(self: @This(), oid: u32) bool {
+                    return rowTypeLive(self.scratch, oid) or scalarTypeLive(self.scratch, oid);
+                }
+
+                /// A live domain or enum array type (VARIADIC).
+                pub fn userArrayTypeLive(self: @This(), oid: u32) bool {
+                    const overlay = &self.scratch.object_overlay;
+                    return overlay.domainArrayLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1));
+                }
             };
+        }
+
+        /// A live domain or enum type, or an array type of one (domain-routines lane).
+        fn scalarTypeLive(scratch: *const Scratch, oid: u32) bool {
+            const overlay = &scratch.object_overlay;
+            return overlay.domainTypeLive(oid) or overlay.enumLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1));
         }
 
         /// A composite column's type (its typmod) is a live composite type
@@ -2483,6 +2502,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             // A dropped domain version: every live domain column still
             // names a live domain at the end (domains lane).
             var check_domain_columns = false;
+            // A dropped domain or enum version: every live routine still
+            // names live types at the end (domain-routines lane).
+            var check_routine_types = false;
             var check_large_object_grants = false;
             // A collation dropped (or replaced: ALTER COLLATION) by the
             // record: no live column may name it afterwards (B11 wave 6).
@@ -2910,6 +2932,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         // A domain a live column uses stays, unless a later
                         // version of it follows in this record (domains lane).
                         if ((key.kind == .domain or key.kind == .enum_type) and domainInUse(scratch, key.oid)) check_domain_columns = true;
+                        if (key.kind == .domain or key.kind == .enum_type) check_routine_types = true;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;
                         check_large_object_grants = check_large_object_grants or key.kind == .large_object_acl or key.kind == .builtin_routine_acl;
@@ -2951,6 +2974,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (enumColumn(column.data_type) and !scratch.object_overlay.enumLive(@intCast(column.typmod))) return error.ChangeRecordConflict;
                 }
             };
+            if (check_routine_types) {
+                const checks: ObjectChecks(@TypeOf(db)) = .{ .db = db, .scratch = scratch };
+                if (!RC.overlayTypesLive(&scratch.objects, checks)) return error.ChangeRecordConflict;
+            }
             if (!base_image and check_large_object_grants) try scratch.object_overlay.verifyLargeObjectGrants();
             try scratch.large_pages.finish(db, &scratch.object_overlay);
             if (check_routine_references or check_schema_owners) try RC.finishOverlay(&scratch.objects, &scratch.object_overlay);

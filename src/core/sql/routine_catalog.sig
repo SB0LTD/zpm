@@ -58,6 +58,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const value_module = @import("value.sig");
 const privilege_graph = @import("privilege_graph.sig");
+const routine_types = @import("routine_types.sig");
 const execute_privilege = @import("catalog_objects.sig").priv_execute;
 const storage = @import("storage.sig");
 const Error = types.Error;
@@ -751,7 +752,10 @@ pub fn Catalog(comptime config: types.Config) type {
         /// empty), its type and whether it is an untyped literal or NULL.
         pub const Supplied = struct { name: Name = .{}, ty: types.Type = .unknown, unknown: bool = false,
             /// A record's composite type OID (-1 anonymous; composite lane).
-            typmod: i32 = -1 };
+            typmod: i32 = -1,
+            /// A domain value's domain (or domain array type) OID; 0 for
+            /// others (B11 wave 6, domain-routines lane).
+            nominal: u32 = 0 };
 
         pub const default_slot: u8 = 0xff;
         pub const expanded_slot: u8 = 0xfe;
@@ -766,9 +770,26 @@ pub fn Catalog(comptime config: types.Config) type {
             expand_from: usize = 0,
             expanded: bool = false,
             exact: usize = 0,
+            /// Every supplied argument has exactly its parameter's type
+            /// (func_get_detail's exact match; domains count as themselves).
+            identical: bool = false,
         };
 
-        pub const Param = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: bool = false, input: u8 = default_slot };
+        pub const Param = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: bool = false, input: u8 = default_slot,
+            /// The value type of a domain or enum parameter (B11 wave 6,
+            /// domain-routines lane), set by resolveParams; null for others.
+            value: ?routine_types.ValueType = null };
+
+        /// Resolves the domain and enum parameters of `params` against the
+        /// catalog objects `items` (matchCall needs their value types).
+        pub fn resolveParams(params: []Param, items: anytype) void {
+            for (params) |*param| {
+                param.value = null;
+                if (!userTypeOid(param.oid)) continue;
+                const typed = routine_types.resolve(items, param.oid, param.typmod) orelse continue;
+                if (typed.scalarUser()) param.value = typed;
+            }
+        }
 
         /// The parameters a call fills: the inputs, or for CALL every
         /// IN, INOUT, VARIADIC and OUT parameter in declaration order (an
@@ -844,9 +865,22 @@ pub fn Catalog(comptime config: types.Config) type {
                 if (out.slots[position] == default_slot and !param.default) return false;
             }
             // Types.
+            out.identical = supplied.len != 0;
             for (params, 0..) |param, position| {
                 const slot = out.slots[position];
                 if (slot == default_slot) continue;
+                if (slot == expanded_slot or suppliedOid(supplied[slot]) != param.oid) out.identical = false;
+                // A domain or enum parameter (domain-routines lane).
+                if (param.value) |typed| {
+                    if (slot == expanded_slot) {
+                        // VARIADIC elements of an enum or domain array.
+                        const element = types.elementType(typed.ty) orelse return false;
+                        for (supplied[out.expand_from..]) |arg| if (!acceptsElement(arg, element, &typed, &out.exact)) return false;
+                        continue;
+                    }
+                    if (!acceptsUser(supplied[slot], param.oid, &typed, &out.exact)) return false;
+                    continue;
+                }
                 // A composite parameter (composite lane): the same type is
                 // exact; an anonymous record or untyped literal may convert.
                 if (userTypeOid(param.oid)) {
@@ -869,10 +903,62 @@ pub fn Catalog(comptime config: types.Config) type {
             return true;
         }
 
-        /// More exact matches win; at a tie PostgreSQL prefers a candidate
-        /// that needs no variadic expansion (else the call is ambiguous).
+        /// An argument of exactly the candidate's types wins (PostgreSQL
+        /// looks for one before func_select_candidate); then more exact
+        /// matches win; at a tie PostgreSQL prefers a candidate that needs no
+        /// variadic expansion (else the call is ambiguous).
         pub fn betterMatch(a: *const Match, b: *const Match) bool {
+            if (a.identical != b.identical) return a.identical;
             return a.exact > b.exact or (a.exact == b.exact and !a.expanded and b.expanded);
+        }
+
+        /// The type OID a supplied argument has (0: an untyped literal).
+        fn suppliedOid(arg: Supplied) u32 {
+            if (arg.unknown or arg.ty == .unknown) return 0;
+            if (arg.nominal != 0) return arg.nominal;
+            if (arg.ty == .record) return types.recordTypeOid(arg.typmod);
+            if (types.enumType(arg.ty)) return if (arg.typmod > 0) @as(u32, @intCast(arg.typmod)) + @intFromBool(arg.ty != .enum_value) else 0;
+            return types.typeOid(types.dataTypeOf(arg.ty));
+        }
+
+        /// A VARIADIC element for an enum array (that enum: exact) or a
+        /// domain array (its value type's element, implicitly).
+        fn acceptsElement(arg: Supplied, element: types.Type, typed: *const routine_types.ValueType, exact: *usize) bool {
+            if (arg.unknown or arg.ty == .unknown) return true;
+            if (typed.kind == .enum_array) {
+                if (arg.ty != .enum_value or arg.typmod != typed.typmod) return false;
+                exact.* += 2;
+                return true;
+            }
+            if (types.enumType(element) or element == .record) return arg.ty == element and arg.typmod == typed.typmod;
+            return arg.ty == element or value_module.castable(arg.ty, element, .implicit);
+        }
+
+        /// A domain or enum parameter (B11 wave 6, domain-routines lane): an
+        /// enum takes its own type (exact, as a domain over it reduced to
+        /// its base type) and untyped literals; a domain takes itself, its
+        /// base type and whatever converts to the base type implicitly, but
+        /// never counts as an exact type (func_select_candidate reduces the
+        /// input to its base type, not the candidate's domain).
+        fn acceptsUser(arg: Supplied, oid: u32, typed: *const routine_types.ValueType, exact: *usize) bool {
+            if (arg.unknown or arg.ty == .unknown) return true;
+            if (arg.nominal == oid) return true;
+            switch (typed.kind) {
+                .enum_type, .enum_array => {
+                    if (arg.ty != typed.ty or arg.typmod != typed.typmod) return false;
+                    exact.* += 2;
+                    return true;
+                },
+                .domain, .domain_array => {
+                    // A domain over an enum or composite type takes values
+                    // of that type only.
+                    if (types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty))
+                        return arg.ty == typed.ty and (arg.typmod == typed.typmod or (typed.ty == .record and arg.typmod <= 0));
+                    if (arg.ty == typed.ty) return true;
+                    return value_module.castable(arg.ty, typed.ty, .implicit);
+                },
+                else => return false,
+            }
         }
 
         fn accepts(arg: Supplied, to: types.Type, exact: *usize) bool {
@@ -1115,16 +1201,29 @@ pub fn Catalog(comptime config: types.Config) type {
             return types.typeFromOid(oid) == null and oid >= 16384 and oid != 0xffffffff;
         }
 
-        /// Every composite type a routine's signature names is live.
+        /// Every user type a routine's signature names is live: a composite
+        /// or row type, a domain or enum type or an array type of one (B11
+        /// wave 6, domain-routines lane).
         fn compositeTypesLive(item: *const Routine, context: anytype) bool {
-            for (item.arg_oids[0..item.arg_count]) |oid| if (userTypeOid(oid) and !context.compositeLive(oid)) return false;
-            for (item.out_oids[0..item.out_count]) |oid| if (userTypeOid(oid) and !context.compositeLive(oid)) return false;
-            if (userTypeOid(item.return_oid) and !context.compositeLive(item.return_oid)) return false;
+            for (item.arg_oids[0..item.arg_count]) |oid| if (userTypeOid(oid) and !context.userTypeLive(oid)) return false;
+            for (item.out_oids[0..item.out_count]) |oid| if (userTypeOid(oid) and !context.userTypeLive(oid)) return false;
+            if (userTypeOid(item.return_oid) and !context.userTypeLive(item.return_oid)) return false;
             return true;
         }
 
         /// Whether a live routine or cast of the overlay names composite
         /// type `oid`.
+        /// Every live routine of the overlay names live user types (its
+        /// inputs and result; B11 wave 6, domain-routines lane).
+        pub fn overlayTypesLive(overlay: *const Overlay, context: anytype) bool {
+            for (&overlay.objects) |*object| {
+                if (!object.live or object.class != .routine) continue;
+                if (userTypeOid(object.return_oid) and !context.userTypeLive(object.return_oid)) return false;
+                for (object.arg_oids[0..object.arg_count]) |arg| if (userTypeOid(arg) and !context.userTypeLive(arg)) return false;
+            }
+            return true;
+        }
+
         pub fn overlayUsesType(overlay: *const Overlay, oid: u32) bool {
             for (&overlay.objects) |*object| {
                 if (!object.live or (object.class != .routine and object.class != .cast)) continue;
@@ -1254,7 +1353,11 @@ pub fn Catalog(comptime config: types.Config) type {
             // VARIADIC: only the last input, an array.
             for (out.arg_modes[0..out.arg_count], 0..) |mode, index| {
                 if (mode != 'v') continue;
-                if (index + 1 != out.arg_count or types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
+                if (index + 1 != out.arg_count) return error.InvalidChangeRecord;
+                // A domain's or enum's array type (domain-routines lane):
+                // validateOp checks it against the catalog.
+                if (userTypeOid(out.arg_oids[index])) continue;
+                if (types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
             }
             for (out.param_modes[0..count]) |mode| if (mode == 't' and !out.retset) return error.InvalidChangeRecord;
             out.default_count = try ext.int(u8);
@@ -1506,6 +1609,8 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (item.oid < 16384 or item.oid == 0xffffffff or overlayHas(overlay, item.oid) or context.oidTaken(item.oid)) return error.ChangeRecordConflict;
                     if (!context.namespaceKnown(item.namespace)) return error.ChangeRecordConflict;
                     if (!compositeTypesLive(&item, context)) return error.ChangeRecordConflict;
+                    // A VARIADIC user type is a live domain or enum array type.
+                    if (item.variadic() and userTypeOid(item.arg_oids[item.arg_count - 1]) and !context.userArrayTypeLive(item.arg_oids[item.arg_count - 1])) return error.ChangeRecordConflict;
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .routine and object.namespace == item.namespace and types.same(object.name.slice(), item.name.slice()) and
                             sameArgs(object.arg_oids[0..object.arg_count], item.args())) return error.ChangeRecordConflict;

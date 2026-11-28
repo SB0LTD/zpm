@@ -580,16 +580,17 @@ New SQLSTATE mappings: none. Used: 42846, 42809, 42703, 42804, 42P16,
 
 Not covered (open):
 
-- Domain and enum table columns. (Records of records, arrays of
-  composite types and table row types: the records lane below.)
+- (Domain and enum table columns: the wave-6 domains lane; records of
+  records, arrays of composite types and table row types: the records lane
+  below.)
 - `(ROW(1,'a')).*` on a constant row constructor works here where
   PostgreSQL raises XX000.
 - DROP TYPE ... CASCADE over columns, routines or casts (0A000); field
   assignment in UPDATE (`SET d.body = ...`). (`FOR r IN SELECT` loops:
   wave 6, routines lane.)
-- S211's probe also creates a domain over NUMERIC(10,2) and a function
-  returning it: domains support only integer bases with a comparison CHECK
-  (0A000), so that probe stays open although CREATE / DROP CAST pass.
+- (S211's probe, a function returning a domain over NUMERIC(10,2), passes
+  since wave 6: domain and enum types in routine signatures and PL/pgSQL
+  are docs/SQL_DOMAINS.md's "Routines" section.)
 - A set-returning call nested in another one's arguments
   (`generate_series(1, generate_series(1, 3))`) is 0A000 where PostgreSQL
   stacks ProjectSet nodes. JSON set-returning functions (json_each,

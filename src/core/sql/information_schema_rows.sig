@@ -361,7 +361,9 @@ pub fn Rows(comptime config: types.Config) type {
 
                 /// A composite type's schema and name (composite lane): a
                 /// composite column's typmod, or a routine type's OID.
-                const UserType = struct { schema: []const u8, name: []const u8 };
+                const UserType = struct { schema: []const u8, name: []const u8,
+                    /// A domain's or enum's array type (domain-routines lane).
+                    array: bool = false };
 
                 fn compositeType(self: *const Self, oid: u32) ?UserType {
                     // A table's row type (records lane).
@@ -372,6 +374,21 @@ pub fn Rows(comptime config: types.Config) type {
                     const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
                     const object = &self.objects().items[index];
                     return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
+                }
+
+                /// A routine result's or parameter's user type: a composite or
+                /// row type, a domain or an enum type (B11 wave 6,
+                /// domain-routines lane: USER-DEFINED with the type as udt).
+                fn signatureUserType(self: *const Self, oid: u32) ?UserType {
+                    if (self.compositeType(oid)) |known| return known;
+                    if (self.objects().byOid(.domain, oid, self.snap) orelse self.objects().byOid(.enum_type, oid, self.snap)) |index| {
+                        const object = &self.objects().items[index];
+                        return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
+                    }
+                    // Their array types: ARRAY with the array type as udt.
+                    const index = self.objects().byOid(.domain, oid -% 1, self.snap) orelse self.objects().byOid(.enum_type, oid -% 1, self.snap) orelse return null;
+                    const object = &self.objects().items[index];
+                    return .{ .schema = self.namespaceName(object.target), .name = object.arrayName(), .array = true };
                 }
 
                 /// The array type over composite or row type `oid` (records
@@ -1816,8 +1833,8 @@ pub fn Rows(comptime config: types.Config) type {
                         cells[5] = try self.text(routine.name);
                         cells[6] = try static(if (procedure) "PROCEDURE" else "FUNCTION");
                         if (!procedure) {
-                            const composite = self.compositeType(routine.result);
-                            cells[13] = try static(if (composite != null) "USER-DEFINED" else typeDataName(routine.result));
+                            const composite = self.signatureUserType(routine.result);
+                            cells[13] = try static(if (composite) |known| (if (known.array) "ARRAY" else "USER-DEFINED") else typeDataName(routine.result));
                             cells[28] = try self.catalogName();
                             cells[29] = if (composite) |known| try self.text(known.schema) else try static("pg_catalog");
                             cells[30] = if (composite) |known| try self.text(known.name) else try static(typeUdtName(routine.result));
@@ -1910,8 +1927,8 @@ pub fn Rows(comptime config: types.Config) type {
                             cells[5] = try yesNo(false);
                             cells[6] = try yesNo(false);
                             if (parameter.name.len != 0) cells[7] = try self.text(parameter.name);
-                            const composite = self.compositeType(parameter.oid);
-                            cells[8] = try static(if (composite != null) "USER-DEFINED" else typeDataName(parameter.oid));
+                            const composite = self.signatureUserType(parameter.oid);
+                            cells[8] = try static(if (composite) |known| (if (known.array) "ARRAY" else "USER-DEFINED") else typeDataName(parameter.oid));
                             cells[23] = try self.catalogName();
                             cells[24] = if (composite) |known| try self.text(known.schema) else try static("pg_catalog");
                             cells[25] = if (composite) |known| try self.text(known.name) else try static(typeUdtName(parameter.oid));

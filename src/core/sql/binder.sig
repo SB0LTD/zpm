@@ -33,6 +33,7 @@ const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
+const routine_types = @import("routine_types.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -606,7 +607,11 @@ pub fn Binder(comptime config: types.Config) type {
             /// index + 1 (0: not assigned yet; composite lane).
             shape: u8 = 0,
             /// PL/pgSQL ALIAS FOR (B11 wave 6): the aliased variable's index + 1.
-            alias: u16 = 0 };
+            alias: u16 = 0,
+            /// A domain-typed parameter or variable's domain (or domain array
+            /// type): assignments pass its constraints and pg_typeof names it
+            /// (B11 wave 6, domain-routines lane); 0 for others.
+            domain: u32 = 0 };
 
         /// The field names and types of the row a `record` variable last
         /// took (catalog_objects.CompositeFields layout).
@@ -8105,9 +8110,12 @@ pub fn Binder(comptime config: types.Config) type {
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
-                // A subscript keeps the array's typmod (reftypmod).
+                // A subscript keeps the array's typmod (reftypmod); a
+                // routine's domain result reports the domain's typmod, as
+                // getBaseTypeAndTypmod (B11 wave 6, domain-routines lane).
                 .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function or
-                    n.func == .current_timestamp or n.func == .current_time or n.func == .localtime or n.func == .localtimestamp) n.typmod else -1,
+                    n.func == .current_timestamp or n.func == .current_time or n.func == .localtime or n.func == .localtimestamp or
+                    (n.func == .routine and n.nominal != 0)) n.typmod else -1,
                 else => -1,
             };
         }
@@ -8700,7 +8708,9 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// One field of a record expression's row type.
-        const RecordField = struct { index: usize, ty: ast.Type, typmod: i32, name: []const u8 };
+        const RecordField = struct { index: usize, ty: ast.Type, typmod: i32, name: []const u8,
+            /// A domain-typed OUT parameter's domain (domain-routines lane).
+            nominal: u32 = 0 };
 
         /// Field `want` (by name, or by position when `name` is null) of the
         /// record expression `id`: a composite type's fields, or a user
@@ -8781,8 +8791,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..routine.out_count) |index| {
                     const hit = if (name) |wanted| types.same(routine.out_names[index].slice(), wanted) else index == want;
                     if (!hit) continue;
-                    const typed = types.oidType(routine.out_oids[index], routine.out_typmods[index]) orelse return error.UnsupportedStatement;
-                    return .{ .index = index, .ty = typed.ty, .typmod = typed.typmod, .name = routine.out_names[index].slice() };
+                    const typed = routineValueType(context, routine.out_oids[index], routine.out_typmods[index]) orelse return error.UnsupportedStatement;
+                    return .{ .index = index, .ty = typed.ty, .typmod = typed.typmod, .name = routine.out_names[index].slice(), .nominal = typed.domain };
                 }
             }
             return null;
@@ -8831,6 +8841,8 @@ pub fn Binder(comptime config: types.Config) type {
             n.integer = @intCast(field.index);
             n.ty = field.ty;
             n.typmod = field.typmod;
+            n.nominal = field.nominal;
+            n.nominal_array = field.nominal != 0 and domainArrayType(context, field.nominal);
             n.constant = isConstant(context, n.a);
         }
 
@@ -9416,6 +9428,23 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The domain of a routine's result column in FROM (domain-routines
+        /// lane): its OUT parameter's or result type's; 0 for others.
+        fn functionColumnDomain(context: *const Context, rel: *const Relation, column: usize) u32 {
+            if (rel.plan == none or rel.cte != no_cte) return 0;
+            const plan = &plansOf(context).items[rel.plan];
+            if (plan.series != .routine or plan.split_record or plan.function == none) return 0;
+            const call = context.node(plan.function);
+            if (call.kind != .function or call.func != .routine) return 0;
+            const set = context.routines orelse return 0;
+            const routine = &set.routines[@intCast(call.integer)];
+            const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
+            if (column >= columns) return 0;
+            const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
+            const typed = routineValueType(context, oid, -1) orelse return 0;
+            return typed.domain;
+        }
+
         fn bindColumn(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, relation: usize, column: usize) void {
             const rel = &owner.rels[relation];
             if (context.column_usage) |usage| if (rel.table) |table| {
@@ -9435,7 +9464,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
                 // A domain column's values are named by the domain.
-                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else 0 else 0;
+                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
                 if (!rel.privilege_exempt) noteRead(context, rel.table orelse rel.read_table, column);
                 // A column's collation is implicit (a COLLATE clause on the
@@ -9551,6 +9580,7 @@ pub fn Binder(comptime config: types.Config) type {
                 supplied[position].ty = value_node.ty;
                 supplied[position].typmod = value_node.typmod;
                 supplied[position].unknown = value_node.ty == .unknown;
+                supplied[position].nominal = value_node.nominal;
             }
             var best: ?usize = null;
             var best_match: RC.Match = .{};
@@ -9562,6 +9592,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!types.same(routine.name.slice(), name.slice())) continue;
                 if (routineHidden(set, index, path, context.snapshot)) continue;
                 const param_count = RC.callParams(routine, false, &params);
+                if (compositeCatalog(context)) |objects| RC.resolveParams(params[0..param_count], &objects.items);
                 if (!RC.matchCall(params[0..param_count], supplied[0..count], variadic_call, &candidate)) continue;
                 if (best == null or RC.betterMatch(&candidate, &best_match)) {
                     best = index;
@@ -9585,8 +9616,14 @@ pub fn Binder(comptime config: types.Config) type {
             // parameters make an anonymous record, a composite result type
             // a record of that type. Sets of records stay FROM items.
             if (!from and routine.retset and (routine.out_count > 1 or routine.return_oid == routine_catalog.record_oid)) return error.UnsupportedStatement;
-            const record_result = !from and (routine.return_oid == routine_catalog.record_oid or RC.userTypeOid(routine.return_oid));
-            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (RC.userTypeOid(routine.return_oid)) .record else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            // A domain or enum result (B11 wave 6, domain-routines lane):
+            // the domain's value type and typmod (RowDescription reports
+            // them; pg_typeof names the domain), an enum's own type.
+            const returned = routineValueType(context, routine.return_oid, routine.return_typmod);
+            const scalar_user = if (returned) |typed| typed.scalarUser() else false;
+            const composite_result = RC.userTypeOid(routine.return_oid) and !scalar_user;
+            const record_result = !from and (routine.return_oid == routine_catalog.record_oid or composite_result);
+            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
             // A void routine's value is the void type (B11 wave 5): NULL from
             // a SQL body, an empty value from PL/pgSQL, as in PostgreSQL.
             // One bound argument per input, in parameter order: converted
@@ -9595,21 +9632,28 @@ pub fn Binder(comptime config: types.Config) type {
             var head: u16 = none;
             var tail: u16 = none;
             for (0..routine.arg_count) |input| {
-                const typed = types.oidType(routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
+                const typed = routineValueType(context, routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
                 const to = typed.ty;
                 const slot = best_match.slots[input];
                 const bound: u16 = if (slot == RC.default_slot)
-                    try context.pool.add(.{ .kind = .default_value, .ty = to, .constant = false })
+                    try context.pool.add(.{ .kind = .default_value, .ty = to, .typmod = if (typed.scalarUser()) typed.typmod else -1, .nominal = typed.domain, .constant = false })
+                else if (typed.scalarUser() and slot != RC.expanded_slot)
+                    try userArgument(context, values[slot], &typed)
                 else if (slot == RC.expanded_slot) blk: {
                     const element = types.elementType(to) orelse return error.UndefinedFunction;
-                    const array = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = to, .constant = false });
+                    // An enum array's elements read labels with its type
+                    // (domain-routines lane).
+                    const identity: i32 = if (types.enumType(to)) typed.typmod else -1;
+                    const array = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = to, .typmod = identity, .constant = false });
                     var element_tail: u16 = none;
                     for (values[best_match.expand_from..count]) |value_id| {
-                        const converted = try convert(context, value_id, element, -1, .implicit);
+                        const converted = try convert(context, value_id, element, identity, .implicit);
                         context.node(converted).next = none;
                         if (element_tail == none) context.node(array).b = converted else context.node(element_tail).next = converted;
                         element_tail = converted;
                     }
+                    // A domain array passes the domain, element by element.
+                    if (typed.domain != 0) break :blk try domainCoercion(context, array, &typed);
                     break :blk array;
                 } else try convert(context, values[slot], to, if (to == .record) typed.typmod else -1, .implicit);
                 context.node(bound).next = none;
@@ -9620,7 +9664,11 @@ pub fn Binder(comptime config: types.Config) type {
             n.func = .routine;
             n.integer = @intCast(chosen);
             n.ty = types.typeOfData(result);
-            n.typmod = if (result == .record) (if (RC.userTypeOid(routine.return_oid)) @as(i32, @intCast(routine.return_oid)) else -1) else routine.return_typmod;
+            n.typmod = if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            if (scalar_user and !from) {
+                n.nominal = returned.?.domain;
+                n.nominal_array = returned.?.kind == .domain_array;
+            }
             n.constant = false;
             n.boolean = routine.retset;
             n.c = none;
@@ -9637,6 +9685,52 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The value type of routine signature type `oid` (B11 wave 6,
+        /// domain-routines lane): a domain's value type and typmod with the
+        /// domain, an enum's own type, a composite type's record.
+        fn routineValueType(context: *const Context, oid: u32, typmod: i32) ?routine_types.ValueType {
+            if (compositeCatalog(context)) |objects| return routine_types.resolve(&objects.items, oid, typmod);
+            const typed = types.oidType(oid, typmod) orelse return null;
+            return .{ .kind = if (typed.ty == .record and RC.userTypeOid(oid)) .composite else .builtin, .ty = typed.ty, .typmod = typed.typmod };
+        }
+
+        /// Whether user type `oid` is a composite or row type (not a domain
+        /// or enum).
+        fn compositeOid(context: *const Context, oid: u32) bool {
+            if (!RC.userTypeOid(oid)) return false;
+            const typed = routineValueType(context, oid, -1) orelse return true;
+            return typed.composite();
+        }
+
+        /// A call argument for a domain or enum parameter: converted
+        /// implicitly to the value type (an untyped literal read as it), then
+        /// CoerceToDomain for a domain (B11 wave 6, domain-routines lane).
+        fn userArgument(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
+            const identity = types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty);
+            const converted = try convert(context, id, typed.ty, if (identity) typed.typmod else -1, .implicit);
+            if (typed.domain == 0) return converted;
+            // A value of the domain itself needs no second check.
+            if (context.node(converted).nominal == typed.domain) return converted;
+            return domainCoercion(context, converted, typed);
+        }
+
+        /// CoerceToDomain of a bound value: a cast to the domain (or domain
+        /// array type) `typed.domain` over it.
+        fn domainCoercion(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
+            const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
+            const array = typed.kind == .domain_array;
+            const oid = if (array) typed.domain - 1 else typed.domain;
+            const index = user_types.byOid(.domain, oid, context.snapshot) orelse return error.UndefinedObject;
+            const cast_id = try context.pool.add(.{ .kind = .cast, .a = id, .star = array });
+            const n = context.node(cast_id);
+            try setDomainCast(context, n, index);
+            n.ty = n.cast_type;
+            n.constant = false;
+            castCollation(context, cast_id, id);
+            try context.pool.raise(cast_id, id);
+            return cast_id;
+        }
+
         /// Binds an appended SQL body for call inlining: its parameters are
         /// frame variables, it sees no FROM item of the caller, its columns
         /// convert to the result columns and it is re-run per call (a
@@ -9646,8 +9740,8 @@ pub fn Binder(comptime config: types.Config) type {
             var variables: RoutineVariables = .{};
             for (0..routine.arg_count) |input| {
                 if (variables.count == variables.items.len) return error.ColumnCapacity;
-                const typed = types.oidType(routine.arg_oids[input], routine.arg_typmods[input]) orelse return error.UndefinedFunction;
-                variables.items[variables.count] = .{ .name = routine.arg_names[input], .ty = typed.ty, .typmod = typed.typmod };
+                const typed = routineValueType(context, routine.arg_oids[input], routine.arg_typmods[input]) orelse return error.UndefinedFunction;
+                variables.items[variables.count] = .{ .name = routine.arg_names[input], .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
                 variables.count += 1;
             }
             variables.parameters = variables.count;
@@ -9663,7 +9757,7 @@ pub fn Binder(comptime config: types.Config) type {
             const plan = &plans.items[plan_id];
             plan.correlated = true;
             // The result columns: OUT / TABLE parameters, else the return type.
-            if (routine.out_count == 0 and RC.userTypeOid(routine.return_oid)) {
+            if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
                 // A composite result in FROM (records lane): one record
                 // column (spread by the scan), or one column per field.
                 if (plan.count == 1 and plan.tys[0] == .record) {
@@ -9685,8 +9779,13 @@ pub fn Binder(comptime config: types.Config) type {
             if (plan.count != wanted) return error.InvalidFunctionDefinition;
             for (0..wanted) |column| {
                 const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
-                const typed = types.oidType(oid, if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod) orelse return error.UnsupportedStatement;
+                const typed = routineValueType(context, oid, if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod) orelse return error.UnsupportedStatement;
                 try inlineColumn(context, plan_id, column, typed.ty, typed.typmod);
+                // A domain result passes the domain's constraints (domain-routines lane).
+                if (typed.domain != 0) {
+                    const result_plan = &plansOf(context).items[plan_id];
+                    result_plan.targets[column] = try domainCoercion(context, result_plan.targets[column], &typed);
+                }
             }
             if (!from) plan.limit = @min(plan.limit, 1);
             return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
@@ -9697,6 +9796,16 @@ pub fn Binder(comptime config: types.Config) type {
         fn inlineColumn(context: *const Context, plan_id: u16, column: usize, target: ast.Type, typmod: i32) Error!void {
             const plan = &plansOf(context).items[plan_id];
             const ty = plan.tys[column];
+            // An enum result (domain-routines lane): its own type, an
+            // untyped literal read as its label.
+            if (types.enumType(target)) {
+                if (ty != target and ty != .unknown) return error.InvalidFunctionDefinition;
+                if (ty == target and plan.typmods[column] == typmod) return;
+                plan.targets[column] = try convert(context, plan.targets[column], target, typmod, .assignment);
+                plan.tys[column] = target;
+                plan.typmods[column] = typmod;
+                return;
+            }
             if (target == .record) {
                 if (ty != .record and ty != .unknown) return error.InvalidFunctionDefinition;
                 if (ty == .record and (typmod <= 0 or plan.typmods[column] == typmod)) return;
@@ -9757,6 +9866,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (index >= variables.parameters) return false;
                     const item = &variables.items[index];
                     bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
+                    variableNominal(context, n, item);
                     return true;
                 }
                 // `variable.field` of a composite variable (composite lane),
@@ -9782,7 +9892,16 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const item = &variables.items[index];
             bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
+            variableNominal(context, n, item);
             return true;
+        }
+
+        /// A domain-typed variable's values are named by the domain
+        /// (pg_typeof; B11 wave 6, domain-routines lane).
+        fn variableNominal(context: *const Context, n: *ast.Node, item: *const RoutineVariable) void {
+            if (item.domain == 0) return;
+            n.nominal = item.domain;
+            n.nominal_array = domainArrayType(context, item.domain);
         }
 
         fn nodeIndex(context: *const Context, n: *const ast.Node) u16 {
@@ -12094,7 +12213,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
                     const routine = &context.routines.?.routines[@intCast(call.integer)];
-                    if (routine.retset or routine.out_count != 0 or call.c != none or RC.userTypeOid(routine.return_oid)) return bindRoutineFrom(context, id, item, routine, name);
+                    // A domain or enum result too (its typmod and type;
+                    // domain-routines lane).
+                    const scalar_user = if (routineValueType(context, routine.return_oid, routine.return_typmod)) |typed| typed.scalarUser() else false;
+                    if (routine.retset or routine.out_count != 0 or call.c != none or compositeOid(context, routine.return_oid) or scalar_user) return bindRoutineFrom(context, id, item, routine, name);
                 }
             }
             const p = &plans.items[id];
@@ -12173,7 +12295,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.ordinality = item.ordinality;
             // A composite result (no OUT parameters) is one column per field
             // (B11 wave 6, records lane).
-            if (routine.out_count == 0 and RC.userTypeOid(routine.return_oid)) {
+            if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
                 var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
                 var column: usize = 0;
                 while (fields.next()) |field| : (column += 1) {
@@ -12192,7 +12314,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..columns) |column| {
                     const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
                     const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
-                    const typed = types.oidType(oid, typmod) orelse return error.UnsupportedStatement;
+                    const typed = routineValueType(context, oid, typmod) orelse return error.UnsupportedStatement;
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                     p.tys[column] = typed.ty;
                     p.typmods[column] = typed.typmod;
