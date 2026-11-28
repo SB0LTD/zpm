@@ -912,9 +912,10 @@ Not covered (open):
   routine's SET clauses (PostgreSQL applies them at CREATE).
 - A SQL function whose query body calls itself exceeds the inlining
   capacity (Config.subqueries, 54000).
-- RAISE messages are not delivered to the client (no notice channel;
-  the messages lane). Since wave 6 RAISE takes any five-character
-  SQLSTATE (above).
+- RAISE DEBUG .. WARNING reach the client as notices and RAISE
+  EXCEPTION carries its USING fields (docs/SQL_MESSAGES.md); since wave 6
+  RAISE takes any five-character SQLSTATE (above). The internal query and
+  position (`q`, `p`) of an error in a routine statement are not sent.
 - pg_rules shows a WHERE qualification as written, where PostgreSQL
   deparses it (`(old.id < 3)`); overload resolution is a simplified form
   of PostgreSQL's (exact > implicit, untyped literal prefers text).
