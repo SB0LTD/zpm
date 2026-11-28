@@ -24206,7 +24206,8 @@ pub fn Database(comptime config: Config) type {
             const param_count = RC.callParams(routine, true, &params);
             RC.resolveParams(params[0..param_count], &self.catalog_objects.items);
             // Output arguments of a CALL inside a routine must be
-            // variables: they receive the results (42601 otherwise).
+            // variables: they receive the results (make_callstmt_target:
+            // 42601 otherwise; a CONSTANT one 22005).
             const caller = self.routine_frame;
             var targets: [config.routine_args]usize = @splat(0);
             if (caller) |outer| if (routine.out_count != 0) {
@@ -24214,9 +24215,14 @@ pub fn Database(comptime config: Config) type {
                 for (params[0..param_count], 0..) |param, position| {
                     if (!R.outputMode(param.mode)) continue;
                     const slot_arg = best_match.slots[position];
-                    if (slot_arg == RC.default_slot or slot_arg == RC.expanded_slot) return error.Syntax;
+                    if (slot_arg == RC.default_slot or slot_arg == RC.expanded_slot) return self.notWritable(&param, position);
                     const span = call.args[slot_arg];
-                    targets[output] = callerVariable(outer, source[span.start..span.end]) orelse return error.Syntax;
+                    const variable = callerVariable(outer, source[span.start..span.end]) orelse return self.notWritable(&param, position);
+                    if (outer.constant[variable]) return self.raiseWith(error.ErrorInAssignment).message("variable \"{s}\" is declared CONSTANT", .{outer.variables.items[variable].name.slice()}).raise();
+                    // An argument the call must coerce (another type, a
+                    // domain's base type) is no variable any more.
+                    if (!self.callTargetType(&outer.variables.items[variable], &param)) return self.notWritable(&param, position);
+                    targets[output] = variable;
                     output += 1;
                 }
             };
@@ -24237,8 +24243,7 @@ pub fn Database(comptime config: Config) type {
                 frame.cells[param.input] = if (slot_arg == RC.default_slot)
                     try self.routineDefault(routine, param.input)
                 else if (slot_arg == RC.expanded_slot)
-                    // Expanding VARIADIC elements in CALL is not supported here.
-                    return error.UnsupportedStatement
+                    try self.variadicArgument(&param, args[best_match.expand_from..call.arg_count])
                 else if (param.value) |typed| blk: {
                     // A domain or enum parameter (domain-routines lane): the
                     // value type, then the domain's constraints.
@@ -24338,13 +24343,63 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The caller frame's variable a CALL argument names, if any.
+        /// CALL's VARIADIC elements (B11 wave 6): one array of the
+        /// parameter's element type (an enum array reads labels; a domain
+        /// array passes its domain).
+        noinline fn variadicArgument(self: *Self, param: *const RC.Param, elements: []const Argument) Error!V.Cell {
+            const column = self.columnOfOid(param.oid, param.typmod);
+            const to = types.typeOfData(column.data_type);
+            const element = types.elementType(to) orelse return error.UndefinedFunction;
+            const identity: i32 = if (types.enumType(to)) column.typmod else -1;
+            var out: Text = .{};
+            var shape: array_module.Shape = .{ .element = types.dataTypeOf(element), .ndim = 1 };
+            shape.dims[0] = @intCast(elements.len);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (elements) |arg| {
+                var cell = arg.cell;
+                if (cell != .null_value) {
+                    const from: types.Type = if (arg.unknown) .text else arg.ty;
+                    if (from != element or identity > 0) cell = try E.cast(cell, from, element, identity, &self.session);
+                }
+                try writer.append(&cell);
+            }
+            return D.store(&column, .{ .array = out }, &self.session);
+        }
+
+        /// A variable named alone (in any parentheses) by a CALL argument.
         fn callerVariable(frame: *R.Frame, text: []const u8) ?usize {
             var cursor = R.Cursor.init(text, 0) catch return null;
+            var depth: usize = 0;
+            while (cursor.symbol(.lparen)) {
+                cursor.advance() catch return null;
+                depth += 1;
+            }
             const name = cursor.identifier() catch return null;
+            while (depth != 0) : (depth -= 1) {
+                if (!cursor.symbol(.rparen)) return null;
+                cursor.advance() catch return null;
+            }
             if (!cursor.atEnd()) return null;
-            const index = frame.variables.find(name.slice()) orelse return null;
-            if (frame.constant[index]) return null;
-            return index;
+            return frame.variables.find(name.slice());
+        }
+
+        /// Whether a variable has exactly an OUT / INOUT parameter's type
+        /// (B11 wave 6): the same value type, domain and enum or composite
+        /// identity. Typmods do not identify a type.
+        fn callTargetType(self: *const Self, item: *const B.RoutineVariable, param: *const RC.Param) bool {
+            const typed = self.signatureType(param.oid, param.typmod) orelse return false;
+            if (item.ty != typed.ty or item.domain != typed.domain) return false;
+            if (types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty)) return item.typmod == typed.typmod;
+            return true;
+        }
+
+        /// make_callstmt_target: `procedure parameter "y" is an output
+        /// parameter but corresponding argument is not writable` (42601),
+        /// by position when the parameter has no name.
+        noinline fn notWritable(self: *Self, param: *const RC.Param, position: usize) Error {
+            const report = self.raiseWith(error.Syntax);
+            if (param.name.len != 0) return report.message("procedure parameter \"{s}\" is an output parameter but corresponding argument is not writable", .{param.name.slice()}).raise();
+            return report.message("procedure parameter {d} is an output parameter but corresponding argument is not writable", .{position + 1}).raise();
         }
 
         /// DO: the whole block is checked first, then run.
