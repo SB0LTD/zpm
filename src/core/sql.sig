@@ -7239,11 +7239,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A NOTICE with its SQLSTATE (collation statements).
-        fn collationNotice(self: *Self, state: []const u8, comptime format: []const u8, args: anytype) void {
-            const provider = self.settings_provider orelse return;
-            const notice = provider.notice orelse return;
-            var buffer: [256]u8 = undefined;
-            notice(provider.context, state, std.fmt.bufPrint(&buffer, format, args) catch return);
+        /// A NOTICE of the collation commands, through the session's notice
+        /// queue (messages lane).
+        fn collationNotice(self: *Self, comptime state: []const u8, comptime format: []const u8, args: anytype) void {
+            self.notice(.notice).state(state[0..5]).message(format, args).send();
         }
 
         /// CREATE COLLATION (DefineCollation): options, then the name
