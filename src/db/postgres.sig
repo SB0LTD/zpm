@@ -2983,6 +2983,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidTableDefinition")) return "42P16";
     if (equal(name, "InvalidColumnDefinition")) return "42611";
     if (equal(name, "InvalidSchemaDefinition")) return "42P15";
+    if (equal(name, "UnsafeNewEnumValueUsage")) return "55P04";
     if (equal(name, "UndefinedSchema")) return "3F000";
     if (equal(name, "DuplicateSchema")) return "42P06";
     if (equal(name, "IndeterminateDatatype")) return "42P18";

@@ -137,6 +137,13 @@ pub const DomainHook = struct {
     /// The DEFAULT of domain `oid` (or its base domains') into `out` (a
     /// Values(config).Cell); false when it has none.
     default: *const fn (ptr: *anyopaque, oid: u32, out: *anyopaque) Error!bool,
+    /// enum_out: the label of an enum value (its type and sort key) into
+    /// `out`, returning its length.
+    enum_label: *const fn (ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize,
+    /// enum_in: the sort key of `label` in enum type `type_oid` (22P02
+    /// when it has no such label, 55P04 for a label this transaction added
+    /// to an older type).
+    enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's
@@ -785,6 +792,11 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, &.{ '\\', '0' + (value >> 6), '0' + ((value >> 3) & 7), '0' + (value & 7) }),
                 .record => |*value| try formatRecord(value.slice(), session, buffer),
+                // enum_out: the label, through the Database (domains lane).
+                .enum_value => |label| blk: {
+                    const hook = session.domains orelse return error.UnsupportedStatement;
+                    break :blk buffer[0..try hook.enum_label(hook.ptr, label.type_oid, label.key, buffer)];
+                },
             };
         }
 
@@ -1204,6 +1216,13 @@ pub fn Io(comptime config: types.Config) type {
                     return parseRecord(input, @intCast(typmod), layout, session);
                 },
                 .pg_internal_char => .{ .pg_internal_char = parseInternalChar(input) },
+                // enum_in: the typmod holds the enum type's OID (domains lane).
+                .enum_value => blk: {
+                    if (typmod <= 0) return error.UnsupportedStatement;
+                    const hook = session.domains orelse return error.UnsupportedStatement;
+                    const type_oid: u32 = @intCast(typmod);
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try hook.enum_key(hook.ptr, type_oid, input) } };
+                },
                 .tsvector, .tsquery => blk: {
                     var out: TS.Out = .{};
                     if (ty == .tsvector) try TS.vectorIn(input, &out) else try TS.queryIn(input, &out);
@@ -1262,6 +1281,8 @@ pub fn Io(comptime config: types.Config) type {
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            // An enum's typmod is its type (domains lane).
+            if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
                 try character.validateText(input);
                 return characterCell(input, ty, typmod, .explicit);
@@ -1282,7 +1303,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion of the explicit-cast kind (truncation, padding).
         pub fn applyTypmodExplicit(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
                 .varchar => switch (cell) {
@@ -1303,7 +1324,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion: NUMERIC(p,s) and TIMESTAMP[TZ](p).
         pub fn applyTypmod(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, false);
             return switch (ty) {
                 .numeric => .{ .numeric = try N.applyTypmod(&cell.numeric, typmod) },
@@ -1446,6 +1467,14 @@ pub fn Io(comptime config: types.Config) type {
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
             if (cell == .record or to == .record) return castRecord(cell, to, typmod, session);
+            // To an enum (domains lane): enum_in of a string's text; between
+            // enums only the same type.
+            if (to == .enum_value) return switch (cell) {
+                .enum_value => |label| if (typmod > 0 and label.type_oid != typmod) error.CannotCoerce else cell,
+                .text => |*value| parse(.enum_value, typmod, value.slice(), session),
+                .bpchar => |*value| parse(.enum_value, typmod, character.trimmed(value.slice()), session),
+                else => error.CannotCoerce,
+            };
             if (cell == .bpchar and to != .bpchar) {
                 // text(bpchar) drops trailing spaces for the string types;
                 // other targets read bpcharout's padded text (I/O conversion).
@@ -1457,7 +1486,7 @@ pub fn Io(comptime config: types.Config) type {
                 .aclitem => return error.UnsupportedStatement,
                 // void_in ignores its input (I/O conversion from a string).
                 .void => V.Cell{ .text = .{} },
-                .record => unreachable,
+                .record, .enum_value => unreachable,
                 .pg_internal_char => switch (cell) {
                     .integer => |value| blk: {
                         if (value < -128 or value > 127) return error.NumericValueOutOfRange;

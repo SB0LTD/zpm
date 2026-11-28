@@ -323,6 +323,11 @@ pub fn Arrays(comptime V: type) type {
                 .box => |value| for ([_]f64{ value.high.x, value.high.y, value.low.x, value.low.y }) |coordinate| try putInt(out, u64, @bitCast(coordinate)),
                 // A composite element (records lane): its record bytes.
                 .record => |*text| try putText(out, text.slice()),
+                // Enum elements (domains lane): type and sort key.
+                .enum_value => |value| {
+                    try putInt(out, u32, value.type_oid);
+                    try putInt(out, u64, value.key);
+                },
                 .array => return error.TypeMismatch,
             }
         }
@@ -416,6 +421,10 @@ pub fn Arrays(comptime V: type) type {
                 .point => blk: {
                     const x: f64 = @bitCast(getInt(u64, bytes, at));
                     break :blk .{ .point = .{ .x = x, .y = @bitCast(getInt(u64, bytes, at)) } };
+                },
+                .enum_value => blk: {
+                    const type_oid = getInt(u32, bytes, at);
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = getInt(u64, bytes, at) } };
                 },
                 .box => blk: {
                     var coordinates: [4]f64 = undefined;

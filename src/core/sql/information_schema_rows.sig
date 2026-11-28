@@ -434,6 +434,11 @@ pub fn Rows(comptime config: types.Config) type {
                     if (column.data_type == .record and column.typmod > 0) if (self.userTypeObject(@intCast(column.typmod))) |o| {
                         return .{ .schema = self.namespaceName(o.target), .name = o.name.slice(), .owner = o.owner, .user_defined = true };
                     };
+                    // An enum column: its type (an array: its array type).
+                    const enum_array = types.elementData(column.data_type) == .enum_value;
+                    if ((column.data_type == .enum_value or enum_array) and column.typmod > 0) if (self.userTypeObject(@intCast(column.typmod))) |o| {
+                        return .{ .schema = self.namespaceName(o.target), .name = if (enum_array) o.arrayName() else o.name.slice(), .owner = o.owner, .user_defined = true };
+                    };
                     return builtinUdt(if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type);
                 }
 

@@ -1547,6 +1547,8 @@ pub fn Database(comptime config: Config) type {
             primary_key_cache_hits: usize = 0,
             workspace:Workspace=.{},
             session:value_module.Session=.{},
+            /// Enum labels of a detached read (domains lane): read-only.
+            domain_hook:value_module.DomainHook=undefined,
             dialect:Dialect=.postgres,
             prepared:?Plan=null,
             preparation_error:?Error=null,
@@ -1661,6 +1663,8 @@ pub fn Database(comptime config: Config) type {
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
+                self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
+                self.session.domains=&self.domain_hook;
                 var parsed=try P.parseWithOptions(source,&self.workspace.nodes,.{.dialect=self.dialect});
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
@@ -1887,6 +1891,7 @@ pub fn Database(comptime config: Config) type {
                 self.workspace.query.read_stats = .{};
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
+                try db.enumResult(result);
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
@@ -1952,6 +1957,7 @@ pub fn Database(comptime config: Config) type {
                     .primary_key => return error.UndefinedParameter,
                 }
                 result.recordIdentities();
+                try db.enumResult(result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
                     else try cache.?.put(self, hash, result);
@@ -2076,6 +2082,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
                 result.recordIdentities();
+                try db.enumResult(result);
             }
             fn readViewRows(pointer:*anyopaque,view:catalog_module.View,sink:*X.RowSink) Error!void {
                 const context:*Context=@ptrCast(@alignCast(pointer));
@@ -3678,6 +3685,12 @@ pub fn Database(comptime config: Config) type {
             };
             result.recordIdentities();
             self.flushCascade();
+            // Enum values report their labels and types (domains lane).
+            self.enumResult(result) catch |err| {
+                self.dropStatement(slot);
+                self.wake_epoch +%= 1;
+                return err;
+            };
             // DEFERRABLE constraints in IMMEDIATE mode and the foreign keys
             // a row could not satisfy yet: end of statement.
             self.deferredCheck(slot, start, true, true) catch |err| {
@@ -6312,6 +6325,10 @@ pub fn Database(comptime config: Config) type {
                     try self.alterDomain(slot, source, change, snap);
                     break :blk .alter_domain;
                 },
+                .alter_type => |*change| blk: {
+                    try self.alterType(slot, source, change, snap);
+                    break :blk .alter_type;
+                },
                 .drop_domain => |*drop| blk: {
                     try self.dropTypes(slot, source, drop, true, snap);
                     break :blk .drop_domain;
@@ -6341,10 +6358,6 @@ pub fn Database(comptime config: Config) type {
                 .drop_collation => |*drop| blk: {
                     try self.dropCollations(slot, source, drop, snap);
                     break :blk .drop_collation;
-                },
-                .alter_type => |*change| blk: {
-                    try self.alterType(slot, source, change, snap);
-                    break :blk .alter_type;
                 },
                 .create_role => |*spec| blk: {
                     try self.createRole(slot, source, spec, snap);
@@ -6640,12 +6653,19 @@ pub fn Database(comptime config: Config) type {
         /// or retyping an attribute of a type a table column stores
         /// (directly or nested) is 0A000 (PostgreSQL rewrites stored values
         /// for ADD / DROP and refuses ALTER ... TYPE the same way). Domains
-        /// and enums stay 0A000 here; a table is 42809.
+        /// and enums are alterEnumOrDomain's; a table is 42809.
         noinline fn alterType(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null or
+                self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) != null) return self.alterEnumOrDomain(slot, source, change, snap);
+            // A composite type has no values (42809).
+            if (change.form == .add_value or change.form == .rename_value) {
+                if (self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) != null) return error.WrongObjectType;
+                if (self.tableRowTypeSlot(namespace, wanted.slice(), snap) != null) return error.WrongObjectType;
+            }
             const index = self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse {
                 if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
                 if (self.tableRowTypeSlot(namespace, wanted.slice(), snap) != null) return error.WrongObjectType;
@@ -6692,6 +6712,7 @@ pub fn Database(comptime config: Config) type {
                     next.target = destination;
                 },
                 .attributes => try self.alterAttributes(source, change, &next, snap),
+                .add_value, .rename_value => return error.WrongObjectType,
             }
             try self.reserveWrites(slot, 2);
             self.objectDelete(slot, index, snap);
@@ -7076,6 +7097,7 @@ pub fn Database(comptime config: Config) type {
         /// type) or a composite type (domains lane, B11 wave 6).
         fn columnUsesType(column: *const V.Column, oid: u32) bool {
             if (column.domain != 0 and (column.domain == oid or column.domain == oid +% 1)) return true;
+            if ((column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value) and column.typmod == @as(i64, oid)) return true;
             // A composite column or an array of one (records lane).
             return (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid);
         }
@@ -7128,7 +7150,8 @@ pub fn Database(comptime config: Config) type {
                     if (base < change_log.first_oid) continue;
                     var iterator = doomed.iterator(.{});
                     const depends = while (iterator.next()) |position| {
-                        if (self.catalog_objects.items[position].oid == base) break true;
+                        const doomed_oid = self.catalog_objects.items[position].oid;
+                        if (doomed_oid == base or doomed_oid +% 1 == base) break true;
                     } else false;
                     if (!depends) continue;
                     if (!drop.cascade) return error.DependentObjects;
@@ -7383,6 +7406,10 @@ pub fn Database(comptime config: Config) type {
             if (cell.* == .null_value) for (chain[0..count]) |position| {
                 if (self.catalog_objects.items[position].domain.not_null) return error.NotNullViolation;
             };
+            // A domain over a domain's array type: its elements first.
+            const base_oid = self.catalog_objects.items[chain[count - 1]].domain.baseOid();
+            if (base_oid > change_log.first_oid and self.catalog_objects.byOid(.domain, base_oid - 1, snap) != null and
+                self.catalog_objects.byOid(.domain, base_oid, snap) == null) try self.checkDomainValue(base_oid, cell, snap);
             var at = count;
             while (at > 0) {
                 at -= 1;
@@ -7484,21 +7511,31 @@ pub fn Database(comptime config: Config) type {
                 };
                 const base = &self.catalog_objects.items[index];
                 if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
-                if (definition.user_array) return error.UnsupportedStatement;
                 switch (base.kind) {
                     .domain => {
                         object.domain.base = base.domain.base;
                         object.domain.typmod = base.domain.typmod;
                         object.domain.collation = base.domain.collation;
-                        if (definition.default == null) default_text = base.domainDefault();
+                        if (definition.default == null and !definition.user_array) default_text = base.domainDefault();
                     },
                     .composite_type => {
                         object.domain.base = .record;
                         object.domain.typmod = @intCast(base.oid);
                     },
+                    .enum_type => {
+                        object.domain.base = .enum_value;
+                        object.domain.typmod = @intCast(base.oid);
+                    },
                     else => return error.UnsupportedStatement,
                 }
                 object.domain.base_oid = base.oid;
+                // An array of a user type (domain or enum): its array type.
+                if (definition.user_array) {
+                    if (types.isArray(object.domain.base) or object.domain.base == .record) return error.UnsupportedStatement;
+                    object.domain.base = types.arrayType(object.domain.base) orelse return error.UnsupportedStatement;
+                    object.domain.base_oid = base.oid + 1;
+                    object.domain.collation = 0;
+                }
                 // USAGE on the base type (DefineDomain's aclcheck, 42501).
                 try self.needTypeUsage(base.oid, snap);
             }
@@ -7798,9 +7835,12 @@ pub fn Database(comptime config: Config) type {
                         if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
                         try bindNamespaceCreate(self, self.session.role, object.target, snap, true);
                     }
+                    const old_owner = object.owner;
                     object.owner = owner;
                     try self.reserveWrites(slot, 2);
                     try self.replaceDomainVersion(slot, index, &object, snap);
+                    // Its grants follow (privileges lane).
+                    try self.changeAclOwner(slot, .type_acl, object.oid, old_owner, owner, snap);
                 },
                 .set_schema => |ident| {
                     const schema = objectName(source, ident);
@@ -7889,6 +7929,330 @@ pub fn Database(comptime config: Config) type {
                 try setConstraintText(&row, check);
                 _ = try self.objectInsert(slot, &row, true, snap);
             }
+        }
+
+        // ---- enum values (domains lane, B11 wave 6) ---------------------------
+
+        /// The visible version of enum type `oid`; labels are never removed,
+        /// so the latest committed one (and this statement's own) names every
+        /// stored value.
+        fn enumObject(self: *const Self, oid: u32) ?*const O.Object {
+            var snap = self.routine_snap;
+            snap.csn = @max(snap.csn, self.csn);
+            const index = self.catalog_objects.byOid(.enum_type, oid, snap) orelse return null;
+            return &self.catalog_objects.items[index];
+        }
+
+        fn enumLabelHook(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            return self.enumLabelText(type_oid, key, out);
+        }
+
+        fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            return self.enumKeyOf(type_oid, label);
+        }
+
+        fn domainUnavailableHook(ptr: *anyopaque, oid: u32, cell: *const anyopaque) Error!void {
+            _ = ptr;
+            _ = oid;
+            _ = cell;
+            return error.UnsupportedStatement;
+        }
+
+        fn domainDefaultUnavailableHook(ptr: *anyopaque, oid: u32, out: *anyopaque) Error!bool {
+            _ = ptr;
+            _ = oid;
+            _ = out;
+            return error.UnsupportedStatement;
+        }
+
+        /// enum_out: the label of (type, sort key).
+        fn enumLabelText(self: *const Self, type_oid: u32, key: u64, out: []u8) Error!usize {
+            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+            var entries = object.enumEntries();
+            while (entries.next()) |entry| if (entry.key == key) {
+                if (entry.label.len > out.len) return error.TextCapacity;
+                @memcpy(out[0..entry.label.len], entry.label);
+                return entry.label.len;
+            };
+            return error.InternalError;
+        }
+
+        /// enum_in: 22P02 for no such label; 55P04 for a label this
+        /// transaction added to a type created before it (PostgreSQL 12+).
+        fn enumKeyOf(self: *const Self, type_oid: u32, label: []const u8) Error!u64 {
+            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+            var entries = object.enumEntries();
+            while (entries.next()) |entry| if (types.same(entry.label, label)) {
+                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key)) return error.UnsafeNewEnumValueUsage;
+                return entry.key;
+            };
+            return error.InvalidTextRepresentation;
+        }
+
+        /// Whether the committed version of enum `oid` this transaction
+        /// replaced holds `key` (true when the type itself is new).
+        fn enumLabelCommitted(self: *const Self, oid: u32, key: u64) bool {
+            const snap = self.routine_snap;
+            for (&self.catalog_objects.items) |*o| {
+                if (!o.used or o.kind != .enum_type or o.oid != oid or o.xmin_csn == 0) continue;
+                if (o.xmax.epoch == 0 or !snap.own(o.xmax)) continue;
+                var entries = o.enumEntries();
+                while (entries.next()) |entry| if (entry.key == key) return true;
+                return false;
+            }
+            return true;
+        }
+
+        /// Enum columns of a result (domains lane): each value becomes its
+        /// label and the column reports its enum type (an array column its
+        /// array type), as enum_out and RowDescription do in PostgreSQL.
+        pub fn enumResult(self: *const Self, result: *Result) Error!void {
+            for (0..result.column_count) |column| {
+                const data_type = result.column_types[column];
+                const scalar = data_type == .enum_value;
+                if (!scalar and types.elementData(data_type) != .enum_value) continue;
+                var type_oid: u32 = if (result.column_typmods[column] > 0) @intCast(result.column_typmods[column]) else 0;
+                for (result.rows[0..result.row_count]) |*row| {
+                    const cell = &row.cells[column];
+                    switch (cell.*) {
+                        .enum_value => |label| {
+                            if (type_oid == 0) type_oid = label.type_oid;
+                            var text: Text = .{};
+                            text.len = try self.enumLabelText(label.type_oid, label.key, &text.bytes);
+                            cell.* = .{ .text = text };
+                        },
+                        .array => |*items| {
+                            var layout = V.Arrays.shape(items.slice());
+                            layout.element = .text;
+                            var out: Text = .{};
+                            var writer = try V.Arrays.Writer.begin(&out, &layout);
+                            var reader = V.Arrays.Reader.init(items.slice());
+                            var element: Cell = undefined;
+                            while (reader.next(&element)) {
+                                if (element != .enum_value) {
+                                    try writer.append(&element);
+                                    continue;
+                                }
+                                if (type_oid == 0) type_oid = element.enum_value.type_oid;
+                                var text: Text = .{};
+                                text.len = try self.enumLabelText(element.enum_value.type_oid, element.enum_value.key, &text.bytes);
+                                const item: Cell = .{ .text = text };
+                                try writer.append(&item);
+                            }
+                            cell.* = .{ .array = out };
+                        },
+                        else => {},
+                    }
+                }
+                if (!result.has_nominal_types) {
+                    @memset(result.nominal_types[0..result.column_count], .{});
+                    result.has_nominal_types = true;
+                }
+                // A domain array column keeps its own array type.
+                if (type_oid != 0 and result.nominal_types[column].oid == 0)
+                    result.nominal_types[column] = if (scalar) .{ .oid = type_oid, .len = 4 } else .{ .oid = type_oid + 1, .len = -1 };
+                result.column_types[column] = if (scalar) .text else types.arrayData(.text).?;
+                result.column_typmods[column] = -1;
+            }
+        }
+
+        /// ALTER TYPE of an enum or a domain (domains lane, B11 wave 6): an
+        /// enum's ADD VALUE [IF NOT EXISTS] [BEFORE | AFTER] and RENAME
+        /// VALUE; RENAME TO, OWNER TO and SET SCHEMA of either. Attribute
+        /// actions need a composite type (42809). alterType sends them here.
+        noinline fn alterEnumOrDomain(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, snap: Snapshot) Error!void {
+            const namespace = try self.typeNamespace(source, change.name, snap);
+            const wanted = objectName(source, change.name.name);
+            if (change.form == .attributes) return error.WrongObjectType;
+            if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null) {
+                // A domain: the shared identity forms (42809 for values).
+                const action: @FieldType(CO.AlterDomain, "action") = switch (change.form) {
+                    .rename => .{ .rename = change.new_name },
+                    .owner => .{ .owner = change.owner },
+                    .schema => .{ .set_schema = change.new_name },
+                    else => return error.WrongObjectType,
+                };
+                const converted: CO.AlterDomain = .{ .name = change.name, .action = action };
+                return self.alterDomain(slot, source, &converted, snap);
+            }
+            const index = self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) orelse return error.UndefinedObject;
+            const current = &self.catalog_objects.items[index];
+            if (current.xmax.epoch != 0 or current.xmax_csn > snap.csn) return error.SerializationFailure;
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, current.owner, true, snap)) return error.InsufficientPrivilege;
+            var object = current.*;
+            object.xmin = .{};
+            object.xmax = .{};
+            object.xmin_csn = 0;
+            object.xmax_csn = 0;
+            object.used = false;
+            var old_owner: u32 = 0;
+            switch (change.form) {
+                .attributes => unreachable,
+                .add_value => {
+                    var label_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
+                    const label = try enumLabelLiteral(source, change.label, &label_buffer);
+                    if (enumEntryIndex(&object, label) != null) {
+                        // IF NOT EXISTS: a notice, nothing changes (42710 else).
+                        if (change.if_not_exists) return;
+                        return error.DuplicateObject;
+                    }
+                    var neighbor_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
+                    const neighbor: ?usize = if (change.neighbor) |quoted| blk: {
+                        const text = try enumLabelLiteral(source, quoted, &neighbor_buffer);
+                        break :blk enumEntryIndex(&object, text) orelse return error.InvalidParameterValue;
+                    } else null;
+                    try self.addEnumLabel(&object, label, neighbor, change.before);
+                },
+                .rename_value => {
+                    var from_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
+                    var to_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
+                    const from = try enumLabelLiteral(source, change.label, &from_buffer);
+                    const to = try enumLabelLiteral(source, change.new_label, &to_buffer);
+                    const position = enumEntryIndex(&object, from) orelse return error.InvalidParameterValue;
+                    if (enumEntryIndex(&object, to) != null) return error.DuplicateObject;
+                    try renameEnumLabel(&object, position, to);
+                },
+                .rename => {
+                    const name = objectName(source, change.new_name);
+                    if (name.len == 0) return error.Syntax;
+                    var latest = snap;
+                    latest.csn = self.csn;
+                    if (self.pendingTypeName(object.target, name.slice(), snap)) |other| return self.objectPark(slot, other);
+                    if (self.typeNameOccupied(object.target, name.slice(), latest)) return error.DuplicateObject;
+                    object.name = name;
+                    try self.renameArrayType(&object, true, snap);
+                },
+                .owner => {
+                    const owner = try self.objectRole(source, change.owner, snap);
+                    if (owner == object.owner) return;
+                    if (!self.privilegedRole(snap)) {
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
+                        try bindNamespaceCreate(self, self.session.role, object.target, snap, true);
+                    }
+                    old_owner = object.owner;
+                    object.owner = owner;
+                },
+                .schema => {
+                    const schema = objectName(source, change.new_name);
+                    const destination = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    if (destination == object.target) return;
+                    if (destination != catalog_module.public_namespace and destination < change_log.first_oid) return error.InsufficientPrivilege;
+                    try bindNamespaceCreate(self, self.session.role, destination, snap, true);
+                    var latest = snap;
+                    latest.csn = self.csn;
+                    if (self.pendingTypeName(destination, object.name.slice(), snap)) |other| return self.objectPark(slot, other);
+                    if (self.typeNameOccupied(destination, object.name.slice(), latest)) return error.DuplicateObject;
+                    object.target = destination;
+                    try self.renameArrayType(&object, false, snap);
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &object, false, snap);
+            // OWNER TO moves the type's grants (privileges lane).
+            if (old_owner != 0) try self.changeAclOwner(slot, .type_acl, object.oid, old_owner, object.owner, snap);
+        }
+
+        /// A decoded label literal (42602 beyond 63 bytes, as CREATE TYPE).
+        fn enumLabelLiteral(source: []const u8, quoted: lexer.Quoted, out: *[CO.enum_label_bytes + 1]u8) Error![]const u8 {
+            if (quoted.len > CO.enum_label_bytes) return error.InvalidName;
+            const label = out[0..quoted.len];
+            lexer.decodeQuoted(source, quoted, label);
+            for (label) |byte| if (byte == 0) return error.InvalidName;
+            return label;
+        }
+
+        fn enumEntryIndex(object: *const O.Object, label: []const u8) ?usize {
+            var entries = object.enumEntries();
+            var index: usize = 0;
+            while (entries.next()) |entry| : (index += 1) if (types.same(entry.label, label)) return index;
+            return null;
+        }
+
+        /// The object's labels rewritten as version 2 (from `rewritten`, a
+        /// version-2 label sequence of `count` labels).
+        fn storeEnumEntries(object: *O.Object, rewritten: []const u8, count: usize) Error!void {
+            if (@as(usize, object.split) + rewritten.len > O.text_capacity) return error.TextCapacity;
+            if (count > 0xffff) return error.ProgramLimitExceeded;
+            @memcpy(object.text[object.split..][0..rewritten.len], rewritten);
+            if (object.enum_version == 1) object.enum_width = 2 + @as(u32, object.enum_label_count);
+            object.enum_version = 2;
+            object.enum_label_count = @intCast(count);
+            object.text_len = @intCast(@as(usize, object.split) + rewritten.len);
+        }
+
+        /// RENAME VALUE: label `position` becomes `label` (OID, key and
+        /// sort order stay, so stored values keep their identity).
+        noinline fn renameEnumLabel(object: *O.Object, position: usize, label: []const u8) Error!void {
+            var rewritten: [O.text_capacity]u8 = undefined;
+            var used: usize = 0;
+            var entries = object.enumEntries();
+            var index: usize = 0;
+            while (entries.next()) |entry| : (index += 1) {
+                var copy = entry;
+                if (index == position) copy.label = label;
+                try CO.appendEnumEntry(&rewritten, &used, copy);
+            }
+            try storeEnumEntries(object, rewritten[0..used], index);
+        }
+
+        /// ALTER TYPE ... ADD VALUE: the new label's sort key between its
+        /// neighbours (54000 when no key is left between them), its
+        /// enumsortorder as PostgreSQL's AddEnumLabel computes it (float4
+        /// midpoint, renumbering 1..n when the midpoint is no new number)
+        /// and a new OID.
+        noinline fn addEnumLabel(self: *Self, object: *O.Object, label: []const u8, neighbor: ?usize, before: bool) Error!void {
+            var keys: [O.text_capacity / (1 + CO.enum_label_extra)]u64 = undefined;
+            var orders: [O.text_capacity / (1 + CO.enum_label_extra)]f32 = undefined;
+            var count: usize = 0;
+            var entries = object.enumEntries();
+            while (entries.next()) |entry| : (count += 1) {
+                if (count == keys.len) return error.TextCapacity;
+                keys[count] = entry.key;
+                orders[count] = entry.order;
+            }
+            const key_step: u64 = 1 << 32;
+            var position: usize = count;
+            var key: u64 = key_step;
+            var order: f32 = 1;
+            if (neighbor) |at| {
+                position = if (before) at else at + 1;
+                const low: u64 = if (position == 0) 0 else keys[position - 1];
+                const high: u64 = if (position == count) (low | (key_step - 1)) +% 1 else keys[position];
+                if (high <= low or high - low < 2) return error.ProgramLimitExceeded;
+                key = low + (high - low) / 2;
+                // AddEnumLabel's float4 midpoint against the other neighbour.
+                const other: ?usize = if (before) (if (at == 0) null else at - 1) else (if (at + 1 == count) null else at + 1);
+                if (other) |far| {
+                    var midpoint = orders[at] + (orders[far] - orders[at]) / 2;
+                    if (midpoint == orders[at] or midpoint == orders[far]) {
+                        // RenumberEnumType: 1..n in sort order.
+                        for (orders[0..count], 1..) |*value, rank| value.* = @floatFromInt(rank);
+                        midpoint = orders[at] + (orders[far] - orders[at]) / 2;
+                    }
+                    order = midpoint;
+                } else order = if (before) orders[at] - 1 else orders[at] + 1;
+            } else if (count != 0) {
+                key = (keys[count - 1] | (key_step - 1)) +% 1;
+                if (key == 0) return error.ProgramLimitExceeded;
+                order = orders[count - 1] + 1;
+            }
+            const oid = try self.takeOid();
+            const fresh: CO.EnumLabel = .{ .label = label, .oid = oid, .key = key, .order = order };
+            var rewritten: [O.text_capacity]u8 = undefined;
+            var used: usize = 0;
+            var current = object.enumEntries();
+            var index: usize = 0;
+            while (current.next()) |entry| : (index += 1) {
+                if (index == position) try CO.appendEnumEntry(&rewritten, &used, fresh);
+                var copy = entry;
+                copy.order = orders[index];
+                try CO.appendEnumEntry(&rewritten, &used, copy);
+            }
+            if (position == count) try CO.appendEnumEntry(&rewritten, &used, fresh);
+            try storeEnumEntries(object, rewritten[0..used], count + 1);
         }
 
         fn setConstraintText(row: *O.Object, text: []const u8) Error!void {
@@ -13278,10 +13642,14 @@ pub fn Database(comptime config: Config) type {
             const info = types.typeInfo(data_type);
             // A composite column: the type's OID, typmod -1 (composite lane);
             // an array of one: its array type (records lane); a domain
-            // column: the domain (domains lane).
+            // column: the domain; an enum column: its enum (array) type
+            // (domains lane).
             const record_array = types.elementData(data_type) == .record;
-            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0) -1 else typmod;
+            const enum_column = data_type == .enum_value or types.elementData(data_type) == .enum_value;
+            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
+                @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
+            else info.oid;
+            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column) -1 else typmod;
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{
@@ -13496,10 +13864,11 @@ pub fn Database(comptime config: Config) type {
                 },
                 .pg_enum => for (&self.catalog_objects.items) |*object| {
                     if (object.kind != .enum_type or !O.visible(object, snapshot)) continue;
-                    var labels = object.enumLabels();
-                    var order: u32 = 1;
-                    while (labels.next()) |label| : (order += 1) {
-                        try sink.add(&.{ intCell(object.oid + 1 + order), intCell(object.oid), .{ .float4 = @floatFromInt(order) }, nameCell(label) });
+                    // Labels with their OIDs and sort orders (version 2 after
+                    // ALTER TYPE ... ADD VALUE; domains lane).
+                    var entries = object.enumEntries();
+                    while (entries.next()) |entry| {
+                        try sink.add(&.{ intCell(entry.oid), intCell(object.oid), .{ .float4 = entry.order }, nameCell(entry.label) });
                     }
                 },
                 .pg_namespace => {
@@ -17330,6 +17699,9 @@ pub fn Database(comptime config: Config) type {
         pub fn installOutputHooks(self: *Self) void {
             self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid };
             self.session.sequences = &self.output_hook;
+            // Enum labels format after the statement too (domains lane).
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.session.domains = &self.domain_hook;
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
@@ -17351,7 +17723,7 @@ pub fn Database(comptime config: Config) type {
             self.session.engine = &self.session_hook;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
             self.session.routine_frame = null;
@@ -25391,6 +25763,9 @@ pub fn Database(comptime config: Config) type {
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
+            // Enum labels and domains resolve while binding (domains lane).
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;
                 try R.parse(source, &self.workspace.nodes, &routine);
@@ -25460,7 +25835,19 @@ pub fn Database(comptime config: Config) type {
                     result.column_types[index] = types.dataTypeOf(plan.tys[index]);
                     result.column_typmods[index] = plan.typmods[index];
                 }
+                // Domain arrays report their array type (domains lane).
+                for (0..plan.count) |index| {
+                    const output = plan.targets[index];
+                    if (output == ast.none or output >= self.workspace.nodes.len or !self.workspace.nodes.nodes[output].nominal_array) continue;
+                    if (!result.has_nominal_types) {
+                        @memset(result.nominal_types[0..plan.count], .{});
+                        result.has_nominal_types = true;
+                    }
+                    result.nominal_types[index] = .{ .oid = self.workspace.nodes.nodes[output].nominal, .len = -1 };
+                }
             }
+            // Enum columns report their enum types (domains lane).
+            try self.enumResult(result);
         }
 
         // ---- replay and introspection -----------------------------------

@@ -1250,8 +1250,10 @@ pub fn Binder(comptime config: types.Config) type {
                         const date=try Io.parse(target,-1,text.slice(),context.session);
                         n.integer=date.date;n.date_bound=true;
                     },
-                    // Validated now, converted again at evaluation.
-                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target)) n.typmod else -1, text.slice(), context.session),
+                    // Validated now, converted again at evaluation (an interval's
+                    // fields, a record[]'s element type, an enum's type from the
+                    // node's typmod).
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target)) n.typmod else -1, text.slice(), context.session),
                 }
             }
         }
@@ -1272,10 +1274,16 @@ pub fn Binder(comptime config: types.Config) type {
             if (types.recordArray(target)) return convertRecordArray(context, id, target, typmod, mode);
             if (n.ty == .unknown) {
                 intervalLiteralTypmod(n, target, typmod);
+                // An enum type's identity reads the literal (domains lane).
+                if (types.enumType(target)) n.typmod = typmod;
                 try coerce(context, id, target);
                 return id;
             }
+            // Another enum type converts to none (domains lane).
+            if (types.enumType(target) and n.ty == target and typmod > 0 and outputTypmod(context, id) > 0 and outputTypmod(context, id) != typmod)
+                return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
             if (n.ty == target and typmod < 0) return id;
+            if (types.enumType(target) and n.ty == target) return id;
             // Integer cells need no conversion between int2/int4/int8 except
             // the range check, which assignment performs at store time.
             if (n.ty == target) return id;
@@ -1328,6 +1336,22 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             if (left == .record or right == .record) return comparableRecords(context, a, b);
+            // Enums compare within one type; a literal reads as its label
+            // (domains lane).
+            if (types.enumType(left) or types.enumType(right)) {
+                if (left == .unknown) {
+                    context.node(a.*).typmod = outputTypmod(context, b.*);
+                    return coerce(context, a.*, right);
+                }
+                if (right == .unknown) {
+                    context.node(b.*).typmod = outputTypmod(context, a.*);
+                    return coerce(context, b.*, left);
+                }
+                const left_type = outputTypmod(context, a.*);
+                const right_type = outputTypmod(context, b.*);
+                if (left != right or (left_type > 0 and right_type > 0 and left_type != right_type)) return error.UndefinedFunction;
+                return;
+            }
             if (left == .unknown and right == .unknown) {
                 try coerce(context, a.*, .text);
                 return coerce(context, b.*, .text);
@@ -1388,12 +1412,26 @@ pub fn Binder(comptime config: types.Config) type {
         /// Converts every member of a `next`-linked list to `target`,
         /// relinking cast nodes in place; returns the new head.
         fn convertList(context: *const Context, head: u16, target: ast.Type) Error!u16 {
+            return convertListTyped(context, head, target, if (types.enumType(target)) listTypmod(context, head, target) else -1);
+        }
+
+        /// The typmod of the first member of type `target` that has one (an
+        /// enum list's type; domains lane).
+        fn listTypmod(context: *const Context, head: u16, target: ast.Type) i32 {
+            var item = head;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).ty == target and outputTypmod(context, item) > 0) return outputTypmod(context, item);
+            }
+            return -1;
+        }
+
+        fn convertListTyped(context: *const Context, head: u16, target: ast.Type, typmod: i32) Error!u16 {
             var first = head;
             var previous: u16 = none;
             var item = head;
             while (item != none) {
                 const next = context.node(item).next;
-                const converted = try convert(context, item, target, -1, .implicit);
+                const converted = try convert(context, item, target, typmod, .implicit);
                 if (converted != item) {
                     context.node(converted).next = next;
                     context.node(item).next = none;
@@ -2743,7 +2781,10 @@ pub fn Binder(comptime config: types.Config) type {
             n.a = n.b;
             n.b = none;
             n.ty = result;
-            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record or types.recordArray(result)) context.node(n.a).typmod else -1;
+            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record or types.recordArray(result)) context.node(n.a).typmod else if (types.enumType(result))
+                // min / max of an enum (or its array) keep its type (domains lane).
+                outputTypmod(context, n.a)
+            else -1;
             n.constant = false;
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
@@ -2792,8 +2833,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // array_larger/array_smaller compare whole arrays.
                 .min, .max => if (types.isArray(arg_ty)) arg_ty else switch (arg_ty) {
                     .int2, .int4, .int8, .numeric, .float4, .float8, .text, .oid, .date, .timestamp, .timestamptz, .interval, .bpchar, .time, .timetz, .money => arg_ty,
-                    // record_larger / record_smaller (composite lane).
-                    .record => arg_ty,
+                    // record_larger / record_smaller (composite lane);
+                    // enum_larger / enum_smaller (domains lane).
+                    .record, .enum_value => arg_ty,
                     // pg_lsn_larger/smaller and xid8_larger/smaller.
                     .pg_lsn, .xid8, .mysql_bigint_unsigned => arg_ty,
                     // network_larger/network_smaller (cidr input converts).
@@ -3641,7 +3683,10 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
-                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else types.typeOid(types.dataTypeOf(argument.ty)),
+                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
+                            // An enum (or its array) type (domains lane).
+                            @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
+                        else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain value's type is the domain (S071; columns
                     // too, domains lane).
@@ -4433,6 +4478,8 @@ pub fn Binder(comptime config: types.Config) type {
                         n.ty = types.arrayType(common) orelse return error.UndefinedObject;
                     }
                     if (nested and types.recordArray(n.ty)) n.typmod = try commonElementTypmod(context, n);
+                    // An enum array's type is its elements' (domains lane).
+                    if (types.enumType(common)) n.typmod = listTypmod(context, n.b, common);
                     n.constant = listConstant(context, n.b);
                 },
                 .array_subscript => {
@@ -6429,6 +6476,12 @@ pub fn Binder(comptime config: types.Config) type {
                             const ty = context.node(item).ty;
                             if (ty == .unknown) try coerce(context, item, result) else if (!value.integral(ty)) return error.UndefinedFunction;
                         }
+                    } else if (types.enumType(result)) {
+                        // Enum labels read with the enum's type (domains lane).
+                        var typmod = if (context.node(n.a).ty == result) outputTypmod(context, n.a) else -1;
+                        if (typmod <= 0) typmod = listTypmod(context, n.b, result);
+                        n.a = try convert(context, n.a, result, typmod, .implicit);
+                        n.b = try convertListTyped(context, n.b, result, typmod);
                     } else {
                         n.a = try convert(context, n.a, result, -1, .implicit);
                         n.b = try convertList(context, n.b, result);
@@ -6536,6 +6589,8 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         n.typmod = result_typmod;
                     } else n.b = try convertList(context, n.b, result);
+                    // An enum result keeps its type (domains lane).
+                    if (types.enumType(result)) n.typmod = listTypmod(context, n.b, result);
                     n.ty = result;
                     n.constant = listConstant(context, n.b);
                 },
@@ -6561,11 +6616,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain named anywhere in an expression (S071, B11
                     // wave 5); composite types too (composite lane); enums
                     // only as a projected root.
-                    // `x::name[]` (records lane): an array of a composite type.
-                    if (n.cast_type == .unknown and n.star) return bindCompositeArrayCast(context, scope, id);
-                    if (n.cast_type == .unknown and !try bindDomainCast(context, n)) {
-                        // Arrays of composite types: records lane (0A000).
-                        if (n.star) return error.UnsupportedStatement;
+                    if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n)) {
+                        // `x::name[]` (records lane): an array of a composite type.
+                        if (n.star) return bindCompositeArrayCast(context, scope, id);
                         if (try bindCompositeCast(context, scope, id)) return;
                         return error.UnsupportedStatement;
                     }
@@ -6610,8 +6663,12 @@ pub fn Binder(comptime config: types.Config) type {
                     // A user cast (CREATE CAST) wins (composite lane).
                     if (try userCastConversion(context, n.a, target, n.typmod, .explicit)) |converted| n.a = converted;
                     const from = context.node(n.a).ty;
+                    // Between enums only the same type (42846).
+                    if (types.enumType(target) and from == target and outputTypmod(context, n.a) > 0 and outputTypmod(context, n.a) != n.typmod) return error.CannotCoerce;
                     if (from == .unknown) {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
+                        // An untyped literal is read as the enum's label.
+                        if (types.enumType(target)) context.node(n.a).typmod = n.typmod;
                         try coerce(context, n.a, target);
                     } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
                     // Typmods are validated at bind time (eval applies them).
@@ -7242,10 +7299,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// Returns the (possibly cast-wrapped) expression id.
         fn assignment(context: *const Context, id: u16, column: *const V.Column) Error!u16 {
             const target = types.typeOfData(column.data_type);
-            // A composite column (composite lane): its typmod is the type.
+            // A composite column (composite lane): its typmod is the type;
+            // so is an enum column's (domains lane).
             if (target == .record) return convert(context, id, .record, column.typmod, .assignment);
             // An array of composite values (records lane): its typmod too.
             if (types.recordArray(target)) return convert(context, id, target, column.typmod, .assignment);
+            if (types.enumType(target)) return convert(context, id, target, column.typmod, .assignment);
             const ty = context.node(id).ty;
             if (ty == .unknown) {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
@@ -7776,8 +7835,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn outputTypmod(context: *const Context, id: u16) i32 {
             const n = context.node(id);
             // A record's typmod is its composite type OID (composite lane),
-            // a record[]'s its element's (records lane).
-            if (n.ty == .record or types.recordArray(n.ty)) return n.typmod;
+            // a record[]'s its element's (records lane); an enum's (or its
+            // array's) is its enum type (domains lane).
+            if (n.ty == .record or types.recordArray(n.ty) or types.enumType(n.ty)) return n.typmod;
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
@@ -8528,6 +8588,12 @@ pub fn Binder(comptime config: types.Config) type {
                 if (column.collation == 0) column.collation = info.collation;
                 return;
             }
+            // An enum column: enum_value with the type's OID as typmod.
+            if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .enum_type, true)) |index| {
+                column.data_type = if (definition.user_array) types.arrayData(.enum_value).? else .enum_value;
+                column.typmod = @intCast(compositeCatalog(context).?.items[index].oid);
+                return;
+            }
             // A composite type or its array type (records lane): the
             // composite's OID is the column typmod.
             column.typmod = try compositeColumnTypmod(context, definition);
@@ -8646,6 +8712,25 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// A cast to an enum type (domains lane, B11 wave 6): enum_value with
+        /// the type's OID as typmod (`[]`: its array type).
+        fn bindEnumCast(context: *const Context, n: *ast.Node) Error!bool {
+            if (context.dialect != .postgres or n.name.len == 0) return false;
+            const user_types = compositeCatalog(context) orelse return false;
+            const name = toName(context, n.name);
+            const namespace = if (n.qualifier.len == 0 and context.routine_path_known) blk: {
+                for (context.routine_path) |candidate| {
+                    if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot)) break :blk candidate;
+                }
+                break :blk catalog.public_namespace;
+            } else try qualifierNamespace(context, if (n.qualifier.len == 0) null else n.qualifier);
+            const index = user_types.byName(.enum_type, namespace, name.slice(), context.snapshot) orelse return false;
+            n.cast_type = if (n.star) types.arrayType(.enum_value).? else .enum_value;
+            n.typmod = @intCast(user_types.items[index].oid);
+            n.enum_cast = true;
+            return true;
+        }
+
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
             const user_types = compositeCatalog(context) orelse return false;
@@ -8735,23 +8820,9 @@ pub fn Binder(comptime config: types.Config) type {
                 try setDomainCast(context, n, index);
                 return null;
             }
-            if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot)) |index| {
-                const object = &user_types.items[index];
-                const literal = context.node(n.a);
-                if (literal.kind == .text_literal) {
-                    const label = E.literalText(context.source, literal.text);
-                    var labels = object.enumLabels();
-                    while (labels.next()) |declared_label| {
-                        if (types.same(declared_label, label.slice())) break;
-                    } else return error.InvalidTextRepresentation;
-                } else if (literal.kind != .null_literal) return error.UnsupportedStatement;
-                // PostgreSQL's enum send function emits the exact label.
-                // Only the admitted root projection may use this storage
-                // representation; nested casts stay unresolved and fail.
-                n.cast_type = .text;
-                n.enum_cast = true;
-                return .{ .oid = object.oid, .len = 4 };
-            }
+            // Enum casts bind in any expression (domains lane); results
+            // report the enum type (Database.enumResult).
+            if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot) != null) return null;
             // Composite casts bind in any expression (composite lane).
             if (user_types.byName(.composite_type, namespace, name.slice(), context.snapshot) != null) return null;
             if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;

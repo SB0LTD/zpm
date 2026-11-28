@@ -518,6 +518,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (!value.empty and !value.lower.infinite) try encodeValue(writer, &value.lower.value);
                     if (!value.empty and !value.upper.infinite) try encodeValue(writer, &value.upper.value);
                 },
+                // B11 wave 6 (domains lane): value tag 47, an enum value:
+                // its enum type's OID u32 and its label's sort key u64.
+                .enum_value => |label| {
+                    try writer.int(u8, 47);
+                    try writer.int(u32, label.type_oid);
+                    try writer.int(u64, label.key);
+                },
                 // B11 wave 5 (composite lane): value tag 57, a record: its
                 // type OID u32 (2249 anonymous), field count u8, then per
                 // field its type OID u32, typmod i32 and value (no records).
@@ -1519,6 +1526,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 40 => try decodeMultirange(reader),
                 57 => try decodeRecord(reader),
                 49 => try decodeNestedRecord(reader),
+                47 => blk: {
+                    const type_oid = try reader.int(u32);
+                    if (type_oid < first_oid) return error.InvalidChangeRecord;
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try reader.int(u64) } };
+                },
                 41 => blk: {
                     const len = try reader.int(u32);
                     if (len > config.text_bytes) return error.ChangeRecordConflict;
