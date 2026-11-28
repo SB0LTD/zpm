@@ -761,6 +761,35 @@ fn otherSessions() !void {
     try steps(&.{.{ 1, "SELECT * FROM dyn", "T:z C:SELECT 0" }});
 }
 
+/// Claiming pg_temp_N is transactional (PostgreSQL's AtEOXact_Namespace and
+/// AtEOSubXact_Namespace; checked against native PostgreSQL 18.7): a rolled
+/// back transaction, or a savepoint rolled back past the claim, leaves no
+/// temporary schema, and other sessions see only a committed one.
+/// RAMSQL's inventory runs each case in BEGIN and disconnects, so a
+/// leftover pg_temp_N broke PG.CATALOG's pg_namespace listing.
+fn claimRollback() !void {
+    try reset();
+    const listed = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'";
+    try steps(&.{
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TEMP TABLE x (a int)", "C:CREATE TABLE" },
+        .{ 0, listed, "T:count;1 C:SELECT 1" },
+        .{ 1, listed, "T:count;0 C:SELECT 1" },
+        .{ 0, "ROLLBACK", "C:ROLLBACK" },
+        .{ 0, listed, "T:count;0 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "SAVEPOINT s", "C:SAVEPOINT" },
+        .{ 0, "CREATE TEMP TABLE x (a int)", "C:CREATE TABLE" },
+        .{ 0, "ROLLBACK TO s", "C:ROLLBACK" },
+        .{ 0, listed, "T:count;0 C:SELECT 1" },
+        .{ 0, "CREATE TEMP TABLE y (a int)", "C:CREATE TABLE" },
+        .{ 1, listed, "T:count;0 C:SELECT 1" },
+        .{ 0, "COMMIT", "C:COMMIT" },
+        .{ 0, listed, "T:count;1 C:SELECT 1" },
+        .{ 1, listed, "T:count;1 C:SELECT 1" },
+    });
+}
+
 fn countRows(index: usize, source: []const u8, want: []const u8) !void {
     const got = try run(index, source);
     if (!std.mem.eql(u8, got, want)) std.debug.print("{d}> {s}\n  got  {s}\n  want {s}\n", .{ index, source, got, want });
@@ -1277,6 +1306,7 @@ pub fn main() !void {
     try temporaryAlters();
     try dmlGaps();
     try temporaryCollations();
+    try claimRollback();
     try temporaryRowTypes();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

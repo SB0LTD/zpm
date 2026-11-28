@@ -13640,7 +13640,7 @@ pub fn Database(comptime config: Config) type {
             if (std.mem.eql(u8, name.slice(), "pg_temp")) {
                 const own = self.ownTempNamespace();
                 if (own != 0) return own;
-            } else for (&self.temp_spaces) |*space| if (space.oid != 0 and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
+            } else for (&self.temp_spaces) |*space| if (self.temporarySchemaListed(space) and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
             if (strict) return error.UndefinedSchema;
             return null;
         }
@@ -14704,7 +14704,7 @@ pub fn Database(comptime config: Config) type {
                     // Temporary schemas (F531), kept once claimed like
                     // PostgreSQL's pg_temp_N: the bootstrap superuser's, no ACL.
                     for (&self.temp_spaces) |*space| {
-                        if (space.oid == 0) continue;
+                        if (!self.temporarySchemaListed(space)) continue;
                         try sink.add(&.{ intCell(space.oid), nameCell(space.slice()), intCell(CO.bootstrap_role), .null_value });
                     }
                 },
@@ -20034,6 +20034,7 @@ pub fn Database(comptime config: Config) type {
                 self.notify.publish(slot, tx.epoch);
             } else self.notify.discard(slot, tx.epoch, 0, null);
             self.cursors.endTransaction(slot, tx.epoch, committed);
+            self.endTemporaryClaims(slot, committed);
             if (state) |owner| owner.endTransaction(committed);
             self.statement_settings_cid = null;
         }
@@ -20045,6 +20046,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             self.cursors.rollbackTo(slot, tx.epoch, min_depth);
             self.notify.discard(slot, tx.epoch, min_depth, null);
+            self.rollbackTemporaryClaims(slot, min_depth);
             if (self.ownSession(slot)) |state| {
                 state.discardListen(min_depth);
                 if (fail) state.failScope();
@@ -20875,6 +20877,15 @@ pub fn Database(comptime config: Config) type {
             /// relation in it was dropped: no session may claim it until a
             /// cleanup transaction empties it.
             orphaned: bool = false,
+            /// The transaction that first claimed the schema committed, so
+            /// pg_temp_N exists for every session from then on. Until then
+            /// only the claiming session sees it, and the claim is undone if
+            /// that transaction, or a savepoint taken before the claim, rolls
+            /// back (PostgreSQL's AtEOXact_Namespace / AtEOSubXact_Namespace).
+            committed: bool = false,
+            claim_slot: u16 = 0,
+            claim_epoch: u32 = 0,
+            claim_depth: usize = 0,
             name: [32]u8 = @splat(0),
             name_len: u8 = 0,
 
@@ -20904,6 +20915,42 @@ pub fn Database(comptime config: Config) type {
             const index = self.tempSpaceOf(state.temp_namespace) orelse return 0;
             if (state.id == 0 or self.temp_spaces[index].session != state.id) return 0;
             return state.temp_namespace;
+        }
+
+        /// pg_temp_N is listed (pg_namespace, schemata, name lookup) once its
+        /// creating transaction committed, and to the session creating it.
+        pub fn temporarySchemaListed(self: *const Self, space: *const TempSpace) bool {
+            if (space.oid == 0) return false;
+            if (space.committed) return true;
+            const state = self.currentSession();
+            return space.session != 0 and state.id != 0 and space.session == state.id;
+        }
+
+        /// The claiming transaction ends: commit makes its pg_temp_N
+        /// permanent, rollback undoes the claim (AtEOXact_Namespace).
+        fn endTemporaryClaims(self: *Self, slot: u16, committed: bool) void {
+            const epoch = self.txs[slot].epoch;
+            for (&self.temp_spaces) |*space| {
+                if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch) continue;
+                if (committed) space.committed = true else self.undoTemporaryClaim(space, slot);
+            }
+        }
+
+        /// ROLLBACK TO a savepoint taken before the claim, or a failed scope
+        /// around it, undoes it too (AtEOSubXact_Namespace).
+        fn rollbackTemporaryClaims(self: *Self, slot: u16, min_depth: usize) void {
+            const epoch = self.txs[slot].epoch;
+            for (&self.temp_spaces) |*space| {
+                if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch or space.claim_depth < min_depth) continue;
+                self.undoTemporaryClaim(space, slot);
+            }
+        }
+
+        fn undoTemporaryClaim(self: *Self, space: *TempSpace, slot: u16) void {
+            if (self.ownSession(slot)) |state| {
+                if (state.temp_namespace == space.oid) state.temp_namespace = 0;
+            }
+            space.session = 0;
         }
 
         /// A temporary schema of another session (pg_is_other_temp_schema).
@@ -20951,6 +20998,13 @@ pub fn Database(comptime config: Config) type {
             }
             space.session = state.id;
             state.temp_namespace = space.oid;
+            if (!space.committed) {
+                if (self.active(snap.slot)) {
+                    space.claim_slot = snap.slot;
+                    space.claim_epoch = self.txs[snap.slot].epoch;
+                    space.claim_depth = self.txs[snap.slot].userSavepoints();
+                } else space.committed = true;
+            }
             return space.oid;
         }
 
@@ -20978,7 +21032,7 @@ pub fn Database(comptime config: Config) type {
                 return if (own != 0) own else error.UndefinedSchema;
             }
             for (&self.temp_spaces) |*space| {
-                if (space.oid == 0 or !std.mem.eql(u8, space.slice(), name)) continue;
+                if (!self.temporarySchemaListed(space) or !std.mem.eql(u8, space.slice(), name)) continue;
                 if (space.oid != self.ownTempNamespace()) return error.UnsupportedStatement;
                 return space.oid;
             }
@@ -21346,7 +21400,8 @@ pub fn Database(comptime config: Config) type {
             self.temp_spaces = source.temp_spaces;
             for (&self.temp_spaces) |*space| if (space.session != 0) {
                 space.session = 0;
-                space.orphaned = true;
+                // An uncommitted claim never happened in the copy.
+                space.orphaned = space.committed;
             };
         }
 
