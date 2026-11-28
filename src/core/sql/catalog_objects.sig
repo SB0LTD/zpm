@@ -58,6 +58,7 @@ const types = @import("types.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
 const role_defaults = @import("role_defaults.sig");
+const collation_module = @import("collation.sig");
 const Error = types.Error;
 
 pub const bootstrap_role: u32 = 10;
@@ -101,6 +102,10 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     type_acl = 101,
     /// USAGE / SELECT / UPDATE grants on a sequence.
     sequence_acl = 102,
+    // Collations lane (B11 wave 6): kind 111 matches the lane's op range.
+    /// A user collation (pg_collation row): oid, namespace (`target`),
+    /// owner, name, flags and locale segments (collation.sig).
+    collation = 111,
     _ };
 
 /// Lowest and highest kind numbers of the privileges lane.
@@ -592,6 +597,35 @@ pub const DropTypes = struct { names: [list_capacity]Qualified = @splat(.{}), co
     /// DROP TYPE ... CASCADE (composite lane: dependents decide).
     cascade: bool = false };
 
+/// CREATE / ALTER / DROP COLLATION (B11 wave 6, collations lane).
+pub const CollationOptionValue = struct {
+    kind: enum { absent, bare, name, string, number } = .absent,
+    name: Ident = .{},
+    string: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    span: Span = .{},
+};
+pub const CreateCollation = struct {
+    name: Qualified = .{},
+    if_not_exists: bool = false,
+    /// FROM existing_collation (or the `from` option).
+    from: ?Qualified = null,
+    from_value: CollationOptionValue = .{},
+    provider: CollationOptionValue = .{},
+    locale: CollationOptionValue = .{},
+    lc_collate: CollationOptionValue = .{},
+    lc_ctype: CollationOptionValue = .{},
+    deterministic: CollationOptionValue = .{},
+    rules: CollationOptionValue = .{},
+    version: CollationOptionValue = .{},
+};
+pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version };
+pub const AlterCollation = struct {
+    name: Qualified = .{},
+    action: AlterCollationAction = .rename,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+};
+
 pub const Statement = union(enum) {
     create_role: RoleSpec,
     alter_role: RoleSpec,
@@ -621,6 +655,9 @@ pub const Statement = union(enum) {
     create_enum: CreateEnum,
     create_composite: CreateComposite,
     drop_type: DropTypes,
+    create_collation: CreateCollation,
+    alter_collation: AlterCollation,
+    drop_collation: DropTypes,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -636,6 +673,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
     var p: Parser = .{ .tokens = .{ .source = source, .text_limit = text_bytes, .dialect = dialect }, .source = source, .name_bytes = name_bytes };
     try p.advance();
     if (try p.take("create")) {
+        if (dialect == .postgres and try p.take("collation")) return .{ .create_collation = try p.createCollation() };
         if (try p.take("domain")) return .{ .create_domain = try p.createDomain() };
         if (try p.take("type")) {
             // Enum literals are checked against the PostgreSQL label limit
@@ -695,6 +733,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
             return .{ .alter_schema_owner = .{ .name = name, .owner = owner } };
         }
         if (dialect == .postgres and try p.take("statistics")) return .{ .alter_statistics = try p.alterStatistics() };
+        if (dialect == .postgres and try p.take("collation")) return .{ .alter_collation = try p.alterCollation() };
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
@@ -703,6 +742,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
     }
     if (try p.take("drop")) {
         if (dialect == .postgres and try p.take("statistics")) return .{ .drop_statistics = try p.dropQualifiedList() };
+        if (dialect == .postgres and try p.take("collation")) return .{ .drop_collation = try p.dropQualifiedList() };
         if (try p.take("domain")) return .{ .drop_domain = try p.dropQualifiedList() };
         if (try p.take("type")) return .{ .drop_type = try p.dropQualifiedList() };
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .drop_role = try p.dropList() };
@@ -880,6 +920,85 @@ const Parser = struct {
         }
         try self.finish();
         return .{ .name = name, .spec = spec };
+    }
+
+    /// CREATE COLLATION [IF NOT EXISTS] name (option [= value] [, ...]) |
+    /// FROM existing (gram.y CreateCollationStmt / def_list). Options are
+    /// checked for duplicates and names here (42601); their values are the
+    /// engine's to check.
+    fn createCollation(self: *Parser) Error!CreateCollation {
+        var out: CreateCollation = .{ .if_not_exists = try self.ifNotExists() };
+        out.name = try self.qualified();
+        if (try self.take("from")) {
+            out.from = try self.qualified();
+            try self.finish();
+            return out;
+        }
+        try self.expectSymbol(.lparen);
+        while (true) {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            var option: [16]u8 = undefined;
+            const raw = self.current.raw(self.source);
+            const quoted = self.current.kind == .quoted_word;
+            const option_len = @min(raw.len, option.len);
+            for (raw[0..option_len], 0..) |byte, index| option[index] = if (quoted) byte else types.lower(byte);
+            const known = option_len == raw.len;
+            const name = option[0..option_len];
+            try self.advance();
+            const slot: *CollationOptionValue = if (!known) return error.Syntax else if (types.same(name, "provider")) &out.provider else if (types.same(name, "locale")) &out.locale else if (types.same(name, "lc_collate")) &out.lc_collate else if (types.same(name, "lc_ctype")) &out.lc_ctype else if (types.same(name, "deterministic")) &out.deterministic else if (types.same(name, "rules")) &out.rules else if (types.same(name, "version")) &out.version else if (types.same(name, "from")) &out.from_value else return error.Syntax;
+            if (slot.kind != .absent) return error.Syntax;
+            slot.* = .{ .kind = .bare };
+            if (try self.takeSymbol(.eq)) {
+                const token = self.current;
+                switch (token.kind) {
+                    .word, .quoted_word => slot.* = .{ .kind = .name, .name = try self.ident() },
+                    .string => slot.* = .{ .kind = .string, .string = try self.string() },
+                    .integer, .decimal => {
+                        slot.* = .{ .kind = .number, .span = .{ .start = token.start, .len = token.end - token.start } };
+                        try self.advance();
+                    },
+                    .symbol => {
+                        // A signed number (def_arg NumericOnly).
+                        if (!self.symbol(.minus) and !self.symbol(.plus)) return error.Syntax;
+                        const start = token.start;
+                        try self.advance();
+                        if (self.current.kind != .integer and self.current.kind != .decimal) return error.Syntax;
+                        slot.* = .{ .kind = .number, .span = .{ .start = start, .len = self.current.end - start } };
+                        try self.advance();
+                    },
+                    else => return error.Syntax,
+                }
+            }
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+        try self.finish();
+        return out;
+    }
+
+    /// ALTER COLLATION name RENAME TO new | OWNER TO role | SET SCHEMA s |
+    /// REFRESH VERSION.
+    fn alterCollation(self: *Parser) Error!AlterCollation {
+        var out: AlterCollation = .{ .name = try self.qualified() };
+        if (try self.take("rename")) {
+            try self.expect("to");
+            out.action = .rename;
+            out.new_name = try self.ident();
+        } else if (try self.take("owner")) {
+            try self.expect("to");
+            out.action = .owner;
+            out.owner = try self.grantee();
+            if (out.owner.kind == .public) return error.Syntax;
+        } else if (try self.take("set")) {
+            try self.expect("schema");
+            out.action = .set_schema;
+            out.new_name = try self.ident();
+        } else if (try self.take("refresh")) {
+            try self.expect("version");
+            out.action = .refresh_version;
+        } else return error.Syntax;
+        try self.finish();
+        return out;
     }
 
     fn createType(self: *Parser) Error!Statement {
@@ -1717,16 +1836,16 @@ pub const Cursor = struct {
 
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
-    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind);
+    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind);
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation;
 }
 
 fn scoped(kind: Kind) bool {
-    return kind == .policy or kind == .statistics or userType(kind);
+    return kind == .policy or kind == .statistics or userType(kind) or kind == .collation;
 }
 
 pub fn Objects(comptime config: types.Config) type {
@@ -1858,7 +1977,7 @@ pub fn Objects(comptime config: types.Config) type {
             return switch (a.kind) {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
-                .domain, .enum_type, .composite_type => a.oid == b.oid and a.target == b.target,
+                .domain, .enum_type, .composite_type, .collation => a.oid == b.oid and a.target == b.target,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -2353,7 +2472,8 @@ pub fn Objects(comptime config: types.Config) type {
 
         fn decodeKind(cursor: Cursor) Error!Kind {
             const raw = try cursor.int(u8);
-            const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind);
+            const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
+                raw == @intFromEnum(Kind.collation);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -2374,7 +2494,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
-                .domain, .enum_type, .composite_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .domain, .enum_type, .composite_type, .collation => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -2490,6 +2610,9 @@ pub fn Objects(comptime config: types.Config) type {
                     o.text_len != 0 and o.text_len <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.textSlice()),
                 .enum_type, .composite_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()),
+                // Collations (wave 6): the payload a CREATE COLLATION stores.
+                .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
+                    collation_module.validPayload(o.flags, o.textSlice()),
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;
@@ -2714,6 +2837,11 @@ pub fn Objects(comptime config: types.Config) type {
                 return false;
             }
 
+            /// A live user collation (wave 6: stored column collations).
+            pub fn collationLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.collation, oid);
+            }
+
             /// A live composite type (B11 wave 5: composite table columns).
             pub fn compositeLive(self: *const Overlay, oid: u32) bool {
                 return self.liveOid(.composite_type, oid);
@@ -2865,7 +2993,7 @@ pub fn Objects(comptime config: types.Config) type {
                     .server => {
                         if (!self.liveOid(.fdw, target)) return error.ChangeRecordConflict;
                     },
-                    .domain, .enum_type, .composite_type => {
+                    .domain, .enum_type, .composite_type, .collation => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
                     },
                     .comment => {

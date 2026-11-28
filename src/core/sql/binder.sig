@@ -627,7 +627,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// NULL), bit 1 unique keys.
             variant: u8 = 0,
             /// The result typmod (JSON_ARRAYAGG ... RETURNING varchar(n)).
-            typmod: i32 = -1 };
+            typmod: i32 = -1,
+            /// The input has no determinable collation (B11 wave 6): min /
+            /// max raise 42P22 when they compare two values.
+            indeterminate: bool = false };
 
         /// One FROM item of a plan, joined to the items before it.
         pub const Source = struct {
@@ -752,6 +755,10 @@ pub fn Binder(comptime config: types.Config) type {
             names: [types.projectionColumns(config)]V.Name = undefined,
             tys: [types.projectionColumns(config)]ast.Type = undefined,
             typmods: [types.projectionColumns(config)]i32 = undefined,
+            /// Output column collations (B11 wave 6): an OID, 0 when the
+            /// inputs conflict (PostgreSQL's InvalidOid: no collation), or
+            /// plan_collation_unset for the type's own.
+            collations: [types.projectionColumns(config)]u32 = @splat(plan_collation_unset),
             non_null_columns: std.StaticBitSet(types.projectionColumns(config)) = .empty,
             order: [2 * types.projectionColumns(config)]SortKey = undefined,
             order_count: usize = 0,
@@ -1017,10 +1024,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.ty == target) return id;
             if (!value.castable(n.ty, target, mode)) return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
             const constant = n.constant;
-            const derived = if (collation.collatable(target)) n.collation else collation.none;
             const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target });
             context.node(cast_id).constant = constant;
-            context.node(cast_id).collation = derived;
+            castCollation(context, cast_id, id);
             return cast_id;
         }
 
@@ -2044,6 +2050,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "similar_to_escape", .func = .similar_to_escape },
                 // Discovery functions (B11 text lane).
                 .{ .name = "pg_typeof", .func = .pg_typeof },
+                .{ .name = "pg_collation_for", .func = .pg_collation_for },
                 .{ .name = "pg_get_serial_sequence", .func = .pg_get_serial_sequence },
                 .{ .name = "pg_table_is_visible", .func = .pg_table_is_visible },
                 .{ .name = "pg_function_is_visible", .func = .pg_function_is_visible },
@@ -2208,6 +2215,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, inner, key.expr);
                     if (context.node(key.expr).ty == .unknown) try coerce(context, key.expr, .text);
                     try orderableType(context.node(key.expr).ty);
+                    try keyCollation(context, key.expr, true);
                     if (n.distinct) {
                         var found = false;
                         var value_item = n.b;
@@ -2424,6 +2432,8 @@ pub fn Binder(comptime config: types.Config) type {
                     else => return error.AmbiguousFunction,
                 };
                 arg_ty = context.node(arg).ty;
+                // DISTINCT sorts its argument: a conflict is 42P21.
+                if (n.distinct) try keyCollation(context, arg, false);
             }
             if (n.c != none) {
                 inner.window_error=error.WindowingError;
@@ -2710,8 +2720,8 @@ pub fn Binder(comptime config: types.Config) type {
         }
         fn typeWindowSpec(context:*const Context,scope:*const Scope,spec:*Ast.Window) Error!void {
             var inner=scope.*;inner.windows=false;inner.inside_window=true;
-            if(!spec.partition_typed) for(spec.partition[0..spec.partition_count]) |id| {try valueExpr(context,&inner,id);try sortableType(context.node(id).ty);};
-            if(!spec.order_typed) for(spec.order[0..spec.order_count]) |key| {try valueExpr(context,&inner,key.expr);try orderableType(context.node(key.expr).ty);};
+            if(!spec.partition_typed) for(spec.partition[0..spec.partition_count]) |id| {try valueExpr(context,&inner,id);try sortableType(context.node(id).ty);try keyCollation(context,id,false);};
+            if(!spec.order_typed) for(spec.order[0..spec.order_count]) |key| {try valueExpr(context,&inner,key.expr);try orderableType(context.node(key.expr).ty);try keyCollation(context,key.expr,true);};
             if(spec.frame==.groups and spec.order_count==0) return error.WindowingError;
             if(spec.frame==.range and (spec.start.offset!=none or spec.end.offset!=none)) {
                 if(spec.order_count!=1) return error.WindowingError;
@@ -3332,6 +3342,18 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_get_serial_sequence => try bindSignature(context, n, &[_]ast.Type{ .text, .text }, .text, true),
+                // pg_collation_for("any") (B11 wave 6): the call's input
+                // collation (its argument's; none for a conflict).
+                .pg_collation_for => {
+                    if (count != 1) return error.UndefinedFunction;
+                    const argument = context.node(n.b);
+                    n.integer = if (!collation.collatable(argument.ty)) -1 else switch (argument.collation_state) {
+                        .implicit, .explicit => argument.collation,
+                        else => 0,
+                    };
+                    n.ty = .text;
+                    n.constant = false;
+                },
                 .acldefault => {
                     try bindSignature(context, n, &[_]ast.Type{ .pg_internal_char, .oid }, types.arrayType(.aclitem).?, true);
                     n.constant = false;
@@ -5191,8 +5213,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// COLLATE and a named NOT NULL constraint of a column definition
         /// (ddl-alter, wave 5; definition format 8).
         fn columnAttributes(context: *const Context, table: V.Name, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
-            if (definition.collation != collation.none and definition.collation != collation.database_default)
-                column.collation = collation.oidOf(definition.collation);
+            if (definition.collation.state != .none) {
+                // A user type (composite) has no collation (42804).
+                const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else .record;
+                if (!collation.collatable(declared)) return error.TypeMismatch;
+                const oid = try clauseCollation(context, definition.collation);
+                column.collation = if (oid == collation.default_oid) 0 else oid;
+            }
             if (definition.not_null_name) |ident| {
                 const name = toName(context, ident);
                 const derived = objectName(table.slice(), column.name.slice(), "not_null");
@@ -5516,34 +5543,55 @@ pub fn Binder(comptime config: types.Config) type {
             try deriveCollation(context, id);
         }
 
-        /// parse_collate.c for explicit collations (collation.sig): a COLLATE
-        /// clause needs a collatable (or still untyped) operand (42804) and an
-        /// existing collation (42704, 0A000); a collatable result inherits
-        /// its inputs' explicit collation, and two different explicit
-        /// collations among the inputs are 42P21. Only collatable inputs
-        /// count, and a CASE's result comes from its THEN / ELSE values.
+        /// parse_collate.c (collation.sig): a COLLATE clause needs a
+        /// collatable (or still untyped) operand (42804) and an existing
+        /// collation (42704, 0A000; user collations resolve through the
+        /// catalog). A node's inputs merge their collations
+        /// (merge_collation_state: two different explicit ones are 42P21,
+        /// two different non-default implicit ones conflict); the merged
+        /// state is the node's input collation (`input_ctype`) and, for a
+        /// collatable result, its own collation. A collatable result
+        /// without collatable inputs takes its type's collation; a column
+        /// keeps its stored one (bindColumn). Only collatable inputs count,
+        /// and a CASE's result comes from its THEN / ELSE values.
         fn deriveCollation(context: *const Context, id: u16) Error!void {
             const n = context.node(id);
             if (n.collate_clause) {
                 if (!collation.collatable(n.ty)) return error.TypeMismatch;
-                if (n.collation == collation.unknown) return error.UndefinedObject;
-                if (n.collation == collation.unsupported) return error.UnsupportedStatement;
+                switch (n.collation_state) {
+                    .pending => {
+                        n.collation = try resolveCollationName(context, n.collation);
+                        n.collation_state = .explicit;
+                    },
+                    .unsupported => return error.UnsupportedStatement,
+                    .explicit => {},
+                    else => n.collation_state = .explicit,
+                }
             }
-            var merged: u8 = collation.none;
+            var merged: collation.Merge = .{};
             const Collations = struct {
-                fn add(c: *const Context, child: u16, into: *u8) Error!void {
+                fn add(c: *const Context, child: u16, into: *collation.Merge) Error!void {
                     if (child == none) return;
                     const node = c.node(child);
-                    if (!collation.known(node.collation) or !collation.collatable(node.ty)) return;
-                    if (into.* == collation.none) {
-                        into.* = node.collation;
-                    } else if (into.* != node.collation) return error.CollationMismatch;
+                    if (!collation.collatable(node.ty)) return;
+                    // A collatable input without a collation (InvalidOid).
+                    if (node.collation_state == .none and node.collation == collation.no_collation) into.missing = true;
+                    try into.add(node.collation, node.collation_state);
                 }
             };
             switch (n.kind) {
                 .case_expr => {
                     var arm = n.b;
-                    while (arm != none) : (arm = context.node(arm).next) try Collations.add(context, context.node(arm).b, &merged);
+                    while (arm != none) : (arm = context.node(arm).next) {
+                        try Collations.add(context, context.node(arm).b, &merged);
+                        // CASE x WHEN v: each `x = v` has its own collation.
+                        if (n.a != none) {
+                            var compared: collation.Merge = .{};
+                            try Collations.add(context, n.a, &compared);
+                            try Collations.add(context, context.node(arm).a, &compared);
+                            context.node(arm).input_ctype = mergedCtype(context, compared);
+                        }
+                    }
                     try Collations.add(context, n.c, &merged);
                 },
                 .function, .coalesce, .in_list => {
@@ -5552,15 +5600,125 @@ pub fn Binder(comptime config: types.Config) type {
                     while (item != none) : (item = context.node(item).next) try Collations.add(context, item, &merged);
                     try Collations.add(context, n.c, &merged);
                 },
-                .scalar_subquery, .exists_subquery, .in_subquery, .column, .row_compare, .row_in => try Collations.add(context, n.a, &merged),
+                .in_subquery => {
+                    try Collations.add(context, n.a, &merged);
+                    // The subquery's column takes part (implicitly).
+                    if (context.plans) |plans| if (n.integer >= 0 and n.integer < plans.len) {
+                        const plan = &plans.items[@intCast(n.integer)];
+                        if (plan.count != 0 and collation.collatable(plan.tys[0])) {
+                            const oid = planColumnCollation(context, plan, 0, plan.tys[0]);
+                            if (oid != collation.none_oid) try merged.add(oid, .implicit);
+                        }
+                    };
+                },
+                .scalar_subquery, .exists_subquery, .column, .row_compare, .row_in => try Collations.add(context, n.a, &merged),
                 else => {
                     try Collations.add(context, n.a, &merged);
                     try Collations.add(context, n.b, &merged);
                     try Collations.add(context, n.c, &merged);
                 },
             }
+            n.input_ctype = mergedCtype(context, merged);
             if (n.collate_clause) return;
-            n.collation = if (collation.collatable(n.ty)) merged else collation.none;
+            if (!collation.collatable(n.ty)) {
+                n.collation = collation.none_oid;
+                n.collation_state = .none;
+            } else if (merged.state != .none) {
+                n.collation = merged.oid;
+                n.collation_state = merged.state;
+            } else if ((n.kind != .column and n.kind != .scalar_subquery) or n.a != none or
+                (n.collation_state != .implicit and n.collation != collation.no_collation))
+            {
+                n.collation = collation.typeCollation(n.ty);
+                n.collation_state = .implicit;
+            }
+        }
+
+        /// A conversion node (cast) over `operand`: its input collation, and
+        /// the operand's collation for a collatable result (else none).
+        fn castCollation(context: *const Context, cast_id: u16, operand: u16) void {
+            const cast = context.node(cast_id);
+            const inner = context.node(operand);
+            const carried = collation.collatable(inner.ty) and inner.collation_state != .none;
+            var merged: collation.Merge = .{};
+            if (carried) merged = .{ .oid = inner.collation, .state = inner.collation_state };
+            merged.missing = collation.collatable(inner.ty) and inner.collation_state == .none and inner.collation == collation.no_collation;
+            cast.input_ctype = mergedCtype(context, merged);
+            if (!collation.collatable(cast.ty)) {
+                cast.collation = collation.none_oid;
+                cast.collation_state = .none;
+            } else if (carried) {
+                cast.collation = inner.collation;
+                cast.collation_state = inner.collation_state;
+            } else {
+                cast.collation = collation.typeCollation(cast.ty);
+                cast.collation_state = .implicit;
+            }
+        }
+
+        /// The ctype a merged input collation selects (indeterminate for a
+        /// conflict, the database's when there is none).
+        fn mergedCtype(context: *const Context, merged: collation.Merge) collation.Ctype {
+            return switch (merged.state) {
+                .conflict => .indeterminate,
+                .implicit, .explicit => collationCtype(context, merged.oid),
+                else => if (merged.missing) .indeterminate else .utf8,
+            };
+        }
+
+        /// The ctype of collation `oid` (a built-in, or a user collation's
+        /// catalog flags).
+        fn collationCtype(context: *const Context, oid: u32) collation.Ctype {
+            if (collation.builtin(oid)) return collation.builtinCtype(oid);
+            const objects = compositeCatalog(context) orelse return .utf8;
+            const index = objects.byOid(.collation, oid, context.snapshot) orelse return .utf8;
+            return collation.flagsCtype(objects.items[index].flags);
+        }
+
+        /// The collation OID of a parsed COLLATE clause (a built-in, or a
+        /// user collation the catalog names).
+        fn clauseCollation(context: *const Context, clause: ast.CollateClause) Error!u32 {
+            return switch (clause.state) {
+                .explicit => clause.value,
+                .pending => resolveCollationName(context, clause.value),
+                .unsupported => error.UnsupportedStatement,
+                else => collation.default_oid,
+            };
+        }
+
+        /// A user collation named in COLLATE (Pool.collation_names slot):
+        /// a qualified name in its schema (3F000 / 42501 for the schema),
+        /// an unqualified one on the search path with pg_catalog where it
+        /// ranks; 42704 when none exists.
+        pub fn resolveCollationName(context: *const Context, slot: u32) Error!u32 {
+            if (slot >= context.pool.collation_name_len) return error.UndefinedObject;
+            const ref = context.pool.collation_names[slot];
+            // An inner COLLATE clause (an earlier slot) is checked first.
+            if (ref.inner < slot) _ = try resolveCollationName(context, ref.inner);
+            if (ref.builtin != 0) return ref.builtin;
+            if (ref.unsupported) return error.UnsupportedStatement;
+            const name = toName(context, ref.name);
+            const objects = compositeCatalog(context);
+            if (ref.schema.len != 0) {
+                const namespace = try qualifierNamespace(context, ref.schema);
+                if (namespace == catalog.catalog_namespace) {
+                    if (collation.builtinByName(name.slice())) |oid| return oid;
+                    if (collation.foreignBuiltin(name.slice())) return error.UnsupportedStatement;
+                }
+                const store = objects orelse return error.UndefinedObject;
+                const index = store.byName(.collation, namespace, name.slice(), context.snapshot) orelse return error.UndefinedObject;
+                return store.items[index].oid;
+            }
+            const store = objects orelse return error.UndefinedObject;
+            const path: []const u32 = if (context.routine_path_known) context.routine_path else &.{catalog.public_namespace};
+            for (0..path.len + 1) |rank| {
+                if (rank == context.catalog_rank or (rank == path.len and context.catalog_rank > path.len)) {
+                    if (store.byName(.collation, catalog.catalog_namespace, name.slice(), context.snapshot)) |index| return store.items[index].oid;
+                }
+                if (rank == path.len) break;
+                if (store.byName(.collation, path[rank], name.slice(), context.snapshot)) |index| return store.items[index].oid;
+            }
+            return error.UndefinedObject;
         }
 
         fn typeExprKind(context: *const Context, scope: *const Scope, id: u16) Error!void {
@@ -6644,7 +6802,7 @@ pub fn Binder(comptime config: types.Config) type {
                         },
                         // TRIM(...) calls btrim/ltrim/rtrim, named after them.
                         // IS [form] NORMALIZED calls is_normalized.
-                        .btrim, .ltrim, .rtrim, .is_normalized => break :blk .{ .name = @tagName(n.func), .strength = 2 },
+                        .btrim, .ltrim, .rtrim, .is_normalized, .pg_collation_for => break :blk .{ .name = @tagName(n.func), .strength = 2 },
                         // ARRAY[...]; a subscripted value keeps its base's name.
                         .array_constructor => break :blk .{ .name = "array", .strength = 2 },
                         .array_subscript => break :blk figure(context, n.b, buffer),
@@ -7295,7 +7453,7 @@ pub fn Binder(comptime config: types.Config) type {
             const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target });
             const cast_node = context.node(cast_id);
             cast_node.constant = isConstant(context, id);
-            cast_node.collation = if (collation.collatable(target)) n.collation else collation.none;
+            castCollation(context, cast_id, id);
             try context.pool.raise(cast_id, id);
             return cast_id;
         }
@@ -7361,7 +7519,8 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = typmod;
             n.ty = .record;
             n.constant = isConstant(context, n.a);
-            n.collation = collation.none;
+            n.collation = collation.none_oid;
+            n.collation_state = .none;
         }
 
         /// An anonymous record's untyped fields read as text.
@@ -7971,6 +8130,8 @@ pub fn Binder(comptime config: types.Config) type {
             for (select.order[0..select.order_count]) |*key| {
                 var id = key.expr;
                 const n = context.node(id);
+                // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
+                if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
                 if (n.kind == .int_literal) {
                     // ORDER BY <position>.
                     if (n.integer < 1 or n.integer > out.count) return error.InvalidColumnReference;
@@ -7987,6 +8148,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try valueExpr(context, &scope, id);
                 }
                 try sortableType(context.node(id).ty);
+                try keyCollation(context, id, true);
                 out.order[out.order_count] = .{ .expr = id, .descending = key.descending, .nulls_first = key.nulls_first };
                 out.order_count += 1;
             }
@@ -8021,6 +8183,20 @@ pub fn Binder(comptime config: types.Config) type {
             if (rel.view) |view| return catalog.viewColumns(view)[column].ty;
             if (rel.table) |index| return types.typeOfData(projectedDataType(context, context.tables[index].columns[column].data_type));
             return plansOf(context).items[rel.plan].tys[column];
+        }
+
+        /// The collation of a relation column: a table column's stored one
+        /// (else its type's), a catalog column's type collation ("C" for
+        /// name), a derived column's plan collation.
+        fn relationColumnCollation(context: *const Context, rel: *const Relation, column: usize, ty: ast.Type) u32 {
+            if (!collation.collatable(ty)) return collation.none_oid;
+            if (rel.table) |index| {
+                const stored = context.tables[index].columns[column].collation;
+                if (stored != 0) return stored;
+                return collation.typeCollation(ty);
+            }
+            if (rel.view == null and rel.plan != none) return planColumnCollation(context, &plansOf(context).items[rel.plan], column, ty);
+            return collation.typeCollation(ty);
         }
 
         fn relationColumnTypmod(context: *const Context, rel: *const Relation, column: usize) i32 {
@@ -8075,6 +8251,17 @@ pub fn Binder(comptime config: types.Config) type {
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
                 if (!rel.privilege_exempt) noteRead(context, rel.table, column);
+                // A column's collation is implicit (a COLLATE clause on the
+                // reference keeps its own).
+                if (!n.collate_clause) {
+                    n.collation = relationColumnCollation(context, rel, column, n.ty);
+                    n.collation_state = .implicit;
+                    if (n.collation == collation.none_oid) {
+                        // A derived column whose inputs conflicted.
+                        n.collation_state = .none;
+                        if (collation.collatable(n.ty)) n.collation = collation.no_collation;
+                    }
+                }
             }
             markCorrelated(context, scope, level);
             if (rel.cte != no_cte) {
@@ -8546,6 +8733,15 @@ pub fn Binder(comptime config: types.Config) type {
                         n.ty = plan.tys[0];
                         n.typmod = plan.typmods[0];
                     }
+                    // The subquery's output column collation, implicit.
+                    if (!n.collate_clause) {
+                        n.collation = planColumnCollation(context, plan, 0, plan.tys[0]);
+                        n.collation_state = .implicit;
+                        if (n.collation == collation.none_oid) {
+                            n.collation_state = .none;
+                            if (collation.collatable(n.ty)) n.collation = collation.no_collation;
+                        }
+                    }
                 },
                 .exists_subquery => n.ty = .boolean,
                 .in_subquery => {
@@ -8755,6 +8951,27 @@ pub fn Binder(comptime config: types.Config) type {
                 p.tys[column] = targets[column];
                 p.typmods[column] = typmods[column];
             }
+            // Column collations: every row's item merges (a conflict leaves
+            // the column without one; B11 wave 6).
+            var merged: [config.columns]collation.Merge = @splat(.{});
+            row = q.values;
+            while (row != none) : (row = context.node(row).next) {
+                var item = context.node(row).b;
+                var column: usize = 0;
+                while (item != none and column < width) : (item = context.node(item).next) {
+                    const n = context.node(item);
+                    if (collation.collatable(n.ty)) try merged[column].add(n.collation, n.collation_state);
+                    column += 1;
+                }
+            }
+            for (0..width) |column| {
+                if (!collation.collatable(p.tys[column])) continue;
+                p.collations[column] = switch (merged[column].state) {
+                    .conflict => collation.none_oid,
+                    .implicit, .explicit => merged[column].oid,
+                    else => collation.typeCollation(p.tys[column]),
+                };
+            }
             for (q.order[0..q.order_count]) |*key| {
                 const n = context.node(key.expr);
                 var column: ?usize = null;
@@ -8771,6 +8988,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const index = column orelse return error.UnsupportedStatement;
                 try orderableType(p.tys[index]);
+                // A column whose rows' collations conflict has none: sorting
+                // it is 42P22 (B11 wave 6).
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
                 p.order[p.order_count] = .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) };
                 p.order_count += 1;
             }
@@ -8822,6 +9042,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.names[column] = l.names[column];
                     p.tys[column] = l.tys[column];
                     p.typmods[column] = l.typmods[column];
+                    p.collations[column] = planColumnCollation(context, l, column, l.tys[column]);
                 }
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
@@ -9266,6 +9487,19 @@ pub fn Binder(comptime config: types.Config) type {
                 p.tys[column] = target;
                 p.typmods[column] = if (target == lt and target == rt) typmod else -1;
                 if (!q.set_all) try sortableType(target);
+                // select_common_collation over both branches: a conflict is
+                // 42P21 except for UNION ALL, whose column has none.
+                if (collation.collatable(target)) {
+                    var merged = branchCollation(context, l, column);
+                    const right_side = branchCollation(context, r, column);
+                    try merged.add(right_side.oid, right_side.state);
+                    if (merged.state == .conflict and !(q.set_op == .@"union" and q.set_all)) return error.CollationMismatch;
+                    p.collations[column] = switch (merged.state) {
+                        .conflict => collation.none_oid,
+                        .implicit, .explicit => merged.oid,
+                        else => collation.typeCollation(target),
+                    };
+                }
             }
             // ORDER BY over a set operation names result columns only.
             for (q.order[0..q.order_count]) |*key| {
@@ -9283,6 +9517,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const index = column orelse return error.UnsupportedStatement;
                 try orderableType(p.tys[index]);
+                // A UNION ALL column whose branches' collations conflict has
+                // none: sorting it is 42P22 (B11 wave 6).
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
                 p.order[p.order_count] = .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) };
                 p.order_count += 1;
             }
@@ -9299,6 +9536,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// or an input expression.
         fn orderRef(context: *const Context, scope: *const Scope, p: *const Plan, id: u16) Error!OrderRef {
             const n = context.node(id);
+            // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
+            if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
             if (n.kind == .int_literal) {
                 if (n.integer < 1 or n.integer > p.count) return error.InvalidColumnReference;
                 return searchTarget(context, scope, p, @intCast(n.integer - 1));
@@ -9466,7 +9705,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == config.columns) return error.StatementTooComplex;
-            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod };
+            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
+                .indeterminate = n.input_ctype == .indeterminate };
             p.agg_count += 1;
             return p.agg_count - 1;
         }
@@ -9475,7 +9715,12 @@ pub fn Binder(comptime config: types.Config) type {
             const next = n.next;
             const ty = n.ty;
             const name = n.name;
-            n.* = .{ .kind = .column, .relation = group_relation, .column = @intCast(column), .ty = ty, .typmod = typmod, .next = next, .name = name };
+            // The grouped value keeps its collation (B11 wave 6).
+            const derived = n.collation;
+            const state = n.collation_state;
+            n.* = .{ .kind = .column, .relation = group_relation, .column = @intCast(column), .ty = ty, .typmod = typmod, .next = next, .name = name,
+                .collation = derived, .collation_state = if (state == .conflict) .none else state };
+            if (state == .conflict) n.collation = collation.no_collation;
         }
 
         /// Rewrites a post-grouping expression: GROUP BY keys and aggregate
@@ -9662,7 +9907,63 @@ pub fn Binder(comptime config: types.Config) type {
             p.names[p.count] = name;
             p.tys[p.count] = context.node(id).ty;
             p.typmods[p.count] = outputTypmod(context, id);
+            p.collations[p.count] = nodeOutputCollation(context, id);
             p.count += 1;
+        }
+
+        pub const plan_collation_unset: u32 = 0xffff_ffff;
+
+        /// The collation a query output column carries (exprCollation of
+        /// its target): 0 for conflicting inputs.
+        fn nodeOutputCollation(context: *const Context, id: u16) u32 {
+            const n = context.node(id);
+            if (!collation.collatable(n.ty)) return collation.none_oid;
+            return switch (n.collation_state) {
+                .implicit, .explicit => n.collation,
+                .conflict => collation.none_oid,
+                else => if (n.collation == collation.no_collation) collation.none_oid else collation.typeCollation(n.ty),
+            };
+        }
+
+        /// The collation of output column `column` of plan `p` (as a
+        /// column reference reads it, implicitly).
+        fn planColumnCollation(context: *const Context, p: *const Plan, column: usize, ty: ast.Type) u32 {
+            if (!collation.collatable(ty)) return collation.none_oid;
+            if (column < p.count and p.collations[column] != plan_collation_unset) return p.collations[column];
+            if (column >= p.count and column < p.width) return nodeOutputCollation(context, p.targets[column]);
+            return collation.typeCollation(ty);
+        }
+
+        /// The (collation, strength) a set operation's branch offers for
+        /// `column` (select_common_collation's inputs): a leaf query's
+        /// target expression, else the branch result's implicit collation.
+        fn branchCollation(context: *const Context, p: *const Plan, column: usize) collation.Merge {
+            if (p.set_op == .none and p.values == none and p.function == none and column < p.count and p.targets[column] != none) {
+                const n = context.node(p.targets[column]);
+                if (!collation.collatable(n.ty)) return .{};
+                return switch (n.collation_state) {
+                    .implicit, .explicit, .conflict => .{ .oid = n.collation, .state = n.collation_state },
+                    else => if (n.collation == collation.no_collation) .{} else .{ .oid = collation.typeCollation(n.ty), .state = .implicit },
+                };
+            }
+            const oid = planColumnCollation(context, p, column, p.tys[column]);
+            return if (oid == collation.none_oid) .{} else .{ .oid = oid, .state = .implicit };
+        }
+
+        /// A sort or group key's target (parse_collate.c's TargetEntry
+        /// rule): conflicting implicit collations are 42P21. A key of a
+        /// collatable type without a collation (a derived column whose
+        /// inputs conflicted) cannot be compared: 42P22, which PostgreSQL
+        /// raises when the sort starts (`sorted`) and, for hashed GROUP BY /
+        /// DISTINCT keys, at the first row (here at once, even for an
+        /// empty input).
+        fn keyCollation(context: *const Context, id: u16, sorted: bool) Error!void {
+            _ = sorted;
+            if (id == none) return;
+            const n = context.node(id);
+            if (!collation.collatable(n.ty)) return;
+            if (n.collation_state == .conflict) return error.CollationMismatch;
+            if (n.collation_state == .none and n.collation == collation.no_collation) return error.IndeterminateCollation;
         }
 
         /// JOIN ... USING (columns): records merged columns and returns the
@@ -10692,6 +10993,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             for (q.group[0..q.group_count]) |expr_id| {
                 p.keys[p.key_count] = try groupKey(context, &scope, q, expr_id);
+                try keyCollation(context, p.keys[p.key_count], false);
                 p.key_count += 1;
             }
             if (q.grouping_sets != none) try bindGroupingSets(context, q, p);
@@ -10804,6 +11106,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..p.count) |column| {
                     p.tys[column] = context.node(p.targets[column]).ty;
                     p.typmods[column] = outputTypmod(context, p.targets[column]);
+                    p.collations[column] = nodeOutputCollation(context, p.targets[column]);
                 }
             }
             const plain_distinct = q.distinct and q.distinct_on_count == 0;
@@ -10811,6 +11114,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (q.order[0..q.order_count], 0..) |*key, index| {
                 const column = try refColumn(context, p, order_refs[index], plain_distinct);
                 try orderableType(planColumnType(p, context, column));
+                try keyCollation(context, p.targets[column], true);
                 order[index] = .{ .column = column, .descending = key.descending, .nulls_first = nullsFirst(key) };
             }
             const order_count = q.order_count;
@@ -10818,6 +11122,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.distinct = .all;
                 for (order[0..order_count]) |key| appendKey(p, key);
                 for (0..p.count) |column| {
+                    try keyCollation(context, p.targets[column], false);
                     try sortableType(p.tys[column]);
                     appendKey(p, .{ .column = @intCast(column), .descending = false, .nulls_first = config.nulls_first_ascending });
                 }
@@ -10826,6 +11131,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (on_refs[0..q.distinct_on_count]) |ref| {
                     const column = try refColumn(context, p, ref, false);
                     try sortableType(planColumnType(p, context, column));
+                    try keyCollation(context, p.targets[column], true);
                     var duplicate = false;
                     for (p.distinct_on[0..p.distinct_on_count]) |other| duplicate = duplicate or other == column;
                     if (duplicate) continue;
@@ -12178,7 +12484,12 @@ pub fn Binder(comptime config: types.Config) type {
             // A composite type: its OID is the column typmod (composite lane).
             if (target.data_type == .record) target.typmod = try compositeColumnTypmod(context, &definition);
             // COLLATE, else the new type's default collation.
-            target.collation = if (change.collation != collation.none and change.collation != collation.database_default) collation.oidOf(change.collation) else 0;
+            target.collation = 0;
+            if (change.collation.state != .none) {
+                if (!collation.collatable(types.typeOfData(target.data_type))) return error.TypeMismatch;
+                const oid = try clauseCollation(context, change.collation);
+                if (oid != collation.default_oid) target.collation = oid;
+            }
             if (target.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // An identity column stays an integer (22023).
             switch (column.default_kind) {

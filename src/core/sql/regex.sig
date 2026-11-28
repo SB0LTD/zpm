@@ -63,6 +63,10 @@ pub const Flags = struct {
     ere: bool = false,
     /// Basic regular expressions.
     bre: bool = false,
+    /// The C ctype of a "C", "POSIX" or ucs_basic collation (B11 wave 6):
+    /// no non-ASCII character is in a class, has a case variant or is a
+    /// word character (PG_REGEX_STRATEGY_C).
+    ascii: bool = false,
 };
 
 /// parse_re_flags: the option letters of the regexp functions over `base`.
@@ -267,6 +271,11 @@ fn highClassHas(class: Class, c: u32) bool {
 /// A word character of \m \M \y \Y (alnum or `_`).
 fn wordChar(c: u32) bool {
     return if (c < 128) isWord(c) else unicode_case.isAlnum(c);
+}
+
+/// wordChar under the C ctype: ASCII only.
+fn asciiWordChar(c: u32) bool {
+    return c < 128 and isWord(c);
 }
 
 /// The byte length of an expanded-syntax white space character at `at`
@@ -546,15 +555,15 @@ pub fn Regex(comptime states: usize) type {
             }
 
             fn literal(self: *Compiler, cp: u32) Error!void {
-                if (!self.flags.icase) {
+                if (!self.flags.icase or (self.flags.ascii and cp >= 128)) {
                     _ = try self.emit(.{ .op = .char, .arg = cp });
                     return;
                 }
                 // allcases(): towlower and towupper, not cp itself.
                 const lower = unicode_case.toLower(cp);
                 const upper = unicode_case.toUpper(cp);
-                if (lower == upper) {
-                    _ = try self.emit(.{ .op = .char, .arg = lower });
+                if (lower == upper or (self.flags.ascii and (lower >= 128 or upper >= 128))) {
+                    _ = try self.emit(.{ .op = .char, .arg = if (self.flags.ascii) cp else lower });
                 } else _ = try self.emit(.{ .op = .char, .fold = true, .arg = lower, .x = @intCast(upper) });
             }
 
@@ -585,7 +594,7 @@ pub fn Regex(comptime states: usize) type {
                     re.ranges[re.range_len] = .{ @max(low, 128), high };
                     re.range_len += 1;
                     set.range_count += 1;
-                    if (self.flags.icase) {
+                    if (self.flags.icase and !self.flags.ascii) {
                         try self.addCaseRuns(set, &unicode_case.lower_runs, low, high);
                         try self.addCaseRuns(set, &unicode_case.upper_runs, low, high);
                     }
@@ -609,6 +618,7 @@ pub fn Regex(comptime states: usize) type {
 
             /// allcases(): towlower and towupper of `c`.
             fn addCases(self: *Compiler, set: *Set, c: u32) Error!void {
+                if (self.flags.ascii and c >= 128) return self.addChar(set, c);
                 const lower = unicode_case.toLower(c);
                 const upper = unicode_case.toUpper(c);
                 try self.addChar(set, lower);
@@ -1608,7 +1618,7 @@ pub fn Regex(comptime states: usize) type {
                     for (0..class_names.len) |class_index| {
                         const bit = @as(u16, 1) << @intCast(class_index);
                         if (set.classes & bit == 0 and set.not_classes & bit == 0) continue;
-                        const member = highClassHas(@enumFromInt(class_index), cp);
+                        const member = !self.flags.ascii and highClassHas(@enumFromInt(class_index), cp);
                         if ((set.classes & bit != 0 and member) or (set.not_classes & bit != 0 and !member)) {
                             hit = true;
                             break;
@@ -1631,8 +1641,9 @@ pub fn Regex(comptime states: usize) type {
             return decode(text, prevChar(text, at)).cp;
         }
 
-        fn wordAt(cp: ?u32) bool {
-            return if (cp) |c| wordChar(c) else false;
+        fn wordIs(self: *const Self, cp: ?u32) bool {
+            const c = cp orelse return false;
+            return if (self.flags.ascii) asciiWordChar(c) else wordChar(c);
         }
 
         fn holds(self: *const Self, assertion: Assertion, text: []const u8, at: usize) bool {
@@ -1643,10 +1654,10 @@ pub fn Regex(comptime states: usize) type {
                 .eol => at == text.len or (self.flags.nlanch and next == '\n'),
                 .bos => at == 0,
                 .eos => at == text.len,
-                .word_start => !wordAt(prev) and wordAt(next),
-                .word_end => wordAt(prev) and !wordAt(next),
-                .boundary => wordAt(prev) != wordAt(next),
-                .not_boundary => wordAt(prev) == wordAt(next),
+                .word_start => !self.wordIs(prev) and self.wordIs(next),
+                .word_end => self.wordIs(prev) and !self.wordIs(next),
+                .boundary => self.wordIs(prev) != self.wordIs(next),
+                .not_boundary => self.wordIs(prev) == self.wordIs(next),
             };
         }
 
@@ -1916,6 +1927,7 @@ pub fn Regex(comptime states: usize) type {
         }
 
         fn sameChar(self: *const Self, a: u32, b: u32) bool {
+            if (self.flags.ascii) return a == b or (self.flags.icase and a < 128 and b < 128 and fold(a) == fold(b));
             return a == b or (self.flags.icase and unicode_case.toLower(a) == unicode_case.toLower(b));
         }
 

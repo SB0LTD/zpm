@@ -1153,10 +1153,10 @@ pub fn Parser(comptime config: types.Config) type {
             var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = spec.ty, .typmod = spec.typmod } };
             const change = &action.alter_type;
             if (try self.takeRaw("collate")) {
+                // The binder resolves user collation names (42704).
                 change.collation = try self.collationName();
-                if (change.collation == collation_module.unknown) return error.UndefinedObject;
                 if (!collation_module.collatable(spec.ty)) return error.TypeMismatch;
-                if (change.collation == collation_module.unsupported) return error.UnsupportedStatement;
+                if (change.collation.state == .unsupported) return error.UnsupportedStatement;
             }
             if (try self.takeRaw("using")) {
                 const start = self.tokenStart();
@@ -2832,9 +2832,8 @@ pub fn Parser(comptime config: types.Config) type {
                     // Column collations (ddl-alter, wave 5): stored by
                     // definition format 8; "default" is the same as no clause.
                     const value = try self.collationName();
-                    if (value == collation_module.unknown) return error.UndefinedObject;
-                    if (!collation_module.collatable(column.type_name)) return error.TypeMismatch;
-                    if (value == collation_module.unsupported) return error.UnsupportedStatement;
+                    if (!collation_module.collatable(column.type_name) and column.user_type.len == 0) return error.TypeMismatch;
+                    if (value.state == .unsupported) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
                     try self.advance();
@@ -4739,18 +4738,31 @@ pub fn Parser(comptime config: types.Config) type {
         fn collateTail(self: *Self, initial: u16) Error!u16 {
             while (self.mode == .standard and !self.b_expr and self.rawWord("collate")) {
                 try self.advance();
-                const value = try self.collationName();
+                var value = try self.collationName();
                 const target = &self.pool.nodes[initial];
-                if (!target.collate_clause or collation_module.known(target.collation)) target.collation = value;
+                // The outermost clause decides (PostgreSQL nests them); an
+                // inner clause naming a catalog collation is still resolved.
+                if (target.collate_clause and target.collation_state == .pending) {
+                    const slot = if (value.state == .pending) value.value else try self.pool.addCollationName(.{
+                        .builtin = if (value.state == .explicit) value.value else 0,
+                        .unsupported = value.state == .unsupported,
+                    });
+                    self.pool.collation_names[slot].inner = target.collation;
+                    value = .{ .state = .pending, .value = slot };
+                }
+                target.collation = value.value;
+                target.collation_state = value.state;
                 target.collate_clause = true;
             }
             return initial;
         }
 
-        /// `any_name` after COLLATE: a collation of collation.sig. Only
-        /// pg_catalog qualifies built-in collations; public names nothing
-        /// (42704) and any other schema is 3F000.
-        fn collationName(self: *Self) Error!u8 {
+        /// `any_name` after COLLATE. An unqualified or pg_catalog-qualified
+        /// name of a supported built-in collation is its OID; a built-in
+        /// this engine cannot honour is unsupported (0A000, raised after
+        /// the operand's type is checked); any other name is resolved by
+        /// the binder through the catalog (user collations, wave 6).
+        fn collationName(self: *Self) Error!ast.CollateClause {
             const first = try self.identifier();
             var name = first;
             var schema: ?ast.Ident = null;
@@ -4759,15 +4771,16 @@ pub fn Parser(comptime config: types.Config) type {
                 name = if (self.tokens.dialect == .postgres) try self.label() else try self.identifier();
             }
             var buffer: [64]u8 = undefined;
+            var catalog_schema = schema == null;
             if (schema) |qualifier| {
-                const text = identText(self.source, qualifier, &buffer) orelse return error.UndefinedSchema;
-                if (!types.same(text, "pg_catalog")) {
-                    if (types.same(text, "public")) return collation_module.unknown;
-                    return error.UndefinedSchema;
-                }
+                if (identText(self.source, qualifier, &buffer)) |text| catalog_schema = types.same(text, "pg_catalog");
             }
-            const text = identText(self.source, name, &buffer) orelse return collation_module.unknown;
-            return collation_module.lookup(text);
+            if (catalog_schema) if (identText(self.source, name, &buffer)) |text| {
+                if (collation_module.builtinByName(text)) |oid| return .{ .state = .explicit, .value = oid };
+                if (collation_module.foreignBuiltin(text)) return .{ .state = .unsupported };
+            };
+            const slot = try self.pool.addCollationName(.{ .schema = schema orelse .{}, .name = name });
+            return .{ .state = .pending, .value = slot };
         }
 
         /// An identifier's name (quotes decoded, unquoted folded to lower
@@ -6145,6 +6158,18 @@ pub fn Parser(comptime config: types.Config) type {
                     const catalog_name = wordIs(self.source, token, "current_catalog");
                     const name = try self.identifier();
                     return self.pool.add(.{ .kind = .function, .name = name, .func = if (catalog_name) .current_database else .current_schema });
+                }
+                // COLLATION FOR (expr): pg_collation_for(expr) (B11 wave 6).
+                if (self.mode == .standard and self.tokens.dialect == .postgres and wordIs(self.source, token, "collation") and wordIs(self.source, try self.peek(), "for")) {
+                    const name = try self.identifier();
+                    try self.advance();
+                    try self.expectSymbol(.lparen);
+                    try self.enter();
+                    defer self.leave();
+                    var list: ArgList = .{};
+                    list.push(self.pool, try self.expression());
+                    try self.expectSymbol(.rparen);
+                    return try self.callNode(name, .pg_collation_for, list);
                 }
                 if (self.mode == .standard and lparenNext(try self.peek())) {
                     if (self.tokens.dialect == .mysql) {

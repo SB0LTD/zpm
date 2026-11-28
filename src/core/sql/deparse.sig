@@ -46,6 +46,43 @@ pub fn Deparse(comptime config: types.Config) type {
             try raw.bytes(source);
         }
 
+        /// generate_collation_name for a COLLATE clause: a built-in's
+        /// quoted name, or the user collation name as written (qualified
+        /// when it was). Anything else falls back to the source text.
+        fn collateName(context: *const Context, n: *const ast.Node, w: *Writer) Error!void {
+            switch (n.collation_state) {
+                .explicit => {
+                    const index = collation.builtinIndex(n.collation) orelse return error.UnsupportedStatement;
+                    try w.bytes(collation.sql_names[index]);
+                },
+                .pending => {
+                    if (n.collation >= context.pool.collation_name_len) return error.UnsupportedStatement;
+                    const ref = context.pool.collation_names[n.collation];
+                    if (ref.unsupported) return error.UnsupportedStatement;
+                    if (ref.builtin != 0) {
+                        const index = collation.builtinIndex(ref.builtin) orelse return error.UnsupportedStatement;
+                        return w.bytes(collation.sql_names[index]);
+                    }
+                    if (ref.schema.len != 0) {
+                        try identifier(context, ref.schema, w);
+                        try w.bytes(".");
+                    }
+                    try identifier(context, ref.name, w);
+                },
+                else => return error.UnsupportedStatement,
+            }
+        }
+
+        fn identifier(context: *const Context, ident: ast.Ident, w: *Writer) Error!void {
+            var name: [64]u8 = undefined;
+            if (ident.len > name.len) return error.UnsupportedStatement;
+            if (ident.quoted) {
+                lexer.decodeQuotedIdentifier(context.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name);
+            } else for (ident.span.slice(context.source), 0..) |byte, index| name[index] = types.lower(byte);
+            var quoted: [2 * 64 + 2]u8 = undefined;
+            try w.bytes(quoted[0..collation.quoteName(name[0..ident.len], &quoted)]);
+        }
+
         fn integral(data_type: types.DataType) bool {
             return data_type == .smallint or data_type == .integer32 or data_type == .integer;
         }
@@ -61,11 +98,11 @@ pub fn Deparse(comptime config: types.Config) type {
 
         fn top(context: *const Context, id: u16, data_type: types.DataType, w: *Writer) Error!void {
             const n = context.node(id);
-            if (n.collate_clause and collation.known(n.collation)) {
+            if (n.collate_clause) {
                 try w.bytes("(");
                 try topBody(context, id, data_type, w);
                 try w.bytes(" COLLATE ");
-                try w.bytes(collation.sql_names[n.collation - 1]);
+                try collateName(context, n, w);
                 try w.bytes(")");
                 return;
             }
@@ -147,11 +184,11 @@ pub fn Deparse(comptime config: types.Config) type {
         /// ruleutils' CollateExpr: `(operand COLLATE name)`.
         fn expression(context: *const Context, id: u16, w: *Writer) Error!void {
             const n = context.node(id);
-            if (n.collate_clause and collation.known(n.collation)) {
+            if (n.collate_clause) {
                 try w.bytes("(");
                 try expressionBody(context, id, w);
                 try w.bytes(" COLLATE ");
-                try w.bytes(collation.sql_names[n.collation - 1]);
+                try collateName(context, n, w);
                 try w.bytes(")");
                 return;
             }

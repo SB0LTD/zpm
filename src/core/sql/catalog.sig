@@ -313,6 +313,8 @@ const pg_amproc_columns = [_]ViewColumn{
 const pg_collation_columns = [_]ViewColumn{
     col("oid", .oid), col("collname", .name), col("collnamespace", .oid), col("collowner", .oid),
     col("collprovider", .pg_internal_char), col("collisdeterministic", .boolean), col("collencoding", .int4),
+    // B11 wave 6 (collations lane).
+    col("collcollate", .text), col("collctype", .text), col("colllocale", .text), col("collicurules", .text), col("collversion", .text),
 };
 const pg_tablespace_columns = [_]ViewColumn{
     col("oid", .oid), col("spcname", .name), col("spcowner", .oid),

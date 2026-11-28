@@ -956,7 +956,9 @@ pub fn Rows(comptime config: types.Config) type {
                 fn columnRow(self: *Self, schema: []const u8, table: []const u8, column: ColumnShape) Error!void {
                     const data_type = column.data_type;
                     const typmod = column.typmod;
-                    const collation_name = if (column.collation_oid != 0) collation.nameOfOid(column.collation_oid) else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
+                    const stored = if (column.collation_oid != 0) self.storedCollation(column.collation_oid) else null;
+                    const collation_name = if (stored) |pair| pair[1] else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
+                    const collation_schema = if (stored) |pair| pair[0] else "pg_catalog";
                     const composite: ?UserType = if (data_type == .record and typmod > 0) self.compositeType(@intCast(typmod)) else null;
                     const udt = if (composite) |known| known.name else udtName(data_type);
                     var identity_cells: [5]Cell = @splat(.null_value);
@@ -977,7 +979,7 @@ pub fn Rows(comptime config: types.Config) type {
                         .null_value,                                    .null_value,
                         .null_value,                                    .null_value,
                         .null_value,                                    if (collation_name != null) try self.catalogName() else .null_value,
-                        if (collation_name != null) try static("pg_catalog") else .null_value, try self.optionalText(collation_name),
+                        if (collation_name != null) try self.text(collation_schema) else .null_value, try self.optionalText(collation_name),
                         if (column.domain != null) try self.catalogName() else .null_value, if (column.domain != null) try static("information_schema") else .null_value,
                         if (column.domain) |domain| try static(IS.domainName(domain)) else .null_value, try self.catalogName(),
                         if (composite) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
@@ -2499,6 +2501,28 @@ pub fn Rows(comptime config: types.Config) type {
                             try self.add(&.{ try self.catalogName(), try static("pg_catalog"), try static(name), .null_value, .null_value, try static("UTF8") });
                         }
                     }
+                    // User collations (B11 wave 6): UTF8 or any encoding.
+                    for (&self.objects().items) |*o| {
+                        if (o.kind != .collation or !O.visible(o, self.snap)) continue;
+                        if (view == .collations) {
+                            try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()), try static("NO PAD") });
+                        } else {
+                            try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()), .null_value, .null_value, try static("UTF8") });
+                        }
+                    }
+                }
+
+                /// The schema and name of a stored column collation (a
+                /// built-in or a user collation; null when unknown).
+                fn storedCollation(self: *Self, oid: u32) ?[2][]const u8 {
+                    if (collation.builtin(oid)) {
+                        const name = collation.nameOfOid(oid);
+                        return if (name.len == 0) null else .{ "pg_catalog", name };
+                    }
+                    for (&self.objects().items) |*o| {
+                        if (o.kind == .collation and o.oid == oid and O.visible(o, self.snap)) return .{ self.namespaceName(o.target), o.name.slice() };
+                    }
+                    return null;
                 }
 
                 /// The owner, or anyone with USAGE (wrapper and server ACLs
