@@ -2433,7 +2433,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn typeWord(token: Token) bool {
             return switch (token.keyword) {
-                .integer, .int, .int4, .bigint, .int8, .smallint, .int2, .boolean, .@"bool", .text, .numeric, .decimal, .real, .float4, .float8, .float, .double, .name, .oid, .date, .timestamp, .timestamptz, .interval, .json, .jsonb, .regclass, .regtype, .regnamespace, .regproc => true,
+                .integer, .int, .int4, .bigint, .int8, .smallint, .int2, .boolean, .@"bool", .text, .numeric, .decimal, .real, .float4, .float8, .float, .double, .name, .oid, .date, .timestamp, .timestamptz, .interval, .json, .jsonb, .regclass, .regtype, .regnamespace, .regproc, .regprocedure => true,
                 .varchar, .character, .char, .bpchar, .uuid, .bytea, .time, .timetz, .bit, .varbit, .money => true,
                 .pg_lsn, .xid8, .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .inet, .cidr, .macaddr, .point, .box, .xml, .jsonpath, .tsvector, .tsquery => true,
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
@@ -2593,6 +2593,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogRegTypmod(name: []const u8) ?i32 {
             if (types.same(name, "regclass")) return ast.regclass_typmod;
             if (types.same(name, "regnamespace")) return ast.regnamespace_typmod;
+            if (types.same(name, "regprocedure")) return ast.regprocedure_typmod;
             if (types.same(name, "regtype")) return ast.regtype_typmod;
             return null;
         }
@@ -2720,6 +2721,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .regproc => .{ .ty = .regproc },
                 .regclass => .{ .ty = .oid, .typmod = ast.regclass_typmod },
                 .regnamespace => .{ .ty = .oid, .typmod = ast.regnamespace_typmod },
+                .regprocedure => .{ .ty = .oid, .typmod = ast.regprocedure_typmod },
                 .regtype => .{ .ty = .oid, .typmod = ast.regtype_typmod },
                 .varchar => .{ .ty = .varchar, .typmod = try self.characterLength(false) },
                 .bpchar => .{ .ty = .bpchar, .typmod = try self.characterLength(false) },

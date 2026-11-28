@@ -51,6 +51,7 @@ pub const ANYELEMENT: u32 = 2283;
 pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
 pub const REGNAMESPACE: u32 = 4089;
+pub const REGPROCEDURE: u32 = 2202;
 /// "any" (pg_proc's VARIADIC "any"); never an expression's type.
 pub const ANY: u32 = 2276;
 
@@ -105,26 +106,26 @@ pub fn implicitCast(source: u32, target: u32) Method {
         CHAR => if (target == TEXT) .function else .none,
         NAME => if (target == TEXT) .function else .none,
         INT8 => switch (target) {
-            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE => .function,
+            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
             else => .none,
         },
         INT2 => switch (target) {
-            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE => .function,
+            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
             else => .none,
         },
         INT4 => switch (target) {
             INT8, FLOAT4, FLOAT8, NUMERIC => .function,
-            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE => .binary,
+            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
             else => .none,
         },
-        REGPROC => if (target == OID) .binary else .none,
+        REGPROC => if (target == OID or target == REGPROCEDURE) .binary else .none,
         TEXT => switch (target) {
             NAME, REGCLASS => .function,
             BPCHAR, VARCHAR => .binary,
             else => .none,
         },
         OID => switch (target) {
-            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE => .binary,
+            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
             else => .none,
         },
         PG_NODE_TREE => if (target == TEXT) .binary else .none,
@@ -146,6 +147,7 @@ pub fn implicitCast(source: u32, target: u32) Method {
         VARBIT => if (target == BIT) .binary else .none,
         NUMERIC => if (target == FLOAT4 or target == FLOAT8) .function else .none,
         REGCLASS, REGTYPE, REGNAMESPACE => if (target == OID) .binary else .none,
+        REGPROCEDURE => if (target == OID or target == REGPROC) .binary else .none,
         else => .none,
     };
 }

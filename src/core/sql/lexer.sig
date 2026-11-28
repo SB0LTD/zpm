@@ -255,6 +255,7 @@ pub const Keyword = enum {
     nchar,
     // B11 wave 6 (routines lane).
     refcursor,
+    regprocedure,
 };
 
 /// Words that cannot be unquoted identifiers.
