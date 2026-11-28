@@ -912,8 +912,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Record casts: to and from the string types by I/O conversion,
         /// between records when the target is anonymous or the same type,
-        /// or when its fields have exactly the value's field types.
+        /// or when its fields have exactly the value's field types. Casts to
+        /// an enum pass through here too (domains lane).
         fn castRecord(cell: V.Cell, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
+            if (to == .enum_value) return castEnum(&cell, typmod, session);
             if (cell == .record) {
                 const bytes = cell.record.slice();
                 if (to == .record) {
@@ -1417,6 +1419,20 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// A cast to an enum (domains lane), out of cast's frame: enum_in of
+        /// a string's text; between enums only the same type (42846).
+        noinline fn castEnum(cell: *const V.Cell, typmod: i32, session: *const Session) Error!V.Cell {
+            switch (cell.*) {
+                .enum_value => |label| {
+                    if (typmod > 0 and label.type_oid != typmod) return error.CannotCoerce;
+                    return cell.*;
+                },
+                .text => |*value| return parse(.enum_value, typmod, value.slice(), session),
+                .bpchar => |*value| return parse(.enum_value, typmod, character.trimmed(value.slice()), session),
+                else => return error.CannotCoerce,
+            }
+        }
+
         /// Explicit, assignment or implicit cast of a value of type `from`.
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
@@ -1466,15 +1482,9 @@ pub fn Io(comptime config: types.Config) type {
                 if (from == to) return applyTypmodExplicit(cell, to, typmod);
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
-            if (cell == .record or to == .record) return castRecord(cell, to, typmod, session);
-            // To an enum (domains lane): enum_in of a string's text; between
-            // enums only the same type.
-            if (to == .enum_value) return switch (cell) {
-                .enum_value => |label| if (typmod > 0 and label.type_oid != typmod) error.CannotCoerce else cell,
-                .text => |*value| parse(.enum_value, typmod, value.slice(), session),
-                .bpchar => |*value| parse(.enum_value, typmod, character.trimmed(value.slice()), session),
-                else => error.CannotCoerce,
-            };
+            // Records and enums (user types) share one call, so cast's frame
+            // (on deep wide-cell chains) holds one result slot for both.
+            if (cell == .record or to == .record or to == .enum_value) return castRecord(cell, to, typmod, session);
             if (cell == .bpchar and to != .bpchar) {
                 // text(bpchar) drops trailing spaces for the string types;
                 // other targets read bpcharout's padded text (I/O conversion).
