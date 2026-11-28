@@ -14252,12 +14252,12 @@ pub fn Database(comptime config: Config) type {
                 if (!row_types.hasRowType(table.relkind)) continue;
                 const row_type = row_types.rowTypeOf(table.oid);
                 const owner = self.catalog_objects.owner(table.oid, snapshot);
-                try sink.add(&.{ intCell(row_type), nameCell(table.name.slice()), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(row_types.arrayTypeOf(table.oid)), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(owner), intCell(-1), boolCell(false), intCell(table.oid), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+                try sink.add(&.{ intCell(row_type), nameCell(table.name.slice()), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(row_types.arrayTypeOf(table.oid)), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(owner), intCell(-1), boolCell(false), intCell(table.oid), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
                 var array_name: [64]u8 = undefined;
                 array_name[0] = '_';
                 const kept = @min(table.name.len, 62);
                 @memcpy(array_name[1..][0..kept], table.name.slice()[0..kept]);
-                try sink.add(&.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(array_name[0 .. kept + 1]), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+                try sink.add(&.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(array_name[0 .. kept + 1]), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             }
         }
 
