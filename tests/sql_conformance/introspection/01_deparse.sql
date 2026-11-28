@@ -53,6 +53,26 @@ SELECT conname, contype, pg_get_constraintdef(oid), pg_get_constraintdef(oid, tr
 SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_schema IN ('public', 'app') ORDER BY constraint_name;
 SELECT conname, pg_get_expr(conbin, conrelid), pg_get_expr(conbin, conrelid, true) FROM pg_constraint WHERE contype = 'c' AND conrelid IN ('parent'::regclass, 'child'::regclass, 'chk'::regclass) ORDER BY conname;
 
+-- MATCH FULL: an all-NULL key skips the check, a mix is 23503 (at COMMIT
+-- when deferred), and ALTER TABLE ADD checks the existing rows.
+CREATE TABLE fk3 (x integer, y varchar(10), CONSTRAINT fk3_full FOREIGN KEY (x, y) REFERENCES fk2 (x, y) MATCH FULL ON DELETE CASCADE);
+SELECT conname, confmatchtype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY conname;
+SELECT constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints ORDER BY constraint_name;
+INSERT INTO fk3 VALUES (NULL, NULL);
+INSERT INTO fk3 VALUES (1, NULL);
+INSERT INTO fk3 VALUES (NULL, 'a');
+UPDATE fk3 SET x = 2;
+CREATE TABLE fk4 (x integer, y varchar(10));
+INSERT INTO fk4 VALUES (1, NULL);
+ALTER TABLE fk4 ADD CONSTRAINT fk4_full FOREIGN KEY (x, y) REFERENCES fk2 (x, y) MATCH FULL;
+ALTER TABLE fk4 ADD CONSTRAINT fk4_simple FOREIGN KEY (x, y) REFERENCES fk2 (x, y) MATCH SIMPLE;
+CREATE TABLE fk5 (x integer, y varchar(10), CONSTRAINT fk5_full FOREIGN KEY (x, y) REFERENCES fk2 (x, y) MATCH FULL DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO fk5 VALUES (1, NULL);
+COMMIT;
+SELECT count(*) FROM fk5;
+CREATE TABLE fk6 (x integer REFERENCES parent (id) MATCH PARTIAL);
+
 CREATE TABLE defs (a integer DEFAULT 1, b integer DEFAULT -1, c numeric DEFAULT 1.5, d text DEFAULT 'q', e varchar(5) DEFAULT 'v',
   f timestamp DEFAULT CURRENT_TIMESTAMP, g date DEFAULT CURRENT_DATE, h boolean DEFAULT false, i bigint DEFAULT 2 + 3,
   j text DEFAULT upper('x'), k integer GENERATED ALWAYS AS (a * 2) STORED, l double precision DEFAULT 1e3,
@@ -97,3 +117,13 @@ SELECT pg_get_serial_sequence('child', 'cid'), pg_get_serial_sequence('app.item'
 SELECT pg_get_serial_sequence('"child"', 'cid');
 SELECT pg_get_serial_sequence('nosuch', 'cid');
 SELECT pg_get_serial_sequence('child', 'nosuch');
+
+-- Definitions wider than a text cell (Config.text_bytes): the statement's
+-- value region, then the session's bounded wide-value memory.
+CREATE TABLE wide_names (first_rather_long_column_name_here integer, second_rather_long_column_name_here integer, third_rather_long_column_name_here text, fourth_rather_long_column_name_here text, fifth_rather_long_column_name_here text, sixth_rather_long_column_name_here text);
+CREATE INDEX wide_names_all ON wide_names (first_rather_long_column_name_here, second_rather_long_column_name_here, third_rather_long_column_name_here, fourth_rather_long_column_name_here, fifth_rather_long_column_name_here, sixth_rather_long_column_name_here);
+CREATE VIEW wide_view AS SELECT * FROM wide_names WHERE first_rather_long_column_name_here > 0 AND second_rather_long_column_name_here < 10;
+SELECT pg_get_indexdef('wide_names_all'::regclass), length(pg_get_indexdef('wide_names_all'::regclass));
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'wide_names';
+SELECT pg_get_viewdef('wide_view'::regclass), pg_get_viewdef('wide_view'::regclass, true);
+SELECT table_name, view_definition FROM information_schema.views WHERE table_name = 'wide_view';

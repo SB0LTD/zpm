@@ -368,6 +368,7 @@ pub fn Session(comptime DB: type) type {
 pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool) type {
     const T = pg_types.Types(DB.Result);
     const has_copy = @hasDecl(DB, "copyBegin");
+    const inline_wide_values = @hasDecl(DB.Result, "inline_value_bytes") and DB.Result.inline_value_bytes != 0;
     const has_simple_batch = @hasDecl(DB, "simple_query_batches") and DB.simple_query_batches;
     const detects_admission = @hasDecl(DB, "admitPostgresStartup");
     const has_admission = detects_admission or external_admission;
@@ -546,6 +547,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         statements: [statement_capacity]Statement = @splat(.{}),
         portals: [portal_capacity]Portal = @splat(.{}),
         result: DB.Result = .{},
+        /// Inline-result builds: the bounded wide-value memory of `result`
+        /// (DB.Result.inline_value_bytes; 54000 beyond it), bound on first
+        /// use. External-result builds bind wide values with the rows.
+        wide_values: if (inline_wide_values) [DB.Result.inline_value_bytes]u8 else void = if (inline_wide_values) undefined else {},
         active_portal: ?usize = null,
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
@@ -853,6 +858,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
             if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            if (comptime inline_wide_values) {
+                if (self.result.values.bytes.len == 0) self.result.bindValueMemory(&self.wide_values);
+            }
             if (self.oversize_remaining != 0) return self.discardOversize(db, input, output, 0);
             if (comptime has_admission) if (self.admission.rejected) return .{ .close = true };
             if (self.authentication) |*auth| if (auth.state == .failed) return .{ .close = true };

@@ -3,7 +3,7 @@ CREATE SCHEMA app;
 CREATE TABLE parent (id integer PRIMARY KEY, code varchar(10) UNIQUE, name text NOT NULL DEFAULT 'x', amount numeric(10,2) DEFAULT 0, created timestamp DEFAULT now(), CONSTRAINT amount_pos CHECK (amount >= 0));
 COMMENT ON TABLE parent IS 'parent rows';
 COMMENT ON COLUMN parent.name IS 'display name';
-CREATE TABLE child (cid serial PRIMARY KEY, pid integer REFERENCES parent(id) ON DELETE CASCADE, code varchar(10), qty int CHECK (qty > 0), note text, FOREIGN KEY (code) REFERENCES parent(code) ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE child (cid serial PRIMARY KEY, pid integer REFERENCES parent(id) ON DELETE CASCADE, code varchar(10), qty int CHECK (qty > 0), note text, FOREIGN KEY (code) REFERENCES parent(code) MATCH FULL ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED);
 CREATE INDEX child_lower_note ON child (lower(note));
 CREATE INDEX child_partial ON child (pid) WHERE qty > 10;
 CREATE UNIQUE INDEX child_incl ON child (pid, cid) INCLUDE (note);

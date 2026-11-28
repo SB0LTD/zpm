@@ -14555,6 +14555,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             entry.on_delete = @enumFromInt(@intFromEnum(definition.on_delete));
             entry.on_update = @enumFromInt(@intFromEnum(definition.on_update));
+            entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
                 context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else try relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name);

@@ -2884,8 +2884,9 @@ pub fn Parser(comptime config: types.Config) type {
             return action;
         }
 
-        /// REFERENCES table [(columns)] [MATCH SIMPLE] [ON DELETE action]
-        /// [ON UPDATE action] [deferrability]; MATCH FULL/PARTIAL are 0A000.
+        /// REFERENCES table [(columns)] [MATCH SIMPLE | FULL] [ON DELETE
+        /// action] [ON UPDATE action] [deferrability]; MATCH PARTIAL is
+        /// 0A000 as in PostgreSQL.
         fn references(self: *Self, out: *Ast.ConstraintDef) Error!void {
             out.ref_table = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
@@ -2898,7 +2899,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             if (try self.takeRaw("match")) {
-                if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
+                if (try self.takeRaw("full")) out.match_full = true else if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
             }
             while (self.isWord("ON")) {
                 try self.advance();

@@ -2228,6 +2228,20 @@ pub fn Storage(comptime config: types.Config) type {
             return true;
         }
 
+        /// The NULL rule of a referencing row's FOREIGN KEY: MATCH SIMPLE
+        /// skips the check when any key column is NULL; MATCH FULL skips it
+        /// only when every key column is NULL and rejects a mix (23503, as
+        /// PostgreSQL's RI_FKey_check).
+        pub fn foreignKeySkipped(constraint: *const Constraint, cells: *const [config.columns]V.Cell) error{ForeignKeyViolation}!bool {
+            var nulls: usize = 0;
+            for (constraint.keyColumns()) |column| {
+                if (cells[column] == .null_value) nulls += 1;
+            }
+            if (nulls == 0) return false;
+            if (constraint.match_full and nulls != constraint.column_count) return error.ForeignKeyViolation;
+            return true;
+        }
+
         /// Whether an update changed any key column of the constraint.
         pub fn keyChanged(constraint: *const Constraint, old: *const [config.columns]V.Cell, new: *const [config.columns]V.Cell) bool {
             for (constraint.keyColumns()) |column| {

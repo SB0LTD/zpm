@@ -20,7 +20,11 @@
 //! with psycopg 3.2.3 (each script names its source).
 //!
 //! Part 2 checks what the recording cannot: a replica built from the change
-//! records answers the deparse and index probes like the primary.
+//! records of each script answers the deparse and index probes like the
+//! primary (same OIDs, same text, MATCH FULL included), and the capacity
+//! bounds: definitions wider than a text cell use the statement's value
+//! region, a session result keeps at most DB.Result.inline_value_bytes of
+//! wide values (54000 beyond, never truncated text).
 const std = @import("std");
 const sql = @import("sql");
 const pg = @import("postgres");
@@ -432,8 +436,150 @@ fn recordedScripts() !usize {
     return statements;
 }
 
+// ---- Part 2: replay and capacity ----------------------------------------
+
+var primary: DB = .{};
+var replica: DB = .{};
+var scratch: DB.ReplayScratch = .{};
+var record: [65536]u8 = undefined;
+var text_buffer: [1 << 16]u8 = undefined;
+var primary_text: [1 << 16]u8 = undefined;
+/// Results live in globals: DB.Result is megabytes (a stack local overflows).
+var probe_result: DB.Result = .{};
+var statement_result: DB.Result = .{};
+var probe_values: [1 << 16]u8 = undefined;
+
+fn render(result: *const DB.Result) ![]const u8 {
+    var at: usize = 0;
+    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    for (0..result.row_count) |index| {
+        if (index != 0) {
+            text_buffer[at] = ';';
+            at += 1;
+        }
+        for (0..result.column_count) |column| {
+            if (column != 0) {
+                text_buffer[at] = '|';
+                at += 1;
+            }
+            const cell = &result.rows[index].cells[column];
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
+            if (text.len + 2 > text_buffer.len - at) return error.RenderCapacity;
+            @memcpy(text_buffer[at..][0..text.len], text);
+            at += text.len;
+        }
+    }
+    return text_buffer[0..at];
+}
+
+fn rowsOf(target: *DB, source: []const u8) ![]const u8 {
+    target.execute(source, &probe_result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    return render(&probe_result);
+}
+
+/// Autocommit on the primary; its change record goes to the replica.
+fn durable(source: []const u8) !void {
+    var used: usize = 0;
+    primary.executeChanges(source, &statement_result, &record, &used, null, null) catch |err| {
+        std.debug.print("replay source {s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    if (used != 0) try replica.applyChangeRecord(record[0..used], &scratch);
+}
+
+/// What a client reads back through the deparse functions and the index
+/// catalogs; OIDs are compared raw, so the replica must assign the same.
+const replay_probes = [_][]const u8{
+    "SELECT oid, relname, relkind, relnamespace, relpages FROM pg_class WHERE oid >= 16384 ORDER BY oid",
+    "SELECT c.relname, pg_get_viewdef(c.oid), pg_get_viewdef(c.oid, true) FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.oid >= 16384 ORDER BY c.relname",
+    "SELECT oid, conname, contype, conindid, confmatchtype, confupdtype, confdeltype, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM pg_constraint WHERE oid >= 16384 ORDER BY conname",
+    "SELECT conname, pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE contype = 'c' AND conrelid >= 16384 ORDER BY conname",
+    "SELECT indexrelid, indrelid, indnatts, indnkeyatts, indisunique, indisprimary, indkey::text, indclass::text, indcollation::text, indoption::text, pg_get_expr(indexprs, indrelid), pg_get_expr(indpred, indrelid, true), pg_get_indexdef(indexrelid), pg_get_indexdef(indexrelid, 1, true) FROM pg_index WHERE indrelid >= 16384 ORDER BY indexrelid",
+    "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname IN ('public', 'app') ORDER BY indexname",
+    "SELECT d.adrelid, d.adnum, pg_get_expr(d.adbin, d.adrelid), pg_get_expr(d.adbin, d.adrelid, true) FROM pg_attrdef d ORDER BY d.adrelid, d.adnum",
+    "SELECT tgname, pg_get_triggerdef(oid), pg_get_triggerdef(oid, true) FROM pg_trigger ORDER BY tgname",
+    "SELECT oid, proname, pg_get_function_arguments(oid), pg_get_function_result(oid), pg_get_functiondef(oid) FROM pg_proc WHERE oid >= 16384 ORDER BY oid",
+    "SELECT rulename, ev_class, pg_get_ruledef(oid), pg_get_ruledef(oid, true) FROM pg_rewrite WHERE ev_class >= 16384 ORDER BY rulename",
+    "SELECT schemaname, tablename, rulename, definition FROM pg_rules WHERE schemaname = 'public' ORDER BY rulename",
+    "SELECT pg_get_serial_sequence('child', 'cid'), pg_get_serial_sequence('app.item', 'k')",
+    "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'public' ORDER BY table_name",
+    "SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_schema IN ('public', 'app') ORDER BY constraint_name",
+    "SELECT constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints ORDER BY constraint_name",
+    "SELECT table_name, column_name, column_default, generation_expression FROM information_schema.columns WHERE table_schema IN ('public', 'app') ORDER BY table_name, ordinal_position",
+};
+
+fn sameState(script: []const u8) !void {
+    for (replay_probes) |probe| {
+        const left = try rowsOf(&primary, probe);
+        @memcpy(primary_text[0..left.len], left);
+        const right = try rowsOf(&replica, probe);
+        const equal = same(primary_text[0..left.len], right);
+        if (!equal) std.debug.print("replay {s}: {s}\n  primary {s}\n  replica {s}\n", .{ script, probe, primary_text[0..left.len], right });
+        try check(equal);
+    }
+}
+
+/// A recorded statement that natively committed on its own (autocommit,
+/// no error): it is replayed on the primary, with its change record.
+fn replayable(statement: *const cases.Statement) bool {
+    const tail = ";Z:I";
+    if (!std.mem.startsWith(u8, statement.head, "C:") or !std.mem.endsWith(u8, statement.head, tail)) return false;
+    if (std.mem.indexOf(u8, statement.source, "{{") != null) return false;
+    for ([_][]const u8{ "C:SET", "C:RESET", "C:BEGIN", "C:COMMIT", "C:ROLLBACK", "C:SELECT", "C:SHOW" }) |tag| {
+        if (std.mem.startsWith(u8, statement.head, tag)) return false;
+    }
+    return true;
+}
+
+fn replayScripts() !usize {
+    probe_result.bindValueMemory(&probe_values);
+    var replayed: usize = 0;
+    for (&cases.scripts) |*script| {
+        primary = .{};
+        replica = .{};
+        for (cases.schema) |source| try durable(source);
+        for (script.statements) |*statement| {
+            if (!replayable(statement)) continue;
+            try durable(statement.source);
+            replayed += 1;
+        }
+        try sameState(script.name);
+    }
+    return replayed;
+}
+
+/// Wide definitions through the wire session: up to the session's bounded
+/// wide-value memory they come back whole; beyond it the statement is
+/// 54000 and the session goes on.
+fn capacity() !void {
+    try freshSession();
+    try execute("CREATE TABLE wide_cap (first_rather_long_column_name_here integer, second_rather_long_column_name_here integer, third_rather_long_column_name_here text, fourth_rather_long_column_name_here text, fifth_rather_long_column_name_here text, sixth_rather_long_column_name_here text)");
+    try execute("CREATE VIEW wide_cap_view AS SELECT * FROM wide_cap WHERE first_rather_long_column_name_here > 0");
+    try execute("SELECT length(pg_get_viewdef('wide_cap_view'::regclass, true))");
+    try check(same(head[0..head_len], "T:length/23/4/-1;C:SELECT 1;Z:I"));
+    const one = std.fmt.parseInt(usize, rows_text[0..row_ends[0]], 10) catch return error.IntrospectionContractFailed;
+    try check(one > 256);
+    const fits = DB.Result.inline_value_bytes / one;
+    try check(fits >= 1);
+    var source: [160]u8 = undefined;
+    try execute(try std.fmt.bufPrint(&source, "SELECT pg_get_viewdef('wide_cap_view'::regclass, true) FROM generate_series(1, {d})", .{fits}));
+    try check(row_count == fits and row_ends[0] >= one);
+    try execute(try std.fmt.bufPrint(&source, "SELECT pg_get_viewdef('wide_cap_view'::regclass, true) FROM generate_series(1, {d})", .{fits + 1}));
+    try check(same(head[0..head_len], "E:54000;Z:I"));
+    try execute("SELECT table_to_xmlschema('wide_cap', false, false, '') IS NOT NULL");
+    try check(same(head[0..head_len], "T:?column?/16/1/-1;C:SELECT 1;Z:I"));
+    try execute("SELECT 1");
+    try check(same(head[0..head_len], "T:?column?/23/4/-1;C:SELECT 1;Z:I"));
+}
+
 pub fn main(init: std.process.Init) !void {
     const statements = try recordedScripts();
+    const replayed = try replayScripts();
+    try capacity();
+    std.debug.print("introspection: {d} recorded statements, {d} replayed on a replica\n", .{ statements, replayed });
     var summary: [160]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,
         "{{\"suite\":\"sql-introspection\",\"pass\":true,\"scripts\":{d},\"statements\":{d},\"assertions\":{d}}}\n",

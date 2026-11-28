@@ -871,6 +871,9 @@ pub fn Ast(comptime config: types.Config) type {
             ref_count: usize = 0,
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// MATCH FULL: a foreign key whose columns are all NULL or all
+            /// non-NULL (MATCH SIMPLE is the default).
+            match_full: bool = false,
             /// EXCLUDE: operator per element (1 `=`, 2 `&&`).
             operators: [config.columns]u8 = undefined,
             /// NOT VALID (ddl-dml, wave 4): ALTER TABLE ADD skips the

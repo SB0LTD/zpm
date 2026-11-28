@@ -1231,7 +1231,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 if (unique_name != null) try self.catalogName() else .null_value,
                                 if (unique_name != null) try self.text(self.namespaceName(parent.?.namespace)) else .null_value,
                                 try self.optionalText(unique_name),
-                                try static("NONE"), try static(actionText(constraint.on_update)), try static(actionText(constraint.on_delete)),
+                                try static(if (constraint.match_full) "FULL" else "NONE"), try static(actionText(constraint.on_update)), try static(actionText(constraint.on_delete)),
                             });
                         }
                     }

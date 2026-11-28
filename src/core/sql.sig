@@ -388,6 +388,12 @@ pub fn Database(comptime config: Config) type {
             pub const default_row_capacity = types.resultRows(config);
             pub const external_rows = config.external_results;
             pub const value_bytes = types.catalogValueBytes(config) / 2;
+            /// Wide values (text, xml, json wider than Config.text_bytes) of
+            /// one inline result, for the protocol sessions that own an
+            /// inline-result build's Result (bindValueMemory): 8 text cells.
+            /// Beyond it a statement is WorkspaceCapacity (54000).
+            /// External-result builds bind value_bytes with their rows.
+            pub const inline_value_bytes = if (config.external_results) 0 else 8 * config.text_bytes;
 
             pub fn storageBytesFor(rows: usize) Error!usize {
                 if (rows == 0 or rows > 0x7fffffff) return error.InvalidParameterValue;
@@ -13507,12 +13513,22 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A pg_indexes row.
+        /// A pg_indexes row. indexdef wider than a text cell lives in the
+        /// statement's value region (54000 only once that is exhausted).
         noinline fn indexesRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry, schema_name: []const u8) Error!void {
-            var text: [1024]u8 = undefined;
+            var text: [@min(config.text_bytes, 1024)]u8 = undefined;
             var writer: CatalogTextWriter = .{ .out = &text, .quote_all = self.session.quote_all_identifiers };
             self.writeIndexDefinition(table, schema_name, entry, false, &writer);
-            if (writer.shortened) return error.TextCapacity;
-            try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(entry.name), .null_value, try E.textCell(writer.slice()) });
+            const definition: V.Cell = if (!writer.shortened) try E.textCell(writer.slice()) else wide: {
+                const region = sink.valueBytes() orelse return error.TextCapacity;
+                const available = region.available();
+                var wide: CatalogTextWriter = .{ .out = available, .quote_all = self.session.quote_all_identifiers };
+                self.writeIndexDefinition(table, schema_name, entry, false, &wide);
+                if (wide.shortened) return error.WorkspaceCapacity;
+                region.used += wide.len;
+                break :wide .{ .text = V.Text.fromValueBytes(available[0..wide.len]) };
+            };
+            try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(entry.name), .null_value, definition });
         }
 
         /// pg_attribute rows of a table's indexes: key columns and
@@ -14616,6 +14632,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     text.ident(parent.name.slice());
                     writeConstraintColumns(parent, item.refColumns(), &text);
+                    if (item.match_full) text.add(" MATCH FULL");
                     if (item.on_update != .no_action) {
                         text.add(" ON UPDATE ");
                         text.add(foreignActionText(item.on_update));
@@ -15637,9 +15654,7 @@ pub fn Database(comptime config: Config) type {
                         const version = S.visibleAt(other, row, snap) orelse continue;
                         try self.session.checkpoint();
                         const cells = S.borrowVersionRow(other, version, &row_scratch);
-                        var has_null = false;
-                        for (constraint.keyColumns()) |column| has_null = has_null or cells[column] == .null_value;
-                        if (has_null) continue;
+                        if (try S.foreignKeySkipped(constraint, cells)) continue;
                         // The exclusive lock leaves no writer on the rewritten table.
                         if (liveKey(table, constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return error.ForeignKeyViolation;
                     }
@@ -15732,9 +15747,7 @@ pub fn Database(comptime config: Config) type {
                 // An added FOREIGN KEY: every existing row must reference a row.
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .foreign or !alter.check_constraint[position]) continue;
-                    var has_null = false;
-                    for (constraint.keyColumns()) |column| has_null = has_null or cells[column] == .null_value;
-                    if (!has_null) try self.referencedRow(slot, index, constraint, cells, snap);
+                    if (!try S.foreignKeySkipped(constraint, cells)) try self.referencedRow(slot, index, constraint, cells, snap);
                 }
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (!alter.check_constraint[position]) continue;
@@ -16375,7 +16388,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// FOREIGN KEY checks of a new or updated referencing row (MATCH
-        /// SIMPLE: a NULL member skips the check): the referenced row must be
+        /// SIMPLE: a NULL member skips the check; MATCH FULL: only an
+        /// all-NULL key does, a mix is 23503): the referenced row must be
         /// live (23503); it is share-locked so its DELETE or key UPDATE waits
         /// for this transaction. A row may reference itself. Deferred
         /// constraints are checked at COMMIT instead.
@@ -16384,9 +16398,13 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
                 if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
-                var has_null = false;
-                for (constraint.keyColumns()) |column| has_null = has_null or cells[column] == .null_value;
-                if (has_null) continue;
+                const skipped = S.foreignKeySkipped(constraint, cells) catch |err| {
+                    // A deferred MATCH FULL mix fails at COMMIT.
+                    if (!constraint.deferrable) return err;
+                    self.txs[slot].deferred_checks = true;
+                    continue;
+                };
+                if (skipped) continue;
                 if (constraint.deferrable) {
                     self.txs[slot].deferred_checks = true;
                     continue;
@@ -16721,9 +16739,7 @@ pub fn Database(comptime config: Config) type {
                         .free, .wait => {},
                     },
                     .foreign => {
-                        var has_null = false;
-                        for (constraint.keyColumns()) |column| has_null = has_null or cells[column] == .null_value;
-                        if (has_null) continue;
+                        if (try S.foreignKeySkipped(constraint, cells)) continue;
                         const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
                         if (liveKey(&self.tables[parent_index], constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },
