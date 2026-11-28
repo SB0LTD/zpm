@@ -171,7 +171,9 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = context.plans orelse return error.UnsupportedStatement;
             const q = &context.pool.queries[block];
             if (q.item_count + 1 > config.relations) return error.StatementTooComplex;
-            const plan_id = try bindPlan(context, block, null, null, false);
+            var sources = context.*;
+            sources.star_exempt = block;
+            const plan_id = try bindPlan(&sources, block, null, null, false);
             const p = &plans.items[plan_id];
             var expected: usize = 0;
             for (q.items[0..q.item_count], 0..) |*item, position| {
@@ -444,6 +446,11 @@ pub fn Binder(comptime config: types.Config) type {
             /// column grants. Stored view bodies and column expressions
             /// (defaults, CHECK, generated) never record.
             column_reads: ?*ColumnReads = null,
+            /// The FROM list block of an UPDATE ... FROM / DELETE ... USING
+            /// (privileges lane, wave 6): its `*` output carries the items'
+            /// columns and reads none of them; the statement's references
+            /// record their own reads.
+            star_exempt: u16 = none,
 
             fn node(self: *const Context, id: u16) *ast.Node {
                 return &self.pool.nodes[id];
@@ -581,6 +588,9 @@ pub fn Binder(comptime config: types.Config) type {
             using_alias: ast.Ident = .{},
             /// ON CONFLICT's EXCLUDED row: reading it needs no privilege.
             privilege_exempt: bool = false,
+            /// A row-security expansion of this table: column reads of the
+            /// derived table are reads of the table (privileges lane).
+            read_table: ?usize = null,
         };
 
         /// USING column merged from the relations joined before `right`.
@@ -2001,6 +2011,14 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "has_sequence_privilege", .func = .has_sequence_privilege },
                 .{ .name = "has_type_privilege", .func = .has_type_privilege },
                 .{ .name = "pg_has_role", .func = .pg_has_role },
+                .{ .name = "has_database_privilege", .func = .has_database_privilege },
+                .{ .name = "has_function_privilege", .func = .has_function_privilege },
+                .{ .name = "has_language_privilege", .func = .has_language_privilege },
+                .{ .name = "has_foreign_data_wrapper_privilege", .func = .has_foreign_data_wrapper_privilege },
+                .{ .name = "has_server_privilege", .func = .has_server_privilege },
+                .{ .name = "has_tablespace_privilege", .func = .has_tablespace_privilege },
+                .{ .name = "has_parameter_privilege", .func = .has_parameter_privilege },
+                .{ .name = "has_largeobject_privilege", .func = .has_largeobject_privilege },
                 .{ .name = "pg_is_in_recovery", .func = .pg_is_in_recovery },
                 // void-returning session functions (B11 wave-4 types-ext).
                 .{ .name = "pg_notify", .func = .pg_notify },
@@ -3313,7 +3331,9 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
-                .has_sequence_privilege, .has_type_privilege, .pg_has_role => try bindPrivilegeInquiry(context, n, count),
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => try bindPrivilegeInquiry(context, n, count),
                 .pg_tablespace_location => {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .text, true);
                     n.constant = false;
@@ -8257,7 +8277,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
-                if (!rel.privilege_exempt) noteRead(context, rel.table, column);
+                if (!rel.privilege_exempt) noteRead(context, rel.table orelse rel.read_table, column);
                 // A column's collation is implicit (a COLLATE clause on the
                 // reference keeps its own).
                 if (!n.collate_clause) {
@@ -9844,6 +9864,16 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn expandStar(context: *const Context, scope: *const Scope, q: *const Ast.Select, p: *Plan, target: *const Ast.Target) Error!void {
+            if (context.star_exempt != none and q == &context.pool.queries[context.star_exempt]) {
+                var exempt = context.*;
+                exempt.column_reads = null;
+                exempt.star_exempt = none;
+                return expandStarColumns(&exempt, scope, q, p, target);
+            }
+            return expandStarColumns(context, scope, q, p, target);
+        }
+
+        fn expandStarColumns(context: *const Context, scope: *const Scope, q: *const Ast.Select, p: *Plan, target: *const Ast.Target) Error!void {
             var only: ?usize = null;
             if (target.expr != none) {
                 const qualifier = toName(context, context.node(target.expr).qualifier);
@@ -10932,10 +10962,11 @@ pub fn Binder(comptime config: types.Config) type {
                     // Derived tables are not LATERAL: they see enclosing blocks
                     // only; an expanded view sees neither (it is a stored query).
                     var stored = context.*;
-                    if (item.view_table != none) stored.column_reads = null;
+                    if (item.view_table != none or item.secured_table != none) stored.column_reads = null;
                     const child = try bindPlan(&stored, item.query, if (item.view) null else parent, if (item.view) null else env, false);
                     rel.plan = child;
                     source.plan = child;
+                    if (item.secured_table != none) rel.read_table = item.secured_table;
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
                         const child_plan = &plans.items[child];
@@ -11778,14 +11809,30 @@ pub fn Binder(comptime config: types.Config) type {
                 create.partition_by != .none or create.partition_of != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
-            // checked after binding); owned sequences still do.
+            // checked after binding); owned sequences (SERIAL, identity)
+            // follow the table's owner (wave 6).
             for (create.columns[0..create.count]) |*column| {
-                if (column.serial != 0 or (column.default_kind != .none and column.default_kind != .default and column.default_kind != .generated)) return false;
+                switch (column.default_kind) {
+                    .none, .default, .generated, .identity_always, .identity_by_default => {},
+                    else => return false,
+                }
             }
             for (create.constraints[0..create.constraint_count]) |*constraint| {
                 if (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .foreign and constraint.kind != .check) return false;
             }
             return true;
+        }
+
+        /// Row-security quals of an UPDATE / DELETE target: bound without
+        /// recording column reads (PostgreSQL's security quals need no
+        /// SELECT), then AND-ed before the statement's WHERE.
+        fn withSecurity(context: *const Context, scope: *const Scope, where: u16, security: u16) Error!u16 {
+            if (security == none) return where;
+            var exempt = context.*;
+            exempt.column_reads = null;
+            const quals = try bindWhere(&exempt, scope, security);
+            if (where == none) return quals;
+            return context.pool.add(.{ .kind = .and_op, .a = quals, .b = where, .ty = .boolean });
         }
 
         inline fn setBound(bound: *Bound, comptime kind: std.meta.Tag(Bound), payload: @FieldType(Bound, @tagName(kind))) void {
@@ -11986,6 +12033,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const create = &statement.create_sequence;
                     const namespace = try specifiedNamespace(context, create.name.schema);
                     const name = toName(context, create.name.name);
+                    // CREATE on the schema (privileges lane, wave 6), before
+                    // IF NOT EXISTS (RangeVarGetAndCheckCreationNamespace).
+                    if (context.dialect == .postgres) if (context.namespace_create) |privilege| {
+                        try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true);
+                    };
                     if (context.catalog.findIn(namespace, name.slice(), context.snapshot) != null or
                         indexNameTaken(context, namespace, name.slice())) {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
@@ -12113,7 +12165,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try typeExpr(context, &scope, item.value);
                         out.values[column] = try assignment(context, item.value, &entry.columns[column]);
                     }
-                    out.where = try bindWhere(context, &scope, update.where);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
@@ -12135,7 +12187,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!family and !delete.only and hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement;
                     var out: Delete = .{ .table = index, .where = none, .key = none };
                     if (delete.using != none) try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
-                    out.where = try bindWhere(context, &scope, delete.where);
+                    out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete);

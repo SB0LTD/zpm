@@ -117,7 +117,7 @@ fn startup() !void {
     var at: usize = 4;
     put32(packet[at..], 196608);
     at += 4;
-    for ([_][]const u8{ "user", "ramsql", "database", "w5_privileges_probe", "client_encoding", "UTF8", "TimeZone", "UTC" }) |item| {
+    for ([_][]const u8{ "user", "ramsql", "database", "w6_privileges_probe", "client_encoding", "UTF8", "TimeZone", "UTC" }) |item| {
         @memcpy(packet[at..][0..item.len], item);
         at += item.len;
         packet[at] = 0;
@@ -280,8 +280,25 @@ fn rowsMatch(expected: []const []const u8) bool {
     return true;
 }
 
+/// pg_database lists the session's database (as RAMSQL's single-store
+/// listener does); its ACL lives in the store.
+fn databaseRow(_: ?*const anyopaque, index: usize) ?sql.DatabaseCatalogRow {
+    if (index != 0) return null;
+    return .{ .oid = 16300, .owner = 10, .name = "w6_privileges_probe" };
+}
+
+const database_catalog: sql.DatabaseCatalogProvider = .{ .capacity = 1, .row = &databaseRow, .use_session_database_name = true };
+
 /// ACL catalogs the replica must answer like the primary.
 const state_probes = [_][]const u8{
+    "SELECT datacl::text FROM pg_database",
+    "SELECT polname, polroles::text FROM pg_policy ORDER BY polname",
+    "SELECT lomowner, lomacl::text FROM pg_largeobject_metadata ORDER BY oid",
+    "SELECT lanname, lanacl::text FROM pg_language ORDER BY lanname",
+    "SELECT proname, proacl::text FROM pg_proc WHERE proacl IS NOT NULL ORDER BY proname",
+    "SELECT relname, relowner FROM pg_class WHERE relowner <> 10 ORDER BY relname",
+    "SELECT nspname, nspowner FROM pg_namespace ORDER BY nspname",
+    "SELECT oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl::text FROM pg_default_acl ORDER BY oid",
     "SELECT relname, relacl::text FROM pg_class WHERE relacl IS NOT NULL ORDER BY relname",
     "SELECT attrelid, attname, attacl::text FROM pg_attribute WHERE attacl IS NOT NULL ORDER BY attrelid, attnum",
     "SELECT oid, nspname, nspacl::text FROM pg_namespace ORDER BY oid",
@@ -332,7 +349,9 @@ fn sameReplica(primary: *DB) !void {
 fn runProgram(program: *const oracle.Program) !void {
     store = .{ .encode_buffer = &encode };
     store.commit_fn = persist;
+    store.database.setDatabaseCatalog(database_catalog);
     replica = .{};
+    replica.setDatabaseCatalog(database_catalog);
     conn = .{ .store = &store, .id = 1 };
     wire = .{};
     try startup();
@@ -440,10 +459,16 @@ fn number(source: []const u8) !u32 {
     return std.fmt.parseInt(u32, try render(&db, source), 10);
 }
 
+fn resetDirect() void {
+    db = .{};
+    db.setDatabaseCatalog(database_catalog);
+    replica = .{};
+    replica.setDatabaseCatalog(database_catalog);
+}
+
 /// Crafted grant rows fail closed; the committed state is untouched.
 fn craftedRecords() !void {
-    db = .{};
-    replica = .{};
+    resetDirect();
     try run("CREATE TABLE t(a INT, b INT)");
     try run("CREATE ROLE w5p_r");
     try run("GRANT SELECT (b) ON t TO w5p_r");
@@ -477,8 +502,36 @@ fn craftedRecords() !void {
     try replayFails(objectRecord(&bytes, 102, 3, table, role, 0, 10, 2, 0, ""), error.ChangeRecordConflict);
     try replayFails(objectRecord(&bytes, 101, 3, 99999, role, 0, 10, 256, 0, ""), error.ChangeRecordConflict);
     try replayFails(objectRecord(&bytes, 101, 3, 99999, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
+    // Database rows (wave 6): only the current database (target 1), its
+    // privileges, PUBLIC without options, owner-issued rows from the
+    // bootstrap owner, known grantees.
+    const connect: u32 = 1 << 11;
+    try replayFails(objectRecord(&bytes, 103, 1, table, role, 0, 10, connect, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, 0, 0, 10, connect, connect, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, role, 0, role, connect, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 0, 1, role, 0, 10, connect, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 103, 1, 1, 99999, 0, 10, connect, 0, ""), error.ChangeRecordConflict);
+    // Default ACL rows: a parent carries one objtype byte; a grantee row
+    // its objtype in oid and some privilege of it; schemas are global.
+    try replayFails(objectRecord(&bytes, 104, 0x7000_0000, role, role, 0, role, 2, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 0x7000_0000, role, role, 0, role, 2, 0, "x"), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 0x7000_0000, role, role, 2200, role, 1 << 9, 0, "n"), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 0, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 'S', role, 0, 0, role, 1 << 3, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 2, 2, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 104, 'q', role, 0, 0, role, 2, 0, ""), error.InvalidChangeRecord);
+    // A grantee row needs its parent.
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 2, 0, ""), error.ChangeRecordConflict);
+    // One entry per (role, namespace, objtype); an unknown schema.
+    try run("ALTER DEFAULT PRIVILEGES FOR ROLE w5p_r GRANT SELECT ON TABLES TO PUBLIC");
+    const entry = try number("SELECT oid FROM pg_default_acl");
+    try replayFails(objectRecord(&bytes, 104, entry + 1000, role, role, 0, role, 2, 0, "r"), error.ChangeRecordConflict);
+    try replayFails(objectRecord(&bytes, 104, entry + 1000, role, role, 99999, role, 2, 0, "S"), error.ChangeRecordConflict);
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 2, 0, ""), error.ChangeRecordConflict);
     // Unknown kinds after the lane's range; memberships keyed by grantor.
-    try replayFails(objectRecord(&bytes, 103, 0, table, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
+    try replayFails(objectRecord(&bytes, 105, 0, table, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
     try replayFails(objectRecord(&bytes, 2, 16999, 10, role, @bitCast(role), 10, 0, 0, ""), error.InvalidChangeRecord);
     try sameReplica(&db);
 }
@@ -504,8 +557,7 @@ fn capacity() !void {
 /// A GRANT waits for another transaction's uncommitted grant on the same
 /// object, then applies over the committed ACL.
 fn concurrency() !void {
-    db = .{};
-    replica = .{};
+    resetDirect();
     try run("CREATE TABLE t(a INT)");
     try run("CREATE ROLE w5p_a");
     try run("CREATE ROLE w5p_b");

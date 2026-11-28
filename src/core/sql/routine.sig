@@ -181,6 +181,12 @@ pub fn Routines(comptime config: types.Config) type {
             grantor: ?catalog_objects.Grantee = null,
             option: bool = false,
             cascade: bool = false,
+            /// ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA (privileges
+            /// lane, wave 6): the schemas, and the prokind ('f', 'p', or 0
+            /// for every routine).
+            schemas: [catalog_objects.list_capacity]Name = @splat(.{}),
+            schema_count: usize = 0,
+            all_kind: u8 = 0,
         };
 
         pub const DoBlock = struct { body: Text = .{} };
@@ -400,6 +406,12 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("privileges")) cursor.advance() catch return null;
                 if (!cursor.is("on")) return null;
                 cursor.advance() catch return null;
+                if (cursor.is("all")) {
+                    // ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA.
+                    cursor.advance() catch return null;
+                    if (!cursor.is("functions") and !cursor.is("procedures") and !cursor.is("routines")) return null;
+                    return if (grant) .grant_execute else .revoke_execute;
+                }
                 if (!cursor.is("function") and !cursor.is("procedure") and !cursor.is("routine")) return null;
                 return if (grant) .grant_execute else .revoke_execute;
             }
@@ -941,10 +953,24 @@ pub fn Routines(comptime config: types.Config) type {
             }
             if (try cursor.take("all")) _ = try cursor.take("privileges") else try cursor.expect("execute");
             try cursor.expect("on");
-            const any_kind = try cursor.take("routine");
-            const procedure = !any_kind and try cursor.take("procedure");
-            if (!procedure and !any_kind) try cursor.expect("function");
-            while (true) {
+            if (try cursor.take("all")) {
+                out.all_kind = if (try cursor.take("functions")) 'f' else if (try cursor.take("procedures")) 'p' else blk: {
+                    try cursor.expect("routines");
+                    break :blk 0;
+                };
+                try cursor.expect("in");
+                try cursor.expect("schema");
+                while (true) {
+                    if (out.schema_count == out.schemas.len) return error.ProgramLimitExceeded;
+                    out.schemas[out.schema_count] = try cursor.identifier();
+                    out.schema_count += 1;
+                    if (!try cursor.takeSymbol(.comma)) break;
+                }
+            }
+            const any_kind = out.schema_count == 0 and try cursor.take("routine");
+            const procedure = out.schema_count == 0 and !any_kind and try cursor.take("procedure");
+            if (out.schema_count == 0 and !procedure and !any_kind) try cursor.expect("function");
+            while (out.schema_count == 0) {
                 if (out.target_count == out.targets.len) return error.ProgramLimitExceeded;
                 const target = &out.targets[out.target_count];
                 target.routine.procedure = procedure;

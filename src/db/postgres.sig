@@ -1075,7 +1075,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (!try self.admitStartup(db, startup_request, w)) return true;
                 } else if (self.role_authentication) {
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
-                        try db.bindAuthenticatedRole(auth.verifier.identity());
+                        db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
+                            if (err != error.InsufficientPrivilege) return err;
+                            // Authenticated, but without CONNECT on the
+                            // database: AuthenticationOk, then FATAL 42501.
+                            const p = try w.begin('R');
+                            try w.u32be(12);
+                            try w.append(final);
+                            w.end(p);
+                            const ok = try w.begin('R');
+                            try w.u32be(0);
+                            w.end(ok);
+                            const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
+                            try connectDenied(w, name);
+                            auth.state = .failed;
+                            return true;
+                        };
                     } else return error.AuthenticationFailed;
                 }
                 const p = try w.begin('R');
@@ -2477,6 +2492,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .alter_statistics => "ALTER STATISTICS",
                 .alter_schema => "ALTER SCHEMA",
                 .alter_large_object => "ALTER LARGE OBJECT",
+                .alter_view => "ALTER VIEW",
+                .alter_materialized_view => "ALTER MATERIALIZED VIEW",
+                .drop_owned => "DROP OWNED",
+                .reassign_owned => "REASSIGN OWNED",
                 .drop_statistics => "DROP STATISTICS",
                 .create_extension => "CREATE EXTENSION",
                 .create_domain => "CREATE DOMAIN",
@@ -2654,6 +2673,22 @@ fn diagnostic(w: *Writer, tag: u8, severity: []const u8, state: []const u8, mess
     try w.byte(0);
     w.end(p);
 }
+/// CheckMyDatabase without CONNECT: FATAL 42501 with PostgreSQL's text.
+fn connectDenied(w: *Writer, database: []const u8) !void {
+    const p = try w.begin('E');
+    for ([_][]const u8{ "SFATAL", "VFATAL", "C42501" }) |item| {
+        try w.byte(item[0]);
+        try w.string(item[1..]);
+    }
+    try w.byte('M');
+    var message: [128]u8 = undefined;
+    try w.string(std.fmt.bufPrint(&message, "permission denied for database \"{s}\"", .{database[0..@min(database.len, 64)]}) catch "permission denied for database");
+    try w.byte('D');
+    try w.string("User does not have CONNECT privilege.");
+    try w.byte(0);
+    w.end(p);
+}
+
 fn authenticationFailure(w: *Writer) !void {
     return fatal(w, "28P01", "password authentication failed");
 }

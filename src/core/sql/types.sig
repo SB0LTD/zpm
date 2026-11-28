@@ -637,6 +637,9 @@ pub const Error = error{
     /// SQLSTATE 42P22: conflicting implicit collations reach a comparison
     /// or a ctype function (B11 wave 6, collations).
     IndeterminateCollation,
+    /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
+    /// DATABASE, has_database_privilege; privileges lane, wave 6).
+    DatabaseNotFound,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -1406,7 +1409,10 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 5 (composite lane).
     create_cast, drop_cast,
     // B11 wave 6 (collations lane).
-    create_collation, alter_collation, drop_collation };
+    create_collation, alter_collation, drop_collation,
+    // B11 wave 6 (privileges lane): ALTER VIEW / MATERIALIZED VIEW OWNER TO,
+    // DROP OWNED, REASSIGN OWNED.
+    alter_view, alter_materialized_view, drop_owned, reassign_owned };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

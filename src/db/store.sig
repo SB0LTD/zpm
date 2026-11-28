@@ -803,7 +803,18 @@ pub fn Store(comptime Raw: type) type {
                 if (self.id == 0 or self.in_transaction or self.tx != null or self.pending.active or
                     self.engine_session.values.role != 0)
                     return error.AuthenticationFailed;
-                self.engine_session.session_role = self.store.database.authenticatedRole(username) orelse return error.AuthenticationFailed;
+                const role = self.store.database.authenticatedRole(username) orelse return error.AuthenticationFailed;
+                // CONNECT on the database (checked after authentication, as
+                // PostgreSQL's CheckMyDatabase).
+                if (comptime @hasDecl(Raw, "connectAllowed")) {
+                    if (!self.store.database.connectAllowed(role)) return error.InsufficientPrivilege;
+                }
+                self.engine_session.session_role = role;
+            }
+
+            /// The database named at startup ("postgres" by default).
+            pub fn databaseName(self: *const Connection) []const u8 {
+                return if (self.database_len == 0) "postgres" else self.database_name[0..self.database_len];
             }
 
             /// Startup parameters have been parsed and the wire identity is

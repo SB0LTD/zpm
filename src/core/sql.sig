@@ -1318,6 +1318,7 @@ pub fn Database(comptime config: Config) type {
                         if (secured != ast.none) {
                             item.query = secured;
                             item.view = true;
+                            item.secured_table = @intCast(found.slot);
                             if (item.alias == null) item.alias = item.name;
                             q.from = null;
                             pool.complex = true;
@@ -3842,8 +3843,21 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
-                    try self.createSchema(slot, create.name, try self.createSchemaOwner(create, snap), snap);
-                    if (create.elements.len != 0) try self.schemaElements(slot, create.name, create.elements, result);
+                    const owner = try self.createSchemaOwner(create, snap);
+                    // CreateSchemaCommand: CREATE on the database, then the
+                    // right to become the owner (no giveaway).
+                    if (!self.privilegedRole(snap)) {
+                        if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return error.InsufficientPrivilege;
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
+                    }
+                    try self.createSchema(slot, create.name, owner, snap);
+                    // The elements are created by the schema's owner.
+                    if (create.elements.len != 0) {
+                        const role = self.session.role;
+                        defer self.session.role = role;
+                        self.session.role = owner;
+                        try self.schemaElements(slot, create.name, create.elements, result);
+                    }
                     break :blk 0;
                 },
                 .drop_schema => |*drop| blk: {
@@ -4473,6 +4487,8 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.createSchema(index, schema.oid, name.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
+            // ALTER DEFAULT PRIVILEGES ... ON SCHEMAS (privileges lane).
+            if (schema.private_usage) try self.applyDefaultAcl(slot, 'n', .schema_acl, schema.oid, owner, 0, snap);
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
@@ -4720,6 +4736,13 @@ pub fn Database(comptime config: Config) type {
             return role;
         }
 
+        /// CheckMyDatabase: a role may connect when it holds CONNECT on the
+        /// database (committed state; superusers always may).
+        pub fn connectAllowed(self: *const Self, role: u32) bool {
+            const snapshot: Snapshot = .{ .csn = self.csn };
+            return self.databasePrivileges(role, snapshot) & CO.priv_connect != 0;
+        }
+
         /// The current role holds every privilege (bootstrap or superuser).
         fn privilegedRole(self: *const Self, snap: Snapshot) bool {
             return self.session.role == CO.bootstrap_role or self.catalog_objects.superuser(self.session.role, snap);
@@ -4740,12 +4763,14 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// `role` holds ADMIN OPTION on `group` (or is a superuser).
+        /// is_admin_of_role: `role` is a superuser or has the privileges of
+        /// a role holding ADMIN OPTION on `group` (never on itself).
         fn roleAdmin(self: *const Self, role: u32, group: u32, snap: Snapshot) bool {
             if (self.catalog_objects.superuser(role, snap)) return true;
+            if (role == group) return false;
             for (&self.catalog_objects.items) |*row| {
-                if (row.kind == .member and row.target == group and row.grantee == role and
-                    row.grant_flags & CO.member_admin != 0 and O.visible(row, snap)) return true;
+                if (row.kind == .member and row.target == group and row.grant_flags & CO.member_admin != 0 and O.visible(row, snap) and
+                    (row.grantee == role or self.catalog_objects.memberOf(role, row.grantee, true, snap))) return true;
             }
             return false;
         }
@@ -4788,7 +4813,7 @@ pub fn Database(comptime config: Config) type {
                 .acl, .schema_acl, .schema_acl_state, .schema_owner, .relation, .policy, .column_acl, .sequence_acl, .type_acl => o.target == oid,
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
-                .routine_default_acl => @as(u32, @bitCast(o.sub)) == oid,
+                .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
             };
@@ -4800,7 +4825,7 @@ pub fn Database(comptime config: Config) type {
             latest.csn = self.csn;
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
-                if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
+                if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
                 if (objectDependent(o, oid)) count += 1;
                 // Comments on the table's policies go with them.
@@ -5359,6 +5384,14 @@ pub fn Database(comptime config: Config) type {
 
             const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
             if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return error.InsufficientPrivilege;
+            try self.unlinkLargeObject(slot, index, snap, original_snap);
+            return 1;
+        }
+
+        /// lo_unlink of the large object at `index`: its pages, ACL rows,
+        /// comment and metadata.
+        fn unlinkLargeObject(self: *Self, slot: u16, index: usize, snap: Snapshot, original_snap: Snapshot) Error!void {
+            const oid = self.catalog_objects.items[index].target;
             var writes: usize = 1;
             for (&self.catalog_objects.items) |*entry| {
                 if (O.visible(entry, snap) and isLargeObjectChild(entry, oid)) writes += 1;
@@ -5373,7 +5406,6 @@ pub fn Database(comptime config: Config) type {
             }
             self.objectDelete(slot, index, original_snap);
             if (self.txs[slot].large_objects.used) self.txs[slot].large_objects.unlink(oid);
-            return 1;
         }
 
         /// The first explicit GRANT or REVOKE starts with the native owner ACL.
@@ -5561,6 +5593,282 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        // ---- ALTER DEFAULT PRIVILEGES on tables, sequences, types and
+        // schemas (privileges lane, B11 wave 6) -------------------------
+
+        /// The objtype a default_acl row describes.
+        fn defaultRowObjtype(row: *const O.Object) u8 {
+            return if (row.oid >= change_log.first_oid) row.text[0] else @truncate(row.oid);
+        }
+
+        /// The pg_default_acl entry of (role, namespace, objtype), if any.
+        fn defaultEntry(self: *const Self, role: u32, namespace: u32, objtype: u8, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid < change_log.first_oid or row.target != role or
+                    @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, snap) or row.text[0] != objtype) continue;
+                return index;
+            }
+            return null;
+        }
+
+        /// An entry's ACL: the owner's item (when it holds any privilege)
+        /// and one item per other grantee, all granted by the owner.
+        fn loadDefaultEntry(self: *const Self, acl: *AclRules.Acl, parent_index: usize, snap: Snapshot) Error!void {
+            const parent = &self.catalog_objects.items[parent_index];
+            const objtype = parent.text[0];
+            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = parent_index });
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != parent.target or row.sub != parent.sub or !O.visible(row, snap)) continue;
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = index });
+            }
+        }
+
+        /// acldefault(objtype, owner).
+        fn defaultAclOf(acl: *AclRules.Acl, objtype: u8, owner: u32) Error!void {
+            acl.len = 0;
+            if (objtype == 'T') _ = try acl.append(.{ .grantee = CO.public_role, .grantor = owner, .privileges = CO.priv_usage });
+            _ = try acl.append(.{ .grantee = owner, .grantor = owner, .privileges = CO.objtypePrivileges(objtype) });
+        }
+
+        /// aclitemsort: by grantee, grantor, then privileges and options.
+        fn sortDefaultAcl(acl: *AclRules.Acl) void {
+            var index: usize = 1;
+            while (index < acl.len) : (index += 1) {
+                const entry = acl.items[index];
+                var at = index;
+                while (at > 0 and defaultItemBefore(entry, acl.items[at - 1])) : (at -= 1) acl.items[at] = acl.items[at - 1];
+                acl.items[at] = entry;
+            }
+        }
+
+        fn defaultItemBefore(a: AclRules.Entry, b: AclRules.Entry) bool {
+            if (a.grantee != b.grantee) return a.grantee < b.grantee;
+            if (a.grantor != b.grantor) return a.grantor < b.grantor;
+            return AclRules.combine(a.privileges, a.options) < AclRules.combine(b.privileges, b.options);
+        }
+
+        fn sameAclItems(a: *const AclRules.Acl, b: *const AclRules.Acl) bool {
+            if (a.len != b.len) return false;
+            for (a.entries(), b.entries()) |left, right| {
+                if (left.grantee != right.grantee or left.grantor != right.grantor or left.privileges != right.privileges or left.options != right.options) return false;
+            }
+            return true;
+        }
+
+        /// ExecAlterDefaultPrivilegesStmt for TABLES, SEQUENCES, TYPES and
+        /// SCHEMAS: the grantees (42704), the privilege types (0LP01; IN
+        /// SCHEMA is not for SCHEMAS), then per target role
+        /// (has_privs_of_role, 42501) and schema (3F000) SetDefaultACL.
+        fn alterObjectDefaults(self: *Self, slot: u16, source: []const u8, change: *const CO.LargeObjectDefaults, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const grant = &change.grant;
+            const objtype = grant.default_objtype;
+            var grantees: [CO.list_capacity]u32 = undefined;
+            var count: usize = 0;
+            for (grant.grantees[0..grant.grantee_count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                try self.checkLargeAclRole(slot, role, snap);
+                if (std.mem.indexOfScalar(u32, grantees[0..count], role) != null) continue;
+                grantees[count] = role;
+                count += 1;
+            }
+            if (objtype == 'n' and change.schema_count != 0) return error.InvalidGrantOperation;
+            const all = CO.objtypePrivileges(objtype);
+            if (grant.privileges & ~all != 0) return error.InvalidGrantOperation;
+            const privileges = if (grant.all_privileges) all else grant.privileges;
+            var roles: [CO.list_capacity]u32 = undefined;
+            var role_count: usize = 0;
+            if (change.count == 0) {
+                roles[0] = self.session.role;
+                role_count = 1;
+            }
+            for (change.owners[0..change.count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                if (std.mem.indexOfScalar(u32, roles[0..role_count], role) != null) continue;
+                roles[role_count] = role;
+                role_count += 1;
+            }
+            for (roles[0..role_count]) |role| {
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                try self.checkLargeAclRole(slot, role, snap);
+                if (change.schema_count == 0) {
+                    try self.setDefaultAcl(slot, objtype, role, 0, grantees[0..count], privileges, grant, change.revoke, snap);
+                    continue;
+                }
+                var done: [CO.list_capacity]u32 = undefined;
+                var done_count: usize = 0;
+                for (change.schemas[0..change.schema_count]) |ident| {
+                    const name = objectName(source, ident);
+                    const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return error.UndefinedSchema;
+                    for (&self.schemas) |*schema| {
+                        if (schema.live and schema.oid == oid and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+                    }
+                    if (namespaceFor(&self.catalog, name.slice(), latest) != oid) return error.SerializationFailure;
+                    if (std.mem.indexOfScalar(u32, done[0..done_count], oid) != null) continue;
+                    done[done_count] = oid;
+                    done_count += 1;
+                    try self.setDefaultAcl(slot, objtype, role, oid, grantees[0..count], privileges, grant, change.revoke, snap);
+                }
+            }
+        }
+
+        /// SetDefaultACL: the entry's ACL (else acldefault for a global
+        /// entry, nothing for a schema's) through merge_acl_with_grant with
+        /// the role as grantor; an ACL equal to that default has no entry.
+        fn setDefaultAcl(self: *Self, slot: u16, objtype: u8, role: u32, namespace: u32, grantees: []const u32, privileges: u32, grant: *const CO.Grant, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            for (&self.catalog_objects.items) |*row| {
+                if (!row.used or row.kind != .default_acl or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or defaultRowObjtype(row) != objtype) continue;
+                if (O.pendingOf(row, snap)) |other| return self.objectPark(slot, other);
+                if (O.visible(row, snap) != O.visible(row, latest)) return error.SerializationFailure;
+            }
+            const scratch = &self.privilege_scratch;
+            const parent = self.defaultEntry(role, namespace, objtype, latest);
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            var initial: AclRules.Acl = .{ .items = &scratch.merged };
+            if (namespace == 0) try defaultAclOf(&initial, objtype, role);
+            if (parent) |index| try self.loadDefaultEntry(&acl, index, latest) else try acl.copyFrom(&initial);
+            var merge_scratch: AclRules.Scratch = .{ .copy = .{ .items = &scratch.copy }, .pending = &scratch.pending };
+            for (grantees) |grantee| {
+                try AclRules.mergeGrant(&acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
+                    grantee, privileges, role, role, &merge_scratch);
+            }
+            sortDefaultAcl(&acl);
+            sortDefaultAcl(&initial);
+            const keep = !sameAclItems(&acl, &initial);
+            var owner_flags: u32 = 0;
+            var owner_options: u32 = 0;
+            for (acl.entries()) |entry| if (entry.grantee == role) {
+                owner_flags = entry.privileges;
+                owner_options = entry.options;
+            };
+            // Rows to replace: the parent when it changes, a grantee row
+            // when its item changes or goes, new grantees.
+            const parent_changes = if (parent) |index| !keep or self.catalog_objects.items[index].flags != owner_flags or
+                self.catalog_objects.items[index].grant_flags != owner_options else keep;
+            var writes: usize = 0;
+            if (parent != null and parent_changes) writes += 1;
+            if (keep and parent_changes) writes += 1;
+            for (&self.catalog_objects.items) |*row| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, latest)) continue;
+                if (!keep or !defaultItemKept(&acl, row)) writes += 1;
+            }
+            if (keep) for (acl.entries()) |entry| {
+                if (entry.grantee == role) continue;
+                if (entry.origin == null or !defaultItemKept(&acl, &self.catalog_objects.items[entry.origin.?])) writes += 1;
+            };
+            if (writes == 0) return;
+            try self.reserveWrites(slot, writes);
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, latest)) continue;
+                if (!keep or !defaultItemKept(&acl, row)) self.objectDelete(slot, index, snap);
+            }
+            if (parent_changes) {
+                var oid: u32 = 0;
+                if (parent) |index| {
+                    oid = self.catalog_objects.items[index].oid;
+                    self.objectDelete(slot, index, snap);
+                }
+                if (keep) {
+                    var row: O.Object = .{ .kind = .default_acl, .oid = oid, .target = role, .grantee = role, .sub = @bitCast(namespace), .owner = role,
+                        .flags = owner_flags, .grant_flags = owner_options };
+                    try row.setText("", &.{objtype});
+                    _ = try self.objectInsert(slot, &row, parent == null, snap);
+                }
+            }
+            if (keep) for (acl.entries()) |entry| {
+                if (entry.grantee == role) continue;
+                if (entry.origin != null and defaultItemKept(&acl, &self.catalog_objects.items[entry.origin.?])) continue;
+                var row: O.Object = .{ .kind = .default_acl, .oid = objtype, .target = role, .grantee = entry.grantee, .sub = @bitCast(namespace), .owner = role,
+                    .flags = entry.privileges, .grant_flags = entry.options };
+                _ = try self.objectInsert(slot, &row, false, snap);
+            };
+        }
+
+        /// A stored grantee row the new ACL keeps unchanged.
+        fn defaultItemKept(acl: *const AclRules.Acl, row: *const O.Object) bool {
+            for (acl.entries()) |entry| {
+                if (entry.grantee == row.grantee and entry.grantee != row.target) return entry.privileges == row.flags and entry.options == row.grant_flags;
+            }
+            return false;
+        }
+
+        /// get_user_default_acl: a new object of `objtype` owned by `owner`
+        /// in `namespace` starts with the role's global entry (else
+        /// acldefault) merged with its entry for the schema, sorted; no ACL
+        /// is stored when that equals acldefault (it stays NULL).
+        fn applyDefaultAcl(self: *Self, slot: u16, objtype: u8, kind: CO.Kind, object_oid: u32, owner: u32, namespace: u32, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            var latest = snap;
+            latest.csn = self.csn;
+            latest.cid +%= 1;
+            const global = self.defaultEntry(owner, 0, objtype, latest);
+            const local = if (namespace != 0 and objtype != 'n') self.defaultEntry(owner, namespace, objtype, latest) else null;
+            if (global == null and local == null) return;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            if (global) |index| try self.loadDefaultEntry(&acl, index, latest) else try defaultAclOf(&acl, objtype, owner);
+            if (local) |index| {
+                var extra: AclRules.Acl = .{ .items = &scratch.relation };
+                try self.loadDefaultEntry(&extra, index, latest);
+                // aclmerge: ACL_MODECHG_ADD item by item.
+                for (extra.entries()) |entry| {
+                    if (acl.find(entry.grantee, entry.grantor)) |at| {
+                        acl.items[at].privileges |= entry.privileges;
+                        acl.items[at].options |= entry.options;
+                    } else _ = try acl.append(entry);
+                }
+            }
+            sortDefaultAcl(&acl);
+            var initial: AclRules.Acl = .{ .items = &scratch.merged };
+            try defaultAclOf(&initial, objtype, owner);
+            sortDefaultAcl(&initial);
+            if (sameAclItems(&acl, &initial)) return;
+            for (acl.items[0..acl.len]) |*entry| {
+                entry.ordinal = 0;
+                entry.origin = null;
+            }
+            try self.storeAcl(slot, &acl, kind, object_oid, owner, snap, latest);
+        }
+
+        /// pg_default_acl.defaclacl of an entry: its items in aclitemsort
+        /// order (each grantee once, all granted by the entry's role: by
+        /// grantee OID). No item array on the catalog-row stack.
+        noinline fn defaultAclCell(self: *const Self, parent_index: usize, snapshot: Snapshot) Error!Cell {
+            const Acl = @import("sql/catalog_acl.sig").Acl(V);
+            const parent = &self.catalog_objects.items[parent_index];
+            const objtype = parent.text[0];
+            const Item = struct { grantee: u32, privileges: u32, options: u32 };
+            const Next = struct {
+                /// The item with the smallest grantee above `after`.
+                fn after(db: *const Self, head: *const O.Object, kind_objtype: u8, previous: ?u32, s: Snapshot) ?Item {
+                    var best: ?Item = null;
+                    if (head.flags != 0 and (previous == null or head.target > previous.?))
+                        best = .{ .grantee = head.target, .privileges = head.flags, .options = head.grant_flags };
+                    for (&db.catalog_objects.items) |*row| {
+                        if (row.kind != .default_acl or row.oid != kind_objtype or row.target != head.target or row.sub != head.sub or !O.visible(row, s)) continue;
+                        if (previous != null and row.grantee <= previous.?) continue;
+                        if (best == null or row.grantee < best.?.grantee) best = .{ .grantee = row.grantee, .privileges = row.flags, .options = row.grant_flags };
+                    }
+                    return best;
+                }
+            };
+            var count: u32 = 0;
+            var previous: ?u32 = null;
+            while (Next.after(self, parent, objtype, previous, snapshot)) |item| : (previous = item.grantee) count += 1;
+            var output: Text = .{};
+            var writer = try Acl.begin(&output, count);
+            var letters: [2 * CO.acl_letters.len]u8 = undefined;
+            const grantor = try self.aclRoleName(parent.target, snapshot);
+            previous = null;
+            while (Next.after(self, parent, objtype, previous, snapshot)) |item| : (previous = item.grantee) {
+                try Acl.append(&writer, try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), grantor);
+            }
+            return .{ .array = output };
+        }
+
         fn updateLargeDefaultMask(flags: *u32, options: *u32, grant: *const CO.Grant, revoke: bool) void {
             if (revoke) {
                 options.* &= ~grant.privileges;
@@ -5730,6 +6038,12 @@ pub fn Database(comptime config: Config) type {
                 grantees[count] = role;
                 count += 1;
             }
+            return self.grantLargeObjectsTo(slot, grant, grantees[0..count], revoke, snap);
+        }
+
+        /// GRANT / REVOKE on large objects for resolved grantees.
+        fn grantLargeObjectsTo(self: *Self, slot: u16, grant: *const CO.Grant, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+            const count = grantees.len;
             for (grant.large_objects[0..grant.large_object_count], 0..) |oid, position| {
                 if (std.mem.indexOfScalar(u32, grant.large_objects[0..position], oid) != null) continue;
                 const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
@@ -5859,8 +6173,18 @@ pub fn Database(comptime config: Config) type {
                     try self.dropRoles(slot, source, drop, snap);
                     break :blk .drop_role;
                 },
+                .drop_owned => |*owned| blk: {
+                    try self.dropOwned(slot, source, owned, snap);
+                    break :blk .drop_owned;
+                },
+                .reassign_owned => |*owned| blk: {
+                    try self.reassignOwned(slot, source, owned, snap);
+                    break :blk .reassign_owned;
+                },
                 .alter_large_object_defaults => |*change| blk: {
-                    try self.alterLargeObjectDefaults(slot, source, change, snap);
+                    if (change.grant.default_objtype != 0) {
+                        try self.alterObjectDefaults(slot, source, change, snap);
+                    } else try self.alterLargeObjectDefaults(slot, source, change, snap);
                     break :blk .alter_default_privileges;
                 },
                 .grant => |*grant| blk: {
@@ -5893,7 +6217,12 @@ pub fn Database(comptime config: Config) type {
                 },
                 .table_security => |*security| blk: {
                     try self.tableSecurity(slot, source, security, snap);
-                    break :blk .alter_table;
+                    break :blk switch (security.relkind) {
+                        'S' => .alter_sequence,
+                        'v' => .alter_view,
+                        'm' => .alter_materialized_view,
+                        else => .alter_table,
+                    };
                 },
                 .alter_schema_owner => |change| blk: {
                     try self.alterSchemaOwner(slot, source, change.name, change.owner, snap);
@@ -6066,6 +6395,8 @@ pub fn Database(comptime config: Config) type {
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
+            // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane).
+            try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
         }
 
         fn encodeCompositeFields(self: *Self, source: []const u8, object: *O.Object) Error!void {
@@ -6854,7 +7185,7 @@ pub fn Database(comptime config: Config) type {
             const superuser = actor & CO.role_superuser != 0;
             if (!superuser and actor & CO.role_createrole == 0) return error.InsufficientPrivilege;
             const flags = (CO.role_inherit | spec.set) & ~spec.clear;
-            if (!superuser and (flags & CO.role_superuser != 0 or flags & ~actor & (CO.role_replication | CO.role_bypassrls) != 0)) return error.InsufficientPrivilege;
+            if (!superuser and (flags & CO.role_superuser != 0 or flags & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0)) return error.InsufficientPrivilege;
             var role: O.Object = .{ .kind = .role, .flags = flags, .grant_flags = @bitCast(spec.connlimit) };
             try role.setName(name.slice());
             if (self.catalog_objects.pendingConflict(&role, snap)) |other| return self.objectPark(slot, other);
@@ -6865,13 +7196,28 @@ pub fn Database(comptime config: Config) type {
                 if (!self.roleAdmin(self.session.role, groups[index], snap)) return error.InsufficientPrivilege;
                 if (self.catalog_objects.superuser(groups[index], snap) and !superuser) return error.InsufficientPrivilege;
             }
-            try self.reserveWrites(slot, 1 + spec.in_count);
+            // PostgreSQL 16+: a creator that is no superuser administers the
+            // new role (granted by the bootstrap superuser), and with
+            // createrole_self_grant also grants it to itself.
+            const self_grant = try selfGrantOptions(self.sessionState().values.createrole_self_grant.slice());
+            const implicit: usize = if (superuser) 0 else 1 + @as(usize, @intFromBool(self_grant.inherit or self_grant.set));
+            try self.reserveWrites(slot, 1 + spec.in_count + implicit);
             const index = try self.objectInsert(slot, &role, true, snap);
             const oid = self.catalog_objects.items[index].oid;
             for (groups[0..spec.in_count]) |group| {
                 const grantor = if (superuser) CO.bootstrap_role else self.session.role;
                 var member: O.Object = .{ .kind = .member, .target = group, .grantee = oid, .flags = CO.membershipFlags(flags & CO.role_inherit != 0, true), .owner = grantor, .sub = @bitCast(grantor) };
                 _ = try self.objectInsert(slot, &member, true, snap);
+            }
+            if (implicit == 0) return;
+            const creator = self.session.role;
+            var admin: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(false, false),
+                .grant_flags = CO.member_admin, .owner = CO.bootstrap_role, .sub = @bitCast(CO.bootstrap_role) };
+            _ = try self.objectInsert(slot, &admin, true, snap);
+            if (implicit == 2) {
+                var own: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(self_grant.inherit, self_grant.set),
+                    .owner = creator, .sub = @bitCast(creator) };
+                _ = try self.objectInsert(slot, &own, true, snap);
             }
         }
 
@@ -6891,8 +7237,13 @@ pub fn Database(comptime config: Config) type {
             const actor = self.actorFlags(snap);
             const superuser = actor & CO.role_superuser != 0;
             if (!superuser) {
-                if (current.flags & CO.role_superuser != 0 or actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)) return error.InsufficientPrivilege;
-                if (spec.set & CO.role_superuser != 0 or spec.set & ~actor & (CO.role_replication | CO.role_bypassrls) != 0) return error.InsufficientPrivilege;
+                // PostgreSQL 16+: SUPERUSER needs a superuser either way;
+                // CREATEDB, REPLICATION and BYPASSRLS (set or cleared) need
+                // the actor to hold them.
+                const named = spec.set | spec.clear;
+                if (current.flags & CO.role_superuser != 0 or named & CO.role_superuser != 0) return error.InsufficientPrivilege;
+                if (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+                if (named & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0) return error.InsufficientPrivilege;
             }
             var next = current.*;
             if (spec.rename) {
@@ -6966,7 +7317,9 @@ pub fn Database(comptime config: Config) type {
 
         /// DROP ROLE: never the current, session or bootstrap user (55006 /
         /// 2BP01); 2BP01 while it owns objects, holds grants or is named by
-        /// a policy. Its memberships and comment go with it.
+        /// a policy. Its memberships and comment go with it; a membership
+        /// it granted blocks it unless the membership names a dropped role
+        /// (PostgreSQL 16's two passes).
         fn dropRoles(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
             var roles: [CO.list_capacity]u32 = undefined;
             var count: usize = 0;
@@ -6983,9 +7336,15 @@ pub fn Database(comptime config: Config) type {
                 // required by the database system (2BP01).
                 if (oid == CO.bootstrap_role or CO.predefinedRole(oid)) return error.DependentObjects;
                 if (!superuser and (actor & CO.role_createrole == 0 or self.catalog_objects.superuser(oid, snap) or !self.roleAdmin(self.session.role, oid, snap))) return error.InsufficientPrivilege;
-                var known = false;
-                for (roles[0..count]) |seen| known = known or seen == oid;
-                if (known) continue;
+                if (std.mem.indexOfScalar(u32, roles[0..count], oid) != null) continue;
+                roles[count] = oid;
+                count += 1;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .member or !O.visible(o, snap)) continue;
+                if (std.mem.indexOfScalar(u32, roles[0..count], o.target) != null or std.mem.indexOfScalar(u32, roles[0..count], o.grantee) != null) writes += 1;
+            }
+            for (roles[0..count]) |oid| {
                 if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
                 var latest = snap;
                 latest.csn = self.csn;
@@ -7016,23 +7375,23 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*o| {
                     const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
                         (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
-                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl) and
+                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .default_acl) and
                             (o.owner == oid or o.grantee == oid) or
                         o.kind == .role_settings and o.target == oid;
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                     if (!O.visible(o, snap)) continue;
                     switch (o.kind) {
                         .member => {
-                            if (o.target == oid or o.grantee == oid) {
-                                writes += 1;
-                            } else if (o.owner == oid) return error.DependentObjects;
+                            const removed = std.mem.indexOfScalar(u32, roles[0..count], o.target) != null or
+                                std.mem.indexOfScalar(u32, roles[0..count], o.grantee) != null;
+                            if (!removed and o.owner == oid) return error.DependentObjects;
                         },
                         .comment => if (o.grantee == CO.class_authid and o.target == oid) {
                             writes += 1;
                         },
                         .role_settings => if (o.target == oid) { writes += 1; },
                         .acl, .schema_acl, .large_object_acl, .large_object_default_acl, .routine_default_acl, .builtin_routine_acl,
-                        .column_acl, .type_acl, .sequence_acl => if (o.grantee == oid or o.owner == oid) return error.DependentObjects,
+                        .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return error.DependentObjects,
                         .policy => {
                             for (o.roleList()) |listed| {
                                 if (listed == oid) return error.DependentObjects;
@@ -7042,8 +7401,6 @@ pub fn Database(comptime config: Config) type {
                         else => {},
                     }
                 }
-                roles[count] = oid;
-                count += 1;
                 writes += 1;
             }
             try self.reserveWrites(slot, writes);
@@ -7059,6 +7416,525 @@ pub fn Database(comptime config: Config) type {
                     };
                     if (dies) self.objectDelete(slot, index, snap);
                 }
+            }
+        }
+
+
+        // ---- DROP OWNED / REASSIGN OWNED (privileges lane, B11 wave 6) ----
+
+        /// The roles of DROP / REASSIGN OWNED: each must be one whose
+        /// privileges the current role has (42501); the bootstrap superuser
+        /// owns what the system needs (2BP01).
+        fn ownedRoles(self: *Self, slot: u16, source: []const u8, spec: *const CO.Owned, drop: bool, out: *[CO.list_capacity]u32, snap: Snapshot) Error![]const u32 {
+            var latest = snap;
+            latest.csn = self.csn;
+            var count: usize = 0;
+            for (spec.roles[0..spec.count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                if (role == CO.public_role) return error.UndefinedObject;
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                try self.checkLargeAclRole(slot, role, snap);
+                if (std.mem.indexOfScalar(u32, out[0..count], role) != null) continue;
+                out[count] = role;
+                count += 1;
+            }
+            _ = drop;
+            for (out[0..count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
+            return out[0..count];
+        }
+
+        /// REASSIGN OWNED (shdepReassignOwned): every object of the
+        /// database the roles own changes owner as ALTER ... OWNER TO does
+        /// (their ACLs move with them); default privileges stay.
+        noinline fn reassignOwned(self: *Self, slot: u16, source: []const u8, spec: *const CO.Owned, snap: Snapshot) Error!void {
+            var buffer: [CO.list_capacity]u32 = undefined;
+            var latest = snap;
+            latest.csn = self.csn;
+            var roles_count: usize = 0;
+            for (spec.roles[0..spec.count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                if (role == CO.public_role) return error.UndefinedObject;
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                if (std.mem.indexOfScalar(u32, buffer[0..roles_count], role) != null) continue;
+                buffer[roles_count] = role;
+                roles_count += 1;
+            }
+            const new_owner = try self.objectRole(source, spec.new_owner, latest);
+            if (new_owner == CO.public_role) return error.UndefinedObject;
+            if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, new_owner, true, latest)) return error.InsufficientPrivilege;
+            for (buffer[0..roles_count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
+            for (buffer[0..roles_count]) |role| try self.checkLargeAclRole(slot, role, snap);
+            try self.checkLargeAclRole(slot, new_owner, snap);
+            for (buffer[0..roles_count]) |old| {
+                if (old == new_owner) continue;
+                try self.reassignRole(slot, old, new_owner);
+            }
+        }
+
+        noinline fn reassignRole(self: *Self, slot: u16, old: u32, new_owner: u32) Error!void {
+            var s = self.routineSnapshot(slot, true);
+            // Relations: tables, views, materialized views, partitions and
+            // standalone sequences.
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(s, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') {
+                    if (self.seqs[found.slot].owner != 0 or self.sequenceOwner(found.slot, s) != old) continue;
+                    try self.sequenceOwnerTo(slot, found.slot, old, new_owner, s);
+                } else {
+                    if (self.catalog_objects.owner(self.tables[found.slot].oid, s) != old) continue;
+                    try self.relationOwnerTo(slot, found.slot, new_owner, s);
+                }
+                s = self.routineSnapshot(slot, true);
+            }
+            for (&self.schemas, 0..) |*schema, index| {
+                if (!schema.live or !schema.private_usage or self.schemaOwner(schema, s) != old) continue;
+                const visible = self.catalog.findSchema(schema.name.slice(), s) orelse continue;
+                if (visible.oid != schema.oid) continue;
+                try self.schemaOwnerTo(slot, index, old, new_owner, s);
+                s = self.routineSnapshot(slot, true);
+            }
+            for (&self.objects.routines, 0..) |*routine, index| {
+                if (!routine.live or routine.owner != old) continue;
+                if (routine.stamp.creatorOther(s) orelse routine.stamp.deleterOther(s)) |other| return self.waitObject(slot, other);
+                if (!routine.stamp.visible(s)) continue;
+                try self.routineOwnerTo(slot, index, new_owner, s);
+                s = self.routineSnapshot(slot, true);
+            }
+            // Types, large objects, statistics, wrappers, servers and
+            // publications (catalog objects with an owner).
+            var index: usize = 0;
+            while (index < self.catalog_objects.items.len) : (index += 1) {
+                const o = &self.catalog_objects.items[index];
+                if (!O.visible(o, s) or o.owner != old) continue;
+                switch (o.kind) {
+                    .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
+                    else => continue,
+                }
+                s = self.routineSnapshot(slot, true);
+            }
+        }
+
+        /// A relation's new owner (ATExecChangeOwner without the checks):
+        /// its entry keeps the RLS flags; its ACL, its columns' and those of
+        /// the sequences linked to it move to the new owner.
+        fn relationOwnerTo(self: *Self, slot: u16, table_slot: usize, owner: u32, snap: Snapshot) Error!void {
+            try self.lockTable(slot, table_slot, .access_exclusive);
+            const oid = self.tables[table_slot].oid;
+            const key: O.Object = .{ .kind = .relation, .target = oid };
+            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            const existing = self.catalog_objects.relation(oid, snap);
+            const old_owner = self.catalog_objects.owner(oid, snap);
+            if (owner == old_owner) return;
+            const flags = self.catalog_objects.securityFlags(oid, snap);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (owner != CO.bootstrap_role or flags != 0) {
+                var next: O.Object = .{ .kind = .relation, .target = oid, .owner = owner, .flags = flags };
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
+            try self.changeAclOwner(slot, .acl, oid, old_owner, owner, snap);
+            try self.changeColumnAclOwner(slot, oid, old_owner, owner, snap);
+            for (&self.seqs) |*seq| {
+                if (seq.live and seq.owner == oid) try self.changeAclOwner(slot, .sequence_acl, seq.oid, old_owner, owner, snap);
+            }
+        }
+
+        /// A standalone sequence's new owner entry and ACL.
+        fn sequenceOwnerTo(self: *Self, slot: u16, seq_slot: usize, old_owner: u32, owner: u32, snap: Snapshot) Error!void {
+            const oid = self.seqs[seq_slot].oid;
+            const key: O.Object = .{ .kind = .relation, .target = oid };
+            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            const existing = self.catalog_objects.relation(oid, snap);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (owner != CO.bootstrap_role) {
+                var next: O.Object = .{ .kind = .relation, .target = oid, .owner = owner };
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
+            try self.changeAclOwner(slot, .sequence_acl, oid, old_owner, owner, snap);
+        }
+
+        /// A schema's new owner entry; its materialization marker and
+        /// grants follow (aclnewowner).
+        fn schemaOwnerTo(self: *Self, slot: u16, schema_index: usize, old_owner: u32, new_owner: u32, snap: Snapshot) Error!void {
+            const schema = &self.schemas[schema_index];
+            if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            if (self.catalog_objects.pendingReference(schema.oid, snap)) |other| return self.objectPark(slot, other);
+            var owner_entry: O.Object = .{ .kind = .schema_owner, .target = schema.oid, .owner = new_owner };
+            const previous = self.catalog_objects.findKey(&owner_entry, snap);
+            const state_key: O.Object = .{ .kind = .schema_acl_state, .target = schema.oid };
+            const state = self.catalog_objects.findKey(&state_key, snap);
+            try self.reserveWrites(slot, 1 + @as(usize, @intFromBool(previous != null)) + 2 * @as(usize, @intFromBool(state != null)));
+            if (previous) |index| self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &owner_entry, false, snap);
+            if (state) |index| {
+                var next = self.catalog_objects.items[index];
+                next.owner = new_owner;
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
+            try self.changeAclOwner(slot, .schema_acl, schema.oid, old_owner, new_owner, snap);
+        }
+
+        /// A routine's new version with the new owner (its ACL moved).
+        fn routineOwnerTo(self: *Self, slot: u16, index: usize, owner: u32, snap: Snapshot) Error!void {
+            const old = &self.objects.routines[index];
+            var acl = old.acl;
+            if (acl.explicit) {
+                var edges: [@as(usize, config.routine_acl_entries) + 3]LoAcl.Edge = undefined;
+                var graph = acl.graph(old.owner, &edges);
+                const root = graph.changeOwner(owner);
+                if (root.flags != 0) graph.add(.{ .grantor = owner, .grantee = owner, .flags = root.flags, .options = root.options });
+                try acl.assignGraph(graph);
+            }
+            try self.reserveWrites(slot, 2);
+            const next = try self.objectSlot(.routine);
+            try self.dropObject(slot, .routine, index, snap);
+            self.objects.routines[next] = old.*;
+            self.objects.routines[next].owner = owner;
+            self.objects.routines[next].acl = acl;
+            self.createdObject(slot, .routine, next, snap);
+        }
+
+        /// A type, statistics object, wrapper, server or publication with a
+        /// new owner (a type's ACL moves to it).
+        fn objectOwnerTo(self: *Self, slot: u16, index: usize, owner: u32, snap: Snapshot) Error!void {
+            if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+            var next = self.catalog_objects.items[index];
+            const old_owner = next.owner;
+            next.owner = owner;
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+            if (CO.userType(next.kind)) try self.changeAclOwner(slot, .type_acl, next.oid, old_owner, owner, snap);
+        }
+
+        /// A large object with a new owner (its grants move to it).
+        fn largeObjectOwnerTo(self: *Self, slot: u16, index: usize, owner: u32, snap: Snapshot) Error!void {
+            const locked = (try self.lockLargeObject(slot, self.catalog_objects.items[index].target, snap)) orelse return;
+            var object = self.catalog_objects.items[locked];
+            var edges: [O.capacity]LoAcl.Edge = undefined;
+            var graph = self.largeObjectGrantGraph(&object, snap, &edges);
+            const merged_acl = graph.changeOwner(owner);
+            object.flags |= merged_acl.flags;
+            object.grant_flags |= merged_acl.options;
+            object.owner = owner;
+            try self.storeLargeObjectGrants(slot, locked, &object, graph, snap);
+        }
+
+        /// DROP OWNED (shdepDropOwned): the privileges granted to the
+        /// roles are revoked (as REVOKE ALL ... CASCADE by the current
+        /// role), their default privileges go, they leave the policies
+        /// naming them, and what they own is dropped. RESTRICT refuses an
+        /// object another role's object depends on (2BP01).
+        noinline fn dropOwned(self: *Self, slot: u16, source: []const u8, spec: *const CO.Owned, snap: Snapshot) Error!void {
+            var buffer: [CO.list_capacity]u32 = undefined;
+            const roles = try self.ownedRoles(slot, source, spec, true, &buffer, snap);
+            for (roles) |role| try self.revokeAllFrom(slot, role);
+            for (roles) |role| try self.dropOwnedDefaults(slot, role);
+            for (roles) |role| try self.leavePolicies(slot, role);
+            var s = self.routineSnapshot(slot, true);
+            if (!spec.cascade) try self.ownedDependents(roles, s);
+            // Relations: views first, then the rest; each drop takes what
+            // depends on it (validated above under RESTRICT).
+            for ([_]bool{ true, false }) |views| {
+                var relations: [K.relation_rows]K.Found = undefined;
+                const count = self.catalog.visibleRelations(s, &relations);
+                for (relations[0..count]) |found| {
+                    s = self.routineSnapshot(slot, true);
+                    if (found.kind == 'S') {
+                        if (views or self.seqs[found.slot].owner != 0 or !self.seqs[found.slot].live or self.seqs[found.slot].dead_csn != 0) continue;
+                        if (std.mem.indexOfScalar(u32, roles, self.sequenceOwner(found.slot, s)) == null) continue;
+                        const seq = &self.seqs[found.slot];
+                        const current = self.catalog.findIn(seq.namespace, seq.name.slice(), s) orelse continue;
+                        if (current.kind != 'S' or current.slot != found.slot) continue;
+                        try self.dropSequence(slot, found.slot, s);
+                        continue;
+                    }
+                    const table = &self.tables[found.slot];
+                    if ((table.relkind == 'v' or table.relkind == 'm') != views) continue;
+                    if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.owner(table.oid, s)) == null) continue;
+                    if (self.visibleTableSlot(table.oid, s) != found.slot) continue;
+                    _ = try self.dropTable(slot, found.slot, true, s);
+                }
+            }
+            for (&self.objects.routines, 0..) |*routine, index| {
+                s = self.routineSnapshot(slot, true);
+                if (!routine.live or std.mem.indexOfScalar(u32, roles, routine.owner) == null or !routine.stamp.visible(s)) continue;
+                try self.dropRoutineAt(slot, index, s);
+            }
+            var index: usize = 0;
+            while (index < self.catalog_objects.items.len) : (index += 1) {
+                s = self.routineSnapshot(slot, true);
+                const o = &self.catalog_objects.items[index];
+                if (!O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
+                switch (o.kind) {
+                    .domain, .enum_type, .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
+                    // A collation after the relations: what still uses it
+                    // belongs to another role (2BP01, or dropped by CASCADE).
+                    .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
+                    .large_object => try self.unlinkLargeObject(slot, index, s, s),
+                    else => {},
+                }
+            }
+            // Wrappers after their servers; schemas last (their members
+            // are gone or were refused above).
+            index = 0;
+            while (index < self.catalog_objects.items.len) : (index += 1) {
+                s = self.routineSnapshot(slot, true);
+                const o = &self.catalog_objects.items[index];
+                if (o.kind != .fdw or !O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
+                for (&self.catalog_objects.items, 0..) |*other, position| {
+                    if (other.kind == .server and other.target == o.oid and O.visible(other, s) and other.xmax.epoch == 0) try self.dropOwnedObject(slot, position, s);
+                }
+                try self.dropOwnedObject(slot, index, s);
+            }
+            for (&self.schemas, 0..) |*schema, position| {
+                s = self.routineSnapshot(slot, true);
+                if (!schema.live or !schema.private_usage or std.mem.indexOfScalar(u32, roles, self.schemaOwner(schema, s)) == null) continue;
+                const visible = self.catalog.findSchema(schema.name.slice(), s) orelse continue;
+                if (visible.oid != schema.oid) continue;
+                const drop: B.DropSchema = .{ .slot = position, .oid = schema.oid, .cascade = true };
+                try self.dropSchema(slot, &drop, s);
+            }
+        }
+
+        /// RESTRICT: an object of another role that depends on one the
+        /// roles own (a view reading it, a foreign key to it, a column of
+        /// its type, a member of its schema, a trigger or a routine using
+        /// it, a server of its wrapper) is 2BP01.
+        noinline fn ownedDependents(self: *const Self, roles: []const u32, snap: Snapshot) Error!void {
+            const Owned = struct {
+                fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
+                    if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
+                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                        if (db.catalog_objects.byOid(kind, oid, s)) |index| return std.mem.indexOfScalar(u32, owners, db.catalog_objects.items[index].owner) != null;
+                    }
+                    return false;
+                }
+                fn schema(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
+                    for (&db.schemas) |*item| {
+                        if (item.live and item.oid == oid and item.private_usage) return std.mem.indexOfScalar(u32, owners, db.schemaOwner(item, s)) != null;
+                    }
+                    return false;
+                }
+            };
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') {
+                    const seq = &self.seqs[found.slot];
+                    if (seq.owner == 0 and std.mem.indexOfScalar(u32, roles, self.sequenceOwner(found.slot, snap)) == null and
+                        Owned.schema(self, roles, seq.namespace, snap)) return error.DependentObjects;
+                    continue;
+                }
+                const table = &self.tables[found.slot];
+                if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.owner(table.oid, snap)) != null) continue;
+                if (Owned.schema(self, roles, table.namespace, snap)) return error.DependentObjects;
+                for (table.depends[0..table.depend_count]) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.ref_oid != table.oid and Owned.has(self, roles, constraint.ref_oid, snap)) return error.DependentObjects;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                }
+                for (&self.objects.triggers) |*trigger| {
+                    if (!trigger.live or trigger.table_oid != table.oid or !trigger.stamp.visible(snap)) continue;
+                    for (&self.objects.routines) |*routine| {
+                        if (routine.live and routine.oid == trigger.function_oid and routine.stamp.visible(snap) and
+                            std.mem.indexOfScalar(u32, roles, routine.owner) != null) return error.DependentObjects;
+                    }
+                }
+            }
+            for (&self.objects.routines) |*routine| {
+                if (!routine.live or !routine.stamp.visible(snap) or std.mem.indexOfScalar(u32, roles, routine.owner) != null) continue;
+                if (Owned.schema(self, roles, routine.namespace, snap) or Owned.has(self, roles, routine.return_oid, snap)) return error.DependentObjects;
+                for (routine.args()) |oid| if (Owned.has(self, roles, oid, snap)) return error.DependentObjects;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
+                if ((CO.userType(o.kind) or o.kind == .collation) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                if (o.kind == .server) {
+                    if (self.catalog_objects.byOid(.fdw, o.target, snap)) |fdw| {
+                        if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return error.DependentObjects;
+                    }
+                }
+            }
+        }
+
+        /// DROP of a routine the roles own: the triggers and casts using it
+        /// go with it.
+        fn dropRoutineAt(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
+            const oid = self.objects.routines[index].oid;
+            for (&self.objects.triggers, 0..) |*trigger, position| {
+                if (trigger.live and trigger.function_oid == oid and trigger.stamp.visible(snap)) try self.dropObject(slot, .trigger, position, snap);
+            }
+            for (&self.objects.casts, 0..) |*cast, position| {
+                if (cast.live and cast.function == oid and cast.stamp.visible(snap)) try self.dropObject(slot, .cast, position, snap);
+            }
+            try self.dropObject(slot, .routine, index, snap);
+        }
+
+        /// DROP of a collation the roles own: its remaining dependents
+        /// (DROP COLLATION's), the collation and its comment.
+        fn dropOwnedCollation(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const oid = self.catalog_objects.items[index].oid;
+            if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+            try self.dropCollationDependents(slot, oid, cascade, snap);
+            const current = self.routineSnapshot(slot, true);
+            const at = self.catalog_objects.byOid(.collation, oid, current) orelse return;
+            try self.reserveWrites(slot, 1);
+            self.objectDelete(slot, at, current);
+            try self.dropObjectsOf(slot, oid, current);
+        }
+
+        /// DROP of a type, statistics object, publication, server or wrapper
+        /// the roles own, with its comment, grants and memberships.
+        fn dropOwnedObject(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
+            const o = &self.catalog_objects.items[index];
+            if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+            if (CO.userType(o.kind) and (self.compositeTypeUsed(o.oid) or self.routineUsesType(o.oid, snap))) return error.DependentObjects;
+            const oid = o.oid;
+            const kind = o.kind;
+            var writes: usize = 1;
+            for (&self.catalog_objects.items) |*other| {
+                if (!O.visible(other, snap) or other.xmax.epoch != 0) continue;
+                if (other.kind == .comment and other.grantee != CO.class_large_object and other.target == oid) writes += 1;
+                if (kind == .publication and CO.publicationMembership(other.kind) and other.target == oid) writes += 1;
+            }
+            try self.reserveWrites(slot, writes);
+            for (&self.catalog_objects.items, 0..) |*other, position| {
+                if (!O.visible(other, snap) or other.xmax.epoch != 0) continue;
+                if ((other.kind == .comment and other.grantee != CO.class_large_object and other.target == oid) or
+                    (kind == .publication and CO.publicationMembership(other.kind) and other.target == oid)) self.objectDelete(slot, position, snap);
+            }
+            self.objectDelete(slot, index, snap);
+            if (CO.userType(kind)) try self.dropObjectsOf(slot, oid, snap);
+        }
+
+        /// REVOKE ALL ... FROM role CASCADE (RemoveRoleFromObjectACL) on
+        /// every object whose ACL names the role as grantee, run by the
+        /// current role (its best grantor, as PostgreSQL's).
+        fn revokeAllFrom(self: *Self, slot: u16, role: u32) Error!void {
+            const grant: CO.Grant = .{ .all_privileges = true, .cascade = true };
+            const roles = [_]u32{role};
+            var index: usize = 0;
+            while (index < self.catalog_objects.items.len) : (index += 1) {
+                const s = self.routineSnapshot(slot, true);
+                const row = &self.catalog_objects.items[index];
+                if (!O.visible(row, s) or row.grantee != role or row.grant_flags & CO.acl_explicit_owner != 0) continue;
+                const object_oid = row.target;
+                switch (row.kind) {
+                    .acl, .column_acl => {
+                        const table_slot = self.visibleTableSlot(object_oid, s) orelse continue;
+                        try self.lockTable(slot, table_slot, .access_share);
+                        try self.grantRelation(slot, "", &grant, table_slot, &roles, true, s);
+                    },
+                    .sequence_acl => {
+                        for (&self.seqs, 0..) |*seq, seq_slot| {
+                            if (seq.live and seq.oid == object_oid and seq.dead_csn == 0 and !(seq.pending_drop and seq.creator == slot)) {
+                                try self.grantSequence(slot, &grant, seq_slot, &roles, true, false, s);
+                                break;
+                            }
+                        }
+                    },
+                    .schema_acl => {
+                        if (object_oid == CO.public_namespace) {
+                            try self.grantSchema(slot, &grant, object_oid, CO.role_pg_database_owner, "public", &roles, true, s);
+                        } else for (&self.schemas) |*schema| {
+                            if (schema.live and schema.oid == object_oid) {
+                                try self.grantSchema(slot, &grant, object_oid, self.schemaOwner(schema, s), schema.name.slice(), &roles, true, s);
+                                break;
+                            }
+                        }
+                    },
+                    .type_acl => {
+                        for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                            if (self.catalog_objects.byOid(kind, object_oid, s)) |type_index| {
+                                try self.grantType(slot, &grant, type_index, &roles, true, s);
+                                break;
+                            }
+                        }
+                    },
+                    .database_acl => {
+                        if (object_oid == CO.database_target) try self.grantDatabase(slot, &grant, &roles, true, s) else try self.grantLanguage(slot, &grant, object_oid, &roles, true, s);
+                    },
+                    .large_object_acl => {
+                        var lo_grant = grant;
+                        lo_grant.privileges = CO.large_object_privileges;
+                        lo_grant.large_objects[0] = object_oid;
+                        lo_grant.large_object_count = 1;
+                        try self.grantLargeObjectsTo(slot, &lo_grant, &roles, true, s);
+                    },
+                    .builtin_routine_acl => {
+                        const builtin_revoke: R.ExecuteGrant = .{ .cascade = true };
+                        try self.grantBuiltinRoutine(slot, object_oid, &builtin_revoke, &roles, false, s);
+                    },
+                    .default_acl => {
+                        if (row.oid >= change_log.first_oid) continue;
+                        const objtype = defaultRowObjtype(row);
+                        try self.setDefaultAcl(slot, objtype, row.target, @bitCast(row.sub), &roles, CO.objtypePrivileges(objtype), &grant, true, s);
+                    },
+                    .large_object_default_acl, .routine_default_acl => {
+                        if (row.oid != 0) continue;
+                        var defaults = grant;
+                        defaults.privileges = if (row.kind == .routine_default_acl) CO.priv_execute else CO.large_object_privileges;
+                        try self.changeDefaults(slot, row.kind, row.target, @bitCast(row.sub), &roles, &defaults, true, s);
+                    },
+                    else => {},
+                }
+            }
+            // Routines carry their ACL in the routine catalog.
+            const routine_revoke: R.ExecuteGrant = .{ .cascade = true };
+            for (&self.objects.routines, 0..) |*routine, position| {
+                const s = self.routineSnapshot(slot, true);
+                if (!routine.live or !routine.stamp.visible(s)) continue;
+                if (std.mem.indexOfScalar(u32, routine.acl.roles(), role) == null) continue;
+                try self.grantOneRoutine(slot, position, &routine_revoke, &roles, false, s);
+            }
+        }
+
+        /// The roles' own default privileges entries go (kinds 22, 24 and
+        /// 104 keyed by them).
+        fn dropOwnedDefaults(self: *Self, slot: u16, role: u32) Error!void {
+            const s = self.routineSnapshot(slot, true);
+            var writes: usize = 0;
+            for (&self.catalog_objects.items) |*row| {
+                if ((CO.defaultAcl(row.kind) or row.kind == .default_acl) and row.target == role and O.visible(row, s) and row.xmax.epoch == 0) writes += 1;
+            }
+            if (writes == 0) return;
+            try self.reserveWrites(slot, writes);
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if ((CO.defaultAcl(row.kind) or row.kind == .default_acl) and row.target == role and O.visible(row, s) and row.xmax.epoch == 0) self.objectDelete(slot, index, s);
+            }
+        }
+
+        /// RemoveRoleFromObjectPolicy: the role leaves each policy naming
+        /// it; a policy naming only it is dropped (with its comment).
+        fn leavePolicies(self: *Self, slot: u16, role: u32) Error!void {
+            var index: usize = 0;
+            while (index < self.catalog_objects.items.len) : (index += 1) {
+                const s = self.routineSnapshot(slot, true);
+                const o = &self.catalog_objects.items[index];
+                if (o.kind != .policy or !O.visible(o, s) or o.xmax.epoch != 0) continue;
+                if (std.mem.indexOfScalar(u32, o.roleList(), role) == null) continue;
+                if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
+                var next = o.*;
+                next.role_count = 0;
+                for (o.roleList()) |listed| {
+                    if (listed == role) continue;
+                    next.roles[next.role_count] = listed;
+                    next.role_count += 1;
+                }
+                const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_policy, .target = o.oid };
+                const comment_index = if (next.role_count == 0) self.catalog_objects.findKey(&comment, s) else null;
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, index, s);
+                if (next.role_count != 0) {
+                    _ = try self.objectInsert(slot, &next, false, s);
+                } else if (comment_index) |at| self.objectDelete(slot, at, s);
             }
         }
 
@@ -7398,6 +8274,7 @@ pub fn Database(comptime config: Config) type {
         /// initdb ACL, and the owner's default position.
         fn aclDefaults(kind: CO.Kind, object_oid: u32) struct { public: u32, public_position: u32, owner_position: u32 } {
             if (kind == .type_acl) return .{ .public = CO.priv_usage, .public_position = 1, .owner_position = 2 };
+            if (kind == .database_acl) return .{ .public = if (object_oid == CO.database_target) CO.priv_temporary | CO.priv_connect else CO.priv_usage, .public_position = 1, .owner_position = 2 };
             if (kind == .schema_acl and object_oid == CO.public_namespace) return .{ .public = CO.priv_usage, .public_position = 2, .owner_position = 1 };
             return .{ .public = 0, .public_position = 0, .owner_position = 1 };
         }
@@ -7558,7 +8435,7 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize };
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database, language: u32 };
 
         /// GRANT / REVOKE privileges on tables, columns, sequences, schemas
         /// and types (PostgreSQL's ExecuteGrantStmt): GRANTED BY must be the
@@ -7581,6 +8458,14 @@ pub fn Database(comptime config: Config) type {
                     targets[index] = try self.grantSchemaTarget(slot, source, name.name, snap);
                 },
                 .domain, .type_name => targets[index] = .{ .user_type = try self.grantTypeTarget(source, name, grant.object == .domain, latest) },
+                .database => {
+                    try self.grantDatabaseTarget(source, name);
+                    targets[index] = .database;
+                },
+                .language => {
+                    if (name.has_schema) return error.Syntax;
+                    targets[index] = .{ .language = try languageOid(objectName(source, name.name).slice(), true) };
+                },
                 .all_tables, .all_sequences => {
                     if (name.has_schema) return error.Syntax;
                     namespaces[index] = namespaceFor(&self.catalog, objectName(source, name.name).slice(), latest) orelse return error.UndefinedSchema;
@@ -7596,6 +8481,8 @@ pub fn Database(comptime config: Config) type {
                 .sequence, .all_sequences => _ = try grantSet(grant, CO.sequence_privileges),
                 .schema => _ = try grantSet(grant, CO.schema_privileges),
                 .domain, .type_name => _ = try grantSet(grant, CO.type_privileges),
+                .database => _ = try grantSet(grant, CO.database_privileges),
+                .language => _ = try grantSet(grant, CO.priv_usage),
             }
             for (grant.columns[0..grant.column_count]) |column| {
                 if (column.privileges & ~CO.column_privileges != 0) return error.InvalidGrantOperation;
@@ -7633,6 +8520,8 @@ pub fn Database(comptime config: Config) type {
                     .schema => |schema_slot| try self.grantSchema(slot, grant, self.schemas[schema_slot].oid, self.schemaOwner(&self.schemas[schema_slot], latest), self.schemas[schema_slot].name.slice(), grantees, revoke, snap),
                     .public_schema => try self.grantSchema(slot, grant, CO.public_namespace, CO.role_pg_database_owner, "public", grantees, revoke, snap),
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
+                    .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
+                    .language => |oid| try self.grantLanguage(slot, grant, oid, grantees, revoke, snap),
                     }
                 },
             }
@@ -7858,7 +8747,9 @@ pub fn Database(comptime config: Config) type {
         /// The owner of a sequence: its owning table's, else the bootstrap role.
         fn sequenceOwner(self: *const Self, seq_slot: usize, snap: Snapshot) u32 {
             const seq = &self.seqs[seq_slot];
-            return if (seq.owner == 0) CO.bootstrap_role else self.catalog_objects.owner(seq.owner, snap);
+            // A standalone sequence's own relation entry (privileges lane,
+            // wave 6), else its owning table's owner.
+            return self.catalog_objects.owner(if (seq.owner == 0) seq.oid else seq.owner, snap);
         }
 
         /// ExecGrant_Relation for a sequence. Through GRANT ... ON TABLE,
@@ -7904,6 +8795,80 @@ pub fn Database(comptime config: Config) type {
             try self.storeAcl(slot, &acl, .schema_acl, namespace, owner, snap, latest);
         }
 
+        /// A database named by GRANT ON DATABASE: the one this store holds
+        /// (the session's database); another database of the cluster lives
+        /// in another store (0A000), an unknown name is 3D000.
+        fn grantDatabaseTarget(self: *Self, source: []const u8, name: CO.Qualified) Error!void {
+            if (name.has_schema) return error.Syntax;
+            const wanted = objectName(source, name.name);
+            if (types.same(wanted.slice(), self.session.database)) return;
+            if (self.catalog.databases) |provider| {
+                for (0..provider.capacity) |index| {
+                    const entry = provider.row(provider.context, index) orelse continue;
+                    if (!provider.use_session_database_name and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
+                }
+            }
+            return error.DatabaseNotFound;
+        }
+
+        /// ExecGrant_Database: CREATE, TEMPORARY and CONNECT on the current
+        /// database (pg_database.datacl; acldefault =Tc/owner,
+        /// owner=CTc/owner).
+        fn grantDatabase(self: *Self, slot: u16, grant: *const CO.Grant, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.aclWait(slot, &.{.database_acl}, CO.database_target, snap);
+            const privileges: u32 = if (grant.all_privileges) CO.database_privileges else grant.privileges;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            try self.loadAcl(&acl, .database_acl, CO.database_target, CO.database_owner, latest);
+            var before: AclRules.Acl = .{ .items = &scratch.relation };
+            try before.copyFrom(&acl);
+            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, self.session.database, null, latest);
+            try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
+        }
+
+        /// A language name: sql and plpgsql (trusted; GRANT and REVOKE take
+        /// them), internal (untrusted: 42809 for GRANT), else 42704.
+        fn languageOid(name: []const u8, grant: bool) Error!u32 {
+            if (types.same(name, "sql")) return CO.language_sql;
+            if (types.same(name, "plpgsql")) return CO.language_plpgsql;
+            if (types.same(name, "internal")) return if (grant) error.WrongObjectType else CO.language_internal;
+            return error.UndefinedObject;
+        }
+
+        fn languageName(oid: u32) []const u8 {
+            return if (oid == CO.language_sql) "sql" else if (oid == CO.language_plpgsql) "plpgsql" else "internal";
+        }
+
+        /// ExecGrant_Language: USAGE on a trusted language (lanacl;
+        /// acldefault =U/owner, owner=U/owner).
+        fn grantLanguage(self: *Self, slot: u16, grant: *const CO.Grant, oid: u32, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.aclWait(slot, &.{.database_acl}, oid, snap);
+            const privileges: u32 = if (grant.all_privileges) CO.priv_usage else grant.privileges;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            try self.loadAcl(&acl, .database_acl, oid, CO.bootstrap_role, latest);
+            var before: AclRules.Acl = .{ .items = &scratch.relation };
+            try before.copyFrom(&acl);
+            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, languageName(oid), null, latest);
+            try self.storeAcl(slot, &acl, .database_acl, oid, CO.bootstrap_role, snap, latest);
+        }
+
+        /// USAGE on a routine's language (internal: only superusers).
+        fn languageUsage(self: *const Self, role: u32, oid: u32, snap: Snapshot) bool {
+            if (role == CO.bootstrap_role or self.catalog_objects.superuser(role, snap)) return true;
+            if (oid == CO.language_internal) return false;
+            return self.catalog_objects.objectPrivilegeMask(.database_acl, oid, CO.bootstrap_role, role, CO.priv_usage, snap) & CO.priv_usage != 0;
+        }
+
+        /// The privileges `role` holds on the current database.
+        fn databasePrivileges(self: *const Self, role: u32, snap: Snapshot) u32 {
+            return self.catalog_objects.objectPrivilegeMask(.database_acl, CO.database_target, CO.database_owner, role, CO.priv_temporary | CO.priv_connect, snap);
+        }
+
         /// ExecGrant_Type: USAGE on a domain, enum or composite type.
         fn grantType(self: *Self, slot: u16, grant: *const CO.Grant, index: usize, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
             var latest = snap;
@@ -7934,12 +8899,17 @@ pub fn Database(comptime config: Config) type {
             if (current.oid != visible.oid) return error.SerializationFailure;
             const old_owner = self.schemaOwner(schema, latest);
             if (self.schemaOwner(schema, snap) != old_owner) return error.SerializationFailure;
-            if (!self.ownsNamespace(schema.oid, latest)) return error.InsufficientPrivilege;
             const new_owner = try self.objectRole(source, grantee, latest);
             if (self.catalog_objects.pendingReference(new_owner, snap)) |other| return self.objectPark(slot, other);
+            // AlterSchemaOwner_internal: an unchanged owner checks nothing;
+            // else the owner, able to become the new owner, with CREATE on
+            // the database.
             if (new_owner == old_owner) return;
-            // The database layer exposes no database-level CREATE grants yet.
-            if (!self.privilegedRole(latest)) return error.InsufficientPrivilege;
+            if (!self.ownsNamespace(schema.oid, latest)) return error.InsufficientPrivilege;
+            if (!self.privilegedRole(latest)) {
+                if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest)) return error.InsufficientPrivilege;
+                if (self.databasePrivileges(self.session.role, latest) & CO.priv_create == 0) return error.InsufficientPrivilege;
+            }
 
             var owner_entry: O.Object = .{ .kind = .schema_owner, .target = schema.oid, .owner = new_owner };
             const previous = self.catalog_objects.findKey(&owner_entry, latest);
@@ -8068,14 +9038,33 @@ pub fn Database(comptime config: Config) type {
         /// ALTER TABLE ... ENABLE / DISABLE / [NO] FORCE ROW LEVEL SECURITY
         /// (the owner) and OWNER TO (superusers): the table's relation entry.
         fn tableSecurity(self: *Self, slot: u16, source: []const u8, security: *const CO.TableSecurity, snap: Snapshot) Error!void {
+            if (security.action == .owner) {
+                // OWNER TO names any relation kind (a sequence too).
+                const name = security.table;
+                const schema_name = if (name.has_schema) objectName(source, name.schema) else Name{};
+                const relation_name = objectName(source, name.name);
+                const namespace = (try self.relationNamespace(self.session.role, if (name.has_schema) schema_name.slice() else null, relation_name.slice(), snap)) orelse {
+                    if (security.if_exists) return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{relation_name.slice()});
+                    return error.TableNotFound;
+                };
+                const found = self.catalog.findIn(namespace, relation_name.slice(), snap) orelse {
+                    if (security.if_exists) return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{relation_name.slice()});
+                    return error.TableNotFound;
+                };
+                if (found.kind == 'S') return self.sequenceOwnerChange(slot, source, found.slot, security, snap);
+            }
             const table_slot = self.objectTable(slot, source, security.table, .access_exclusive, snap) catch |err| {
-                if (err == error.TableNotFound and security.if_exists) return;
+                if (err == error.TableNotFound and security.if_exists)
+                    return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{objectName(source, security.table.name).slice()});
                 return err;
             };
             const table = &self.tables[table_slot];
             const oid = table.oid;
             if (security.action != .owner and table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
+            // RangeVarCallbackForAlterRelation: ownership, then the kind
+            // the statement names (ALTER TABLE takes any relation).
             if (!self.catalog_objects.ownsTable(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+            if (security.relkind == 'S' or (security.relkind != 0 and security.relkind != table.relkind)) return error.WrongObjectType;
             const key: O.Object = .{ .kind = .relation, .target = oid };
             if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
             const existing = self.catalog_objects.relation(oid, snap);
@@ -8088,8 +9077,8 @@ pub fn Database(comptime config: Config) type {
                 .force => flags |= CO.rls_forced,
                 .no_force => flags &= ~CO.rls_forced,
                 .owner => {
-                    if (!self.privilegedRole(snap)) return error.InsufficientPrivilege;
                     owner = try self.objectRole(source, security.owner, snap);
+                    if (owner != old_owner) try self.ownerChangeAllowed(owner, table.namespace, snap);
                 },
             }
             if (owner == old_owner and flags == self.catalog_objects.securityFlags(oid, snap)) return;
@@ -8107,6 +9096,47 @@ pub fn Database(comptime config: Config) type {
             for (&self.seqs) |*seq| {
                 if (seq.live and seq.owner == oid) try self.changeAclOwner(slot, .sequence_acl, seq.oid, old_owner, owner, snap);
             }
+        }
+
+        /// ATExecChangeOwner's checks for a changed owner: a superuser, or a
+        /// role able to become the new owner, which needs CREATE on the
+        /// relation's schema (42501).
+        fn ownerChangeAllowed(self: *const Self, new_owner: u32, namespace: u32, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.privilegedRole(latest)) return;
+            if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest)) return error.InsufficientPrivilege;
+            bindNamespaceCreate(self, new_owner, namespace, latest, true) catch return error.InsufficientPrivilege;
+        }
+
+        /// ALTER SEQUENCE / TABLE ... OWNER TO on a sequence: its owner; a
+        /// sequence linked to a table follows the table (0A000 for another
+        /// owner). A standalone sequence's owner is its relation entry (the
+        /// bootstrap superuser without one); its ACL moves (aclnewowner).
+        fn sequenceOwnerChange(self: *Self, slot: u16, source: []const u8, seq_slot: usize, security: *const CO.TableSecurity, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const seq = &self.seqs[seq_slot];
+            const oid = seq.oid;
+            if (seq.pending_drop and seq.creator != slot) return self.objectPark(slot, seq.creator);
+            const old_owner = self.sequenceOwner(seq_slot, snap);
+            if (!self.catalog_objects.ownsTable(self.session.role, if (seq.owner == 0) oid else seq.owner, snap)) return error.InsufficientPrivilege;
+            if (security.relkind == 'v' or security.relkind == 'm') return error.WrongObjectType;
+            const owner = try self.objectRole(source, security.owner, snap);
+            if (owner == old_owner) return;
+            if (seq.owner != 0) return error.UnsupportedStatement;
+            try self.ownerChangeAllowed(owner, seq.namespace, snap);
+            const key: O.Object = .{ .kind = .relation, .target = oid };
+            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            if (self.sequenceOwner(seq_slot, latest) != old_owner) return error.SerializationFailure;
+            const existing = self.catalog_objects.relation(oid, latest);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (owner != CO.bootstrap_role) {
+                var next: O.Object = .{ .kind = .relation, .target = oid, .owner = owner };
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
+            try self.changeAclOwner(slot, .sequence_acl, oid, old_owner, owner, snap);
         }
 
         /// aclnewowner: the old owner becomes the new one as grantee and
@@ -8547,6 +9577,12 @@ pub fn Database(comptime config: Config) type {
             if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) return error.InsufficientPrivilege;
         }
 
+        /// The current role has the privileges of a sequence's owner.
+        fn ownsSequence(self: *const Self, seq_slot: usize, snap: Snapshot) bool {
+            const seq = &self.seqs[seq_slot];
+            return self.catalog_objects.ownsTable(self.session.role, if (seq.owner == 0) seq.oid else seq.owner, snap);
+        }
+
         /// Every column of `table_slot` the statement reads needs SELECT on
         /// the table or on the column (42501).
         fn needColumnReads(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
@@ -8691,7 +9727,14 @@ pub fn Database(comptime config: Config) type {
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
                 },
-                .create_sequence, .drop_sequence, .alter_sequence, .create_schema => return error.InsufficientPrivilege,
+                // Sequences (privileges lane, wave 6): CREATE on the schema
+                // was checked at bind time; DROP needs the sequence's or
+                // the schema's owner, ALTER the sequence's.
+                .create_sequence => if (self.dialect != .postgres) return error.InsufficientPrivilege,
+                .drop_sequence => |seq_slot| {
+                    if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return error.InsufficientPrivilege;
+                },
+                .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return error.InsufficientPrivilege,
                 else => {},
             }
         }
@@ -8715,8 +9758,8 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             if (self.privilegedRole(snap)) return source;
             const goal: struct { schema: ?ast.Ident, table: ast.Ident, where: *u16, command: CO.Command, reads: bool, only: bool } = switch (statement_copy.*) {
-                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.where, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
-                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.where, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
+                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
+                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
                 else => return source,
             };
             const schema_name = if (goal.schema) |qualifier| identName(source, qualifier) else Name{};
@@ -9113,6 +10156,250 @@ pub fn Database(comptime config: Config) type {
         const sequence_privilege_bits = [_]u32{ CO.priv_usage, CO.priv_select, CO.priv_update };
         const role_privilege_names = [_][]const u8{ "MEMBER", "USAGE", "SET" };
         const role_privilege_bits = [_]u32{ 1, 2, 4 };
+        const database_privilege_names = [_][]const u8{ "CREATE", "TEMPORARY", "TEMP", "CONNECT" };
+        const database_privilege_bits = [_]u32{ CO.priv_create, CO.priv_temporary, CO.priv_temporary, CO.priv_connect };
+
+        const InquiryDatabase = struct { current: bool, owner: u32 };
+
+        /// The database a has_database_privilege argument names: the
+        /// session's (whose ACL this store holds) or another one pg_database
+        /// lists; 3D000 for an unknown name, NULL for an unknown OID.
+        fn inquiryDatabase(self: *Self, subject: value_module.PrivilegeSubject) Error!?InquiryDatabase {
+            const current_name = self.session.database;
+            switch (subject) {
+                .none => return null,
+                .name => |name| {
+                    if (types.same(name, current_name)) return .{ .current = true, .owner = CO.database_owner };
+                    const provider = self.catalog.databases orelse return error.DatabaseNotFound;
+                    if (provider.use_session_database_name) return error.DatabaseNotFound;
+                    for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (types.same(entry.name, name)) return .{ .current = false, .owner = entry.owner };
+                    }
+                    return error.DatabaseNotFound;
+                },
+                .oid => |value| {
+                    const provider = self.catalog.databases orelse return null;
+                    for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (entry.oid != value) continue;
+                        const current = provider.use_session_database_name or types.same(entry.name, current_name);
+                        return .{ .current = current, .owner = if (current) CO.database_owner else entry.owner };
+                    }
+                    return null;
+                },
+            }
+        }
+
+        /// has_function_privilege, has_language_privilege,
+        /// has_tablespace_privilege, has_foreign_data_wrapper_privilege,
+        /// has_server_privilege, has_parameter_privilege and
+        /// has_largeobject_privilege (privileges lane, wave 6).
+        fn otherPrivilegeInquiry(self: *Self, request: *const value_module.PrivilegeRequest, role: u32, superuser: bool, snap: Snapshot) Error!?bool {
+            const all: u32 = ~@as(u32, 0);
+            switch (request.inquiry) {
+                .function => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
+                    const found_function = (try self.inquiryFunction(request.object, snap)) orelse return null;
+                    return switch (found_function) {
+                        .routine => |index| blk: {
+                            const routine = &self.objects.routines[index];
+                            const owner = superuser or self.catalog_objects.memberOf(role, routine.owner, true, snap);
+                            var held = superuser or routine.acl.public or (routine.acl.owner and owner);
+                            var options = owner;
+                            for (routine.acl.roles(), 0..) |grantee, position| {
+                                if (grantee != CO.public_role and !self.catalog_objects.memberOf(role, grantee, true, snap)) continue;
+                                held = true;
+                                options = options or routine.acl.options[position];
+                            }
+                            break :blk privilegeGranted(mode, if (held) CO.priv_execute else 0, if (options) CO.priv_execute else 0);
+                        },
+                        .builtin => |oid| blk: {
+                            const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                            const held = owner or !CO.restrictedRoutine(oid) or self.builtinExecute(oid, role, snap);
+                            break :blk privilegeGranted(mode, if (held) CO.priv_execute else 0, if (owner) CO.priv_execute else 0);
+                        },
+                    };
+                },
+                .language => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const oid: u32 = switch (request.object) {
+                        .none => return null,
+                        .name => |name| try languageOid(name, false),
+                        .oid => |value| if (value == CO.language_sql or value == CO.language_plpgsql or value == CO.language_internal) @intCast(value) else return null,
+                    };
+                    const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                    if (oid == CO.language_internal) return privilegeGranted(mode, CO.priv_usage, if (owner) all else 0);
+                    return privilegeGranted(mode, self.catalog_objects.objectPrivilegeMask(.database_acl, oid, CO.bootstrap_role, role, CO.priv_usage, snap),
+                        self.objectOptions(.database_acl, oid, CO.bootstrap_role, role, snap));
+                },
+                .tablespace => {
+                    // pg_default and pg_global: acldefault grants the owner
+                    // (the bootstrap superuser) CREATE only.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
+                    switch (request.object) {
+                        .none => return null,
+                        .name => |name| if (!types.same(name, "pg_default") and !types.same(name, "pg_global")) return error.UndefinedObject,
+                        .oid => |value| if (value != catalog_module.default_tablespace and value != catalog_module.global_tablespace) return null,
+                    }
+                    const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                    return privilegeGranted(mode, if (owner) all else 0, if (owner) all else 0);
+                },
+                .foreign_data_wrapper, .server => {
+                    // No USAGE grants exist on wrappers and servers here:
+                    // their owners (and superusers) hold USAGE.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const kind: CO.Kind = if (request.inquiry == .server) .server else .fdw;
+                    const index: usize = switch (request.object) {
+                        .none => return null,
+                        .name => |name| self.catalog_objects.byName(kind, 0, name, snap) orelse return error.UndefinedObject,
+                        .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else self.catalog_objects.byOid(kind, @intCast(value), snap) orelse return null,
+                    };
+                    const owner = superuser or self.catalog_objects.memberOf(role, self.catalog_objects.items[index].owner, true, snap);
+                    return privilegeGranted(mode, if (owner) all else 0, if (owner) all else 0);
+                },
+                .parameter => {
+                    // pg_parameter_acl holds no grants here (GRANT ... ON
+                    // PARAMETER is not supported): superusers only.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
+                    if (request.object == .none) return null;
+                    return privilegeGranted(mode, if (superuser) all else 0, if (superuser) all else 0);
+                },
+                .large_object => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
+                    const oid: u32 = switch (request.object) {
+                        .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
+                        else => return null,
+                    };
+                    const key: O.Object = .{ .kind = .large_object, .target = oid };
+                    const index = self.catalog_objects.findKey(&key, snap) orelse return null;
+                    const object = &self.catalog_objects.items[index];
+                    const privileges = self.largeObjectPrivileges(object, role, snap);
+                    const owner = superuser or self.catalog_objects.memberOf(role, object.owner, true, snap);
+                    return privilegeGranted(mode, privileges, if (owner) all else 0);
+                },
+                else => unreachable,
+            }
+        }
+
+        /// EXECUTE on a restricted built-in routine through its ACL rows.
+        fn builtinExecute(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
+            for (&self.catalog_objects.items) |*entry| {
+                if (entry.kind != .builtin_routine_acl or entry.target != oid or entry.flags & CO.priv_execute == 0 or !O.visible(entry, snap)) continue;
+                if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(role, entry.grantee, true, snap)) return true;
+            }
+            return false;
+        }
+
+        const InquiryFunction = union(enum) { routine: usize, builtin: u32 };
+
+        /// The routine a has_function_privilege argument names: an OID
+        /// (a user routine or a built-in pg_proc row; NULL otherwise), or a
+        /// regprocedure text `[schema.]name(type, ...)` (22P02 without the
+        /// parentheses, 42883 when nothing matches).
+        fn inquiryFunction(self: *Self, subject: value_module.PrivilegeSubject, snap: Snapshot) Error!?InquiryFunction {
+            switch (subject) {
+                .none => return null,
+                .oid => |value| {
+                    if (value < 0 or value > 0xffff_ffff) return null;
+                    const oid: u32 = @intCast(value);
+                    for (&self.objects.routines, 0..) |*routine, index| {
+                        if (routine.live and routine.oid == oid and routine.stamp.visible(snap)) return .{ .routine = index };
+                    }
+                    for (catalog_module.builtin_callbacks) |callback| if (callback.oid == oid) return .{ .builtin = oid };
+                    for (operator_catalog.functions) |op| if (op.function_oid == oid) return .{ .builtin = oid };
+                    for (catalog_module.access_methods) |am| if (am.handler == oid) return .{ .builtin = oid };
+                    return null;
+                },
+                .name => |text| {
+                    const open = std.mem.indexOfScalar(u8, text, '(') orelse return error.InvalidTextRepresentation;
+                    const trimmed = std.mem.trimEnd(u8, text, " \t\n\r");
+                    if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')') return error.InvalidTextRepresentation;
+                    var qualified = std.mem.trim(u8, text[0..open], " \t\n\r");
+                    var schema: ?[]const u8 = null;
+                    var name_buffer: [64]u8 = undefined;
+                    var schema_buffer: [64]u8 = undefined;
+                    if (std.mem.lastIndexOfScalar(u8, qualified, '.')) |dot| {
+                        schema = try identifierText(qualified[0..dot], &schema_buffer);
+                        qualified = qualified[dot + 1 ..];
+                    }
+                    const name = try identifierText(qualified, &name_buffer);
+                    var args: [config.routine_args]u32 = undefined;
+                    var count: usize = 0;
+                    const inside = std.mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " \t\n\r");
+                    var depth: usize = 0;
+                    var start: usize = 0;
+                    if (inside.len != 0) for (inside, 0..) |byte, at| {
+                        if (byte == '(') depth += 1;
+                        if (byte == ')' and depth != 0) depth -= 1;
+                        if ((byte == ',' and depth == 0) or at + 1 == inside.len) {
+                            const end = if (byte == ',' and depth == 0) at else at + 1;
+                            if (count == args.len) return error.UndefinedFunction;
+                            var spelled = std.mem.trim(u8, inside[start..end], " \t\n\r");
+                            // Type modifiers do not identify a routine.
+                            if (std.mem.indexOfScalar(u8, spelled, '(')) |paren| spelled = std.mem.trimEnd(u8, spelled[0..paren], " ");
+                            args[count] = self.signatureTypeOid(spelled) orelse return error.UndefinedObject;
+                            count += 1;
+                            start = at + 1;
+                        }
+                    };
+                    var path: [routine_path_capacity]u32 = undefined;
+                    var path_len: usize = 0;
+                    if (schema) |given| {
+                        path[0] = namespaceFor(&self.catalog, given, snap) orelse return error.UndefinedSchema;
+                        path_len = 1;
+                    } else path_len = self.routinePath(snap, &path);
+                    for (path[0..path_len]) |namespace| {
+                        if (self.objects.findRoutine(namespace, name, args[0..count], snap)) |index| return .{ .routine = index };
+                    }
+                    const catalog_visible = if (schema) |given| types.same(given, "pg_catalog") else true;
+                    if (catalog_visible) {
+                        for (catalog_module.builtin_callbacks) |callback| {
+                            if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
+                        }
+                        for (operator_catalog.functions) |op| {
+                            if (!types.same(op.function_name, name)) continue;
+                            const wanted = [_]u32{ op.left, op.right };
+                            const given = if (op.left == 0) wanted[1..] else wanted[0..];
+                            if (std.mem.eql(u32, given, args[0..count])) return .{ .builtin = op.function_oid };
+                        }
+                    }
+                    return error.UndefinedFunction;
+                },
+            }
+        }
+
+        /// An identifier of a signature text: quoted keeps its case.
+        fn identifierText(raw: []const u8, out: *[64]u8) Error![]const u8 {
+            const text = std.mem.trim(u8, raw, " \t\n\r");
+            if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+                var used: usize = 0;
+                var at: usize = 1;
+                while (at + 1 < text.len) : (at += 1) {
+                    if (used == out.len) return error.NameCapacity;
+                    out[used] = text[at];
+                    used += 1;
+                    if (text[at] == '"') at += 1;
+                }
+                return out[0..used];
+            }
+            if (text.len == 0 or text.len > out.len) return error.InvalidTextRepresentation;
+            for (text, 0..) |byte, index| out[index] = types.lower(byte);
+            return out[0..text.len];
+        }
+
+        /// A built-in or user type name of a signature text.
+        fn signatureTypeOid(self: *Self, spelled: []const u8) ?u32 {
+            if (types.typeByName(spelled)) |data_type| return types.typeOid(data_type);
+            var buffer: [64]u8 = undefined;
+            const name = identifierText(spelled, &buffer) catch return null;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(self.seq_snap, &path);
+            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                if (self.catalog_objects.byName(kind, namespace, name, self.seq_snap)) |index| return self.catalog_objects.items[index].oid;
+            };
+            return null;
+        }
 
         /// Grant options `role` holds on an object (owners hold them all).
         fn objectOptions(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, role: u32, snap: Snapshot) u32 {
@@ -9262,6 +10549,17 @@ pub fn Database(comptime config: Config) type {
                     return privilegeGranted(mode, self.catalog_objects.objectPrivilegeMask(.type_acl, object.oid, object.owner, role, CO.priv_usage, snap),
                         self.objectOptions(.type_acl, object.oid, object.owner, role, snap));
                 },
+                .database => {
+                    const mode = try privilegeText(request.privileges, &database_privilege_names, &database_privilege_bits, false);
+                    const found = (try self.inquiryDatabase(request.object)) orelse return null;
+                    if (found.current) return privilegeGranted(mode, self.databasePrivileges(role, snap),
+                        self.objectOptions(.database_acl, CO.database_target, CO.database_owner, role, snap));
+                    // Another store's database: its acldefault (its ACL
+                    // lives with it).
+                    const owner_rights = superuser or self.catalog_objects.memberOf(role, found.owner, true, snap);
+                    return privilegeGranted(mode, if (owner_rights) CO.database_privileges else CO.priv_temporary | CO.priv_connect, if (owner_rights) CO.database_privileges else 0);
+                },
+                .function, .language, .foreign_data_wrapper, .server, .tablespace, .parameter, .large_object => return self.otherPrivilegeInquiry(request, role, superuser, snap),
                 .role => {
                     const mode = try privilegeText(request.privileges, &role_privilege_names, &role_privilege_bits, true);
                     const group: u32 = switch (request.object) {
@@ -9385,7 +10683,12 @@ pub fn Database(comptime config: Config) type {
             switch (view) {
                 .pg_default_acl => {
                     const include_acl = sink.referencesColumn(4);
-                    for (&self.catalog_objects.items) |*entry| {
+                    for (&self.catalog_objects.items, 0..) |*entry, index| {
+                        // Tables, sequences, types and schemas (wave 6).
+                        if (entry.kind == .default_acl and entry.oid >= change_log.first_oid and O.visible(entry, snapshot)) {
+                            try self.defaultAclRow(index, include_acl, snapshot, sink);
+                            continue;
+                        }
                         if (!CO.defaultAcl(entry.kind) or entry.oid == 0 or !O.visible(entry, snapshot)) continue;
                         const routine = entry.kind == .routine_default_acl;
                         const acl = if (!include_acl) .null_value else if (routine)
@@ -9612,6 +10915,19 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.createSequence(index, seq, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
+            // A standalone sequence belongs to its creator (an owned one
+            // follows its table): the relation entry records it.
+            if (owner == 0 and self.dialect == .postgres and self.session.role != CO.bootstrap_role) {
+                try self.reserveWrites(slot, 1);
+                var ownership: O.Object = .{ .kind = .relation, .target = seq.oid, .owner = self.session.role };
+                _ = try self.objectInsert(slot, &ownership, false, snap);
+            }
+            // ALTER DEFAULT PRIVILEGES ... ON SEQUENCES, for the owner (an
+            // owned sequence's is its table's, written by this command).
+            var current = snap;
+            current.csn = self.csn;
+            current.cid +%= 1;
+            try self.applyDefaultAcl(slot, 'S', .sequence_acl, seq.oid, self.catalog_objects.owner(if (owner == 0) seq.oid else owner, current), namespace, snap);
         }
 
         fn dropSequence(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
@@ -9670,7 +10986,8 @@ pub fn Database(comptime config: Config) type {
                 var latest = snap;
                 latest.csn = self.csn;
                 if (seq.dead_csn != 0) return error.SerializationFailure;
-                var role: u32 = CO.bootstrap_role;
+                // A standalone sequence's own owner (privileges lane).
+                var role: u32 = self.catalog_objects.owner(seq.oid, latest);
                 if (seq.owner != 0) {
                     const origin = self.visibleTableSlot(seq.owner, snap) orelse return error.TableNotFound;
                     try self.lockTable(slot, origin, .access_share);
@@ -9694,7 +11011,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
-            try self.reserveWrites(slot, 5);
+            try self.reserveWrites(slot, 6);
             var destination: ?usize = null;
             for (0..2) |attempt| {
                 for (&self.seqs, 0..) |*candidate, position| if (!candidate.live) {
@@ -9735,6 +11052,21 @@ pub fn Database(comptime config: Config) type {
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             const session = self.sequence_session orelse &self.default_sequences;
             session.forget(copy.oid);
+            // The owner entry of a standalone sequence: a sequence linked to
+            // a table follows the table; unlinked, it keeps the owner it had.
+            if (ownership != null and copy.owner != seq.owner) {
+                var latest = snap;
+                latest.csn = self.csn;
+                if (copy.owner != 0) {
+                    if (self.catalog_objects.relation(copy.oid, latest)) |entry| self.objectDelete(slot, entry, snap);
+                } else {
+                    const owner = self.catalog_objects.owner(seq.owner, latest);
+                    if (owner != CO.bootstrap_role and self.catalog_objects.relation(copy.oid, latest) == null) {
+                        var ownership_entry: O.Object = .{ .kind = .relation, .target = copy.oid, .owner = owner };
+                        _ = try self.objectInsert(slot, &ownership_entry, false, snap);
+                    }
+                }
+            }
         }
 
         fn sequenceByName(self: *const Self, text: []const u8) Error!usize {
@@ -10864,8 +12196,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (view == .pg_language) {
                 try sink.add(&.{ intCell(operator_catalog.internal_language_oid), nameCell("internal"), intCell(CO.bootstrap_role), boolCell(false), boolCell(false), intCell(0), intCell(0), intCell(0), .null_value });
-                try sink.add(&.{ intCell(catalog_module.sql_language_oid), nameCell("sql"), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), intCell(0), intCell(0), intCell(0), .null_value });
-                try sink.add(&.{ intCell(catalog_module.plpgsql_language_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), boolCell(true), boolCell(true), intCell(0), intCell(0), intCell(0), .null_value });
+                try self.languageRow(CO.language_sql, snapshot, sink);
+                try self.languageRow(CO.language_plpgsql, snapshot, sink);
                 return true;
             }
             if (view == .pg_tablespace) {
@@ -10913,19 +12245,42 @@ pub fn Database(comptime config: Config) type {
                 for (0..provider.capacity) |index| {
                     const entry = provider.row(provider.context, index) orelse continue;
                     const name = if (provider.use_session_database_name) session_values.database else entry.name;
-                    // The engine uses UTF-8, bytewise ordering and the default tablespace.
-                    // Rows do not have PostgreSQL physical transaction freeze horizons.
-                    try sink.add(&.{
-                        intCell(entry.oid), try objectTextCell(name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
-                        .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
-                        intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
-                        nameCell("C"), nameCell("C"), .null_value, .null_value,
-                        .null_value, .null_value, .null_value,
-                    });
+                    // The current database's ACL lives in this store
+                    // (privileges lane); another store's is not visible here.
+                    const current = provider.use_session_database_name or types.same(entry.name, session_values.database);
+                    try self.databaseRow(entry, name, current, snapshot, sink);
                 }
                 return true;
             }
             return false;
+        }
+
+        /// One pg_database row (its own frame: the ACL cell and the row's
+        /// cells stay off the catalog-row path's stack).
+        noinline fn databaseRow(self: *const Self, entry: catalog_module.DatabaseCatalogRow, name: []const u8, current: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
+            // The engine uses UTF-8, bytewise ordering and the default tablespace.
+            // Rows do not have PostgreSQL physical transaction freeze horizons.
+            try sink.add(&.{
+                intCell(entry.oid), try objectTextCell(name), intCell(entry.owner), intCell(catalog_module.utf8_encoding),
+                .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
+                intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
+                nameCell("C"), nameCell("C"), .null_value, .null_value,
+                .null_value, .null_value, acl,
+            });
+        }
+
+        /// A trusted language's pg_language row with its lanacl.
+        noinline fn languageRow(self: *const Self, oid: u32, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const plpgsql = oid == CO.language_plpgsql;
+            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot) });
+        }
+
+        /// A pg_default_acl row of the default_acl kind (wave 6).
+        noinline fn defaultAclRow(self: *const Self, index: usize, include_acl: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const entry = &self.catalog_objects.items[index];
+            const acl = if (include_acl) try self.defaultAclCell(index, snapshot) else Cell.null_value;
+            try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(@as(u32, @bitCast(entry.sub))), .{ .pg_internal_char = entry.text[0] }, acl });
         }
 
         /// pg_type: pseudo-types, built-in types and their arrays, user types.
@@ -12198,6 +13553,8 @@ pub fn Database(comptime config: Config) type {
                 var ownership: O.Object = .{ .kind = .relation, .target = table.oid, .owner = creator };
                 _ = try self.objectInsert(slot, &ownership, false, snap);
             }
+            // ALTER DEFAULT PRIVILEGES ... ON TABLES (privileges lane).
+            try self.applyDefaultAcl(slot, 'r', .acl, table.oid, if (write_owner) creator else CO.bootstrap_role, table.namespace, snap);
             // Keep identity sequences ahead of SERIAL in the OID order.
             for ([_]bool{ false, true }) |serial| {
                 for (create.sequences[0..create.sequence_count]) |seq| {
@@ -15040,7 +16397,9 @@ pub fn Database(comptime config: Config) type {
             tx.deferrable = deferrable;
         }
 
-        const SettingKind = enum { search_path, check_function_bodies, row_security, synchronize_seqscans, restrict_nonsystem_relation_kind, default_transaction_isolation, default_transaction_read_only, default_transaction_deferrable, transaction_isolation, transaction_read_only, transaction_deferrable, custom, role, session_authorization, quote_all_identifiers, default_text_search_config };
+        const SettingKind = enum { search_path, check_function_bodies, row_security, synchronize_seqscans, restrict_nonsystem_relation_kind, default_transaction_isolation, default_transaction_read_only, default_transaction_deferrable, transaction_isolation, transaction_read_only, transaction_deferrable, custom, role, session_authorization, quote_all_identifiers, default_text_search_config,
+            // Privileges lane (B11 wave 6).
+            createrole_self_grant };
 
         const SettingDescriptor = struct {
             kind: SettingKind,
@@ -15071,6 +16430,7 @@ pub fn Database(comptime config: Config) type {
             return switch (kind) {
                 .search_path => values.search_path.slice(),
                 .default_text_search_config => values.text_search_config.slice(),
+                .createrole_self_grant => values.createrole_self_grant.slice(),
                 .check_function_bodies => onOff(values.check_function_bodies),
                 .quote_all_identifiers => onOff(values.quote_all_identifiers),
                 .restrict_nonsystem_relation_kind => values.restriction_text.slice(),
@@ -15123,6 +16483,25 @@ pub fn Database(comptime config: Config) type {
                     .null_value, .null_value, boolCell(false),
                 });
             }
+        }
+
+        /// check_createrole_self_grant: comma-separated `set` / `inherit`
+        /// (any case, blanks around each; 22023 otherwise).
+        const SelfGrant = struct { inherit: bool = false, set: bool = false };
+
+        fn selfGrantOptions(value: []const u8) Error!SelfGrant {
+            var out: SelfGrant = .{};
+            if (std.mem.trim(u8, value, " \t\n\r").len == 0) return out;
+            var items = std.mem.splitScalar(u8, value, ',');
+            while (items.next()) |item| {
+                const word = std.mem.trim(u8, item, " \t\n\r");
+                if (std.ascii.eqlIgnoreCase(word, "set")) {
+                    out.set = true;
+                } else if (std.ascii.eqlIgnoreCase(word, "inherit")) {
+                    out.inherit = true;
+                } else return error.InvalidSettingValue;
+            }
+            return out;
         }
 
         fn settingKind(name: []const u8) ?SettingKind {
@@ -15293,6 +16672,10 @@ pub fn Database(comptime config: Config) type {
             switch (which) {
                 .search_path => try searchPath(value, kind, &into.search_path),
                 .default_text_search_config => try into.text_search_config.set(try text_search_module.settingValue(value)),
+                .createrole_self_grant => {
+                    _ = try selfGrantOptions(value);
+                    try into.createrole_self_grant.set(value);
+                },
                 .check_function_bodies => into.check_function_bodies = parseBool(value) orelse return error.InvalidSettingValue,
                 .row_security => into.row_security = parseBool(value) orelse return error.InvalidSettingValue,
                 .synchronize_seqscans => into.synchronize_seqscans = parseBool(value) orelse return error.InvalidSettingValue,
@@ -15323,6 +16706,7 @@ pub fn Database(comptime config: Config) type {
             switch (which) {
                 .search_path => into.search_path = source.search_path,
                 .default_text_search_config => into.text_search_config = source.text_search_config,
+                .createrole_self_grant => into.createrole_self_grant = source.createrole_self_grant,
                 .check_function_bodies => into.check_function_bodies = source.check_function_bodies,
                 .row_security => into.row_security = source.row_security,
                 .synchronize_seqscans => into.synchronize_seqscans = source.synchronize_seqscans,
@@ -15702,9 +17086,18 @@ pub fn Database(comptime config: Config) type {
                     const table = &self.tables[index];
                     if (table.relkind != 'r' and table.relkind != 'm') return error.WrongObjectType;
                     if (self.hasChildren(table.oid, snap)) return error.UnsupportedStatement;
-                    const owner = self.catalog_objects.owner(table.oid, snap);
+                    // vacuum_is_permitted_for_relation (PostgreSQL 17+): the
+                    // database owner or MAINTAIN on the relation; otherwise a
+                    // WARNING and the relation is skipped.
                     const role = self.session.role;
-                    if (role != CO.bootstrap_role and !self.catalog_objects.memberOf(role, owner, true, snap)) return error.InsufficientPrivilege;
+                    const permitted = self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
+                        self.catalog_objects.superuser(role, snap) or
+                        self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
+                    if (!permitted) {
+                        self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
+                        self.outcome = .{ .command = if (spec.operation == .vacuum) .vacuum else .analyze, .noop = true };
+                        return;
+                    }
                     try self.lockTable(slot, index, .share_update_exclusive);
                     if (spec.operation == .analyze) {
                         try self.analyzeTable(table);
@@ -15875,18 +17268,24 @@ pub fn Database(comptime config: Config) type {
                     'r', 'p', 'v' => {},
                     else => return error.WrongObjectType,
                 }
+                // LockTableAclCheck (privileges lane, wave 6): the named
+                // relation with the current user's privileges.
+                if (!self.lockAllowed(found.slot, lock.mode, self.session.role, snap)) return error.InsufficientPrivilege;
                 var members: [config.tables]usize = undefined;
                 members[0] = found.slot;
                 var count: usize = 1;
                 // A view locks every relation its query reads, recursively
-                // (and their children), in the same mode (ddl-dml, wave 4).
+                // (and their children), in the same mode (ddl-dml, wave 4);
+                // each with its view owner's privileges (LockViewRecurse).
                 if (found.kind == 'v') {
                     var next: usize = 0;
                     while (next < count) : (next += 1) {
                         const member = &self.tables[members[next]];
                         if (member.relkind != 'v') continue;
+                        const view_owner = self.catalog_objects.owner(member.oid, snap);
                         for (member.depends[0..member.depend_count]) |oid| {
                             const base = self.visibleTableSlot(oid, snap) orelse continue;
+                            if (!self.lockAllowed(base, lock.mode, view_owner, snap)) return error.InsufficientPrivilege;
                             var known = false;
                             for (members[0..count]) |existing| known = known or existing == base;
                             if (known or count == members.len) continue;
@@ -15910,6 +17309,17 @@ pub fn Database(comptime config: Config) type {
                 }
                 for (members[0..count]) |member| try self.lockTableMode(slot, member, mode, lock.nowait);
             }
+        }
+
+        /// LockTableAclCheck: MAINTAIN, UPDATE, DELETE or TRUNCATE permit
+        /// any mode, SELECT up to ACCESS SHARE, INSERT up to ROW EXCLUSIVE
+        /// (table privileges only; children are not checked).
+        fn lockAllowed(self: *const Self, table_slot: usize, mode: ast.TableLockMode, role: u32, snap: Snapshot) bool {
+            if (role == CO.bootstrap_role or self.catalog_objects.superuser(role, snap)) return true;
+            var wanted: u32 = CO.priv_maintain | CO.priv_update | CO.priv_delete | CO.priv_truncate;
+            if (@intFromEnum(mode) <= @intFromEnum(ast.TableLockMode.access_share)) wanted |= CO.priv_select;
+            if (@intFromEnum(mode) <= @intFromEnum(ast.TableLockMode.row_exclusive)) wanted |= CO.priv_insert;
+            return self.catalog_objects.tablePrivilegeMask(role, self.tables[table_slot].oid, snap) & wanted != 0;
         }
 
         /// DECLARE: runs the query under the statement snapshot and keeps its
@@ -17160,6 +18570,10 @@ pub fn Database(comptime config: Config) type {
 
         fn createRoutineFrom(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, snap: Snapshot) Error!void {
             const namespace = try self.routineCreateNamespace(definition.has_schema, definition.schema, snap);
+            // CreateFunction: USAGE on a trusted language (privileges lane).
+            var language_view = snap;
+            language_view.csn = self.csn;
+            if (!self.languageUsage(self.session.role, if (definition.language == 1) CO.language_plpgsql else CO.language_sql, language_view)) return error.InsufficientPrivilege;
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
@@ -17844,6 +19258,13 @@ pub fn Database(comptime config: Config) type {
                 if (specified.kind == .public) return error.UndefinedObject;
                 if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
             }
+            // ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA: every
+            // routine of the kind in each schema (3F000 first).
+            var namespaces: [CO.list_capacity]u32 = undefined;
+            for (grant.schemas[0..grant.schema_count], 0..) |schema_name, position| {
+                namespaces[position] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return error.UndefinedSchema;
+                if (namespaces[position] == catalog_module.catalog_namespace) return error.UnsupportedStatement;
+            }
             var targets: [CO.list_capacity]ExecuteTarget = undefined;
             var target_count: usize = 0;
             for (grant.targets[0..grant.target_count]) |*item| {
@@ -17879,22 +19300,38 @@ pub fn Database(comptime config: Config) type {
             // boundary rolls every execute_target back if any later edit fails.
             for (targets[0..target_count]) |execute_target| switch (execute_target) {
                 .builtin => |oid| try self.grantBuiltinRoutine(slot, oid, grant, roles[0..role_count], allow, snap),
-                .routine => |index| {
-                    const old = &self.objects.routines[index];
-                    var edges: [@as(usize, config.routine_acl_entries) + CO.list_capacity + 2]LoAcl.Edge = undefined;
-                    var support: [edges.len]LoAcl.Graph.State = undefined;
-                    var graph = old.acl.graph(old.owner, &edges);
-                    if (!try self.applyExecuteGrants(&graph, &support, grant, roles[0..role_count], allow, snap)) continue;
-                    var acl = old.acl;
-                    try acl.assignGraph(graph);
-                    try self.reserveWrites(slot, 2);
-                    const next = try self.objectSlot(.routine);
-                    try self.dropObject(slot, .routine, index, snap);
-                    self.objects.routines[next] = old.*;
-                    self.objects.routines[next].acl = acl;
-                    self.createdObject(slot, .routine, next, snap);
-                },
+                .routine => |index| try self.grantOneRoutine(slot, index, grant, roles[0..role_count], allow, snap),
             };
+            for (namespaces[0..grant.schema_count], 0..) |namespace, position| {
+                if (std.mem.indexOfScalar(u32, namespaces[0..position], namespace) != null) continue;
+                // A version this statement writes is not visible to `snap`:
+                // each routine is changed once.
+                for (&self.objects.routines, 0..) |*routine, index| {
+                    if (!routine.live or routine.namespace != namespace) continue;
+                    if (grant.all_kind == 'f' and routine.kind == 'p') continue;
+                    if (grant.all_kind == 'p' and routine.kind != 'p') continue;
+                    if (routine.stamp.creatorOther(snap) orelse routine.stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
+                    if (!routine.stamp.visible(snap)) continue;
+                    try self.grantOneRoutine(slot, index, grant, roles[0..role_count], allow, snap);
+                }
+            }
+        }
+
+        /// One routine's new ACL version (ExecGrant_Function).
+        fn grantOneRoutine(self: *Self, slot: u16, index: usize, grant: *const R.ExecuteGrant, roles: []const u32, allow: bool, snap: Snapshot) Error!void {
+            const old = &self.objects.routines[index];
+            var edges: [@as(usize, config.routine_acl_entries) + CO.list_capacity + 2]LoAcl.Edge = undefined;
+            var support: [edges.len]LoAcl.Graph.State = undefined;
+            var graph = old.acl.graph(old.owner, &edges);
+            if (!try self.applyExecuteGrants(&graph, &support, grant, roles, allow, snap)) return;
+            var acl = old.acl;
+            try acl.assignGraph(graph);
+            try self.reserveWrites(slot, 2);
+            const next = try self.objectSlot(.routine);
+            try self.dropObject(slot, .routine, index, snap);
+            self.objects.routines[next] = old.*;
+            self.objects.routines[next].acl = acl;
+            self.createdObject(slot, .routine, next, snap);
         }
 
         fn alterRoutineOwner(self: *Self, slot: u16, source: []const u8, change: *const R.AlterOwner, snap: Snapshot) Error!void {

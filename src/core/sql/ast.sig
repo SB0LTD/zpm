@@ -239,7 +239,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     pg_collation_for,
     // casefold(text) (PostgreSQL 18; B11 wave 6): lower() under the
     // libc provider, so it follows the input collation's ctype.
-    casefold };
+    casefold,
+    // The rest of the family (privileges lane, B11 wave 6).
+    has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
+    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -1083,6 +1086,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// A derived table expanded from a stored view definition.
             view: bool = false,
             view_table: u16 = none,
+            /// The table a row-security expansion reads (privileges lane,
+            /// wave 6): the statement's column reads of the item are that
+            /// table's, its policy quals' are not checked.
+            secured_table: u16 = none,
             // Query composition (B11). NATURAL join: USING over every common
             // column name of the two operands.
             natural: bool = false,
@@ -1218,6 +1225,9 @@ pub fn Ast(comptime config: types.Config) type {
             from: u16 = none,
             /// WHERE CURRENT OF cursor (E121-06, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave
+            /// 6): their columns need no SELECT.
+            security: u16 = none,
         };
 
         pub const Delete = struct {
@@ -1231,6 +1241,8 @@ pub fn Ast(comptime config: types.Config) type {
             using: u16 = none,
             /// WHERE CURRENT OF cursor (E121-07, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
+            security: u16 = none,
         };
 
         /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO

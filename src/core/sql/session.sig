@@ -91,6 +91,9 @@ pub fn Sessions(comptime config: types.Config) type {
             search_path: SettingText = SettingText.literal("\"$user\", public"),
             /// default_text_search_config, canonical (wave 4 text-json).
             text_search_config: SettingText = SettingText.literal("pg_catalog.english"),
+            /// createrole_self_grant (PostgreSQL 16+, privileges lane): the
+            /// text as set; empty, or `set` and / or `inherit`.
+            createrole_self_grant: SettingText = .{},
             /// Origin bits for the named engine settings in pg_settings.
             client_settings: u8 = 0,
             session_settings: u8 = 0,
