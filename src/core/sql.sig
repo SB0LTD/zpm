@@ -11901,13 +11901,15 @@ pub fn Database(comptime config: Config) type {
                 if (byte == '.' and !quoted) dot = index;
             }
             const name = try namespaceIdentifier(if (dot) |at| raw[at + 1 ..] else raw);
-            var path: [routine_path_capacity]u32 = undefined;
+            // Type names search the session's temporary schema like
+            // relation names (its tables' row types, F531).
+            var path: [relation_path_capacity]u32 = undefined;
             var count: usize = 0;
             if (dot) |at| {
                 const schema = try namespaceIdentifier(raw[0..at]);
-                path[0] = namespaceFor(&self.catalog, schema.slice(), snap) orelse return error.UndefinedSchema;
+                path[0] = (try self.tempQualifier(schema.slice())) orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse return error.UndefinedSchema;
                 count = 1;
-            } else count = self.routinePath(snap, &path);
+            } else count = self.relationPath(snap, &path);
             const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type };
             for (path[0..count]) |namespace| {
                 for (kinds) |kind| {
@@ -11970,8 +11972,9 @@ pub fn Database(comptime config: Config) type {
                 home = self.tables[slot].namespace;
                 array = row_oid != oid;
             }
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            // Type names search the session's temporary schema (F531).
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             const first = for (path[0..count]) |namespace| {
                 if (self.typeNameTaken(namespace, name, snap)) break namespace;
             } else null;
@@ -18224,17 +18227,50 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
-        /// A permanent table or view has a column of a collation in
-        /// temporary schema `namespace`. PostgreSQL drops such columns and
-        /// views when the session ends; here the transaction that makes
-        /// the dependency fails at COMMIT / PREPARE (0A000) instead, so no
-        /// durable definition names a temporary collation.
-        fn temporaryCollationUse(self: *const Self, namespace: u32) bool {
+        /// Row type `oid` (records lane: relation OID + table_type_base),
+        /// or its array type, of a relation in temporary schema `namespace`.
+        fn temporaryRowType(self: *const Self, oid: i64, namespace: u32) bool {
+            if (oid <= 0 or oid > 0xffffffff) return false;
+            const relation = row_types.relationOfRowType(@intCast(oid)) orelse row_types.relationOfArrayType(@intCast(oid)) orelse return false;
+            for (&self.tables) |*table| if (table.live and table.oid == relation) return table.namespace == namespace;
+            return false;
+        }
+
+        /// A permanent definition depends on temporary schema `namespace`:
+        /// a table or view column of one of its collations or of a
+        /// temporary relation's row type (or an array of it), a field of a
+        /// composite type, or a routine's or cast's type, of such a row
+        /// type. PostgreSQL drops such columns, views, types and routines
+        /// when the session ends; here the transaction that makes the
+        /// dependency fails at COMMIT / PREPARE (0A000) instead, so no
+        /// durable definition names a temporary collation or row type.
+        fn temporaryCollationUse(self: *const Self, slot: u16, namespace: u32) bool {
             if (namespace == 0) return false;
+            const tx = &self.txs[slot];
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
+            for (&self.objects.routines) |*routine| {
+                if (!routine.live or routine.stamp.deleted(snap)) continue;
+                if (self.temporaryRowType(routine.return_oid, namespace)) return true;
+                for (routine.arg_oids[0..routine.arg_count]) |arg| if (self.temporaryRowType(arg, namespace)) return true;
+                for (routine.out_oids[0..routine.out_count]) |out| if (self.temporaryRowType(out, namespace)) return true;
+            }
+            for (&self.objects.casts) |*cast| {
+                if (!cast.live or cast.stamp.deleted(snap)) continue;
+                if (self.temporaryRowType(cast.source, namespace) or self.temporaryRowType(cast.target, namespace)) return true;
+            }
             for (&self.tables) |*table| {
                 if (!table.live or table.pending_drop or self.temporaryNamespace(table.namespace)) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.collation >= change_log.first_oid and self.temporaryCollation(column.collation) == namespace) return true;
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and self.temporaryRowType(column.typmod, namespace)) return true;
+                }
+            }
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used or item.kind != .composite_type or item.xmax.epoch != 0 or self.temporaryNamespace(item.target)) continue;
+                var fields = item.compositeFields();
+                while (fields.next()) |field| {
+                    if (self.temporaryRowType(field.oid, namespace)) return true;
+                    if (field.oid == types.record_array_oid and self.temporaryRowType(field.typmod, namespace)) return true;
                 }
             }
             return false;
@@ -18283,7 +18319,7 @@ pub fn Database(comptime config: Config) type {
         /// PREPARE TRANSACTION fails (0A000) after the transaction touched
         /// a temporary object.
         pub fn touchedTemporaryObjects(self: *const Self, slot: u16) bool {
-            return self.active(slot) and (self.touchedTemporary(slot) or self.temporaryCollationUse(self.ownTempNamespace()));
+            return self.active(slot) and (self.touchedTemporary(slot) or self.temporaryCollationUse(slot, self.ownTempNamespace()));
         }
 
         /// The transaction read or wrote a temporary relation (PostgreSQL's
@@ -18330,7 +18366,7 @@ pub fn Database(comptime config: Config) type {
             const state = self.ownSession(slot) orelse return;
             const namespace = state.temp_namespace;
             if (namespace == 0 or self.ownTempNamespace() != namespace) return;
-            if (self.temporaryCollationUse(namespace)) return error.UnsupportedStatement;
+            if (self.temporaryCollationUse(slot, namespace)) return error.UnsupportedStatement;
             var pending = false;
             for (&self.tables) |*table| {
                 if (table.live and !table.pending_drop and table.namespace == namespace and table.on_commit != 0) pending = true;
@@ -18431,11 +18467,23 @@ pub fn Database(comptime config: Config) type {
         fn dropTemporaryRelations(self: *Self, slot: u16, namespace: u32, snap: Snapshot) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
-            for (relations[0..count]) |found| {
-                if (found.kind == 'S') continue;
-                const table = &self.tables[found.slot];
-                if (table.namespace != namespace or table.pending_drop) continue;
-                _ = try self.dropTable(slot, found.slot, true, snap);
+            // A table whose row type a column of another one stores goes
+            // after that one (dropTable keeps a used row type, records
+            // lane); such uses never form a cycle.
+            var waiting = true;
+            var passes: usize = 0;
+            while (waiting and passes <= count) : (passes += 1) {
+                waiting = false;
+                for (relations[0..count]) |found| {
+                    if (found.kind == 'S') continue;
+                    const table = &self.tables[found.slot];
+                    if (table.namespace != namespace or table.pending_drop) continue;
+                    if (row_types.hasRowType(table.relkind) and self.rowTypeColumnUsed(slot, row_types.rowTypeOf(table.oid), found.slot)) {
+                        waiting = true;
+                        continue;
+                    }
+                    _ = try self.dropTable(slot, found.slot, true, snap);
+                }
             }
             for (relations[0..count]) |found| {
                 if (found.kind != 'S') continue;

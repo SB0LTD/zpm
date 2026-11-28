@@ -18,7 +18,7 @@ store publishes for its permanent statements alone.
 |---|---|
 | Creation | `CREATE [LOCAL \| GLOBAL] {TEMP \| TEMPORARY} TABLE` (column lists, `AS` query, `PARTITION OF`, `INHERITS`, SERIAL / identity), `CREATE [OR REPLACE] TEMP VIEW`, `CREATE TEMP SEQUENCE`. GLOBAL raises PostgreSQL's WARNING 01000 and behaves as LOCAL. `CREATE TABLE pg_temp.x` and an unqualified CREATE while `pg_temp` leads search_path make temporary relations too. TEMP with another schema named is 42P16, another session's `pg_temp_N` 42P16, a missing schema 3F000. |
 | Schema | `CREATE SCHEMA` with a `pg_` name (pg_temp, pg_temp_N, pg_toast...) is 42939 before IF NOT EXISTS, as PostgreSQL's reserved-name check. The session's `pg_temp_N` is claimed at its first temporary relation (`Config.temp_sessions` at once, then 54000) and keeps its OID for later sessions, as PostgreSQL keeps the namespace row. It holds `Config.temp_relations` tables, views and sequences (54000 beyond). |
-| Name resolution | Unqualified relation names search the temporary schema first, or where search_path lists `pg_temp`; routines, operators and types never search it. `pg_temp.x` names the session's own; another session's `pg_temp_N.x` is 0A000 for reads and writes and 42P16 for creation; before the session has a temporary schema `pg_temp.x` is 42P01. regclass input, pg_table_is_visible and regclass output follow the same path. |
+| Name resolution | Unqualified relation names search the temporary schema first, or where search_path lists `pg_temp`; so do type names, which find its relations' row types (records lane: casts, column types, regtype input and output, pg_typeof); routines, operators and collations never search it. `pg_temp.x` names the session's own; another session's `pg_temp_N.x` is 0A000 for reads and writes and 42P16 for creation; before the session has a temporary schema `pg_temp.x` is 42P01. regclass input, pg_table_is_visible and regclass output follow the same path. |
 | Views | A view reading a temporary relation (directly or through another view) becomes temporary with PostgreSQL's NOTICE `view "v" will be a temporary view`; named in another schema it is 42P16, a materialized view over one is 0A000. A temporary view's stored text resolves its unqualified names in the temporary schema first, then public. |
 | ON COMMIT | `PRESERVE ROWS` (default), `DELETE ROWS` and `DROP`, on temporary tables only (42P16 otherwise, also for PRESERVE ROWS), also before `AS`. The actions run as a last statement of the committing transaction, after deferred triggers and deferred constraint checks as in PostgreSQL (store COMMIT, implicit commits, a COMMIT inside a top-level CALL / DO through the store's statement transaction hook, and the database's autocommit calls): DELETE ROWS empties the tables when the transaction touched a temporary relation, after checking that no table outside that set references one (0A000 "unsupported ON COMMIT and foreign key combination", failing the commit as PostgreSQL does); DROP drops the table and its dependents (views, owned sequences). |
 | Persistence rules | Foreign keys reference tables of the same persistence (42P16 in both directions, CREATE and ALTER TABLE ADD FOREIGN KEY). A permanent table cannot inherit from, or be a partition of, a temporary one; a temporary partition of a permanent table is 42809; a temporary child of a permanent INHERITS parent is allowed. CREATE TABLE AS / LIKE over temporary tables make ordinary tables. |
@@ -28,6 +28,7 @@ store publishes for its permanent statements alone.
 | Session end | Store `Connection.disconnect()` (RAMSQL's connection close) drops every relation of the session's schema in a transaction of its own, with no record, and frees the schema slot. With no transaction slot free the schema stays orphaned: no session resolves into it, and the next claim of a temporary schema empties it first. A database copy (`copyFrom`) orphans the schemas it copies the same way. |
 | Catalog | `pg_class.relpersistence` `t` for temporary tables, views, sequences and indexes; `pg_namespace` lists claimed `pg_temp_N` schemas (owner the bootstrap superuser, no ACL); `information_schema.tables.table_type` is `LOCAL TEMPORARY` for the session's own relations (information_schema_rows.sig), every information_schema view hides other sessions' temporary relations (`NOT pg_is_other_temp_schema`), and `schemata` lists the session's own `pg_temp_N` (every claimed one for superusers). `pg_my_temp_schema()` (0 before the session has one) and `pg_is_other_temp_schema(oid)` (STRICT). |
 | Detached reads | A session holding a temporary schema reads on the serialized path (`detachedReadEligible` is false), so names resolve into its schema. |
+| Row types | Every temporary table and view has its row type (records lane: OIDs derived from the relation's, never logged) in pg_temp_N: `t` whole-row values, `ROW(...)::t`, `'(...)'::t`, `pg_temp.t`, `t[]`, and columns of temporary tables of those types. The session end drops tables whose row type another one stores after that one (dropTable keeps a used row type). |
 | Collations | `CREATE COLLATION pg_temp.x` claims the session's schema like a temporary relation and makes a collation there (kind 111, never durable: no op 70 / 71 record, no checkpoint entry, comments on it too). Temporary tables use permanent and temporary user collations (`COLLATE ucoll`, `COLLATE pg_temp.x`) and publish nothing. A temporary collation is reached only qualified: unqualified COLLATE / ALTER / DROP never search the temporary schema, even with `pg_temp` on search_path (42704), and another session's `pg_temp.x` is 3F000 before it has a schema, 42704 after. DROP COLLATION of one a temporary column uses is 2BP01, CASCADE drops the column; ALTER COLLATION ... SET SCHEMA into or out of a temporary schema is 0A000 (the same schema is a no-op); PREPARE TRANSACTION after creating one is 0A000. The session end drops its collations and their comments with its relations. |
 
 ## Never durable
@@ -47,6 +48,8 @@ resolution, and what keeps them off disk and off replicas is one filter:
   name them (owners, grants, policies, statistics, comments on the
   relation, its columns, constraints, triggers, rules and policies), and
   collations of a temporary schema with their comments (kind 111).
+  Temporary row types are derived from the relation's OID and never
+  logged on their own.
 - `readOnly(slot)` is true when every write is temporary, so the store
   publishes such a transaction without calling the commit hook; the
   database's autocommit conveniences skip their sink the same way.
@@ -94,8 +97,16 @@ count against `tables` and `sequences`.
   (and LOCK, and name through regclass) it; here every access through
   `pg_temp_N` is 0A000 (creation 42P16).
 - Functions in `pg_temp` (`CREATE FUNCTION pg_temp.f`) are 3F000 here;
-  PostgreSQL creates temporary functions. Type names (a temporary table's
-  row type) do not search the temporary schema.
+  PostgreSQL creates temporary functions. Routine argument and result
+  types and composite type fields do not search the temporary schema for
+  unqualified names (42704 where PostgreSQL finds a temporary row type).
+- Permanent definitions of a temporary row type (records lane): a
+  permanent table or view column of it or of its array, a composite type
+  field, a routine argument / result or a cast. PostgreSQL creates them
+  and the session end drops them (cascade); here the transaction fails at
+  COMMIT / PREPARE TRANSACTION with 0A000 (the replica could not replay
+  them), as for temporary collations. A domain over a row type is 0A000
+  for any table (records lane).
 - A permanent table's `DEFAULT nextval('temp_seq')` keeps its default when
   the session ends (PostgreSQL's cascade drops it).
 - A role that is not a superuser still cannot create views or sequences,

@@ -1208,6 +1208,62 @@ fn temporaryCollations() !void {
     try journalLacks(&.{ "tcoll", "temp comment" });
 }
 
+// ---- Row types of temporary relations (B11 wave 6 records lane on F531)
+
+const row_type_scenario = [_]Step{
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE TEMP TABLE trow (a int, b text)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO trow VALUES (1, 'x')", "C:INSERT 0 1" },
+        .{ 0, "SELECT t FROM trow t", "T:t;(1,x) C:SELECT 1" },
+        .{ 0, "SELECT typname, typtype, typnamespace = pg_my_temp_schema() FROM pg_type WHERE typrelid = 'trow'::regclass", "T:typname,typtype,?column?;trow|c|t C:SELECT 1" },
+        .{ 0, "SELECT ROW(2, 'y')::trow", "T:row;(2,y) C:SELECT 1" },
+        .{ 0, "SELECT ROW(2, 'y')::pg_temp.trow", "T:row;(2,y) C:SELECT 1" },
+        .{ 0, "SELECT '(3,z)'::trow", "T:trow;(3,z) C:SELECT 1" },
+        .{ 0, "SELECT 'trow'::regtype::text, 'pg_temp.trow'::regtype::text, 'trow[]'::regtype::text", "T:text,text,text;trow|trow|trow[] C:SELECT 1" },
+        .{ 0, "SELECT pg_typeof(ROW(1, 'q')::trow)::text", "T:pg_typeof;trow C:SELECT 1" },
+        .{ 0, "SET search_path = public, pg_temp", "C:SET" },
+        .{ 0, "SELECT 'trow'::regtype::text", "T:text;trow C:SELECT 1" },
+        .{ 0, "RESET search_path", "C:RESET" },
+        .{ 1, "SELECT 'pg_temp.trow'::regtype", "E:3F000" },
+        .{ 0, "CREATE TEMP TABLE trow_holder (r trow, rs trow[])", "C:CREATE TABLE" },
+        // ARRAY[t] into a row-type array column is 42804 for any table
+        // (records lane), so the array column stays empty here.
+        .{ 0, "INSERT INTO trow_holder (r) SELECT t FROM trow t", "C:INSERT 0 1" },
+        .{ 0, "SELECT r, (r).b, rs FROM trow_holder", "T:r,b,rs;(1,x)|x|\\N C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+        // Deviations from PostgreSQL 18.7 (docs/SQL_TEMP.md): permanent
+        // definitions of a temporary row type (natively dropped at the
+        // session end) fail at COMMIT with 0A000
+        .{ 0, "CREATE TABLE prow (k int, r trow)", "E:0A000" },
+        .{ 0, "CREATE TABLE prow (k int, r pg_temp.trow)", "E:0A000" },
+        .{ 0, "CREATE TABLE prow2 (k int)", "C:CREATE TABLE" },
+        .{ 0, "ALTER TABLE prow2 ADD COLUMN rs trow[]", "E:0A000" },
+        .{ 0, "CREATE TYPE crow AS (x pg_temp.trow)", "E:0A000" },
+        .{ 0, "CREATE DOMAIN drow AS trow", "E:0A000" },
+        .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
+        // Unqualified composite fields and routine arguments do not search
+        // the temporary schema (42704; PostgreSQL finds the type there).
+        .{ 0, "CREATE TYPE crow AS (x trow)", "E:42704" },
+        .{ 0, "CREATE FUNCTION frow(r trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:42704" },
+        .{ 0, "CREATE VIEW vrow AS SELECT ROW(1, 'q')::trow AS r", "E:0A000" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname IN ('prow', 'vrow')", "T:count;0 C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'prow2'::regclass AND attnum > 0", "T:count;1 C:SELECT 1" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "\\disconnect", "" },
+        .{ 1, "SELECT count(*) FROM pg_type WHERE typname IN ('trow', 'trow_holder')", "T:count;0 C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+};
+
+/// Row types of temporary tables (records lane; checked against native
+/// PostgreSQL 18.7): usable in the session, in its pg_temp_N, never
+/// durable, gone with the session.
+fn temporaryRowTypes() !void {
+    try reset();
+    try steps(&row_type_scenario);
+    try expectRows(&replica, "SELECT count(*) FROM pg_type WHERE typname LIKE 'trow%'", "0");
+    try journalLacks(&.{"trow"});
+}
+
 pub fn main() !void {
     try temporaryScenario();
     try durabilityScenario();
@@ -1221,5 +1277,6 @@ pub fn main() !void {
     try temporaryAlters();
     try dmlGaps();
     try temporaryCollations();
+    try temporaryRowTypes();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

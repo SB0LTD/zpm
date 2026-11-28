@@ -7958,7 +7958,9 @@ pub fn Binder(comptime config: types.Config) type {
             const name = toName(context, name_ident);
             const namespace = if (qualifier.len == 0) blk: {
                 if (!context.routine_path_known) break :blk catalog.public_namespace;
-                for (context.routine_path) |candidate| {
+                // Type names search the session's temporary schema like
+                // relation names (its tables' row types, F531).
+                for (context.relation_path orelse context.routine_path) |candidate| {
                     if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot) or tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 return null;
@@ -8559,7 +8561,7 @@ pub fn Binder(comptime config: types.Config) type {
             const user_types = context.user_type_catalog orelse return null;
             const name = toName(context, n.name);
             const namespace = if (n.qualifier.len == 0 and context.routine_path_known) blk: {
-                for (context.routine_path) |candidate| {
+                for (context.relation_path orelse context.routine_path) |candidate| {
                     if (user_types.byName(.domain, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.enum_type, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
@@ -8629,7 +8631,7 @@ pub fn Binder(comptime config: types.Config) type {
             // An unqualified type name: the search path's first schema with
             // a user type of that name (ddl-dml, wave 4).
             const namespace = if (n.qualifier.len == 0 and context.routine_path_known) blk: {
-                for (context.routine_path) |candidate| {
+                for (context.relation_path orelse context.routine_path) |candidate| {
                     if (user_types.byName(.domain, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.enum_type, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
