@@ -2704,6 +2704,65 @@ test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) besid
     try std.testing.expectEqualSlices(f32, &.{ 4.5, -1, 2.5, 1 }, p0[0..4]);
 }
 
+test "draw: 8-bit and float colour targets in one draw beside depth (a target never written among them) on the compute raster, the RTX's sm_120 tile kernel: each target its own format" {
+    Rtx3d.engine3d = .{};
+    Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
+    Rtx.dev.withEngine(&Rtx3d.engine3d);
+    eng_rtx.init(.{ .dev = Rtx.dev.device(), .work = &Rtx.work, .cpu_work = &cpu_work, .slabs = &rtx_slabs, .graphics = true });
+    defer eng_rtx.deinit();
+    defer eng_rtx.unloadPipeline(&mrt_pipe);
+    const e = &eng_rtx;
+    const f = struct {
+        fn w(x: f32) u32 {
+            return @bitCast(x);
+        }
+    }.w;
+    // (as Final Fantasy XIV's G-buffer pass: RGBA8 0, 1, 2 and RGBA32F 3;
+    // mrt_pipe writes 0, 1 and 3, not 2)
+    var t0 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t0);
+    var t1 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t1);
+    var t2 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t2);
+    var t3 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&t3);
+    var zd = e.newImageSamples(W, H, .d24s8, 1) orelse return error.OutOfMemory;
+    defer e.freeImage(&zd);
+    var ab = e.newBuffer(12 * 16) orelse return error.OutOfMemory;
+    defer e.freeImage(&ab);
+    try std.testing.expect(e.promote(&t0));
+    e.fill(&t0, t0.bounds(), 0, 0);
+    e.fill(&t1, t1.bounds(), 0, 0);
+    e.fill(&t2, t2.bounds(), 0x4433_2211, 0);
+    e.fillWords(&t3, t3.bounds(), .{ f(9), f(9), f(9), f(9) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    e.compute_only = true;
+    defer e.compute_only = false;
+    const col = rgba(.{ 0.25, 0.5, 0.75, 1 });
+    var d = raster.Draw{ .pipe = &mrt_pipe, .color = &t0, .depth = &zd, .depth_test = true, .depth_write = true, .depth_func = 0b001, .uniforms = &col };
+    d.targets[1] = .{ .img = &t1, .blend = false };
+    d.targets[2] = .{ .img = &t2, .blend = false };
+    d.targets[3] = .{ .img = &t3, .blend = false };
+    const not_drawn = e.stats.float_not_drawn;
+    const q = fullQuad(0);
+    try featDraw(e, d, &ab, &q);
+    try std.testing.expectEqual(not_drawn, e.stats.float_not_drawn);
+    var p0: [W * H * 4]u8 = undefined;
+    var p1: [W * H * 4]u8 = undefined;
+    var p3: [W * H * 4]f32 = undefined;
+    e.read(&t0, 0, 0, W, H, &p0, W * 4, .rgba8);
+    e.read(&t1, 0, 0, W, H, &p1, W * 4, .rgba8);
+    e.read(&t3, 0, 0, W, H, std.mem.sliceAsBytes(&p3), W * 16, .rgba32f);
+    for (0..H) |y| for (0..W) |x| {
+        const at = y * W + x;
+        try std.testing.expectEqualSlices(u8, &.{ 64, 128, 191, 255 }, p0[at * 4 ..][0..4]);
+        try std.testing.expectEqual(@as(u8, 64), p1[at * 4 + 1]);
+        // (output 3: 0.5 and y/32 in floats; blue and alpha not written: 0)
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, (@as(f32, @floatFromInt(y)) + 0.5) / 32, 0, 0 }, p3[at * 4 ..][0..4]);
+    };
+}
+
 /// The RTX's compiler, but a tile kernel (gl_raster...) too big for it, as
 /// a large program's is (kir_sm120's MAX_INSTS): those draws run on the CPU.
 fn noRaster(k: *const gpu.kir.Kernel, caps: gpu.Caps, work: *gpu.Work, out: []u8) anyerror!gpu.Binary {
