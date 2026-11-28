@@ -137,7 +137,11 @@ const PAGE: usize = 4096;
 /// nv_drm's buffers come in whole 2 MiB pages, at 2 MiB-aligned addresses.
 pub const NV_UNIT: usize = 2 << 20;
 pub const PIECE: usize = 64 << 20;
-pub const MAX_BUFFERS = 256;
+/// Buffers a process holds at once (a handle's low 16 bits name its
+/// entry). 256 was too few for a Direct3D game's: Final Fantasy XIV's
+/// benchmark holds its slabs, their VRAM twins and its render targets past
+/// it, and every texture after failed (the kernel's render node holds 4096).
+pub const MAX_BUFFERS = 2048;
 /// Pieces of one buffer (up to 4 GiB).
 pub const MAX_PIECES = 64;
 

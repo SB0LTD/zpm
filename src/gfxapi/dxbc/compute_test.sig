@@ -129,6 +129,25 @@ test "compute: a typed UAV (RGBA32F, then RGBA8) from a texture and the thread i
     };
 }
 
+test "compute: a typed UAV's GetDimensions (resinfo of a u#): its size" {
+    // (16 x 8 RGBA32F, two groups across: each texel its width, height
+    // and place)
+    const W = 16;
+    const H = 8;
+    var dst: [W * H * 16]u8 align(16) = undefined;
+    @memset(&dst, 0);
+    var uni: [D]u32 = undefined;
+    var di = image(&dst, W, H, .rgba32f);
+    texture.descriptor(.{ .img = &di }, uni[0..D]);
+    var l = Lay{};
+    l.uavs[0] = .{ .b = 1, .word = 0 };
+    try run(&fx.cs_dims, &l, &.{ std.mem.sliceAsBytes(&uni), &dst }, .{ 2, 1, 1 });
+    for (0..H) |y| for (0..W) |x| {
+        const want = [4]f32{ W, H, @floatFromInt(x), @floatFromInt(y) };
+        for (want, 0..) |w, c| try std.testing.expectEqual(w, f32At(&dst, (y * W + x) * 4 + c));
+    };
+}
+
 test "compute: a typed UAV into a block-linear image (one the 3D engine drew into): each texel where the GOB layout puts it, as the sampler reads it" {
     const W = 64;
     const H = 64;
