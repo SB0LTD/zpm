@@ -130,6 +130,19 @@ pub const Options = struct {
     /// With matrix_lanes: the blocks side by side (0 or 1: one; 2, 4 or 8:
     /// LAYOUT_SLOTS), as matrix_unroll.
     matrix_slots: u32 = 0,
+    /// Matrix passes of at least this many tokens take the tiled kernels
+    /// (lfm3_kir.matrixTiled: TILE_ROWS rows by up to TILE_TOKENS tokens a
+    /// workgroup, each weight block read once for all of them); fewer take
+    /// passes of up to 8 tokens. 0: never tiled. null: the target's
+    /// default, 9 where it was measured faster (sm_75: the RTX 2080 Ti) and
+    /// on the interpreter, 0 elsewhere (the RTX 5070's and the Adreno's
+    /// passes stay as they were timed). The same bits either way.
+    tiled_tokens: ?u32 = null,
+    /// The tiled passes of Q4_K matrices on the tensor cores where the GPU
+    /// has them (Caps.mma: lfm3_kir.matrixMma, IMMA on Turing); the same
+    /// bits. False: the tiled kernel's integer dot products (a host whose
+    /// check of the tensor cores' path fails tries again without them).
+    mma: bool = true,
     /// The caller's clock (ns), for profileStep's account of a call's CPU
     /// side (null: not timed).
     clock: ?*const fn () u64 = null,
@@ -227,6 +240,8 @@ pub fn roleName(name: []const u8) []const u8 {
 }
 
 pub const MATRIX_VARIANTS = kernels.MAX_TOKENS;
+/// The tiled kernels' token groups: 1, 2 and 4 (index log2).
+pub const TILED_VARIANTS = 3;
 /// The layouts a one-token matrix pass is tried in: lanes a thread (8 / lanes
 /// threads a block), blocks a slot takes an iteration (kernels.Layout.unroll:
 /// that many blocks' weights in flight at once) and blocks side by side
@@ -329,6 +344,12 @@ const Programs = struct {
     /// default, which q4k[0] and q6k[0] are, or does not build).
     q4k1: [LAYOUTS.len]?Program = @splat(null),
     q6k1: [LAYOUTS.len]?Program = @splat(null),
+    /// A prompt's parts: the tiled kernels, by token groups (1, 2, 4: 8 to
+    /// 32 tokens a workgroup; null where it does not build for the GPU).
+    q4k_tiled: [TILED_VARIANTS]?Program = @splat(null),
+    q6k_tiled: [TILED_VARIANTS]?Program = @splat(null),
+    /// A prompt's Q4_K parts on the tensor cores (Caps.mma, Options.mma).
+    q4k_mma: ?Program = null,
     norm_quant: ?Program = null,
     quant: ?Program = null,
     swiglu: ?Program = null,
@@ -587,6 +608,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             for (&k.q6k) |*p| self.unload(p);
             for (&k.q4k1) |*p| self.unload(p);
             for (&k.q6k1) |*p| self.unload(p);
+            for (&k.q4k_tiled) |*p| self.unload(p);
+            for (&k.q6k_tiled) |*p| self.unload(p);
+            self.unload(&k.q4k_mma);
             const progs = [_]*?Program{ &k.norm_quant, &k.quant, &k.swiglu, &k.residual, &k.residual_norm, &k.conv, &k.prepare, &k.scores_decode, &k.scores_prefill, &k.softmax, &k.values_decode, &k.values_prefill, &k.combine, &k.copy, &k.read };
             for (progs) |p| self.unload(p);
         }
@@ -648,6 +672,23 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 };
             }
             self.compile_error = null;
+            // (a prompt's parts: each tiled variant that builds for this GPU)
+            const tiled_from = self.tiledFrom();
+            if (tiled_from != 0 and self.options.max_batch >= tiled_from) {
+                for (0..TILED_VARIANTS) |gi| {
+                    const groups: u32 = @as(u32, 1) << @intCast(gi);
+                    if (used.q4) self.build(&self.k.q4k_tiled[gi], kernels.matrixTiled(s, caps, .q4_k, groups)) catch {
+                        self.k.q4k_tiled[gi] = null;
+                    };
+                    if (used.q6) self.build(&self.k.q6k_tiled[gi], kernels.matrixTiled(s, caps, .q6_k, groups)) catch {
+                        self.k.q6k_tiled[gi] = null;
+                    };
+                }
+                if (used.q4 and self.options.mma and caps.mma) self.build(&self.k.q4k_mma, kernels.matrixMma(s, caps, .q4_k)) catch {
+                    self.k.q4k_mma = null;
+                };
+                self.compile_error = null;
+            }
             try self.build(&self.k.norm_quant, kernels.quant(s, caps, .norm));
             try self.build(&self.k.quant, kernels.quant(s, caps, .plain));
             try self.build(&self.k.swiglu, kernels.quant(s, caps, .swiglu));
@@ -1375,6 +1416,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const k = &self.k;
             for (k.q4k) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q4k";
             for (k.q6k) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q6k";
+            for (k.q4k_tiled) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q4k tiled";
+            for (k.q6k_tiled) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q6k tiled";
+            if (k.q4k_mma) |pp| if (pp.code.gpu == code_va) return "matrix q4k mma";
             const named = [_]struct { []const u8, ?Program }{
                 .{ "norm+quant", k.norm_quant },      .{ "quant", k.quant },                       .{ "swiglu+quant", k.swiglu },
                 .{ "residual", k.residual },          .{ "residual+norm+quant", k.residual_norm }, .{ "conv", k.conv },                         .{ "prepare", k.prepare },
@@ -1852,8 +1896,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 return r;
             }
             if (std.mem.startsWith(u8, k, "matrix")) {
-                // MatrixParams: row_bytes, blocks, rows, out_stride, strides, offsets
-                const q4 = std.mem.eql(u8, k, "matrix q4k");
+                // MatrixParams: row_bytes, blocks, rows, out_stride, strides,
+                // offsets (the tiled and tensor-core kernels' first words too)
+                const q4 = std.mem.startsWith(u8, k, "matrix q4k");
                 const blocks: usize = p[1];
                 const rows: usize = p[2];
                 const tokens: usize = w.count;
@@ -2181,6 +2226,18 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         fn linear(self: *Self, l: *List, m: MatrixInfo, n: u32, out: Buffer, out_stride: u32) Error!void {
             const s = &self.s;
             const k: u32 = m.blocks * @as(u32, quantized.QK_K);
+            // a prompt's part: one tiled launch for all its tokens
+            if (self.tiledProgram(m.q4, n)) |tp| {
+                const p = kernels.TiledParams{ .m = .{
+                    .row_bytes = m.row_bytes,
+                    .blocks = m.blocks,
+                    .rows = m.rows,
+                    .out_stride = out_stride,
+                    .weights = m.offset,
+                }, .tokens = n };
+                l.named(if (tp.mma) "matrix q4k mma" else if (m.q4) "matrix q4k tiled" else "matrix q6k tiled", m.tensor, 0, n);
+                return l.add(tp.prog, kernels.tiledGroups(tp.groups, m.rows, n), &.{ self.weights, s.act_q, s.act_d, s.act_sums, out }, &p.words());
+            }
             var first: u32 = 0;
             while (first < n) {
                 const tokens = @min(n - first, MATRIX_VARIANTS);
@@ -2209,6 +2266,37 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 try l.add(program, groups, &.{ self.weights, s.act_q, s.act_d, s.act_sums, out }, &p.words(.q4_k));
                 first += tokens;
             }
+        }
+
+        /// The tiled program a pass of `n` tokens takes, and its token
+        /// groups: the fewest groups whose tile holds the pass (or the
+        /// largest built), when n is at least options.tiled_tokens; null:
+        /// passes of up to 8 tokens.
+        fn tiledProgram(self: *const Self, q4: bool, n: u32) ?struct { prog: *const Program, groups: u32, mma: bool = false } {
+            const from = self.tiledFrom();
+            if (from == 0 or n < from) return null;
+            // (Q4_K on the tensor cores where they are: its tile is the
+            // largest tiled one's)
+            if (q4 and self.options.mma) if (self.k.q4k_mma) |*p| return .{ .prog = p, .groups = kernels.MAX_TILE_GROUPS, .mma = true };
+            const progs = if (q4) &self.k.q4k_tiled else &self.k.q6k_tiled;
+            var best: ?usize = null;
+            for (0..TILED_VARIANTS) |gi| {
+                if (progs[gi] == null) continue;
+                best = gi;
+                const tt = (@as(u32, 1) << @intCast(gi)) * kernels.TILE_GROUP_TOKENS;
+                if (tt >= n) break;
+            }
+            const gi = best orelse return null;
+            return .{ .prog = &progs[gi].?, .groups = @as(u32, 1) << @intCast(gi) };
+        }
+
+        /// The fewest tokens a tiled pass takes (0: never): Options.tiled_tokens.
+        fn tiledFrom(self: *const Self) u32 {
+            if (self.options.tiled_tokens) |n| return n;
+            return switch (self.caps.target) {
+                .sm_75, .interp => 9,
+                else => 0,
+            };
         }
 
         // ── The matrices' layouts (adaptive) ──

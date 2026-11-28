@@ -1101,7 +1101,7 @@ test "locate: no difference on a GPU that agrees; a kernel made wrong is found a
     const plan = &fixture.plan;
     const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
     var corrupt = Corrupt{ .inner = makeDevice(.unfused) };
-    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16 }, &work);
+    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16, .tiled_tokens = 0 }, &work);
     defer backend.deinit();
     std.debug.print("locate, nothing wrong:\n", .{});
     try std.testing.expect((try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)) == null);
@@ -1136,12 +1136,44 @@ test "locate: no difference on a GPU that agrees; a kernel made wrong is found a
     try std.testing.expect(corrupt.hits > 0);
 }
 
+test "locate: a prompt's tiled and tensor-core matrices made wrong are found and named" {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
+    // (the ideal GPU: 32-lane subgroups and Caps.mma, so Q4_K's tiled
+    // passes are the tensor cores' and Q6_K's the tiled kernel's)
+    var corrupt = Corrupt{ .inner = makeDevice(.ideal) };
+    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16 }, &work);
+    defer backend.deinit();
+    std.debug.print("locate (tiled), nothing wrong:\n", .{});
+    try std.testing.expect((try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)) == null);
+    // a Q6_K matrix's output, its tiled pass of 11 tokens (the variant of
+    // 16 tokens a group): layer 1's attn_v, the first Q6_K
+    corrupt.code = (backend.k.q6k_tiled[1] orelse backend.k.q6k_tiled[2].?).code.gpu;
+    corrupt.binding = 4;
+    corrupt.word = 3;
+    std.debug.print("locate, the tiled Q6_K matrix made wrong:\n", .{});
+    const w = (try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)).?;
+    try std.testing.expectEqual(@as(?u8, 1), w.layer);
+    try std.testing.expectEqualStrings("matrix q6k tiled", w.kernel);
+    const t = &fixture.index.tensors[w.tensor.?];
+    try std.testing.expectEqualStrings("blk.1.attn_v.weight", t.name[0..t.name_len]);
+    // a Q4_K matrix's on the tensor cores: layer 0's in_proj, the first
+    corrupt.code = backend.k.q4k_mma.?.code.gpu;
+    std.debug.print("locate, the tensor cores' Q4_K matrix made wrong:\n", .{});
+    const w2 = (try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)).?;
+    try std.testing.expectEqual(@as(?u8, 0), w2.layer);
+    try std.testing.expectEqualStrings("matrix q4k mma", w2.kernel);
+    try std.testing.expectEqualStrings("matrix q4k mma", backend.kernelAt(backend.k.q4k_mma.?.code.gpu));
+    corrupt.code = 0;
+}
+
 test "locate on discrete memory: VRAM without CPU views read back through the copy kernel; a kernel made wrong is found" {
     try fixture.initialize();
     const plan = &fixture.plan;
     const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
     var corrupt = Corrupt{ .inner = makeDevice(.discrete) };
-    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16 }, &work);
+    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16, .tiled_tokens = 0 }, &work);
     defer backend.deinit();
     try std.testing.expect(backend.s.hidden.cpu.len == 0 and backend.weights.cpu.len == 0);
     std.debug.print("locate (discrete), nothing wrong:\n", .{});

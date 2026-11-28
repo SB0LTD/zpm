@@ -1231,6 +1231,850 @@ fn q80Body(b: *Builder, m: MB, lpt: u32, bl: *Blocks, tokens: u32, l0x4: V, aq_t
     bl.end(b);
 }
 
+// ── Tiled matrices (a prompt's part) ────────────────────────────────────────
+//
+// A prompt's part multiplies every weight block by many tokens; `matrix`
+// reads each token's activations again for every row and keeps few loads in
+// flight. The tiled kernels take TILE_ROWS rows by up to TILE_TOKENS tokens
+// a workgroup: each block's activations (the tile's tokens) and weights
+// (its rows: the quants decoded to bytes, the scales unpacked) are staged in
+// shared memory once, the next block's loads in flight while the current
+// one is multiplied, and each thread multiplies one of the CPU's eight lanes
+// for 4 rows by 8 tokens out of shared memory. The integer sums, the float
+// epilogue of each block and the lanes' final sum in order are matrix's (the
+// CPU's), so the results are the CPU's bits.
+
+/// Rows a tiled workgroup takes (8 quads of rows).
+pub const TILE_ROWS = 32;
+/// Tokens a thread of a tiled workgroup takes (a token group).
+pub const TILE_GROUP_TOKENS = 8;
+/// Token groups a tiled workgroup takes at most: 32 tokens, 256 threads.
+pub const MAX_TILE_GROUPS = 4;
+pub const TILE_TOKENS = MAX_TILE_GROUPS * TILE_GROUP_TOKENS;
+
+/// The tiled kernels' parameter words: matrix's, then the call's tokens.
+pub const TiledParams = struct {
+    m: MatrixParams,
+    tokens: u32,
+
+    pub const WORDS = MatrixParams.WORDS + 1;
+
+    pub fn words(p: TiledParams) [WORDS]u32 {
+        var w: [WORDS]u32 = undefined;
+        w[0..MatrixParams.WORDS].* = p.m.words(.q4_k);
+        w[MatrixParams.WORDS] = p.tokens;
+        return w;
+    }
+};
+
+/// Workgroups of a tiled launch of `groups` token groups: the tokens'
+/// tiles across (a row tile's token tiles side by side, so its weights are
+/// read from the L2 by all but the first), the rows' tiles down.
+pub fn tiledGroups(groups: u32, rows: u32, tokens: u32) [3]u32 {
+    const tt = groups * TILE_GROUP_TOKENS;
+    return .{ (tokens + tt - 1) / tt, (rows + TILE_ROWS - 1) / TILE_ROWS, 1 };
+}
+
+/// Shared memory of a tiled workgroup (byte offsets, each 16-byte aligned):
+/// a block's activations, as words [token][half][lane][4] (word j of half h
+/// is sub-block 4h + j's four elements of the lane), their scales, their
+/// bsums (Q4_K: each lane's pair added; Q6_K: the pair as two words), the
+/// rows' quants decoded to bytes [row][half][lane][4] as the activations,
+/// their scales (Q4_K: [row][8]; Q6_K: [row][lane / 4][8], the scale of
+/// each of a lane's eight sub-blocks of 32), minimums (Q4_K: [row][8]) or
+/// the scales as the bsums pair them (Q6_K: [row][16]), and d (and dmin).
+const TileShared = struct {
+    a: u32,
+    ad: u32,
+    ax: u32,
+    w: u32,
+    s: u32,
+    m: u32,
+    d: u32,
+    total: u32,
+
+    fn of(format: Format, tt: u32) TileShared {
+        const q6 = format == .q6_k;
+        var o: TileShared = undefined;
+        var n: u32 = 0;
+        o.a = n;
+        n += tt * 256;
+        o.ad = n;
+        n += std.mem.alignForward(u32, tt * 4, 16);
+        o.ax = n;
+        n += tt * @as(u32, if (q6) 64 else 32);
+        o.w = n;
+        n += TILE_ROWS * 256;
+        o.s = n;
+        n += TILE_ROWS * @as(u32, if (q6) 64 else 32);
+        o.m = n;
+        n += TILE_ROWS * @as(u32, if (q6) 64 else 32);
+        o.d = n;
+        n += TILE_ROWS * 8;
+        o.total = n;
+        return o;
+    }
+};
+
+/// A block's global loads for its staging, in registers while the block
+/// before it is multiplied.
+const TileLoads = struct {
+    /// The thread's token's activation words (sub-blocks 0..7 of its lane),
+    /// the token's scale and the lane's bsums word.
+    aw: [8]V,
+    ad: V,
+    bs: V,
+    /// The thread's rows' quant words: Q4_K the four of its lane, Q6_K the
+    /// aligned pairs around the six (low, next and high of each half).
+    raw: [4][12]V,
+    /// Q6_K: each row's two-byte offset as a shift and a multiplier.
+    sh: [4]V,
+    mul: [4]V,
+    /// The header row's words (threads 0..31): Q4_K d, dmin and the packed
+    /// scales; Q6_K the scales' aligned words and d's half.
+    hdr: [6]V,
+    hsh: V,
+    hmul: V,
+};
+
+const TileCtx = struct {
+    format: Format,
+    threads: u32,
+    tt: u32,
+    sh: TileShared,
+    W: u8,
+    AQ: u8,
+    AD: u8,
+    AS: u8,
+    t: V,
+    l: V,
+    /// Staging: this thread's token (its activations' bases), its rows
+    /// (their bases in the weights) and the header row's base.
+    st_tok: V,
+    aq_tok: V,
+    ad_tok: V,
+    as_tok: V,
+    w_rows: u32,
+    st_row: [4]V,
+    wrow: [4]V,
+    hdr_on: V,
+    hrow: V,
+};
+
+/// An integer x with |x| < 2^22 as f32, exactly (i2f's value) in two
+/// full-rate ops: 1.5 * 2^23 + x has x in its mantissa (an ulp of 1 from
+/// 2^23 to 2^24), and taking 1.5 * 2^23 away again is exact. Turing's I2F
+/// is a quarter-rate op.
+fn smallF32(b: *Builder, x: V) V {
+    return b.fsub(R(b.as(.f32, b.add(R(x), U(0x4B400000)))), F(12582912.0));
+}
+
+fn blockBytes(format: Format) u32 {
+    return switch (format) {
+        .q4_k => Q4_K_BLOCK,
+        .q6_k => Q6_K_BLOCK,
+        .q8_0 => Q8_0_BLOCK,
+    };
+}
+
+/// Block `blk`'s loads (the tile's tokens' activations, its rows' quants,
+/// the header rows).
+fn tileLoad(b: *Builder, c: *const TileCtx, blk: V) TileLoads {
+    var x: TileLoads = undefined;
+    const q6 = c.format == .q6_k;
+    const bb = blockBytes(c.format);
+    const aq = b.add(R(c.aq_tok), R(b.shl(R(blk), 8)));
+    for (0..8) |sb| x.aw[sb] = b.ld(c.AQ, .u32, R(aq), @intCast(sb * 32), 5);
+    x.ad = b.ld(c.AD, .f32, R(b.add(R(c.ad_tok), R(b.shl(R(blk), 2)))), 0, 5);
+    x.bs = b.ld(c.AS, .u32, R(b.add(R(c.as_tok), R(b.shl(R(blk), 5)))), 0, 5);
+    const boff = b.mul(R(blk), U(bb));
+    const l4 = b.shl(R(c.l), 2);
+    for (0..c.w_rows) |i| {
+        const base = b.add(R(c.wrow[i]), R(boff));
+        if (!q6) {
+            const qa = b.add(R(base), R(l4));
+            for (0..4) |p| x.raw[i][p] = b.ld(c.W, .u32, R(qa), @intCast(16 + 32 * p), 5);
+        } else {
+            // (a block is 2-byte aligned: each word from the aligned pair
+            // around it, joined at the store)
+            const off2 = b.band(R(base), U(2));
+            x.sh[i] = b.shl(R(off2), 3);
+            x.mul[i] = b.shl(R(off2), 15);
+            const qa = b.add(R(b.sub(R(base), R(off2))), R(l4));
+            const offs = [6]u32{ 0, 32, 64, 96, 128, 160 };
+            for (offs, 0..) |o, w| {
+                x.raw[i][2 * w] = b.ld(c.W, .u32, R(qa), o, 5);
+                x.raw[i][2 * w + 1] = b.ld(c.W, .u32, R(qa), o + 4, 5);
+            }
+        }
+    }
+    b.if_(c.hdr_on);
+    const hb = b.add(R(c.hrow), R(boff));
+    if (!q6) {
+        const h = b.ldv(c.W, .u32, R(hb), 0, 4);
+        for (0..4) |w| x.hdr[w] = at(h, w);
+    } else {
+        const off2 = b.band(R(hb), U(2));
+        x.hsh = b.shl(R(off2), 3);
+        x.hmul = b.shl(R(off2), 15);
+        const al = b.sub(R(hb), R(off2));
+        for (0..4) |q| x.hdr[q] = b.ld(c.W, .u32, R(al), @intCast(192 + 4 * q), 5);
+        x.hdr[4] = b.ld(c.W, .u32, R(al), 208, 4);
+        x.hdr[5] = b.ld(c.W, .u32, R(hb), 208, 4);
+    }
+    b.endif();
+    return x;
+}
+
+/// `x` (a block's loads) decoded into shared memory.
+fn tileStore(b: *Builder, c: *const TileCtx, x: *const TileLoads) void {
+    const q6 = c.format == .q6_k;
+    const sh = c.sh;
+    const l16 = b.shl(R(c.l), 4);
+    // activations: [token][half][lane][4]
+    const sa = b.add(R(b.shl(R(c.st_tok), 8)), R(l16));
+    for (0..2) |h| {
+        const v = b.k.vec(.u32, 4);
+        for (0..4) |j| b.set(at(v, j), .mov, .u32, R(x.aw[4 * h + j]), NO, NO);
+        b.sts(R(sa), sh.a + @as(u32, @intCast(h * 128)), v, 4);
+    }
+    b.if_(b.icmp(.u32, .eq, R(c.l), U(0)));
+    b.sts(R(b.shl(R(c.st_tok), 2)), sh.ad, x.ad, 1);
+    b.endif();
+    const bsw = b.as(.i32, x.bs);
+    const lo = b.bfeS(R(bsw), U(0), 16);
+    const hi = b.bfeS(R(bsw), U(16), 16);
+    if (!q6) {
+        b.sts(R(b.add(R(b.shl(R(c.st_tok), 5)), R(b.shl(R(c.l), 2)))), sh.ax, b.iaddS(R(lo), R(hi)), 1);
+    } else {
+        const v = b.k.vec(.i32, 2);
+        b.set(at(v, 0), .mov, .i32, R(lo), NO, NO);
+        b.set(at(v, 1), .mov, .i32, R(hi), NO, NO);
+        b.sts(R(b.add(R(b.shl(R(c.st_tok), 6)), R(b.shl(R(c.l), 3)))), sh.ax, v, 2);
+    }
+    // the rows' quants as bytes, sub-blocks of 32 in order
+    const nib = U(0x0f0f0f0f);
+    for (0..c.w_rows) |i| {
+        var q: [8]V = undefined;
+        if (!q6) {
+            for (0..4) |p| {
+                q[2 * p] = b.band(R(x.raw[i][p]), nib);
+                q[2 * p + 1] = b.band(R(b.shr(R(x.raw[i][p]), 4)), nib);
+            }
+        } else {
+            var w: [6]V = undefined;
+            for (0..6) |k| w[k] = join6(b, x.raw[i][2 * k], x.raw[i][2 * k + 1], x.sh[i], x.mul[i]);
+            const three = U(0x03030303);
+            for (0..2) |h| {
+                const L = w[2 * h];
+                const N = w[2 * h + 1];
+                const H = w[4 + h];
+                q[4 * h + 0] = b.bor(R(b.band(R(L), nib)), R(b.shl(R(b.band(R(H), three)), 4)));
+                q[4 * h + 1] = b.bor(R(b.band(R(N), nib)), R(b.shl(R(b.band(R(b.shr(R(H), 2)), three)), 4)));
+                q[4 * h + 2] = b.bor(R(b.band(R(b.shr(R(L), 4)), nib)), R(b.shl(R(b.band(R(b.shr(R(H), 4)), three)), 4)));
+                q[4 * h + 3] = b.bor(R(b.band(R(b.shr(R(N), 4)), nib)), R(b.shl(R(b.band(R(b.shr(R(H), 6)), three)), 4)));
+            }
+        }
+        const sw = b.add(R(b.shl(R(c.st_row[i]), 8)), R(l16));
+        for (0..2) |h| {
+            const v = b.k.vec(.u32, 4);
+            for (0..4) |j| b.set(at(v, j), .mov, .u32, R(q[4 * h + j]), NO, NO);
+            b.sts(R(sw), sh.w + @as(u32, @intCast(h * 128)), v, 4);
+        }
+    }
+    // the header rows: scales, minimums (or the paired scales), d
+    b.if_(c.hdr_on);
+    const hr = c.t; // (threads 0..31: row t)
+    if (!q6) {
+        const h0 = x.hdr[0];
+        const h1 = x.hdr[1];
+        const h2 = x.hdr[2];
+        const h3 = x.hdr[3];
+        const dd = b.k.vec(.f32, 2);
+        b.set(at(dd, 0), .mov, .f32, R(b.half(h0, false)), NO, NO);
+        b.set(at(dd, 1), .mov, .f32, R(b.half(h0, true)), NO, NO);
+        b.sts(R(b.shl(R(hr), 3)), sh.d, dd, 2);
+        // GGML's four-word mask sequence (quantized_linear.unpackScalesQ4K)
+        const sc_lo = b.band(R(h1), U(0x3f3f3f3f));
+        const sc_hi = b.bor(R(b.band(R(h3), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h1), 6)), U(0x03030303))), 4)));
+        const mn_lo = b.band(R(h2), U(0x3f3f3f3f));
+        const mn_hi = b.bor(R(b.band(R(b.shr(R(h3), 4)), U(0x0f0f0f0f))), R(b.shl(R(b.band(R(b.shr(R(h2), 6)), U(0x03030303))), 4)));
+        const r32 = b.shl(R(hr), 5);
+        const words = [4]V{ sc_lo, sc_hi, mn_lo, mn_hi };
+        for (words, 0..) |wd, wi| {
+            const v = b.k.vec(.i32, 4);
+            for (0..4) |j| b.set(at(v, j), .mov, .i32, R(b.as(.i32, b.bfeU(R(wd), U(@intCast(8 * j)), 8))), NO, NO);
+            const base: u32 = if (wi < 2) sh.s else sh.m;
+            b.sts(R(r32), base + @as(u32, @intCast(16 * (wi % 2))), v, 4);
+        }
+    } else {
+        var sw: [4]V = undefined;
+        for (0..4) |q| sw[q] = b.as(.i32, join6(b, x.hdr[q], x.hdr[q + 1], x.hsh, x.hmul));
+        b.sts(R(b.shl(R(hr), 3)), sh.d, b.half(x.hdr[5], false), 1);
+        const r64 = b.shl(R(hr), 6);
+        // [row][lane / 4][8]: sub-block of 32 j's scale for lanes of half
+        // hs is scale 2 j + hs; and the sixteen as the bsums pair them
+        for (0..2) |hs| for (0..2) |part| {
+            const v = b.k.vec(.i32, 4);
+            for (0..4) |jj| {
+                const sc: u32 = @intCast(2 * (4 * part + jj) + hs);
+                b.set(at(v, jj), .mov, .i32, R(b.bfeS(R(sw[sc / 4]), U(8 * (sc % 4)), 8)), NO, NO);
+            }
+            b.sts(R(r64), sh.s + @as(u32, @intCast(32 * hs + 16 * part)), v, 4);
+        };
+        for (0..4) |q| {
+            const v = b.k.vec(.i32, 4);
+            for (0..4) |jj| b.set(at(v, jj), .mov, .i32, R(b.bfeS(R(sw[q]), U(@intCast(8 * jj)), 8)), NO, NO);
+            b.sts(R(r64), sh.m + @as(u32, @intCast(16 * q)), v, 4);
+        }
+    }
+    b.endif();
+}
+
+/// out[t][row] = W[row] . activations[t] for a prompt's part: TILE_ROWS
+/// rows by `groups` * 8 tokens a workgroup (64 * groups threads), the call's
+/// tokens in the last parameter word. Bindings: MatrixBinding. Params:
+/// TiledParams.words. Groups: tiledGroups. Q4_K and Q6_K; weights as
+/// matrix's. Rows and tokens past the call's read the last one's and store
+/// nothing.
+pub fn matrixTiled(s: kir.Storage, caps: Caps, format: Format, groups: u32) Error!kir.Kernel {
+    if (format == .q8_0 or groups < 1 or groups > MAX_TILE_GROUPS or !std.math.isPowerOfTwo(groups)) return error.Unsupported;
+    const threads: u32 = 64 * groups;
+    const tt: u32 = groups * TILE_GROUP_TOKENS;
+    if (threads > caps.max_group) return error.Unsupported;
+    const q6 = format == .q6_k;
+    var k = begin(s, if (q6) "lfm3_q6k_tiled" else "lfm3_q4k_tiled", threads);
+    var b = Builder.init(&k, caps);
+    const W = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    const OUT = k.binding();
+    k.param_words = TiledParams.WORDS;
+    const sh = TileShared.of(format, tt);
+    // (the lanes' sums at the end: half the tile's outputs at a time)
+    k.shared_bytes = @max(sh.total, 512 * tt);
+    if (k.shared_bytes > caps.shared_bytes) return error.Unsupported;
+
+    const t = b.tid(0);
+    const l = b.band(R(t), U(7));
+    const rq = b.band(R(b.shr(R(t), 3)), U(7));
+    const tg = b.shr(R(t), 6);
+    const row_bytes = b.param(0);
+    const blocks = b.param(1);
+    const rows = b.param(2);
+    const ntok = b.param(12);
+    const tok_base = b.mul(R(b.gid(0)), U(tt));
+    const row_base = b.mul(R(b.gid(1)), U(TILE_ROWS));
+    const last_tok = b.sub(R(ntok), U(1));
+    const last_row = b.sub(R(rows), U(1));
+
+    // staging: a token and a lane a thread; rows by 8 threads; the header
+    // rows by threads 0..31
+    var c = TileCtx{
+        .format = format,
+        .threads = threads,
+        .tt = tt,
+        .sh = sh,
+        .W = W,
+        .AQ = AQ,
+        .AD = AD,
+        .AS = AS,
+        .t = t,
+        .l = l,
+        .st_tok = b.shr(R(t), 3),
+        .aq_tok = undefined,
+        .ad_tok = undefined,
+        .as_tok = undefined,
+        .w_rows = TILE_ROWS * 8 / threads,
+        .st_row = undefined,
+        .wrow = undefined,
+        .hdr_on = b.icmp(.u32, .lt, R(t), U(TILE_ROWS)),
+        .hrow = undefined,
+    };
+    const gtok = b.umin(R(b.add(R(tok_base), R(c.st_tok))), R(last_tok));
+    c.aq_tok = b.add(R(b.add(R(b.param(8)), R(b.mul(R(gtok), R(b.param(4)))))), R(b.shl(R(l), 2)));
+    c.ad_tok = b.add(R(b.param(9)), R(b.mul(R(gtok), R(b.param(5)))));
+    c.as_tok = b.add(R(b.add(R(b.param(10)), R(b.mul(R(gtok), R(b.param(6)))))), R(b.shl(R(l), 2)));
+    for (0..c.w_rows) |i| {
+        c.st_row[i] = b.add(R(b.shr(R(t), 3)), U(@intCast(i * threads / 8)));
+        const grow = b.umin(R(b.add(R(row_base), R(c.st_row[i]))), R(last_row));
+        c.wrow[i] = b.add(R(b.param(7)), R(b.mul(R(grow), R(row_bytes))));
+    }
+    {
+        const grow = b.umin(R(b.add(R(row_base), R(b.band(R(t), U(TILE_ROWS - 1))))), R(last_row));
+        c.hrow = b.add(R(b.param(7)), R(b.mul(R(grow), R(row_bytes))));
+    }
+
+    // this thread's outputs: lane l of rows rq * 4 .. + 3, tokens tg * 8 .. + 7
+    var acc: [4][TILE_GROUP_TOKENS]V = undefined;
+    for (0..4) |r| for (0..TILE_GROUP_TOKENS) |j| {
+        acc[r][j] = b.mov(.f32, F(0));
+    };
+    const l16 = b.shl(R(l), 4);
+    const l4 = b.shl(R(l), 2);
+    const base_w = b.add(R(b.shl(R(rq), 10)), R(l16));
+    const base_s = if (q6) b.add(R(b.shl(R(rq), 8)), R(b.shl(R(b.shr(R(l), 2)), 5))) else b.shl(R(rq), 7);
+    const base_m = if (q6) b.add(R(b.shl(R(rq), 8)), R(b.shl(R(l), 3))) else b.add(R(b.shl(R(rq), 7)), R(l4));
+    const base_d = b.shl(R(rq), 5);
+    const base_a = b.add(R(b.shl(R(tg), 11)), R(l16));
+    const base_ad = b.shl(R(tg), 5);
+    const base_x = if (q6) b.add(R(b.shl(R(tg), 9)), R(b.shl(R(l), 3))) else b.add(R(b.shl(R(tg), 8)), R(l4));
+    const rs: u32 = if (q6) 64 else 32;
+
+    const blk = b.mov(.u32, U(0));
+    {
+        const x0 = tileLoad(&b, &c, blk);
+        tileStore(&b, &c, &x0);
+        b.barrier();
+    }
+    b.loop();
+    {
+        const nxt = b.umin(R(b.add(R(blk), U(1))), R(b.sub(R(blocks), U(1))));
+        const x = tileLoad(&b, &c, nxt);
+        // this block: the rows' quants, scales, d (and minimums or paired
+        // scales), then each token's activations against them
+        var wv: [4][2]V = undefined;
+        var sv: [4][2]V = undefined;
+        var dd: [4]V = undefined;
+        var mv: [4]V = undefined;
+        for (0..4) |r| {
+            const ru: u32 = @intCast(r);
+            for (0..2) |h| {
+                wv[r][h] = b.lds(.u32, R(base_w), sh.w + ru * 256 + @as(u32, @intCast(h * 128)), 4);
+                sv[r][h] = b.lds(.i32, R(base_s), sh.s + ru * rs + @as(u32, @intCast(h * 16)), 4);
+            }
+            dd[r] = b.lds(.f32, R(base_d), sh.d + ru * 8, if (q6) 1 else 2);
+            mv[r] = b.lds(.i32, R(base_m), sh.m + ru * rs, if (q6) 2 else 1);
+        }
+        // (the code is issued in the order written: each step is written
+        // for the four rows side by side, so no result is read right after
+        // it is made. A token's loads a token ahead held too many
+        // registers for sm_75)
+        const TokLoads = struct { av: [2]V, ad: V, ax: V };
+        const tokLoads = struct {
+            fn f(bb: *Builder, ju: u32, ba: V, bad: V, bx: V, s_: TileShared, q6_: bool) TokLoads {
+                var o: TokLoads = undefined;
+                for (0..2) |h| o.av[h] = bb.lds(.u32, R(ba), s_.a + ju * 256 + @as(u32, @intCast(h * 128)), 4);
+                o.ad = bb.lds(.f32, R(bad), s_.ad + ju * 4, 1);
+                o.ax = bb.lds(.i32, R(bx), s_.ax + ju * @as(u32, if (q6_) 64 else 32), if (q6_) 2 else 1);
+                return o;
+            }
+        }.f;
+        for (0..TILE_GROUP_TOKENS) |j| {
+            const cur = tokLoads(&b, @intCast(j), base_a, base_ad, base_x, sh, q6);
+            const av = cur.av;
+            const ad = cur.ad;
+            const ax = cur.ax;
+            var sum: [4]V = undefined;
+            for (0..8) |sb| {
+                var dot: [4]V = undefined;
+                for (0..4) |r| dot[r] = b.dot4(.s8u8, R(at(av[sb / 4], sb % 4)), R(at(wv[r][sb / 4], sb % 4)), I(0));
+                for (0..4) |r| {
+                    const scale = at(sv[r][sb / 4], sb % 4);
+                    sum[r] = if (sb == 0) b.imulS(R(dot[r]), R(scale)) else b.imadS(R(dot[r]), R(scale), R(sum[r]));
+                }
+            }
+            var cv: [4]V = undefined;
+            if (!q6) {
+                // sums += (d * ad) * I - (dmin * ad) * min * (bsums pair)
+                // (|I| <= 8 * 63 * 4 * 127 * 15 and |M| <= 63 * 32 * 127,
+                // both under 2^22: smallF32's exact conversion)
+                var da: [4]V = undefined;
+                var dm: [4]V = undefined;
+                var mm: [4]V = undefined;
+                var fi: [4]V = undefined;
+                var fm: [4]V = undefined;
+                var px: [4]V = undefined;
+                var y: [4]V = undefined;
+                for (0..4) |r| da[r] = b.fmul(R(at(dd[r], 0)), R(ad));
+                for (0..4) |r| dm[r] = b.fmul(R(at(dd[r], 1)), R(ad));
+                for (0..4) |r| mm[r] = b.imulS(R(ax), R(mv[r]));
+                for (0..4) |r| fi[r] = smallF32(&b, sum[r]);
+                for (0..4) |r| fm[r] = smallF32(&b, mm[r]);
+                for (0..4) |r| px[r] = b.fmul(R(da[r]), R(fi[r]));
+                for (0..4) |r| y[r] = b.fmul(R(dm[r]), R(fm[r]));
+                for (0..4) |r| cv[r] = b.fsub(R(px[r]), R(y[r]));
+            } else {
+                // sums += (d * ad) * (I - 32 (bsums . paired scales))
+                // (|I| up to 8 * 128 * 4 * 63 * 127: converted as the
+                // CPU does; |offset| <= 2 * 16 * 127 * 128 < 2^22)
+                var off: [4]V = undefined;
+                var ds: [4]V = undefined;
+                var fi: [4]V = undefined;
+                var fo: [4]V = undefined;
+                var z: [4]V = undefined;
+                for (0..4) |r| off[r] = b.imulS(R(at(ax, 0)), R(at(mv[r], 0)));
+                for (0..4) |r| off[r] = b.imadS(R(at(ax, 1)), R(at(mv[r], 1)), R(off[r]));
+                for (0..4) |r| ds[r] = b.fmul(R(dd[r]), R(ad));
+                for (0..4) |r| fi[r] = b.i2f(sum[r]);
+                for (0..4) |r| fo[r] = b.fmul(F(32.0), R(smallF32(&b, off[r])));
+                for (0..4) |r| z[r] = b.fsub(R(fi[r]), R(fo[r]));
+                for (0..4) |r| cv[r] = b.fmul(R(ds[r]), R(z[r]));
+            }
+            for (0..4) |r| b.set(acc[r][j], .fadd, .f32, R(acc[r][j]), R(cv[r]), NO);
+        }
+        b.barrier();
+        tileStore(&b, &c, &x);
+        b.barrier();
+        b.set(blk, .iadd, .u32, R(blk), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(blk), R(blocks)));
+    }
+    b.endloop();
+
+    // The lanes added in the CPU's order: half the tile's outputs at a
+    // time through shared memory ([token][row][lane] words), each thread
+    // then two outputs' eight lanes.
+    const red = b.add(R(b.add(R(b.shl(R(tg), 12)), R(b.shl(R(rq), 7)))), R(l4));
+    const out_stride = b.param(3);
+    const out0 = b.param(11);
+    for (0..2) |q| {
+        for (0..4) |r| for (0..4) |jj| {
+            b.sts(R(red), @intCast(jj * 1024 + r * 32), acc[r][4 * q + jj], 1);
+        };
+        b.barrier();
+        for (0..2) |pi| {
+            const p = b.add(R(t), U(@intCast(pi * threads)));
+            const lanes = [2]V{ b.lds(.f32, R(b.shl(R(p), 5)), 0, 4), b.lds(.f32, R(b.shl(R(p), 5)), 16, 4) };
+            var sum = at(lanes[0], 0);
+            for (1..8) |ln| sum = b.fadd(R(sum), R(at(lanes[ln / 4], ln % 4)));
+            const rowl = b.band(R(p), U(TILE_ROWS - 1));
+            const tl = b.shr(R(p), 5);
+            const tokl = b.add(R(b.shl(R(b.shr(R(tl), 2)), 3)), R(b.add(R(b.band(R(tl), U(3))), U(@intCast(4 * q)))));
+            const grow = b.add(R(row_base), R(rowl));
+            const gt = b.add(R(tok_base), R(tokl));
+            const ok = b.pand(b.icmp(.u32, .lt, R(grow), R(rows)), b.icmp(.u32, .lt, R(gt), R(ntok)));
+            b.if_(ok);
+            b.st(OUT, R(b.add(R(b.add(R(out0), R(b.mul(R(gt), R(out_stride))))), R(b.shl(R(grow), 2)))), 0, 5, sum);
+            b.endif();
+        }
+        b.barrier();
+    }
+    try k.finish();
+    return k;
+}
+
+// ── Tensor-core matrices (a prompt's part, Caps.mma) ────────────────────────
+//
+// The tiled kernel's tile (TILE_ROWS rows by TILE_TOKENS tokens), its
+// integer sums made by KIR's mma (IMMA.8816 on Turing). A lane of the CPU's
+// (four elements of every sub-block of 32: "slice" s here, to keep it apart
+// from a warp's lanes) is, for one row and token, the dot product of 32
+// activation bytes with the row's quants each times its sub-block's scale:
+// I_s = sum over sub-blocks b of scale_b * dot4. Each scale (6 bits) is
+// split into 16 hi + lo (lo 4 bits, hi 2): a quant (4 bits) times either
+// fits a byte, so one 32-bit multiply scales four quant bytes at once, and
+// I_s = 16 (a . q hi) + (a . q lo) from two mma chains: the CPU's integer.
+// The minimums' term's product and the conversions are exact in f32, the
+// epilogue's roundings the CPU's: the CPU's bits.
+//
+// A warp takes 8 rows by 32 tokens: mma's m (8) the tokens of a token group,
+// its n (8) the rows, its k (16) four sub-blocks' four elements of a slice:
+// chunk q of lane l (j = l % 4) is sub-block 2 j + q, so chunk 0 takes the
+// low nibbles of the row's quant bytes 32 j .. 32 j + 31 and chunk 1 their
+// high ones. Each thread so has all eight slices of its outputs (row 2 j
+// and 2 j + 1 of the warp's, token l / 4 of each group) and adds them in
+// order itself.
+
+/// Threads of a tensor-core matrix workgroup (four warps).
+pub const MMA_THREADS = 128;
+
+/// Shared memory of a tensor-core workgroup: the activations (token stride
+/// 72 words, sub-block b's two chunks of four words at chunk 2 b + h +
+/// b / 4, so a quarter-warp's sixteen-byte reads fall in eight banks
+/// apart), their scales, their bsums pairs as f32 [token][8], the rows'
+/// scales [row][8] (words), minimums as f32 [row][8], d and dmin.
+const MmaShared = struct {
+    const a = 0;
+    const A_TOKEN = 288;
+    const ad = a + TILE_TOKENS * A_TOKEN;
+    const fp = ad + TILE_TOKENS * 4;
+    const sc = fp + TILE_TOKENS * 32;
+    const fm = sc + TILE_ROWS * 32;
+    const d = fm + TILE_ROWS * 32;
+    const total = d + TILE_ROWS * 8;
+
+    /// The byte offset of sub-block b's half h in a token's row.
+    fn chunk(blk: u32, h: u32) u32 {
+        return 16 * (2 * blk + h + blk / 4);
+    }
+};
+
+/// out[t][row] = W[row] . activations[t] on the tensor cores (Caps.mma):
+/// TILE_ROWS rows by TILE_TOKENS tokens a workgroup of MMA_THREADS, the
+/// call's tokens in the last parameter word. Bindings: MatrixBinding.
+/// Params: TiledParams.words. Groups: tiledGroups(MAX_TILE_GROUPS, ..).
+/// Q4_K (Q6_K's signed scales do not split so: the tiled kernel's).
+pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
+    if (format != .q4_k or !caps.mma or caps.subgroup != 32 or caps.max_group < MMA_THREADS) return error.Unsupported;
+    if (MmaShared.total > caps.shared_bytes) return error.Unsupported;
+    var k = begin(s, "lfm3_q4k_mma", MMA_THREADS);
+    var b = Builder.init(&k, caps);
+    const W = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    const OUT = k.binding();
+    k.param_words = TiledParams.WORDS;
+    k.shared_bytes = MmaShared.total;
+    const SH = MmaShared;
+
+    const t = b.tid(0);
+    const ln = b.band(R(t), U(31));
+    const wp = b.shr(R(t), 5);
+    const j = b.band(R(ln), U(3));
+    const g = b.shr(R(ln), 2);
+    const row_bytes = b.param(0);
+    const blocks = b.param(1);
+    const rows = b.param(2);
+    const ntok = b.param(12);
+    const tok_base = b.mul(R(b.gid(0)), U(TILE_TOKENS));
+    const row_base = b.mul(R(b.gid(1)), U(TILE_ROWS));
+    const last_tok = b.sub(R(ntok), U(1));
+    const last_row = b.sub(R(rows), U(1));
+    const wbase = b.param(7);
+
+    // Staging (each block): thread t a quarter of token t / 4's activations
+    // (sub-blocks 2 (t % 4) and + 1) and its two bsums pairs; threads
+    // 0..31 a row's header each.
+    const st_tok = b.shr(R(t), 2);
+    const st_q = b.band(R(t), U(3));
+    const gtok = b.umin(R(b.add(R(tok_base), R(st_tok))), R(last_tok));
+    const aq_tok = b.add(R(b.add(R(b.param(8)), R(b.mul(R(gtok), R(b.param(4)))))), R(b.shl(R(st_q), 6)));
+    const ad_tok = b.add(R(b.param(9)), R(b.mul(R(gtok), R(b.param(5)))));
+    const as_tok = b.add(R(b.add(R(b.param(10)), R(b.mul(R(gtok), R(b.param(6)))))), R(b.shl(R(st_q), 3)));
+    const st_a = b.mul(R(st_tok), U(SH.A_TOKEN));
+    const hdr_on = b.icmp(.u32, .lt, R(t), U(TILE_ROWS));
+    const hrow = b.add(R(wbase), R(b.mul(R(b.umin(R(b.add(R(row_base), R(b.band(R(t), U(TILE_ROWS - 1))))), R(last_row))), R(row_bytes))));
+    // this lane's mma column: row 8 wp + l / 4, its quant bytes 32 j ..
+    const rb = b.add(R(b.shl(R(wp), 3)), R(g));
+    const qa = b.add(R(b.add(R(wbase), R(b.mul(R(b.umin(R(b.add(R(row_base), R(rb))), R(last_row))), R(row_bytes))))), R(b.add(R(b.shl(R(j), 5)), U(16))));
+
+    const Loads = struct { aw: [4]V, ad: V, bs: V, raw: [2]V, hdr: V };
+    const LoadCtx = struct { W: u8, AQ: u8, AD: u8, AS: u8, aq: V, ad: V, as_: V, qa: V, hrow: V, on: V };
+    const L = struct {
+        fn load(bb: *Builder, blk: V, x: LoadCtx) Loads {
+            var o: Loads = undefined;
+            const aq = bb.add(R(x.aq), R(bb.shl(R(blk), 8)));
+            for (0..4) |i| o.aw[i] = bb.ldv(x.AQ, .u32, R(aq), @intCast(16 * i), 4);
+            o.ad = bb.ld(x.AD, .f32, R(bb.add(R(x.ad), R(bb.shl(R(blk), 2)))), 0, 5);
+            o.bs = bb.ldv(x.AS, .u32, R(bb.add(R(x.as_), R(bb.shl(R(blk), 5)))), 0, 2);
+            const boff = bb.mul(R(blk), U(Q4_K_BLOCK));
+            const q = bb.add(R(x.qa), R(boff));
+            for (0..2) |i| o.raw[i] = bb.ldv(x.W, .u32, R(q), @intCast(16 * i), 4);
+            bb.if_(x.on);
+            o.hdr = bb.ldv(x.W, .u32, R(bb.add(R(x.hrow), R(boff))), 0, 4);
+            bb.endif();
+            return o;
+        }
+    };
+    const lx = LoadCtx{ .W = W, .AQ = AQ, .AD = AD, .AS = AS, .aq = aq_tok, .ad = ad_tok, .as_ = as_tok, .qa = qa, .hrow = hrow, .on = hdr_on };
+
+    // The staging's stores: the activations at their chunks, a token's
+    // scale, its bsums pairs as f32; the header rows' scales, minimums
+    // (f32: exact) and d, dmin.
+    const Store = struct {
+        fn run(bb: *Builder, o: *const Loads, sa: V, stt: V, sq: V, tt: V, on: V) void {
+            // (thread t: sub-blocks 2 (t % 4) and + 1, both halves)
+            for (0..4) |i| {
+                const blk_in = bb.add(R(bb.shl(R(sq), 1)), U(@intCast(i / 2)));
+                const at_ = bb.add(R(sa), R(bb.shl(R(bb.add(R(bb.add(R(bb.shl(R(blk_in), 1)), U(@intCast(i % 2)))), R(bb.shr(R(blk_in), 2)))), 4)));
+                bb.sts(R(at_), SH.a, o.aw[i], 4);
+            }
+            bb.if_(bb.icmp(.u32, .eq, R(sq), U(0)));
+            bb.sts(R(bb.shl(R(stt), 2)), SH.ad, o.ad, 1);
+            bb.endif();
+            const fv = bb.k.vec(.f32, 2);
+            for (0..2) |i| {
+                const w = bb.as(.i32, at(o.bs, i));
+                const pair = bb.iaddS(R(bb.bfeS(R(w), U(0), 16)), R(bb.bfeS(R(w), U(16), 16)));
+                bb.set(at(fv, i), .mov, .f32, R(bb.i2f(pair)), NO, NO);
+            }
+            bb.sts(R(bb.add(R(bb.shl(R(stt), 5)), R(bb.shl(R(sq), 3)))), SH.fp, fv, 2);
+            bb.if_(on);
+            const h0 = at(o.hdr, 0);
+            const h1 = at(o.hdr, 1);
+            const h2 = at(o.hdr, 2);
+            const h3 = at(o.hdr, 3);
+            const dd = bb.k.vec(.f32, 2);
+            bb.set(at(dd, 0), .mov, .f32, R(bb.half(h0, false)), NO, NO);
+            bb.set(at(dd, 1), .mov, .f32, R(bb.half(h0, true)), NO, NO);
+            bb.sts(R(bb.shl(R(tt), 3)), SH.d, dd, 2);
+            const sc_lo = bb.band(R(h1), U(0x3f3f3f3f));
+            const sc_hi = bb.bor(R(bb.band(R(h3), U(0x0f0f0f0f))), R(bb.shl(R(bb.band(R(bb.shr(R(h1), 6)), U(0x03030303))), 4)));
+            const mn_lo = bb.band(R(h2), U(0x3f3f3f3f));
+            const mn_hi = bb.bor(R(bb.band(R(bb.shr(R(h3), 4)), U(0x0f0f0f0f))), R(bb.shl(R(bb.band(R(bb.shr(R(h2), 6)), U(0x03030303))), 4)));
+            const r32 = bb.shl(R(tt), 5);
+            for ([2]V{ sc_lo, sc_hi }, 0..) |wd, wi| {
+                const v = bb.k.vec(.u32, 4);
+                for (0..4) |jj| bb.set(at(v, jj), .mov, .u32, R(bb.bfeU(R(wd), U(@intCast(8 * jj)), 8)), NO, NO);
+                bb.sts(R(r32), SH.sc + @as(u32, @intCast(16 * wi)), v, 4);
+            }
+            for ([2]V{ mn_lo, mn_hi }, 0..) |wd, wi| {
+                const v = bb.k.vec(.f32, 4);
+                for (0..4) |jj| bb.set(at(v, jj), .mov, .f32, R(bb.cvt(.i32, .f32, .rne, R(bb.bfeU(R(wd), U(@intCast(8 * jj)), 8)))), NO, NO);
+                bb.sts(R(r32), SH.fm + @as(u32, @intCast(16 * wi)), v, 4);
+            }
+            bb.endif();
+        }
+    };
+
+    // The lane's mma b fragments for a block: chunk q, slice s: the quant
+    // bytes' nibbles (low for q = 0) times its sub-block's scale's lo and hi.
+    const Fold = struct {
+        fn run(bb: *Builder, raw: [2]V, rbv: V, jv: V, b_lo: *[2][8]V, b_hi: *[2][8]V) void {
+            const sw = bb.lds(.u32, R(bb.add(R(bb.shl(R(rbv), 5)), R(bb.shl(R(jv), 3)))), SH.sc, 2);
+            for (0..2) |q| {
+                const scv = at(sw, q);
+                const lo = bb.band(R(scv), U(15));
+                const hi = bb.shr(R(scv), 4);
+                for (0..8) |sl| {
+                    const w = at(raw[sl / 4], sl % 4);
+                    const nib = if (q == 0) bb.band(R(w), U(0x0f0f0f0f)) else bb.band(R(bb.shr(R(w), 4)), U(0x0f0f0f0f));
+                    bb.set(b_lo[q][sl], .imul, .u32, R(nib), R(lo), NO);
+                    bb.set(b_hi[q][sl], .imul, .u32, R(nib), R(hi), NO);
+                }
+            }
+        }
+    };
+
+    var b_lo: [2][8]V = undefined;
+    var b_hi: [2][8]V = undefined;
+    for (0..2) |q| for (0..8) |sl| {
+        b_lo[q][sl] = b.reg(.u32);
+        b_hi[q][sl] = b.reg(.u32);
+    };
+    // this thread's outputs: token group tg's token l / 4, rows 2 j, 2 j + 1
+    // of the warp's eight, each slice's sum
+    var acc: [MAX_TILE_GROUPS][8][2]V = undefined;
+    for (0..MAX_TILE_GROUPS) |tg| for (0..8) |sl| for (0..2) |i| {
+        acc[tg][sl][i] = b.mov(.f32, F(0));
+    };
+    // (the accumulator of each lo chain: 1.5 * 2^23, so 16 hi + lo is the
+    // integer's f32 bits plus it: smallF32's conversion in one add)
+    const magic = b.k.vec(.i32, 2);
+    for (0..2) |i| b.set(at(magic, i), .mov, .i32, U(0x4B400000), NO, NO);
+    const rd = b.add(R(b.shl(R(wp), 3)), R(b.shl(R(j), 1)));
+    // a's reads: token l / 4 of a group, sub-block 2 j + q's chunks
+    const a_tok = b.mul(R(g), U(SH.A_TOKEN));
+    var a_off: [2][2]V = undefined;
+    for (0..2) |q| for (0..2) |h| {
+        const blk_in = b.add(R(b.shl(R(j), 1)), U(@intCast(q)));
+        a_off[q][h] = b.add(R(a_tok), R(b.shl(R(b.add(R(b.add(R(b.shl(R(blk_in), 1)), U(@intCast(h)))), R(b.shr(R(blk_in), 2)))), 4)));
+    };
+
+    const blk = b.mov(.u32, U(0));
+    {
+        const x0 = L.load(&b, blk, lx);
+        Store.run(&b, &x0, st_a, st_tok, st_q, t, hdr_on);
+        b.barrier();
+        Fold.run(&b, x0.raw, rb, j, &b_lo, &b_hi);
+    }
+    b.loop();
+    {
+        const nxt = b.umin(R(b.add(R(blk), U(1))), R(b.sub(R(blocks), U(1))));
+        const x = L.load(&b, nxt, lx);
+        // this block: the rows' d, dmin and minimums
+        var dd: [2]V = undefined;
+        var fmn: [2][2]V = undefined;
+        for (0..2) |i| {
+            const r_ = b.add(R(rd), U(@intCast(i)));
+            dd[i] = b.lds(.f32, R(b.shl(R(r_), 3)), SH.d, 2);
+            for (0..2) |h| fmn[i][h] = b.lds(.f32, R(b.shl(R(r_), 5)), SH.fm + @as(u32, @intCast(16 * h)), 4);
+        }
+        // (the code is issued in the order written: the slices are
+        // pipelined, step k making slice k's first products, slice k - 1's
+        // second ones and slice k - 3's epilogue, so no result is read right
+        // after it is made. A group's loads a group ahead held too many
+        // registers for sm_75)
+        const GroupLoads = struct { av: [2][2]V, ad: V, fp: [2]V };
+        const groupLoads = struct {
+            fn f(bb: *Builder, tb: u32, ao: [2][2]V, gv: V) GroupLoads {
+                var o: GroupLoads = undefined;
+                for (0..2) |q| for (0..2) |h| {
+                    o.av[q][h] = bb.lds(.u32, R(ao[q][h]), SH.a + tb * SH.A_TOKEN, 4);
+                };
+                const tokl = bb.add(R(gv), U(tb));
+                o.ad = bb.lds(.f32, R(bb.shl(R(tokl), 2)), SH.ad, 1);
+                for (0..2) |h| o.fp[h] = bb.lds(.f32, R(bb.shl(R(tokl), 5)), SH.fp + @as(u32, @intCast(16 * h)), 4);
+                return o;
+            }
+        }.f;
+        for (0..MAX_TILE_GROUPS) |tg| {
+            const cur = groupLoads(&b, @intCast(tg * 8), a_off, g);
+            const av = cur.av;
+            const ad = cur.ad;
+            const fp = cur.fp;
+            var da: [2]V = undefined;
+            var dm: [2]V = undefined;
+            for (0..2) |i| da[i] = b.fmul(R(at(dd[i], 0)), R(ad));
+            for (0..2) |i| dm[i] = b.fmul(R(at(dd[i], 1)), R(ad));
+            var lo0: [8]V = undefined;
+            var hi0: [8]V = undefined;
+            var lo: [8]V = undefined;
+            var hi: [8]V = undefined;
+            for (0..8 + 3) |step| {
+                if (step < 8) {
+                    const sl = step;
+                    const a0 = at(av[0][sl / 4], sl % 4);
+                    lo0[sl] = b.k.mma(.s8u8, a0, b_lo[0][sl], magic);
+                    hi0[sl] = b.k.mma(.s8u8, a0, b_hi[0][sl], null);
+                }
+                if (step >= 1 and step <= 8) {
+                    const sl = step - 1;
+                    const a1 = at(av[1][sl / 4], sl % 4);
+                    lo[sl] = b.k.mma(.s8u8, a1, b_lo[1][sl], lo0[sl]);
+                    hi[sl] = b.k.mma(.s8u8, a1, b_hi[1][sl], hi0[sl]);
+                }
+                if (step >= 3) {
+                    const sl = step - 3;
+                    const fpv = at(fp[sl / 4], sl % 4);
+                    // f32(I) exactly (16 hi + lo + 1.5 * 2^23, less it);
+                    // f32(M) = min * pair exactly (< 2^24)
+                    var fmv: [2]V = undefined;
+                    var bits: [2]V = undefined;
+                    var fi: [2]V = undefined;
+                    var px: [2]V = undefined;
+                    var y: [2]V = undefined;
+                    var cv: [2]V = undefined;
+                    for (0..2) |i| fmv[i] = b.fmul(R(at(fmn[i][sl / 4], sl % 4)), R(fpv));
+                    for (0..2) |i| bits[i] = b.op3(.imad, .i32, R(at(hi[sl], @intCast(i))), I(16), R(at(lo[sl], @intCast(i))));
+                    for (0..2) |i| y[i] = b.fmul(R(dm[i]), R(fmv[i]));
+                    for (0..2) |i| fi[i] = b.fsub(R(b.as(.f32, bits[i])), F(12582912.0));
+                    for (0..2) |i| px[i] = b.fmul(R(da[i]), R(fi[i]));
+                    for (0..2) |i| cv[i] = b.fsub(R(px[i]), R(y[i]));
+                    for (0..2) |i| b.set(acc[tg][sl][i], .fadd, .f32, R(acc[tg][sl][i]), R(cv[i]), NO);
+                }
+            }
+        }
+        b.barrier();
+        Store.run(&b, &x, st_a, st_tok, st_q, t, hdr_on);
+        b.barrier();
+        Fold.run(&b, x.raw, rb, j, &b_lo, &b_hi);
+        b.set(blk, .iadd, .u32, R(blk), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(blk), R(blocks)));
+    }
+    b.endloop();
+
+    // each output's slices in the CPU's order, stored
+    const out_stride = b.param(3);
+    const out0 = b.param(11);
+    for (0..MAX_TILE_GROUPS) |tg| {
+        const gt = b.add(R(tok_base), R(b.add(R(g), U(@intCast(tg * 8)))));
+        for (0..2) |i| {
+            var sum = acc[tg][0][i];
+            for (1..8) |sl| sum = b.fadd(R(sum), R(acc[tg][sl][i]));
+            const grow = b.add(R(b.add(R(row_base), R(rd))), U(@intCast(i)));
+            const ok = b.pand(b.icmp(.u32, .lt, R(grow), R(rows)), b.icmp(.u32, .lt, R(gt), R(ntok)));
+            b.if_(ok);
+            b.st(OUT, R(b.add(R(b.add(R(out0), R(b.mul(R(gt), R(out_stride))))), R(b.shl(R(grow), 2)))), 0, 5, sum);
+            b.endif();
+        }
+    }
+    try k.finish();
+    return k;
+}
+
 // ── Q8_K quantization ───────────────────────────────────────────────────────
 
 pub const QuantMode = enum { plain, norm, swiglu };
@@ -3044,6 +3888,140 @@ test "Q8_0 on the emulated RTX (kir_sm120 in sm120_emu): the CPU's bits in the w
     try testMatrixRtx(.{ .lanes = 4, .slots = 8, .unroll = 2 }, .q8_0, 8, 9, 32);
     try testMatrixRtx(.{ .lanes = 4, .slots = 4, .unroll = 4 }, .q8_0, 3, 7, 37);
 }
+
+/// The tiled tests' activations: up to TILED_TEST_TOKENS tokens of 30 blocks.
+const TILED_TEST_TOKENS = 72;
+const TiledRig = struct {
+    var x: [TILED_TEST_TOKENS * 7680]f32 = undefined;
+    var q8k: [TILED_TEST_TOKENS * 30]quantized.Q8KBlock = undefined;
+};
+
+/// A tiled kernel against the CPU's dots: `tokens` tokens (any number:
+/// several token tiles, the last part full), `rows` rows of `blocks` blocks
+/// (rows not in whole tiles), every result the CPU's bits.
+fn testTiledOn(where: Where2, caps: Caps, format: Format, groups: u32, tokens: u32, rows: u32, blocks: u32) !void {
+    return testTiledWith(where, caps, format, groups, tokens, rows, blocks, false, false);
+}
+
+/// The tensor-core kernel (matrixMma) as testTiledOn tests the tiled one.
+fn testMmaOn(where: Where2, caps: Caps, tokens: u32, rows: u32, blocks: u32, extreme: bool) !void {
+    return testTiledWith(where, caps, .q4_k, MAX_TILE_GROUPS, tokens, rows, blocks, extreme, true);
+}
+
+const Where2 = enum { interp, rtx };
+
+/// `extreme`: every quant, scale and minimum at its largest (Q6_K's scales
+/// -128), every activation +-127: the integer sums at their bounds (Q4_K's
+/// lane sums 3840480 and minimums 256032, under smallF32's 2^22). `mma`:
+/// matrixMma's kernel instead of matrixTiled's.
+fn testTiledWith(where: Where2, caps: Caps, format: Format, groups: u32, tokens: u32, rows: u32, blocks: u32, extreme: bool, mma: bool) !void {
+    const T = TestRig;
+    const k_cols: u32 = blocks * QK_K;
+    const block_bytes = blockBytes(format);
+    const row_bytes = blocks * block_bytes;
+    const w_off: u32 = 48;
+    const out_off: u32 = 32;
+    const w = T.a[w_off..][0 .. rows * row_bytes];
+    var seed: u32 = 77 + rows * 3 + blocks * 7 + tokens + groups;
+    for (w, 0..) |*byte, i| byte.* = if (extreme) 0xff else @truncate(lcg(&seed) >> 13 ^ i);
+    for (0..rows * blocks) |blk| {
+        const base = blk * block_bytes;
+        switch (format) {
+            .q4_k => {
+                std.mem.writeInt(u16, w[base..][0..2], @intCast(0x1400 + (lcg(&seed) >> 22)), .little);
+                std.mem.writeInt(u16, w[base + 2 ..][0..2], @intCast(0x1400 + (lcg(&seed) >> 22)), .little);
+            },
+            .q6_k => {
+                if (extreme) @memset(w[base + 192 ..][0..16], 0x80);
+                std.mem.writeInt(u16, w[base + 208 ..][0..2], @intCast(0x1400 + (lcg(&seed) >> 22)), .little);
+            },
+            .q8_0 => unreachable,
+        }
+    }
+    const x = TiledRig.x[0 .. tokens * k_cols];
+    for (x, 0..) |*v, i| v.* = if (extreme) (if ((i / k_cols) % 2 == 0) 1.0 else -1.0) else unit(&seed) * 3.0;
+    const q8k = TiledRig.q8k[0 .. tokens * blocks];
+    try quantized.quantizeQ8K(x, q8k);
+    splitQ8K(q8k, &T.b, &T.c, &T.d);
+    @memset(T.e[0 .. out_off + tokens * rows * 4], 0xa5);
+    var k = if (mma) try matrixMma(testStorage(), caps, format) else try matrixTiled(testStorage(), caps, format, groups);
+    const p = TiledParams{ .m = .{ .row_bytes = row_bytes, .blocks = blocks, .rows = rows, .out_stride = rows * 4, .weights = w_off, .out = out_off }, .tokens = tokens };
+    const bindings = [_][]u8{ T.a[0 .. w_off + rows * row_bytes], T.b[0 .. tokens * k_cols], T.c[0 .. tokens * blocks * 4], T.d[0 .. tokens * blocks * 32 + 4], T.e[0 .. out_off + tokens * rows * 4] };
+    const grid = tiledGroups(groups, rows, tokens);
+    if (where != .interp) std.debug.print("{s} {s}, {d} token groups, x{d}, {d} rows of {d} blocks:\n", .{ @tagName(format), if (mma) "mma" else "tiled", groups, tokens, rows, blocks });
+    switch (where) {
+        .interp => _ = try runOn(&k, caps, grid, &bindings, &p.words()),
+        .rtx => try runOnRtx(&k, grid, &bindings, &p.words()),
+    }
+    const got = f32s(T.e[out_off..][0 .. tokens * rows * 4]);
+    var mismatches: usize = 0;
+    for (0..rows) |row| {
+        const wrow = w[row * row_bytes ..][0..row_bytes];
+        for (0..tokens) |t| {
+            const want = switch (format) {
+                .q4_k => quantized.dotQ4KQ8KTile(1, wrow, .{q8k[t * blocks ..].ptr}, blocks)[0],
+                .q6_k => quantized.dotQ6KQ8KTile(1, wrow, .{q8k[t * blocks ..].ptr}, blocks)[0],
+                .q8_0 => unreachable,
+            };
+            const g = got[t * rows + row];
+            if (@as(u32, @bitCast(g)) != @as(u32, @bitCast(want))) {
+                if (mismatches < 5) std.debug.print("{s} tiled x{d} ({d} groups): row {d} token {d}: {e} want {e}\n", .{ @tagName(format), tokens, groups, row, t, g, want });
+                mismatches += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+}
+
+test "tiled Q4_K and Q6_K x Q8_K: the CPU's bits, any tokens and rows, odd blocks two bytes off" {
+    for ([_]Format{ .q4_k, .q6_k }) |f| {
+        // several token tiles, the last part full; rows not in whole tiles
+        try testTiledOn(.interp, caps32(true, 32), f, 4, 40, 70, 3);
+        // odd block counts (Q6_K rows two bytes off by turns), 30 blocks
+        try testTiledOn(.interp, caps32(false, 32), f, 2, 13, 33, 7);
+        try testTiledOn(.interp, caps32(true, 32), f, 1, 5, 20, 30);
+        // one token, one row
+        try testTiledOn(.interp, caps32(true, 32), f, 4, 1, 1, 2);
+        try testTiledOn(.interp, caps32(true, 64), f, 4, 64, 32, 1);
+        // the integer sums at their bounds
+        try testTiledWith(.interp, caps32(true, 32), f, 4, 6, 9, 3, true, false);
+    }
+}
+
+test "tensor-core (mma) Q4_K x Q8_K: the CPU's bits, any tokens and rows, the sums at their bounds" {
+    try testMmaOn(.interp, caps32(true, 32), 40, 70, 3, false);
+    try testMmaOn(.interp, caps32(false, 32), 13, 33, 7, false);
+    try testMmaOn(.interp, caps32(true, 32), 1, 1, 2, false);
+    try testMmaOn(.interp, caps32(true, 32), 64, 32, 30, false);
+    try testMmaOn(.interp, caps32(true, 32), 6, 9, 3, true);
+    // (no mma: refused, the tiled kernel is the caller's)
+    var c = caps32(true, 32);
+    c.mma = false;
+    try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), c, .q4_k));
+    try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), caps32(true, 32), .q6_k));
+}
+
+test "tensor-core (mma) Q4_K on the emulated RTX 2080 Ti (IMMA.8816 in sm120_emu): the CPU's bits" {
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    const caps = gpu.nvidia_device.emuCapsFor(.sm_75);
+    try testMmaOn(.rtx, caps, 37, 40, 3, false);
+    try testMmaOn(.rtx, caps, 9, 35, 7, true);
+}
+
+test "tiled Q4_K and Q6_K on the emulated RTX 2080 Ti and RTX 5070: the CPU's bits" {
+    defer Rtx.sm = .sm_120;
+    for ([_]nvidia_chips_sm{ .sm_75, .sm_120 }) |sm| {
+        Rtx.sm = sm;
+        const caps = gpu.nvidia_device.emuCapsFor(sm);
+        // (the variants lfm3_any builds there: 32 tokens a group, and 16
+        // for Q4_K; Q6_K's of 16 or 8 hold too many registers for the RTX)
+        for ([_]Format{ .q4_k, .q6_k }) |f| try testTiledOn(.rtx, caps, f, 4, 37, 40, 3);
+        try testTiledOn(.rtx, caps, .q4_k, 2, 9, 35, 7);
+        try testTiledOn(.rtx, caps, .q6_k, 4, 9, 35, 7);
+    }
+}
+const nvidia_chips_sm = @import("nvidia").chips.Sm;
 
 fn quantInput(x: []f32, seed: *u32) void {
     for (x, 0..) |*v, i| {
