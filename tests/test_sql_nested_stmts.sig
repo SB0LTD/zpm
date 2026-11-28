@@ -733,15 +733,19 @@ fn ruleActions() !void {
     // A failing action undoes the whole statement.
     try run("CREATE RULE bad_action AS ON INSERT TO sl DO ALSO INSERT INTO t VALUES (new.n, 'dup')");
     try rejects("INSERT INTO sl VALUES (7)", error.PrimaryKeyViolation, "SELECT count(*) FROM sl", "2");
-    try expect(rule_probe, "bad_action|3|f|CREATE RULE bad_action AS\n    ON INSERT TO public.sl DO  INSERT INTO t VALUES (new.n, 'dup');;" ++
+    // pg_rules shows PostgreSQL 18.7's deparsed single INSERT ... VALUES
+    // actions (checked natively; catalog lane, wave 6). UPDATE and DELETE
+    // actions, multi-action rules and polymorphic operators (text ||
+    // integer, anytextcat) keep their stored text for now.
+    try expect(rule_probe, "bad_action|3|f|CREATE RULE bad_action AS\n    ON INSERT TO public.sl DO  INSERT INTO t (id, v)\n  VALUES (new.n, 'dup'::text);;" ++
         "rd|4|f|CREATE RULE rd AS\n    ON DELETE TO public.t\n   WHERE (old.id = 2) DO  INSERT INTO log VALUES ('del:' || old.id);;" ++
         "ri|3|f|CREATE RULE ri AS\n    ON INSERT TO public.t DO  INSERT INTO log VALUES ('ins:' || new.id || ':' || new.v);;" ++
-        "ru|2|f|CREATE RULE ru AS\n    ON UPDATE TO public.t DO  INSERT INTO log VALUES ('upd:' || old.v || '->' || new.v);;" ++
-        "sr|3|f|CREATE RULE sr AS\n    ON INSERT TO public.s DO  INSERT INTO sl VALUES (new.id);;" ++
+        "ru|2|f|CREATE RULE ru AS\n    ON UPDATE TO public.t DO  INSERT INTO log (what)\n  VALUES (((('upd:'::text || old.v) || '->'::text) || new.v));;" ++
+        "sr|3|f|CREATE RULE sr AS\n    ON INSERT TO public.s DO  INSERT INTO sl (n)\n  VALUES (new.id);;" ++
         "ui|3|t|CREATE RULE ui AS\n    ON INSERT TO public.u\n   WHERE (new.id < 0) DO INSTEAD  INSERT INTO log VALUES ('neg:' || new.id);;" ++
         "ui2|3|t|CREATE RULE ui2 AS\n    ON INSERT TO public.u DO INSTEAD ( INSERT INTO log VALUES ('i1:' || new.id);\n INSERT INTO log VALUES ('i2:' || new.id);\n );;" ++
         "vd|4|t|CREATE RULE vd AS\n    ON DELETE TO public.vw DO INSTEAD  DELETE FROM t WHERE id = old.id;;" ++
-        "vi|3|t|CREATE RULE vi AS\n    ON INSERT TO public.vw DO INSTEAD  INSERT INTO t VALUES (new.id, new.v);;" ++
+        "vi|3|t|CREATE RULE vi AS\n    ON INSERT TO public.vw DO INSTEAD  INSERT INTO t (id, v)\n  VALUES (new.id, new.v);;" ++
         "vu|2|t|CREATE RULE vu AS\n    ON UPDATE TO public.vw DO INSTEAD  UPDATE t SET v = new.v WHERE id = old.id;");
     // The replica replays op 85 and its rules act alike.
     try sameState(&.{ rule_probe, "SELECT * FROM t ORDER BY id", "SELECT * FROM log ORDER BY what", "SELECT * FROM u ORDER BY id", "SELECT n FROM sl ORDER BY n" });
