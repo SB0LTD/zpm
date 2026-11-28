@@ -129,7 +129,7 @@ record on a replica.
 - Routine arguments and results and PL/pgSQL variables of domain or enum
   type stay 0A000 (routine signatures map user OIDs to composite types);
   S211's probe stops there (`RETURNS money2`).
-- A domain over a table's row type is 42704 (domains name catalog types).
+- A domain over a table's row type is 0A000 (PostgreSQL accepts it).
 - `information_schema.check_constraints.check_clause` shows the CHECK text
   as written (as for table CHECKs), not PostgreSQL's deparsed form with
   casts.

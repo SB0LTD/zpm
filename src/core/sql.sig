@@ -7394,6 +7394,20 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// Whether a type name denotes a table's row type (records lane).
+        fn rowTypeNamed(self: *Self, source: []const u8, schema_ident: ast.Ident, name: []const u8, snap: Snapshot) Error!bool {
+            if (schema_ident.len != 0) {
+                const schema = identName(source, schema_ident);
+                const namespace = (try self.tempQualifier(schema.slice())) orelse (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return false;
+                return self.tableRowTypeSlot(namespace, name, snap) != null;
+            }
+            // Relation names search the session's temporary schema too.
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
+            for (path[0..count]) |namespace| if (self.tableRowTypeSlot(namespace, name, snap) != null) return true;
+            return false;
+        }
+
         fn userTypeIn(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) ?usize {
             return self.catalog_objects.byName(.domain, namespace, name, snap) orelse self.catalog_objects.byName(.enum_type, namespace, name, snap) orelse
                 self.catalog_objects.byName(.composite_type, namespace, name, snap);
@@ -7665,6 +7679,9 @@ pub fn Database(comptime config: Config) type {
                 const index = (try self.userTypeIndex(source, definition.user_type, definition.user_type_schema, snap)) orelse {
                     const name = identName(source, definition.user_type);
                     if (definition.user_type_schema.len == 0 and types.keyword(name.slice(), "record")) return error.TypeMismatch;
+                    // A table's row type: PostgreSQL takes it; domains over
+                    // one stay open here (0A000, not 42704).
+                    if (try self.rowTypeNamed(source, definition.user_type_schema, name.slice(), snap)) return error.UnsupportedStatement;
                     return error.UndefinedObject;
                 };
                 const base = &self.catalog_objects.items[index];
