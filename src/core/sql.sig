@@ -27476,7 +27476,7 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = 'O' }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
                     intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                     if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
-            };
+            }
         }
 
         /// .pg_rewrite rows (split out of objectViewRows for the 4 MiB stack gate).
@@ -27516,7 +27516,7 @@ pub fn Database(comptime config: Config) type {
                 var context: RuleText = .{ .db = self, .rule = rule, .snapshot = snapshot };
                 const definition = try E.renderCatalogDefinition(&context, &RuleText.render, rule.oid, false, sink.valueBytes());
                 try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(rule.name.slice()), definition });
-            };
+            }
         }
 
 
