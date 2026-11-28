@@ -145,6 +145,11 @@ pub const Options = struct {
     /// bits. False: the tiled kernel's integer dot products (a host whose
     /// check of the tensor cores' path fails tries again without them).
     mma: bool = true,
+    /// With mma: Q6_K's tiled passes on the tensor cores too
+    /// (lfm3_kir.matrixMma6; the same bits). Off until timed faster than
+    /// the tiled kernel on a card: on the emulated RTX 2080 Ti it issues a
+    /// fifth fewer instructions but stalls more.
+    mma_q6: bool = false,
     /// The caller's clock (ns), for profileStep's account of a call's CPU
     /// side (null: not timed).
     clock: ?*const fn () u64 = null,
@@ -350,8 +355,10 @@ const Programs = struct {
     /// 32 tokens a workgroup; null where it does not build for the GPU).
     q4k_tiled: [TILED_VARIANTS]?Program = @splat(null),
     q6k_tiled: [TILED_VARIANTS]?Program = @splat(null),
-    /// A prompt's Q4_K parts on the tensor cores (Caps.mma, Options.mma).
+    /// A prompt's Q4_K parts on the tensor cores (Caps.mma, Options.mma),
+    /// and Q6_K's (Options.mma_q6).
     q4k_mma: ?Program = null,
+    q6k_mma: ?Program = null,
     norm_quant: ?Program = null,
     quant: ?Program = null,
     swiglu: ?Program = null,
@@ -613,6 +620,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             for (&k.q4k_tiled) |*p| self.unload(p);
             for (&k.q6k_tiled) |*p| self.unload(p);
             self.unload(&k.q4k_mma);
+            self.unload(&k.q6k_mma);
             const progs = [_]*?Program{ &k.norm_quant, &k.quant, &k.swiglu, &k.residual, &k.residual_norm, &k.conv, &k.prepare, &k.scores_decode, &k.scores_prefill, &k.softmax, &k.values_decode, &k.values_prefill, &k.combine, &k.copy, &k.read };
             for (progs) |p| self.unload(p);
         }
@@ -688,6 +696,11 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 }
                 if (used.q4 and self.options.mma and caps.mma) self.build(&self.k.q4k_mma, kernels.matrixMma(s, caps, .q4_k)) catch {
                     self.k.q4k_mma = null;
+                };
+                // (built with mma, so a host can time it against the tiled
+                // kernel: Options.mma_q6 says which runs)
+                if (used.q6 and self.options.mma and caps.mma) self.build(&self.k.q6k_mma, kernels.matrixMma(s, caps, .q6_k)) catch {
+                    self.k.q6k_mma = null;
                 };
                 self.compile_error = null;
             }
@@ -1421,6 +1434,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             for (k.q4k_tiled) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q4k tiled";
             for (k.q6k_tiled) |p| if (p) |pp| if (pp.code.gpu == code_va) return "matrix q6k tiled";
             if (k.q4k_mma) |pp| if (pp.code.gpu == code_va) return "matrix q4k mma";
+            if (k.q6k_mma) |pp| if (pp.code.gpu == code_va) return "matrix q6k mma";
             const named = [_]struct { []const u8, ?Program }{
                 .{ "norm+quant", k.norm_quant },      .{ "quant", k.quant },                       .{ "swiglu+quant", k.swiglu },
                 .{ "residual", k.residual },          .{ "residual+norm+quant", k.residual_norm }, .{ "conv", k.conv },                         .{ "prepare", k.prepare },
@@ -2237,7 +2251,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                     .out_stride = out_stride,
                     .weights = m.offset,
                 }, .tokens = n };
-                l.named(if (tp.mma) "matrix q4k mma" else if (m.q4) "matrix q4k tiled" else "matrix q6k tiled", m.tensor, 0, n);
+                l.named(if (tp.mma) (if (m.q4) "matrix q4k mma" else "matrix q6k mma") else if (m.q4) "matrix q4k tiled" else "matrix q6k tiled", m.tensor, 0, n);
                 return l.add(tp.prog, kernels.tiledGroups(tp.groups, m.rows, n), &.{ self.weights, s.act_q, s.act_d, s.act_sums, out }, &p.words());
             }
             var first: u32 = 0;
@@ -2280,6 +2294,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             // (Q4_K on the tensor cores where they are: its tile is the
             // largest tiled one's)
             if (q4 and self.options.mma) if (self.k.q4k_mma) |*p| return .{ .prog = p, .groups = kernels.MAX_TILE_GROUPS, .mma = true };
+            if (!q4 and self.options.mma and self.options.mma_q6) if (self.k.q6k_mma) |*p| return .{ .prog = p, .groups = kernels.MAX_TILE_GROUPS, .mma = true };
             const progs = if (q4) &self.k.q4k_tiled else &self.k.q6k_tiled;
             var best: ?usize = null;
             for (0..TILED_VARIANTS) |gi| {

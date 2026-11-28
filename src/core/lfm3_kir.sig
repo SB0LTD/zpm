@@ -1804,8 +1804,9 @@ const MmaShared = struct {
 /// TILE_ROWS rows by TILE_TOKENS tokens a workgroup of MMA_THREADS, the
 /// call's tokens in the last parameter word. Bindings: MatrixBinding.
 /// Params: TiledParams.words. Groups: tiledGroups(MAX_TILE_GROUPS, ..).
-/// Q4_K (Q6_K's signed scales do not split so: the tiled kernel's).
+/// Q4_K and Q6_K (matrixMma6's).
 pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
+    if (format == .q6_k) return matrixMma6(s, caps);
     if (format != .q4_k or !caps.mma or caps.subgroup != 32 or caps.max_group < MMA_THREADS) return error.Unsupported;
     if (MmaShared.total > caps.shared_bytes) return error.Unsupported;
     var k = begin(s, "lfm3_q4k_mma", MMA_THREADS);
@@ -2051,6 +2052,322 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
         Store.run(&b, &x, st_a, st_tok, st_q, t, hdr_on);
         b.barrier();
         Fold.run(&b, x.raw, rb, j, &b_lo, &b_hi);
+        b.set(blk, .iadd, .u32, R(blk), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(blk), R(blocks)));
+    }
+    b.endloop();
+
+    // each output's slices in the CPU's order, stored
+    const out_stride = b.param(3);
+    const out0 = b.param(11);
+    for (0..MAX_TILE_GROUPS) |tg| {
+        const gt = b.add(R(tok_base), R(b.add(R(g), U(@intCast(tg * 8)))));
+        for (0..2) |i| {
+            var sum = acc[tg][0][i];
+            for (1..8) |sl| sum = b.fadd(R(sum), R(acc[tg][sl][i]));
+            const grow = b.add(R(b.add(R(row_base), R(rd))), U(@intCast(i)));
+            const ok = b.pand(b.icmp(.u32, .lt, R(grow), R(rows)), b.icmp(.u32, .lt, R(gt), R(ntok)));
+            b.if_(ok);
+            b.st(OUT, R(b.add(R(b.add(R(out0), R(b.mul(R(gt), R(out_stride))))), R(b.shl(R(grow), 2)))), 0, 5, sum);
+            b.endif();
+        }
+    }
+    try k.finish();
+    return k;
+}
+
+/// Shared memory of a Q6_K tensor-core workgroup: the activations, their
+/// scales and their bsums as f32 [token][16]; the rows' quants decoded to
+/// bytes in the activations' layout (row stride A_TOKEN, sub-block b's
+/// halves at MmaShared.chunk); their scales plus 128 [row][16] (words),
+/// as f32 [row][16], and d.
+const Mma6Shared = struct {
+    const a = 0;
+    const ad = a + TILE_TOKENS * MmaShared.A_TOKEN;
+    const fb = ad + TILE_TOKENS * 4;
+    const w = fb + TILE_TOKENS * 64;
+    const su = w + TILE_ROWS * MmaShared.A_TOKEN;
+    const fs = su + TILE_ROWS * 64;
+    const d = fs + TILE_ROWS * 64;
+    const total = d + TILE_ROWS * 4;
+};
+
+/// matrixMma for Q6_K. Its scales are signed bytes and its quants 6 bits,
+/// so no split keeps a product in a byte as Q4_K's does; instead each scale
+/// is taken plus 128 (0..255): a quant times it is at most 16065, 128 hi +
+/// lo with hi and lo bytes (16-bit lanes make two of them a multiply), and
+/// I = 128 (a . q hi) + (a . q lo) - 128 (a . q): three mma chains, the
+/// CPU's integer exactly; then as the CPU, f32(I) (rounded where |I| is
+/// past 2^24, as the CPU's conversion is), less 32 times the bsums'
+/// offset (exact in f32), times d * ad. Sub-block b of a lane's chunk q is
+/// 2 j + q as Q4_K's; the slices are the outer loop (one slice's b
+/// fragments at a time), the token groups the inner, pipelined.
+pub fn matrixMma6(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    if (!caps.mma or caps.subgroup != 32 or caps.max_group < MMA_THREADS) return error.Unsupported;
+    if (Mma6Shared.total > caps.shared_bytes) return error.Unsupported;
+    var k = begin(s, "lfm3_q6k_mma", MMA_THREADS);
+    var b = Builder.init(&k, caps);
+    const W = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    const OUT = k.binding();
+    k.param_words = TiledParams.WORDS;
+    k.shared_bytes = Mma6Shared.total;
+    const SH = Mma6Shared;
+    const AT = MmaShared.A_TOKEN;
+
+    const t = b.tid(0);
+    const ln = b.band(R(t), U(31));
+    const wp = b.shr(R(t), 5);
+    const j = b.band(R(ln), U(3));
+    const g = b.shr(R(ln), 2);
+    const row_bytes = b.param(0);
+    const blocks = b.param(1);
+    const rows = b.param(2);
+    const ntok = b.param(12);
+    const tok_base = b.mul(R(b.gid(0)), U(TILE_TOKENS));
+    const row_base = b.mul(R(b.gid(1)), U(TILE_ROWS));
+    const last_tok = b.sub(R(ntok), U(1));
+    const last_row = b.sub(R(rows), U(1));
+    const wbase = b.param(7);
+
+    // Staging: thread t a quarter of token t / 4's activations and of its
+    // bsums; and of row t / 4's quants: half h = (t % 4) / 2, elements
+    // 16 ((t % 4) % 2) .. + 15 of each of its four quarters; threads with
+    // t % 4 == 0 the row's scales and d.
+    const st_tok = b.shr(R(t), 2);
+    const st_q = b.band(R(t), U(3));
+    const gtok = b.umin(R(b.add(R(tok_base), R(st_tok))), R(last_tok));
+    const aq_tok = b.add(R(b.add(R(b.param(8)), R(b.mul(R(gtok), R(b.param(4)))))), R(b.shl(R(st_q), 6)));
+    const ad_tok = b.add(R(b.param(9)), R(b.mul(R(gtok), R(b.param(5)))));
+    const as_tok = b.add(R(b.add(R(b.param(10)), R(b.mul(R(gtok), R(b.param(6)))))), R(b.shl(R(st_q), 3)));
+    const st_a = b.mul(R(st_tok), U(AT));
+    const wr = st_tok;
+    const wrow = b.add(R(wbase), R(b.mul(R(b.umin(R(b.add(R(row_base), R(wr))), R(last_row))), R(row_bytes))));
+    const ph = b.shr(R(st_q), 1);
+    const pi = b.band(R(st_q), U(1));
+    // (the three runs' byte offsets in a block: ql at 64 h, ql at 64 h +
+    // 32, qh at 128 + 32 h, each + 16 of the element half)
+    const oa = b.add(R(b.shl(R(ph), 6)), R(b.shl(R(pi), 4)));
+    const ohh = b.add(R(b.add(R(b.shl(R(ph), 5)), R(b.shl(R(pi), 4)))), U(128));
+    const sc_on = b.icmp(.u32, .eq, R(st_q), U(0));
+
+    const Loads = struct { aw: [4]V, ad: V, bs: V, raw: [3][5]V, sh: V, mul: V, sc: [5]V, dh: V, ssh: V, smul: V };
+    const LoadCtx = struct { W: u8, AQ: u8, AD: u8, AS: u8, aq: V, ad: V, as_: V, wrow: V, oa: V, oh: V, on: V };
+    // (the activations' loads go out a block ahead; the quants' and scales'
+    // after the block's products: ahead too, they held too many registers
+    // for sm_75)
+    const L = struct {
+        fn act(bb: *Builder, blk: V, x: LoadCtx, o: *Loads) void {
+            const aq = bb.add(R(x.aq), R(bb.shl(R(blk), 8)));
+            for (0..4) |i| o.aw[i] = bb.ldv(x.AQ, .u32, R(aq), @intCast(16 * i), 4);
+            o.ad = bb.ld(x.AD, .f32, R(bb.add(R(x.ad), R(bb.shl(R(blk), 2)))), 0, 5);
+            o.bs = bb.ldv(x.AS, .u32, R(bb.add(R(x.as_), R(bb.shl(R(blk), 5)))), 0, 2);
+        }
+        fn weights(bb: *Builder, blk: V, x: LoadCtx, o: *Loads) void {
+            const base = bb.add(R(x.wrow), R(bb.mul(R(blk), U(Q6_K_BLOCK))));
+            // (a block is 2-byte aligned: each run's words from the aligned
+            // words around them, joined at the store)
+            const off2 = bb.band(R(base), U(2));
+            o.sh = bb.shl(R(off2), 3);
+            o.mul = bb.shl(R(off2), 15);
+            const al = bb.sub(R(base), R(off2));
+            const ra = bb.add(R(al), R(x.oa));
+            const rh = bb.add(R(al), R(x.oh));
+            for (0..5) |w| {
+                o.raw[0][w] = bb.ld(x.W, .u32, R(ra), @intCast(4 * w), 5);
+                o.raw[1][w] = bb.ld(x.W, .u32, R(ra), @intCast(32 + 4 * w), 5);
+                o.raw[2][w] = bb.ld(x.W, .u32, R(rh), @intCast(4 * w), 5);
+            }
+            bb.if_(x.on);
+            o.ssh = o.sh;
+            o.smul = o.mul;
+            for (0..4) |q| o.sc[q] = bb.ld(x.W, .u32, R(al), @intCast(192 + 4 * q), 5);
+            o.sc[4] = bb.ld(x.W, .u32, R(al), 208, 4);
+            o.dh = bb.ld(x.W, .u32, R(base), 208, 4);
+            bb.endif();
+        }
+    };
+    const lx = LoadCtx{ .W = W, .AQ = AQ, .AD = AD, .AS = AS, .aq = aq_tok, .ad = ad_tok, .as_ = as_tok, .wrow = wrow, .oa = oa, .oh = ohh, .on = sc_on };
+
+    const StoreCtx = struct { sa: V, stt: V, sq: V, wr: V, ph: V, pi: V, on: V };
+    const Store = struct {
+        fn run(bb: *Builder, o: *const Loads, x: StoreCtx) void {
+            // activations at their chunks (thread t: sub-blocks 2 (t % 4) and + 1)
+            for (0..4) |i| {
+                const blk_in = bb.add(R(bb.shl(R(x.sq), 1)), U(@intCast(i / 2)));
+                const at_ = bb.add(R(x.sa), R(bb.shl(R(bb.add(R(bb.add(R(bb.shl(R(blk_in), 1)), U(@intCast(i % 2)))), R(bb.shr(R(blk_in), 2)))), 4)));
+                bb.sts(R(at_), SH.a, o.aw[i], 4);
+            }
+            bb.if_(bb.icmp(.u32, .eq, R(x.sq), U(0)));
+            bb.sts(R(bb.shl(R(x.stt), 2)), SH.ad, o.ad, 1);
+            bb.endif();
+            // the bsums 4 sq .. + 3 as f32
+            const fv = bb.k.vec(.f32, 4);
+            for (0..2) |wi| {
+                const wv = bb.as(.i32, at(o.bs, wi));
+                bb.set(at(fv, 2 * wi), .mov, .f32, R(bb.i2f(bb.bfeS(R(wv), U(0), 16))), NO, NO);
+                bb.set(at(fv, 2 * wi + 1), .mov, .f32, R(bb.i2f(bb.bfeS(R(wv), U(16), 16))), NO, NO);
+            }
+            bb.sts(R(bb.add(R(bb.shl(R(x.stt), 6)), R(bb.shl(R(x.sq), 4)))), SH.fb, fv, 4);
+            // the quants: quarter qq of half h is sub-block 4 h + qq; its
+            // words 4 pi .. + 3 one chunk (half pi of its slices)
+            var lo: [4]V = undefined;
+            var nx: [4]V = undefined;
+            var hb: [4]V = undefined;
+            for (0..4) |kk| {
+                lo[kk] = join6(bb, o.raw[0][kk], o.raw[0][kk + 1], o.sh, o.mul);
+                nx[kk] = join6(bb, o.raw[1][kk], o.raw[1][kk + 1], o.sh, o.mul);
+                hb[kk] = join6(bb, o.raw[2][kk], o.raw[2][kk + 1], o.sh, o.mul);
+            }
+            const nib = U(0x0f0f0f0f);
+            const three = U(0x03030303);
+            const wbase_ = bb.mul(R(x.wr), U(AT));
+            for (0..4) |qq| {
+                const v = bb.k.vec(.u32, 4);
+                for (0..4) |kk| {
+                    const src = if (qq % 2 == 0) lo[kk] else nx[kk];
+                    const low = if (qq < 2) bb.band(R(src), nib) else bb.band(R(bb.shr(R(src), 4)), nib);
+                    const high = bb.shl(R(bb.band(R(bb.shr(R(hb[kk]), @intCast(2 * qq))), three)), 4);
+                    bb.set(at(v, kk), .@"or", .u32, R(low), R(high), NO);
+                }
+                const sb_ = bb.add(R(bb.shl(R(x.ph), 2)), U(@intCast(qq)));
+                const at_ = bb.add(R(wbase_), R(bb.shl(R(bb.add(R(bb.add(R(bb.shl(R(sb_), 1)), R(x.pi))), R(bb.shr(R(sb_), 2)))), 4)));
+                bb.sts(R(at_), SH.w, v, 4);
+            }
+            // the row's scales (+ 128, and as f32) and d
+            bb.if_(x.on);
+            var sw: [4]V = undefined;
+            for (0..4) |q| sw[q] = bb.as(.i32, join6(bb, o.sc[q], o.sc[q + 1], o.ssh, o.smul));
+            const r64 = bb.shl(R(x.wr), 6);
+            for (0..4) |q| {
+                const vu = bb.k.vec(.u32, 4);
+                const vf = bb.k.vec(.f32, 4);
+                for (0..4) |jj| {
+                    const sc = bb.bfeS(R(sw[q]), U(@intCast(8 * jj)), 8);
+                    bb.set(at(vu, jj), .iadd, .u32, R(sc), U(128), NO);
+                    bb.set(at(vf, jj), .mov, .f32, R(bb.i2f(sc)), NO, NO);
+                }
+                bb.sts(R(r64), SH.su + @as(u32, @intCast(16 * q)), vu, 4);
+                bb.sts(R(r64), SH.fs + @as(u32, @intCast(16 * q)), vf, 4);
+            }
+            bb.sts(R(bb.shl(R(x.wr), 2)), SH.d, bb.half(o.dh, false), 1);
+            bb.endif();
+        }
+    };
+    const sx = StoreCtx{ .sa = st_a, .stt = st_tok, .sq = st_q, .wr = wr, .ph = ph, .pi = pi, .on = sc_on };
+
+    // this thread's outputs: token group tg's token l / 4, rows 2 j and
+    // 2 j + 1 of the warp's eight, each slice's sum
+    var acc: [MAX_TILE_GROUPS][8][2]V = undefined;
+    for (0..MAX_TILE_GROUPS) |tg| for (0..8) |sl| for (0..2) |i| {
+        acc[tg][sl][i] = b.mov(.f32, F(0));
+    };
+    const rb = b.add(R(b.shl(R(wp), 3)), R(g));
+    const rd = b.add(R(b.shl(R(wp), 3)), R(b.shl(R(j), 1)));
+    // (sub-block 2 j + q's chunk h, in a token's (or a row's) bytes)
+    var c_off: [2][2]V = undefined;
+    for (0..2) |q| for (0..2) |h| {
+        const blk_in = b.add(R(b.shl(R(j), 1)), U(@intCast(q)));
+        c_off[q][h] = b.shl(R(b.add(R(b.add(R(b.shl(R(blk_in), 1)), U(@intCast(h)))), R(b.shr(R(blk_in), 2)))), 4);
+    };
+    const a_tok = b.mul(R(g), U(AT));
+    const w_row = b.mul(R(rb), U(AT));
+
+    const blk = b.mov(.u32, U(0));
+    {
+        var x0: Loads = undefined;
+        L.act(&b, blk, lx, &x0);
+        L.weights(&b, blk, lx, &x0);
+        Store.run(&b, &x0, sx);
+        b.barrier();
+    }
+    b.loop();
+    {
+        const nxt = b.umin(R(b.add(R(blk), U(1))), R(b.sub(R(blocks), U(1))));
+        var x: Loads = undefined;
+        L.act(&b, nxt, lx, &x);
+        // the block's: the b row's scales + 128 for its sub-blocks 2 j and
+        // 2 j + 1 (both halves), the d rows' d, each group's d * ad
+        const suv = b.lds(.u32, R(b.add(R(b.shl(R(rb), 6)), R(b.shl(R(j), 4)))), SH.su, 4);
+        var dv: [2]V = undefined;
+        for (0..2) |i| dv[i] = b.lds(.f32, R(b.shl(R(b.add(R(rd), U(@intCast(i)))), 2)), SH.d, 1);
+        var ds: [MAX_TILE_GROUPS][2]V = undefined;
+        for (0..MAX_TILE_GROUPS) |tg| {
+            const adv = b.lds(.f32, R(b.shl(R(g), 2)), SH.ad + @as(u32, @intCast(tg * 32)), 1);
+            for (0..2) |i| ds[tg][i] = b.fmul(R(dv[i]), R(adv));
+        }
+        // step st = 4 sl + tg: slice sl's b fragments made at its first
+        // step; each step its loads and first products, the step before's
+        // second products, the epilogue of the step three back
+        var bq: [8][2]V = undefined;
+        var bl: [8][2]V = undefined;
+        var bh: [8][2]V = undefined;
+        var fsv: [8][2]V = undefined;
+        var av: [32][2]V = undefined;
+        var fbv: [32]V = undefined;
+        var q0: [32]V = undefined;
+        var l0: [32]V = undefined;
+        var h0: [32]V = undefined;
+        var qd: [32]V = undefined;
+        var ld_: [32]V = undefined;
+        var hd: [32]V = undefined;
+        for (0..32 + 3) |st| {
+            if (st < 32) {
+                const sl = st / 4;
+                const tg = st % 4;
+                if (tg == 0) {
+                    // slice sl's b fragments: the quant word of each chunk,
+                    // its scale + 128 (index 2 (2 j + q) + sl / 4), and the
+                    // products' hi and lo bytes
+                    for (0..2) |q| {
+                        const qw = b.lds(.u32, R(b.add(R(w_row), R(c_off[q][sl / 4]))), SH.w + @as(u32, @intCast(4 * (sl % 4))), 1);
+                        const sv = at(suv, @intCast(2 * q + sl / 4));
+                        const qe = b.band(R(qw), U(0x00ff00ff));
+                        const qo = b.band(R(b.shr(R(qw), 8)), U(0x00ff00ff));
+                        const pe = b.mul(R(qe), R(sv));
+                        const po = b.mul(R(qo), R(sv));
+                        bq[sl][q] = qw;
+                        bl[sl][q] = b.bor(R(b.band(R(pe), U(0x007f007f))), R(b.shl(R(b.band(R(po), U(0x007f007f))), 8)));
+                        bh[sl][q] = b.bor(R(b.band(R(b.shr(R(pe), 7)), U(0x007f007f))), R(b.shl(R(b.band(R(b.shr(R(po), 7)), U(0x007f007f))), 8)));
+                    }
+                    // the d rows' scales 2 sl and 2 sl + 1, as f32
+                    for (0..2) |i| fsv[sl][i] = b.lds(.f32, R(b.shl(R(b.add(R(rd), U(@intCast(i)))), 6)), SH.fs + @as(u32, @intCast(8 * sl)), 2);
+                }
+                const tb: u32 = @intCast(tg * 8 * AT);
+                for (0..2) |q| av[st][q] = b.lds(.u32, R(b.add(R(a_tok), R(c_off[q][sl / 4]))), SH.a + tb + @as(u32, @intCast(4 * (sl % 4))), 1);
+                fbv[st] = b.lds(.f32, R(b.shl(R(b.add(R(g), U(@intCast(tg * 8)))), 6)), SH.fb + @as(u32, @intCast(8 * sl)), 2);
+                q0[st] = b.k.mma(.s8u8, av[st][0], bq[sl][0], null);
+                l0[st] = b.k.mma(.s8u8, av[st][0], bl[sl][0], null);
+                h0[st] = b.k.mma(.s8u8, av[st][0], bh[sl][0], null);
+            }
+            if (st >= 3) {
+                const e = st - 3;
+                const sl = e / 4;
+                const tg = e % 4;
+                const fb0 = at(fbv[e], 0);
+                const fb1 = at(fbv[e], 1);
+                var iv: [2]V = undefined;
+                var fo: [2]V = undefined;
+                var z: [2]V = undefined;
+                for (0..2) |i| iv[i] = b.op3(.imad, .i32, R(b.op2(.isub, .i32, R(at(hd[e], @intCast(i))), R(at(qd[e], @intCast(i))))), I(128), R(at(ld_[e], @intCast(i))));
+                for (0..2) |i| fo[i] = b.fadd(R(b.fmul(R(fb0), R(at(fsv[sl][i], 0)))), R(b.fmul(R(fb1), R(at(fsv[sl][i], 1)))));
+                for (0..2) |i| z[i] = b.fsub(R(b.i2f(iv[i])), R(b.fmul(F(32.0), R(fo[i]))));
+                for (0..2) |i| b.set(acc[tg][sl][i], .fadd, .f32, R(acc[tg][sl][i]), R(b.fmul(R(ds[tg][i]), R(z[i]))), NO);
+            }
+            if (st >= 1 and st <= 32) {
+                const p = st - 1;
+                const sl = p / 4;
+                qd[p] = b.k.mma(.s8u8, av[p][1], bq[sl][1], q0[p]);
+                ld_[p] = b.k.mma(.s8u8, av[p][1], bl[sl][1], l0[p]);
+                hd[p] = b.k.mma(.s8u8, av[p][1], bh[sl][1], h0[p]);
+            }
+        }
+        L.weights(&b, nxt, lx, &x);
+        b.barrier();
+        Store.run(&b, &x, sx);
+        b.barrier();
         b.set(blk, .iadd, .u32, R(blk), U(1), NO);
         b.brk(b.icmp(.u32, .ge, R(blk), R(blocks)));
     }
@@ -3904,8 +4221,8 @@ fn testTiledOn(where: Where2, caps: Caps, format: Format, groups: u32, tokens: u
 }
 
 /// The tensor-core kernel (matrixMma) as testTiledOn tests the tiled one.
-fn testMmaOn(where: Where2, caps: Caps, tokens: u32, rows: u32, blocks: u32, extreme: bool) !void {
-    return testTiledWith(where, caps, .q4_k, MAX_TILE_GROUPS, tokens, rows, blocks, extreme, true);
+fn testMmaOn(where: Where2, caps: Caps, format: Format, tokens: u32, rows: u32, blocks: u32, extreme: bool) !void {
+    return testTiledWith(where, caps, format, MAX_TILE_GROUPS, tokens, rows, blocks, extreme, true);
 }
 
 const Where2 = enum { interp, rtx };
@@ -3988,25 +4305,32 @@ test "tiled Q4_K and Q6_K x Q8_K: the CPU's bits, any tokens and rows, odd block
     }
 }
 
-test "tensor-core (mma) Q4_K x Q8_K: the CPU's bits, any tokens and rows, the sums at their bounds" {
-    try testMmaOn(.interp, caps32(true, 32), 40, 70, 3, false);
-    try testMmaOn(.interp, caps32(false, 32), 13, 33, 7, false);
-    try testMmaOn(.interp, caps32(true, 32), 1, 1, 2, false);
-    try testMmaOn(.interp, caps32(true, 32), 64, 32, 30, false);
-    try testMmaOn(.interp, caps32(true, 32), 6, 9, 3, true);
+test "tensor-core (mma) Q4_K and Q6_K x Q8_K: the CPU's bits, any tokens and rows, odd blocks two bytes off, the sums at their bounds" {
+    for ([_]Format{ .q4_k, .q6_k }) |f| {
+        try testMmaOn(.interp, caps32(true, 32), f, 40, 70, 3, false);
+        try testMmaOn(.interp, caps32(false, 32), f, 13, 33, 7, false);
+        try testMmaOn(.interp, caps32(true, 32), f, 1, 1, 2, false);
+        try testMmaOn(.interp, caps32(true, 32), f, 64, 32, 30, false);
+        // (Q6_K's: quants 63, scales -128, |I| 32772096: past 2^24, so its
+        // conversion rounds, as the CPU's does)
+        try testMmaOn(.interp, caps32(true, 32), f, 6, 9, 3, true);
+    }
     // (no mma: refused, the tiled kernel is the caller's)
     var c = caps32(true, 32);
     c.mma = false;
     try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), c, .q4_k));
-    try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), caps32(true, 32), .q6_k));
+    try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), c, .q6_k));
+    try std.testing.expectError(error.Unsupported, matrixMma(testStorage(), caps32(true, 32), .q8_0));
 }
 
-test "tensor-core (mma) Q4_K on the emulated RTX 2080 Ti (IMMA.8816 in sm120_emu): the CPU's bits" {
+test "tensor-core (mma) Q4_K and Q6_K on the emulated RTX 2080 Ti (IMMA.8816 in sm120_emu): the CPU's bits" {
     Rtx.sm = .sm_75;
     defer Rtx.sm = .sm_120;
     const caps = gpu.nvidia_device.emuCapsFor(.sm_75);
-    try testMmaOn(.rtx, caps, 37, 40, 3, false);
-    try testMmaOn(.rtx, caps, 9, 35, 7, true);
+    for ([_]Format{ .q4_k, .q6_k }) |f| {
+        try testMmaOn(.rtx, caps, f, 37, 40, 3, false);
+        try testMmaOn(.rtx, caps, f, 9, 35, 7, true);
+    }
 }
 
 test "tiled Q4_K and Q6_K on the emulated RTX 2080 Ti and RTX 5070: the CPU's bits" {

@@ -1168,6 +1168,25 @@ test "locate: a prompt's tiled and tensor-core matrices made wrong are found and
     corrupt.code = 0;
 }
 
+test "locate: Q6_K on the tensor cores too (mma_q6): the CPU's bits through the model; made wrong, found and named" {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
+    var corrupt = Corrupt{ .inner = makeDevice(.ideal) };
+    var backend = try Backend.init(corrupt.device(), plan, &fixture.index, fixture.source(), .{ .max_batch = 16, .mma_q6 = true }, &work);
+    defer backend.deinit();
+    std.debug.print("locate (Q6_K on the tensor cores), nothing wrong:\n", .{});
+    try std.testing.expect((try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)) == null);
+    corrupt.code = backend.k.q6k_mma.?.code.gpu;
+    corrupt.binding = 4;
+    corrupt.word = 3;
+    std.debug.print("locate, the tensor cores' Q6_K matrix made wrong:\n", .{});
+    const w = (try backend.locate(LIMITS, cpuReference(), .{ .tokens = &prompt }, CONTEXT, 0, sayLine)).?;
+    try std.testing.expectEqual(@as(?u8, 1), w.layer);
+    try std.testing.expectEqualStrings("matrix q6k mma", w.kernel);
+    corrupt.code = 0;
+}
+
 test "locate on discrete memory: VRAM without CPU views read back through the copy kernel; a kernel made wrong is found" {
     try fixture.initialize();
     const plan = &fixture.plan;
