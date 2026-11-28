@@ -1942,7 +1942,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (byte == 0) parts += 1;
                 }
                 if (parts != expressions) return error.InvalidChangeRecord;
-                if (index.unique and (expressions != 0 or index.predicate.len != 0)) return error.InvalidChangeRecord;
+                // Unique indexes over expressions (B11 wave 6) are valid;
+                // a unique partial index never is.
+                if (index.unique and index.predicate.len != 0) return error.InvalidChangeRecord;
                 // A hash index has one key element, no ordering options, no
                 // INCLUDE columns and is never unique.
                 if (index.hash) {

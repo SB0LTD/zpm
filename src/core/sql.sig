@@ -14586,6 +14586,11 @@ pub fn Database(comptime config: Config) type {
             // COLUMN TYPE re-binds them, wave 6) into each index's key
             // program before any tree is built.
             _ = try self.compileKeyPrograms(index, snap, true);
+            // A unique index over expressions needs their values at every
+            // write: one outside the key-program subset is 0A000.
+            for (copy.indexes[0..copy.index_count]) |*created| {
+                if (created.unique and created.expressions.len != 0 and !created.ordersExpressions()) return error.UnsupportedStatement;
+            }
             if (alter.command == .create_index and copy.index_count != 0) try S.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
@@ -16112,13 +16117,7 @@ pub fn Database(comptime config: Config) type {
             // UNIQUE indexes (CREATE UNIQUE INDEX) probe their own entries.
             for (table.indexes[0..table.index_count], 0..) |*index, which| {
                 if (!index.unique) continue;
-                if (old) |previous| {
-                    var changed = false;
-                    for (index.keyColumns()) |column| {
-                        if (@as(V.CellTag, previous[column]) != @as(V.CellTag, cells[column]) or V.compare(&previous[column], &cells[column]) != 0) changed = true;
-                    }
-                    if (!changed) continue;
-                }
+                if (old) |previous| if (!S.indexKeyChanged(index, previous, cells)) continue;
                 if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                 switch (try S.indexUniqueCheck(table, which, cells, own_slot, snap, self.session.control)) {
                     .free => {},

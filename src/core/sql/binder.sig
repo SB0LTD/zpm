@@ -247,6 +247,43 @@ pub fn Binder(comptime config: types.Config) type {
             return error.InvalidColumnReference;
         }
 
+        /// A unique index whose plain columns are exactly `used` and whose
+        /// expression elements are exactly `expressions` (PostgreSQL's
+        /// infer_arbiter_indexes over index expressions; 42P10 otherwise).
+        fn inferExpressionArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, expressions: []const u16) Error!Arbiter {
+            for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
+                if (!index.unique or !index.ordersExpressions()) continue;
+                var elements: [config.columns]KeyElement = undefined;
+                keyElements(context, table, index, &elements);
+                var plain: usize = 0;
+                var exact = true;
+                var matched: [config.columns]bool = @splat(false);
+                for (elements[0..index.key_count]) |element| {
+                    if (element.column != S.expression_key) {
+                        plain += 1;
+                        exact = exact and used[element.column];
+                        continue;
+                    }
+                    if (element.expr == none) {
+                        exact = false;
+                        continue;
+                    }
+                    var found = false;
+                    for (expressions, 0..) |id, position| if (!matched[position] and sameIndexExpr(context, id, element.expr, 0)) {
+                        matched[position] = true;
+                        found = true;
+                        break;
+                    };
+                    exact = exact and found;
+                }
+                var used_count: usize = 0;
+                for (used) |flag| used_count += @intFromBool(flag);
+                if (!exact or plain != used_count or plain + expressions.len != index.key_count) continue;
+                return .{ .index = which };
+            }
+            return error.InvalidColumnReference;
+        }
+
         fn sameColumnSet(columns: []const u8, used: *const [config.columns]bool) bool {
             var count: usize = 0;
             for (used) |flag| {
@@ -5518,15 +5555,21 @@ pub fn Binder(comptime config: types.Config) type {
                     // resolves ON CONSTRAINT through pg_constraint only (42704).
                     return error.UndefinedObject;
                 };
-            } else if (conflict.column_count != 0) {
+            } else if (conflict.column_count + conflict.expression_count != 0) {
                 var used: [config.columns]bool = @splat(false);
                 for (conflict.columns[0..conflict.column_count]) |ident| used[try columnIndex(context, entry, ident)] = true;
-                out.arbiter = try inferArbiter(entry, &used);
+                if (conflict.expression_count != 0) {
+                    // Expression elements infer a unique expression index
+                    // (wave 6): every element matches, in any order.
+                    const scope = tableScope(context, index);
+                    for (conflict.expressions[0..conflict.expression_count]) |id| try typeExpr(context, &scope, id);
+                    out.arbiter = try inferExpressionArbiter(context, index, entry, &used, conflict.expressions[0..conflict.expression_count]);
+                } else out.arbiter = try inferArbiter(entry, &used);
             } else if (conflict.action == .update) return error.Syntax else {
                 out.arbiter = .any;
             }
             out.action = conflict.action;
-            out.inferred = conflict.constraint == null and conflict.column_count == 0;
+            out.inferred = conflict.constraint == null and conflict.column_count == 0 and conflict.expression_count == 0;
             if (conflict.action != .update) return;
             var scope = tableScope(context, index);
             if (table_alias) |name| {
@@ -7650,6 +7693,30 @@ pub fn Binder(comptime config: types.Config) type {
             return count;
         }
 
+        /// PostgreSQL FigureIndexColname of an expression element's text: a
+        /// call's function name, a cast's operand name, coalesce, nullif or
+        /// case; otherwise `expr`.
+        fn expressionColumnName(context: *const Context, text: []const u8) V.Name {
+            var sub = context.*;
+            sub.source = text;
+            const id = P.parseExpression(text, context.pool) catch return literalName("expr");
+            return figureColumnName(&sub, id, 0) orelse literalName("expr");
+        }
+
+        fn figureColumnName(context: *const Context, id: u16, depth: usize) ?V.Name {
+            if (id == none or depth > 8) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .column => if (n.name.len != 0) toName(context, n.name) else null,
+                .function => if (n.name.len != 0) toName(context, n.name) else null,
+                .cast => figureColumnName(context, n.a, depth + 1) orelse literalName(types.typeInfo(types.dataTypeOf(n.cast_type)).name),
+                .coalesce => literalName("coalesce"),
+                .nullif => literalName("nullif"),
+                .case_expr => literalName("case"),
+                else => null,
+            };
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;
@@ -7662,31 +7729,43 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
-        /// PostgreSQL ChooseIndexName: table_col1_col2_idx (`expr` for an
-        /// expression element), `key` for unique indexes, numbered until free.
-        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const u8, unique: bool, taken: []const S.Index) V.Name {
+        /// PostgreSQL ChooseIndexName for an index that is not a constraint:
+        /// table_col1_col2_idx, numbered until free. ChooseIndexColumnNames
+        /// (wave 6 planner): an expression element takes FigureIndexColname
+        /// of its text (`lower`, a cast's column, `coalesce`, else `expr`),
+        /// and a name equal to an earlier one gets the first free number
+        /// (lower, lower1).
+        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const u8, expression_texts: []const u8, taken: []const S.Index) V.Name {
             var name2: [256]u8 = undefined;
             var length: usize = 0;
-            var expressions: usize = 0;
+            var names: [config.columns]V.Name = undefined;
+            var parts = std_split(expression_texts);
             for (columns, 0..) |column, position| {
                 if (position != 0) {
                     name2[length] = '_';
                     length += 1;
                 }
-                const part = if (column == S.expression_key) "expr" else table_columns[column].name.slice();
+                const origin = if (column == S.expression_key) expressionColumnName(context, parts.next() orelse "") else table_columns[column].name;
+                var current = origin;
+                var suffix: usize = 1;
+                while (true) : (suffix += 1) {
+                    var clash = false;
+                    for (names[0..position]) |*previous| clash = clash or types.same(previous.slice(), current.slice());
+                    if (!clash) break;
+                    var digits: [20]u8 = undefined;
+                    const text = std.fmt.bufPrint(&digits, "{d}", .{suffix}) catch break;
+                    current = origin;
+                    const room = @min(text.len, current.bytes.len - current.len);
+                    @memcpy(current.bytes[current.len..][0..room], text[0..room]);
+                    current.len += room;
+                }
+                names[position] = current;
+                const part = current.slice();
                 const take = @min(part.len, name2.len - length);
                 @memcpy(name2[length..][0..take], part[0..take]);
                 length += take;
-                // ChooseIndexColumnNames: expr, expr1, expr2, ...
-                if (column == S.expression_key) {
-                    if (expressions != 0 and length < name2.len) {
-                        name2[length] = @intCast('0' + expressions % 10);
-                        length += 1;
-                    }
-                    expressions += 1;
-                }
             }
-            const label: []const u8 = if (unique) "key" else "idx";
+            const label: []const u8 = "idx";
             var pass: usize = 0;
             while (true) : (pass += 1) {
                 var buffer: [24]u8 = undefined;
@@ -7775,9 +7854,11 @@ pub fn Binder(comptime config: types.Config) type {
                 definition.predicate.len = text.len;
                 @memcpy(definition.predicate.bytes[0..text.len], text);
             }
-            // A unique index over expressions or with a predicate needs
-            // per-row evaluation at every write: outside the subset.
-            if (create.unique and (expressions.len != 0 or definition.predicate.len != 0)) return error.UnsupportedStatement;
+            // A unique index with a predicate needs per-row evaluation at
+            // every write: outside the subset. One over expressions checks
+            // their key-program values (wave 6; 0A000 by the engine when
+            // they compile to none).
+            if (create.unique and definition.predicate.len != 0) return error.UnsupportedStatement;
             if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
@@ -7785,7 +7866,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.if_not_exists) return .{ .noop = .create_index };
                     return described;
                 }
-            } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), create.unique, entry.indexes[0..entry.index_count]);
+            } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
             if (entry.index_count == S.index_capacity or !S.index_storage) return error.IndexCapacity;
             var out = alterOf(context, index, .create_index);
             out.extras.indexes[out.extras.index_count] = definition;
@@ -15092,7 +15173,7 @@ pub fn Binder(comptime config: types.Config) type {
                     key.* += offset;
                 };
                 for (copy.includes[0..copy.include_count]) |*key| key.* += offset;
-                copy.name = chooseIndexName(context, out.name.slice(), out.namespace, out.columns[0..out.count], copy.keyColumns(), copy.unique, out.extras.indexes[0..out.extras.index_count]);
+                copy.name = chooseIndexName(context, out.name.slice(), out.namespace, out.columns[0..out.count], copy.keyColumns(), copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
                 out.extras.indexes[out.extras.index_count] = copy;
                 out.extras.index_count += 1;
             };

@@ -1059,6 +1059,10 @@ pub fn Ast(comptime config: types.Config) type {
             assignments: [config.columns]Assignment = undefined,
             count: usize = 0,
             where: u16 = none,
+            /// Expression elements of the inference target (B11 wave 6:
+            /// `ON CONFLICT (lower(email))` infers a unique expression index).
+            expressions: [config.columns]u16 = undefined,
+            expression_count: usize = 0,
         };
 
         pub const Insert = struct {

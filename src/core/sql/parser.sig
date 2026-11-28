@@ -3263,9 +3263,19 @@ pub fn Parser(comptime config: types.Config) type {
                 var conflict: Ast.OnConflict = .{};
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
-                        if (conflict.column_count == config.columns) return error.ColumnCapacity;
-                        conflict.columns[conflict.column_count] = try self.identifier();
-                        conflict.column_count += 1;
+                        if (conflict.column_count + conflict.expression_count == config.columns) return error.ColumnCapacity;
+                        // index_elem: a column, `(expression)` or a call.
+                        if (try self.takeSymbol(.lparen)) {
+                            conflict.expressions[conflict.expression_count] = try self.expression();
+                            conflict.expression_count += 1;
+                            try self.expectSymbol(.rparen);
+                        } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                            conflict.expressions[conflict.expression_count] = try self.expression();
+                            conflict.expression_count += 1;
+                        } else {
+                            conflict.columns[conflict.column_count] = try self.identifier();
+                            conflict.column_count += 1;
+                        }
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);

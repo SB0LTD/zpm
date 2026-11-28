@@ -1209,9 +1209,15 @@ pub fn Storage(comptime config: types.Config) type {
         /// Entry bytes including the expression element values (B11 wave
         /// 6); an expression's error propagates.
         fn keyBytes(index: *const Index, cells: []const V.Cell) Error!usize {
+            const bytes = entryBytes(index, cells);
+            if (!index.ordersExpressions()) return bytes;
+            return bytes + try expressionBytes(index, cells);
+        }
+
+        noinline fn expressionBytes(index: *const Index, cells: []const V.Cell) Error!usize {
             var values: [KeyPrograms.element_capacity]V.Cell = undefined;
             const count = try expressionValues(index, cells, &values);
-            var bytes = entryBytes(index, cells);
+            var bytes: usize = 0;
             for (values[0..count]) |*value| bytes += cellBytes(value);
             return bytes;
         }
@@ -1276,6 +1282,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         fn sameColumns(columns: []const u8, left: *const [config.columns]V.Cell, right: *const [config.columns]V.Cell) bool {
             for (columns) |column| {
+                if (column == expression_key) continue;
                 if (V.compare(&left[column], &right[column]) != 0) return false;
             }
             return true;
@@ -1384,14 +1391,15 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return .free;
             const index = &table.indexes[which];
+            if (index.ordersExpressions()) return expressionUniqueCheck(table, which, cells, own_slot, snap, control);
             if (!index.nulls_not_distinct) for (index.keyColumns()) |column| {
-                if (cells[column] == .null_value) return .free;
+                if (column != expression_key and cells[column] == .null_value) return .free;
             };
             if (!hasIndexHash(table, which)) return scanUnique(table, index.keyColumns(), cells, own_slot, snap, control);
             var waiting: ?u16 = null;
             if (!index.hash) {
                 // Every candidate is an entry with an equal key: a range of
-                // the tree (unique indexes have plain key columns only).
+                // the tree (plain key columns here).
                 var span: Span = undefined;
                 plainSpan(index, cells, &span);
                 var scan = indexScan(table, which, &span, false);
@@ -1415,6 +1423,95 @@ pub fn Storage(comptime config: types.Config) type {
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
+        }
+
+        /// UNIQUE check of an index with expression elements (B11 wave 6):
+        /// their values are the ones the key program computes for the new
+        /// row; candidates are the tree's entries with an equal key.
+        noinline fn expressionUniqueCheck(table: *const Table, which: usize, cells: *const [config.columns]V.Cell, own_slot: u32, snap: Snapshot, control: ?*types.ExecutionControl) Error!KeyState {
+            var row_scratch: VersionRowScratch = undefined;
+            const index = &table.indexes[which];
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            _ = try expressionValues(index, cells, &values);
+            if (!index.nulls_not_distinct) {
+                var ordinal: usize = 0;
+                for (index.keyColumns()) |column| {
+                    if (column == expression_key) {
+                        if (values[ordinal] == .null_value) return .free;
+                        ordinal += 1;
+                    } else if (cells[column] == .null_value) return .free;
+                }
+            }
+            if (!hasIndexHash(table, which)) return scanUniqueKey(table, index, cells, &values, own_slot, snap, control);
+            var waiting: ?u16 = null;
+            var span: Span = undefined;
+            keySpan(index, cells, &values, &span);
+            var scan = indexScan(table, which, &span, false);
+            while (scanNext(table, which, &scan)) |entry| {
+                if (control) |accounting| try accounting.checkpoint();
+                const version = &table.versions[entry];
+                if (version.rowSlot() == own_slot) continue;
+                if (!sameKey(index, borrowVersionRow(table, entry, &row_scratch), cells, &values)) continue;
+                if (classify(version, entry, snap, &waiting)) |state| return state;
+            }
+            return if (waiting) |slot| .{ .wait = slot } else .free;
+        }
+
+        /// Every key element of `cells` (a row in column order) as an
+        /// equality span; expression elements from `values` (B11 wave 6).
+        fn keySpan(index: *const Index, cells: *const [config.columns]V.Cell, values: *const [KeyPrograms.element_capacity]V.Cell, span: *Span) void {
+            span.* = .{};
+            var ordinal: usize = 0;
+            for (index.keyColumns()) |column| {
+                if (column == expression_key) {
+                    if (!index.ordersExpressions()) return;
+                    span.cells[span.eq] = values[ordinal];
+                    ordinal += 1;
+                } else span.cells[span.eq] = cells[column];
+                span.eq += 1;
+            }
+        }
+
+        /// Whether version row `row` has the key of `cells` / `values` in
+        /// every element (a unique index's candidates).
+        fn sameKey(index: *const Index, row: *const VersionRow, cells: *const [config.columns]V.Cell, values: *const [KeyPrograms.element_capacity]V.Cell) bool {
+            var ordinal: usize = 0;
+            for (index.keyColumns()) |column| {
+                if (column == expression_key) {
+                    if (index.ordersExpressions() and expressionOrder(index, ordinal, row, &values[ordinal], 0) != 0) return false;
+                    ordinal += 1;
+                    continue;
+                }
+                if (V.compare(&row[column], &cells[column]) != 0) return false;
+            }
+            return true;
+        }
+
+        fn scanUniqueKey(table: *const Table, index: *const Index, cells: *const [config.columns]V.Cell, values: *const [KeyPrograms.element_capacity]V.Cell, own_slot: u32, snap: Snapshot, control: ?*types.ExecutionControl) Error!KeyState {
+            var row_scratch: VersionRowScratch = undefined;
+            var waiting: ?u16 = null;
+            for (table.versions[0..table.version_high], 0..) |*version, entry| {
+                if (control) |accounting| try accounting.checkpoint();
+                if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
+                if (!sameKey(index, borrowVersionRow(table, entry, &row_scratch), cells, values)) continue;
+                if (classify(version, entry, snap, &waiting)) |state| return state;
+            }
+            return if (waiting) |slot| .{ .wait = slot } else .free;
+        }
+
+        /// Whether an update changed any key element of index `index`
+        /// (expression elements by their values, B11 wave 6).
+        pub fn indexKeyChanged(index: *const Index, old: *const [config.columns]V.Cell, new: *const [config.columns]V.Cell) bool {
+            var ordinal: usize = 0;
+            for (index.keyColumns()) |column| {
+                if (column == expression_key) {
+                    if (index.ordersExpressions() and expressionRowsOrder(index, ordinal, old, new, 0) != 0) return true;
+                    ordinal += 1;
+                    continue;
+                }
+                if (@as(V.CellTag, old[column]) != @as(V.CellTag, new[column]) or V.compare(&old[column], &new[column]) != 0) return true;
+            }
+            return false;
         }
 
         // ---- ordered (btree) index trees (B11 wave 5) -----------------------

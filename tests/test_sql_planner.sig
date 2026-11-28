@@ -625,8 +625,94 @@ fn alterFamilies() !void {
     try expect(&with, "SELECT * FROM s1", "1");
 }
 
+/// UNIQUE indexes over expressions: 23505 on INSERT and UPDATE through the
+/// expression's values, NULLs distinct unless NULLS NOT DISTINCT, an
+/// UPDATE keeping the value, CREATE over duplicates, ON CONFLICT with no
+/// target and with an expression target, waits for a concurrent writer of
+/// the same value. Checked against native PostgreSQL 18.7.
+fn uniqueExpressions() !void {
+    try both("CREATE TABLE ux (id INT PRIMARY KEY, email TEXT, n INT)");
+    try both("INSERT INTO ux VALUES (1, 'A@x', 1), (2, 'b@x', 2), (3, NULL, 3), (4, NULL, 4)");
+    try both("CREATE UNIQUE INDEX ux_email ON ux (lower(email))");
+    try rejectsBoth("INSERT INTO ux VALUES (5, 'a@X', 1)", error.PrimaryKeyViolation);
+    try rejectsBoth("UPDATE ux SET email = 'B@X' WHERE id = 1", error.PrimaryKeyViolation);
+    try both("UPDATE ux SET email = 'a@X' WHERE id = 1");
+    try both("INSERT INTO ux VALUES (6, NULL, 1)");
+    try rejectsBoth("INSERT INTO ux VALUES (7, 'C@x', 7), (8, 'c@X', 8)", error.PrimaryKeyViolation);
+    const rows = "SELECT id, email, n FROM ux ORDER BY id";
+    try modify("INSERT INTO ux VALUES (7, 'B@x', 7), (8, 'd@x', 8) ON CONFLICT DO NOTHING RETURNING id", true, rows);
+    try expect(&with, "SELECT id, email FROM ux ORDER BY id", "1|a@X;2|b@x;3|NULL;4|NULL;6|NULL;8|d@x");
+    try rejectsBoth("CREATE UNIQUE INDEX ux_odd ON ux ((n % 2))", error.PrimaryKeyViolation);
+    try rejectsBoth("CREATE UNIQUE INDEX ux_nn ON ux (lower(email)) NULLS NOT DISTINCT", error.PrimaryKeyViolation);
+    try both("CREATE UNIQUE INDEX ux_pair ON ux (n, upper(email))");
+    try both("INSERT INTO ux VALUES (9, 'Z', 4)");
+    try rejectsBoth("INSERT INTO ux VALUES (10, 'z', 4)", error.PrimaryKeyViolation);
+    try expect(&with, "SELECT indexname FROM pg_indexes WHERE tablename = 'ux' ORDER BY 1", "ux_email;ux_pair;ux_pkey");
+    try modify("INSERT INTO ux VALUES (11, 'e@x', 1) ON CONFLICT (lower(email)) DO NOTHING RETURNING id", true, rows);
+    try modify("INSERT INTO ux VALUES (12, 'E@X', 1) ON CONFLICT (lower(email)) DO UPDATE SET n = ux.n + 100 RETURNING id, n", true, rows);
+    try expect(&with, rows, "1|a@X|1;2|b@x|2;3|NULL|3;4|NULL|4;6|NULL|1;8|d@x|8;9|Z|4;11|e@x|101");
+    // An inference target no unique index matches is 42P10.
+    try rejectsBoth("INSERT INTO ux VALUES (13, 'q', 1) ON CONFLICT (upper(email)) DO NOTHING", error.InvalidColumnReference);
+    // A concurrent writer of the same value: the second waits, then fails
+    // after the first commits.
+    const first = try with.begin();
+    const second = try with.begin();
+    var out: [256]u8 = undefined;
+    _ = try statementOn(&with, first, "INSERT INTO ux VALUES (20, 'Same@x', 20)", &out);
+    try parks(&with, second, "INSERT INTO ux VALUES (21, 'same@X', 21)");
+    try commitWith(first);
+    if (resumed(&with, second, "INSERT INTO ux VALUES (21, 'same@X', 21)", &out)) |_| return error.InvalidStatementAccepted else |err| try check(err == error.PrimaryKeyViolation);
+    with.abort(second);
+    try plain("INSERT INTO ux VALUES (20, 'Same@x', 20)");
+    try agree(rows);
+    try replicated(rows);
+    try valid(&with, "ux");
+    try valid(&replica, "ux");
+    try agreeIndexed("SELECT id FROM ux WHERE lower(email) = 'same@x'", true);
+    // An expression outside the key-program subset cannot be checked.
+    try rejects(&with, "CREATE UNIQUE INDEX ux_len ON ux (length(email))", error.UnsupportedStatement);
+}
+
+/// Names of unnamed expression indexes (PostgreSQL ChooseIndexColumnNames)
+/// and CREATE TABLE ... LIKE INCLUDING INDEXES: copied expression indexes
+/// re-bind at the copy's column positions and keep ordering, uniqueness
+/// and admission. Checked against native PostgreSQL 18.7.
+fn expressionCatalog() !void {
+    try both("CREATE TABLE nm (id INT, t TEXT, u TEXT, g INT)");
+    try both("CREATE UNIQUE INDEX ON nm (id)");
+    try both("CREATE INDEX ON nm (lower(t), lower(u))");
+    try both("CREATE INDEX ON nm ((g::text), (g + 1), (id * 2))");
+    try both("CREATE INDEX ON nm (coalesce(t, u))");
+    try both("CREATE INDEX ON nm (upper(t), t)");
+    try both("CREATE INDEX ON nm ((1::text || t))");
+    try both("CREATE TABLE nm2 (z INT, LIKE nm INCLUDING INDEXES)");
+    try expect(&with, "SELECT indexname FROM pg_indexes WHERE tablename IN ('nm', 'nm2') ORDER BY 1", "nm2_coalesce_idx;nm2_expr_idx;nm2_g_expr_expr1_idx;nm2_id_idx;nm2_lower_lower1_idx;nm2_upper_t_idx;" ++
+        "nm_coalesce_idx;nm_expr_idx;nm_g_expr_expr1_idx;nm_id_idx;nm_lower_lower1_idx;nm_upper_t_idx");
+    try replicated("SELECT indexname FROM pg_indexes WHERE tablename IN ('nm', 'nm2') ORDER BY 1");
+    try both("DROP TABLE nm2");
+    try both("DROP TABLE nm");
+    try both("CREATE TABLE lx (id INT PRIMARY KEY, email TEXT, a INT)");
+    try both("CREATE INDEX lx_lower ON lx (lower(email))");
+    try both("CREATE UNIQUE INDEX lx_ua ON lx ((a * 10))");
+    try both("CREATE TABLE ly (z INT, LIKE lx INCLUDING INDEXES)");
+    try expect(&with, "SELECT indexname FROM pg_indexes WHERE tablename = 'ly' ORDER BY 1", "ly_expr_idx;ly_lower_idx;ly_pkey");
+    try both("INSERT INTO ly VALUES (0, 1, 'Q@x', 1), (0, 2, 'q@X', 2), (0, 3, 'r', 3)");
+    try rejectsBoth("INSERT INTO ly VALUES (0, 4, 's', 3)", error.PrimaryKeyViolation);
+    try agreeIndexed("SELECT id FROM ly WHERE lower(email) = 'q@x'", true);
+    try expect(&with, "SELECT id FROM ly WHERE lower(email) = 'q@x' ORDER BY id", "1;2");
+    try rejectsBoth("INSERT INTO ly VALUES (0, 5, 'big', 214748365)", error.IntegerOverflow);
+    try expect(&with, "SELECT count(*) FROM ly", "3");
+    try valid(&with, "ly");
+    try valid(&replica, "ly");
+    try replicated("SELECT z, id, email, a FROM ly ORDER BY id");
+    try both("DROP TABLE ly");
+    try both("DROP TABLE lx");
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try expressionCatalog();
+    try uniqueExpressions();
     try alterFamilies();
     try expressionIndexes();
     try expressionAlter();
