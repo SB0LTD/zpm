@@ -317,8 +317,10 @@ fn oraclePrograms() !void {
     try completes("CREATE RULE tdd_rule AS ON DELETE TO tdd_a DO INSTEAD NOTHING", .create_rule, 0);
     try completes("DELETE FROM tdd_a WHERE id=1", .delete, 0);
     try expectColumn("SELECT id FROM tdd_a ORDER BY id", "id", 23, "1;2;3;4;5");
-    try expect(proc_probe, "16388|tdd_fn|f|14|i|f|1|23|23;16389|tdd_proc|p|14|v|f|0|2278|;16390|tdd_trigger_fn|f|13002|v|f|0|2279|");
-    try expect(trigger_probe, "16391|16384|tdd_trigger|16390|7|O|0");
+    // tdd_a and tdd_b each take three OIDs (table, key index, key
+    // constraint) since constraints share the OID counter (wave 6).
+    try expect(proc_probe, "16390|tdd_fn|f|14|i|f|1|23|23;16391|tdd_proc|p|14|v|f|0|2278|;16392|tdd_trigger_fn|f|13002|v|f|0|2279|");
+    try expect(trigger_probe, "16393|16384|tdd_trigger|16392|7|O|0");
     try expect("SELECT schemaname, tablename, rulename, definition FROM pg_rules", "public|tdd_a|tdd_rule|CREATE RULE tdd_rule AS\n    ON DELETE TO public.tdd_a DO INSTEAD NOTHING;");
     try run("REVOKE EXECUTE ON FUNCTION tdd_trigger_fn() FROM PUBLIC");
     try sameState(&.{ proc_probe, trigger_probe, rule_probe, "SELECT id, g, v FROM tdd_a ORDER BY id", "SELECT tdd_fn(41)" });
@@ -371,9 +373,9 @@ fn sqlFunctions() !void {
     try fails("CREATE FUNCTION bad11(VARIADIC x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION bad12() RETURNS INT LANGUAGE SQL STRICT STRICT AS 'SELECT 1'", error.Syntax);
     // OR REPLACE keeps the OID; the result type and names cannot change.
-    try expect("SELECT oid FROM pg_proc WHERE proname = 'add1'", "16388");
+    try expect("SELECT oid FROM pg_proc WHERE proname = 'add1'", "16390");
     try run("CREATE OR REPLACE FUNCTION add1(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x+2'");
-    try expect("SELECT add1(2), oid, provolatile FROM pg_proc WHERE proname = 'add1'", "4|16388|v");
+    try expect("SELECT add1(2), oid, provolatile FROM pg_proc WHERE proname = 'add1'", "4|16390|v");
     try fails("CREATE OR REPLACE FUNCTION add1(x INT) RETURNS BIGINT LANGUAGE SQL AS 'SELECT 1'", error.InvalidFunctionDefinition);
     try fails("CREATE OR REPLACE FUNCTION add1(y INT) RETURNS INT LANGUAGE SQL AS 'SELECT y'", error.InvalidFunctionDefinition);
     try fails("CREATE OR REPLACE PROCEDURE add1(x INT) LANGUAGE SQL AS 'SELECT 1'", error.WrongObjectType);
@@ -605,7 +607,7 @@ fn triggers() !void {
     try rejects("DELETE FROM b WHERE false", error.RaiseException, "SELECT count(*) FROM b", "2");
     try rejects("TRUNCATE b", error.RaiseException, "SELECT count(*) FROM b", "2");
     try completes("UPDATE b SET id = id + 10", .update, 2);
-    try expect(trigger_probe, "16387|16384|a_bi|16386|23|O|0;16389|16384|a_skip|16388|7|O|0;16391|16384|a_bd|16390|11|O|0;16393|16384|a_ai|16392|5|O|0;16395|16384|a_bu|16394|19|O|0;16399|16397|b_bs|16396|42|O|0");
+    try expect(trigger_probe, "16388|16384|a_bi|16387|23|O|0;16390|16384|a_skip|16389|7|O|0;16392|16384|a_bd|16391|11|O|0;16394|16384|a_ai|16393|5|O|0;16396|16384|a_bu|16395|19|O|0;16401|16398|b_bs|16397|42|O|0");
     // Definition errors.
     try fails("CREATE TRIGGER x AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION nosuch()", error.UndefinedFunction);
     try run("CREATE FUNCTION plain() RETURNS INT LANGUAGE SQL AS 'SELECT 1'");
@@ -668,14 +670,14 @@ fn rules() !void {
     try fails("INSERT INTO r VALUES (1, 1) ON CONFLICT DO NOTHING", error.UnsupportedStatement);
     try fails("WITH d AS (DELETE FROM r RETURNING id) SELECT count(*) FROM d", error.UnsupportedStatement);
     try fails("DROP RULE nosuch ON r", error.UndefinedObject);
-    // PostgreSQL deparses the qualification (`(old.id < 3)`); it is shown
-    // as written here (pending native verification).
+    // PostgreSQL 18.7's deparsed qualifications (checked natively; catalog
+    // lane, wave 6). r's key constraint takes 16386.
     try expect(rule_probe,
-        \\16386|r_protect|4|t|CREATE RULE r_protect AS
+        \\16387|r_protect|4|t|CREATE RULE r_protect AS
         \\    ON DELETE TO public.r
-        \\   WHERE (OLD.id < 3) DO INSTEAD NOTHING;;16387|r_noins|3|t|CREATE RULE r_noins AS
+        \\   WHERE (old.id < 3) DO INSTEAD NOTHING;;16388|r_noins|3|t|CREATE RULE r_noins AS
         \\    ON INSERT TO public.r
-        \\   WHERE (NEW.v > 100) DO INSTEAD NOTHING;;16388|r_also|2|f|CREATE RULE r_also AS
+        \\   WHERE (new.v > 100) DO INSTEAD NOTHING;;16389|r_also|2|f|CREATE RULE r_also AS
         \\    ON UPDATE TO public.r DO NOTHING;
     );
     try sameState(&.{ rule_probe, "SELECT id, v FROM r ORDER BY id" });

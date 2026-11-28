@@ -229,6 +229,11 @@ PostgreSQL's node dump. pg_get_expr on proargdefaults is not resolved yet.
 - pg_attribute lists index attributes and the system columns (ctid, xmin,
   cmin, xmax, cmax, tableoid, with attnum < 0). attstattarget is NULL.
 - indclass uses PostgreSQL's default operator classes (btree and hash).
+- A COLLATE index element (collations lane) is stored as written. As
+  PostgreSQL's ComputeIndexAttrs strips a top-level COLLATE clause into
+  indcollation, `column COLLATE name` stays a simple attribute (indkey its
+  attnum, no indexprs entry) and `(expr) COLLATE name` keeps `expr` as the
+  expression. pg_get_indexdef's one-column form prints no COLLATE.
 
 **Other catalog changes.**
 
@@ -278,7 +283,8 @@ version, recorded against PostgreSQL 18.7:
 - psql 18.7: \d, \d+, \dt, \di, \dv, \ds, \df, \dn, \du and \dT;
 - pgJDBC 42.7.4 DatabaseMetaData: getTables, getColumns, getPrimaryKeys,
   getIndexInfo, getProcedures, getFunctions, getSchemas, the user types of
-  getTypeInfo, getProcedureColumns and getFunctionColumns;
+  getTypeInfo (table row types and their arrays included), getUDTs,
+  getProcedureColumns and getFunctionColumns;
 - Npgsql 8.0.5: composite and enum loading;
 - SQLAlchemy 2.0.36: PostgreSQL reflection;
 - Django 5.1.4 introspection, with psycopg 3.2.3 TypeInfo.
@@ -293,7 +299,6 @@ Still open:
 - ALTER INDEX ... RENAME is 0A000.
 - procost is not stored.
 - UNIQUE ... INCLUDE is 42601.
-- Table row types belong to the records lane.
 - regrole is not implemented.
 
 **Durability.** MATCH FULL is change-log constraint flag bit 5 (foreign keys

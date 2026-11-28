@@ -13995,7 +13995,9 @@ pub fn Database(comptime config: Config) type {
             return out[0..count];
         }
 
-        fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
+        /// noinline: its operator-vector texts stay out of the catalog
+        /// fill frames (the 4 MiB stack gate's fillSchemaViewRows chain).
+        noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;

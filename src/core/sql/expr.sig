@@ -748,36 +748,7 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },
-                .pg_get_expr => {
-                    // pg_node_tree values reference their definition; the
-                    // engine deparses it (B11 wave 6, catalog lane). Plain
-                    // text is returned, or deparsed again when pretty.
-                    const second = node(ctx, n.b).next;
-                    const third = if (second == none) none else node(ctx, second).next;
-                    var pretty = false;
-                    if (third != none) {
-                        const flag = try eval(ctx, third);
-                        if (flag == .null_value) return .null_value;
-                        pretty = flag.boolean;
-                    }
-                    const relation = try eval(ctx, second);
-                    if (relation == .null_value) return .null_value;
-                    const hook = ctx.session.sequences orelse return first;
-                    const render = hook.expression_text orelse return first;
-                    const target: u32 = @intCast(relation.integer & 0xffff_ffff);
-                    const text = first.text.slice();
-                    var buffer: [config.text_bytes]u8 = undefined;
-                    const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
-                        if (err != error.TextCapacity) return err;
-                        const region = ctx.session.value_bytes orelse return err;
-                        const available = region.available();
-                        const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
-                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
-                        region.used += used;
-                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
-                    }) orelse return first;
-                    return textCell(buffer[0..length]);
-                },
+                .pg_get_expr => return nodeTreeExpression(ctx, n, first),
                 .pg_get_indexdef => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const definition = hook.index_definition orelse return error.UnsupportedStatement;
@@ -1664,10 +1635,42 @@ pub fn Eval(comptime config: types.Config) type {
             }
         }
 
+        /// pg_get_expr: pg_node_tree values reference their definition; the
+        /// engine deparses it (B11 wave 6, catalog lane). Plain text is
+        /// returned, or deparsed again when pretty. noinline keeps its text
+        /// buffer out of catalogValue's frame.
+        noinline fn nodeTreeExpression(ctx: *const Context, n: *const ast.Node, first: V.Cell) Error!V.Cell {
+            const second = node(ctx, n.b).next;
+            const third = if (second == none) none else node(ctx, second).next;
+            var pretty = false;
+            if (third != none) {
+                const flag = try eval(ctx, third);
+                if (flag == .null_value) return .null_value;
+                pretty = flag.boolean;
+            }
+            const relation = try eval(ctx, second);
+            if (relation == .null_value) return .null_value;
+            const hook = ctx.session.sequences orelse return first;
+            const render = hook.expression_text orelse return first;
+            const target: u32 = @intCast(relation.integer & 0xffff_ffff);
+            const text = first.text.slice();
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
+                region.used += used;
+                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+            }) orelse return first;
+            return textCell(buffer[0..length]);
+        }
+
         /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
         /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
         /// a NULL key is 22004.
-        fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+        noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             const JB = @import("json_build.sig").JsonBuild(config);
             const object = n.func == .json_build_object or n.func == .jsonb_build_object;
             const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
