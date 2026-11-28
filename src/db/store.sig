@@ -2029,8 +2029,11 @@ pub fn Store(comptime Raw: type) type {
             fn pollExecution(context: ?*anyopaque) ExecutionError!void {
                 const self: *Connection = @ptrCast(@alignCast(context.?));
                 if (self.store.interrupt_poll) |poll| poll(self.store.interrupt_context, self.id);
-                if (self.cancel_requested) return error.QueryCanceled;
-                return self.checkExecutionTimeout();
+                if (self.cancel_requested) return self.described(error.QueryCanceled, "canceling statement due to user request", .{});
+                self.checkExecutionTimeout() catch |err| {
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
+                    return err;
+                };
             }
 
             fn checkExecutionTimeout(self: *const Connection) error{QueryCanceled, TransactionTimeout}!void {

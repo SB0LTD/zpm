@@ -15135,9 +15135,14 @@ pub fn Database(comptime config: Config) type {
                 },
             }
             _ = self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"{s}\"", .{name});
-            self.messages.put(.detail, "Key ");
-            self.appendKey(table, columns, cells, columns);
-            self.messages.append(.detail, " already exists.");
+            // An expression key's text is not kept: no DETAIL then.
+            var plain = true;
+            for (columns) |column| plain = plain and column < table.column_count;
+            if (plain) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(table, columns, cells, columns);
+                self.messages.append(.detail, " already exists.");
+            }
             _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
             return error.PrimaryKeyViolation;
         }
