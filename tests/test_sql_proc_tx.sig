@@ -718,16 +718,17 @@ fn searchCycle() !void {
     // instead of acting on the values' text, and a path longer than a text
     // value is 54000.
     try steps(0, &.{
-        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT * FROM (SELECT o, a FROM w) q ORDER BY o DESC", "E:0A000" },
+        // A DEPTH FIRST sequence is a real record[] (B11 wave 6), so it sorts
+        // outside its CTE too (checked against native PostgreSQL 18.7).
+        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT * FROM (SELECT o, a FROM w) q ORDER BY o DESC", "T:o,a;{(1),(2),(3)}|3;{(1),(2)}|2;{(1)}|1 C:SELECT 3" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT p FROM w UNION SELECT p FROM w ORDER BY 1", "E:0A000" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT p FROM w GROUP BY p ORDER BY p", "E:0A000" },
         .{ "WITH RECURSIVE w(a, n) AS (SELECT 1, 1.5::numeric UNION ALL SELECT a + 1, n + 1 FROM w WHERE a < 3) CYCLE n SET m USING p SELECT a FROM w ORDER BY p", "E:0A000" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT json_agg(p) FROM w", "E:0A000" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT p || 'x' FROM w", "E:0A000" },
-        // Native PostgreSQL 18.7 returns 2 and 3: record[] comparison of a
-        // search path with anonymous rows is still a documented deviation
-        // (42883 since the records lane, wave 6; 0A000 before).
-        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT a FROM w WHERE o > ARRAY[ROW(1)]", "E:42883" },
+        // record[] comparison of a DEPTH FIRST sequence with anonymous rows
+        // (B11 wave 6; checked against native PostgreSQL 18.7).
+        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT a FROM w WHERE o > ARRAY[ROW(1)]", "T:a;2;3 C:SELECT 2" },
         .{ "WITH RECURSIVE w(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM w WHERE a < 120) CYCLE a SET m USING p SELECT a, p FROM w ORDER BY a DESC LIMIT 1", "E:54000" },
     });
     // A path the statement never reads is never built.

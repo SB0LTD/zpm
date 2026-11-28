@@ -10659,7 +10659,9 @@ pub fn Binder(comptime config: types.Config) type {
             var at: usize = 0;
             if (def.search) {
                 def.ord_column = @intCast(user + count);
-                extras[count] = .{ .name = names[at], .ty = if (def.breadth) types.record_type else types.record_array_type };
+                // DEPTH FIRST's sequence is a real record[] of anonymous records
+                // (B11 wave 6), so it compares, sorts and converts as PostgreSQL's.
+                extras[count] = .{ .name = names[at], .ty = if (def.breadth) types.record_type else types.arrayType(.record).? };
                 count += 1;
                 at += 1;
             }
