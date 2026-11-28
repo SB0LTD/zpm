@@ -2457,6 +2457,7 @@ pub fn Database(comptime config: Config) type {
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
         temp_spaces: [config.temp_sessions]TempSpace = @splat(.{}),
+        pending_temp_namespaces: usize = 0,
 
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
@@ -3862,7 +3863,7 @@ pub fn Database(comptime config: Config) type {
             if (self.createsTemporary(original, parsed, snap)) {
                 if (parsed.* == .create_table and parsed.create_table.global_temp)
                     self.notice(.warning).parseTime().message("GLOBAL is deprecated in temporary table creation", .{}).send();
-                _ = try self.claimTempNamespace(snap);
+                _ = try self.claimTempNamespace(snap, true);
             }
             self.workspace.security_check = ast.none;
             // View check options belong to this statement only: a later
@@ -13639,8 +13640,8 @@ pub fn Database(comptime config: Config) type {
             // session's temporary schema is a catalog name.
             if (std.mem.eql(u8, name.slice(), "pg_temp")) {
                 const own = self.ownTempNamespace();
-                if (own != 0) return own;
-            } else for (&self.temp_spaces) |*space| if (self.temporarySchemaListed(space) and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
+                if (self.tempSpaceOf(own)) |index| if (tempNamespaceVisible(&self.temp_spaces[index], self.seq_snap)) return own;
+            } else for (&self.temp_spaces) |*space| if (tempNamespaceVisible(space, self.seq_snap) and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
             if (strict) return error.UndefinedSchema;
             return null;
         }
@@ -13650,7 +13651,8 @@ pub fn Database(comptime config: Config) type {
             for (catalog_module.namespaces) |known| {
                 if (oid == known.oid) return try self.writeNamespaceName(known.name, out);
             }
-            if (self.tempSpaceOf(oid)) |index| return try self.writeNamespaceName(self.temp_spaces[index].slice(), out);
+            if (self.tempSpaceOf(oid)) |index| if (tempNamespaceVisible(&self.temp_spaces[index], self.seq_snap))
+                return try self.writeNamespaceName(self.temp_spaces[index].slice(), out);
             var schemas: [K.relation_rows]K.SchemaFound = undefined;
             const count = self.catalog.visibleSchemas(self.seq_snap, &schemas);
             for (schemas[0..count]) |found| {
@@ -14704,7 +14706,7 @@ pub fn Database(comptime config: Config) type {
                     // Temporary schemas (F531), kept once claimed like
                     // PostgreSQL's pg_temp_N: the bootstrap superuser's, no ACL.
                     for (&self.temp_spaces) |*space| {
-                        if (!self.temporarySchemaListed(space)) continue;
+                        if (!tempNamespaceVisible(space, snapshot)) continue;
                         try sink.add(&.{ intCell(space.oid), nameCell(space.slice()), intCell(CO.bootstrap_role), .null_value });
                     }
                 },
@@ -15649,9 +15651,10 @@ pub fn Database(comptime config: Config) type {
                     if (reference.id == 0 or reference.id > table.column_count) return null;
                     const column = &table.columns[reference.id - 1];
                     if (column.default_kind != .default and column.default_kind != .generated) return null;
+                    const pool = @constCast(&self.workspace.nodes);
+                    if (try self.sequenceDefaultText(pool, column, self.seq_snap, out)) |length| return length;
                     const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
                     if (try self.deparseExpression(table, column.expression.slice(), top, column.typmod, false, pretty, out)) |length| return length;
-                    const pool = @constCast(&self.workspace.nodes);
                     const cell = expressionTextWithPool(pool, column);
                     text.add(cell.text.slice());
                 },
@@ -16205,14 +16208,44 @@ pub fn Database(comptime config: Config) type {
 
         /// A column's DEFAULT / generation expression as pg_get_expr and
         /// information_schema.columns show it.
-        pub fn columnExpressionText(self: *const Self, pool: *A.Pool, table: *const S.Table, column: *const V.Column) V.Cell {
+        pub fn columnExpressionText(self: *const Self, pool: *A.Pool, table: *const S.Table, column: *const V.Column) Error!V.Cell {
             var text: V.Text = .{};
+            if (try self.sequenceDefaultText(pool, column, self.seq_snap, &text.bytes)) |length| {
+                text.len = length;
+                return .{ .text = text };
+            }
             const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
             if (self.deparseExpression(table, column.expression.slice(), top, column.typmod, false, false, &text.bytes) catch null) |length| {
                 text.len = length;
                 return .{ .text = text };
             }
             return expressionTextWithPool(pool, column);
+        }
+
+        /// Stored nextval defaults identify their sequence, while its printed
+        /// regclass name follows the current search_path (including pg_dump's
+        /// empty one). Keep quoting and output capacity in the normal writer.
+        fn sequenceDefaultText(self: *const Self, pool: *A.Pool, column: *const V.Column, snap: Snapshot, out: []u8) Error!?usize {
+            if (column.default_kind != .default) return null;
+            const seq = self.defaultSequence(pool, column, snap) orelse return null;
+            const visible = self.inRelationSearchPath(seq.namespace, seq.name.slice());
+            if (visible and !self.session.quote_all_identifiers) return null;
+            var name_bytes: [value_module.serial_name_bytes]u8 = undefined;
+            var name: CatalogTextWriter = .{ .out = &name_bytes, .quote_all = self.session.quote_all_identifiers };
+            if (!visible) {
+                name.ident(self.namespaceName(seq.namespace));
+                name.add(".");
+            }
+            name.ident(seq.name.slice());
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            text.ident("nextval");
+            text.add("(");
+            text.literal(name_bytes[0..name.len]);
+            text.add("::");
+            text.ident("regclass");
+            text.add(")");
+            if (name.shortened or text.shortened) return error.TextCapacity;
+            return text.len;
         }
 
         fn storedViewDefinition(self: *Self, view: *const S.Table, out: []u8) Error!?usize {
@@ -20024,6 +20057,13 @@ pub fn Database(comptime config: Config) type {
         /// own notifications), cursors and the settings stack.
         fn endSessionTransaction(self: *Self, slot: u16, committed: bool) void {
             const tx = &self.txs[slot];
+            if (committed and self.pending_temp_namespaces != 0) for (&self.temp_spaces) |*space| {
+                if (space.creator) |creator| if (creator.slot == slot and creator.epoch == tx.epoch) {
+                    space.provisional = false;
+                    space.creator = null;
+                    self.pending_temp_namespaces -= 1;
+                };
+            };
             if (tx.ssi) |index| {
                 if (committed) self.ssi.commit(index, self.csn) else self.ssi.abort(index);
                 tx.ssi = null;
@@ -20034,7 +20074,6 @@ pub fn Database(comptime config: Config) type {
                 self.notify.publish(slot, tx.epoch);
             } else self.notify.discard(slot, tx.epoch, 0, null);
             self.cursors.endTransaction(slot, tx.epoch, committed);
-            self.endTemporaryClaims(slot, committed);
             if (state) |owner| owner.endTransaction(committed);
             self.statement_settings_cid = null;
         }
@@ -20046,7 +20085,6 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             self.cursors.rollbackTo(slot, tx.epoch, min_depth);
             self.notify.discard(slot, tx.epoch, min_depth, null);
-            self.rollbackTemporaryClaims(slot, min_depth);
             if (self.ownSession(slot)) |state| {
                 state.discardListen(min_depth);
                 if (fail) state.failScope();
@@ -20873,19 +20911,14 @@ pub fn Database(comptime config: Config) type {
             /// Namespace OID, allocated at the slot's first claim and kept
             /// for later sessions (PostgreSQL keeps pg_temp_N too).
             oid: u32 = 0,
+            /// Parse analysis may reserve a slot; execution publishes it only
+            /// after the first owning transaction successfully commits.
+            provisional: bool = true,
+            creator: ?struct { slot: u16, epoch: u32, write_mark: usize } = null,
             /// Its session ended (or the database was copied) before every
             /// relation in it was dropped: no session may claim it until a
             /// cleanup transaction empties it.
             orphaned: bool = false,
-            /// The transaction that first claimed the schema committed, so
-            /// pg_temp_N exists for every session from then on. Until then
-            /// only the claiming session sees it, and the claim is undone if
-            /// that transaction, or a savepoint taken before the claim, rolls
-            /// back (PostgreSQL's AtEOXact_Namespace / AtEOSubXact_Namespace).
-            committed: bool = false,
-            claim_slot: u16 = 0,
-            claim_epoch: u32 = 0,
-            claim_depth: usize = 0,
             name: [32]u8 = @splat(0),
             name_len: u8 = 0,
 
@@ -20917,45 +20950,10 @@ pub fn Database(comptime config: Config) type {
             return state.temp_namespace;
         }
 
-        /// pg_temp_N is listed (pg_namespace, schemata, name lookup) once its
-        /// creating transaction committed, and to the session creating it.
-        pub fn temporarySchemaListed(self: *const Self, space: *const TempSpace) bool {
-            if (space.oid == 0) return false;
-            if (space.committed) return true;
-            const state = self.currentSession();
-            return space.session != 0 and state.id != 0 and space.session == state.id;
-        }
-
-        /// The claiming transaction ends: commit makes its pg_temp_N
-        /// permanent, rollback undoes the claim (AtEOXact_Namespace).
-        fn endTemporaryClaims(self: *Self, slot: u16, committed: bool) void {
-            const epoch = self.txs[slot].epoch;
-            for (&self.temp_spaces) |*space| {
-                if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch) continue;
-                if (committed) space.committed = true else self.undoTemporaryClaim(space, slot);
-            }
-        }
-
-        /// ROLLBACK TO a savepoint taken before the claim, or a failed scope
-        /// around it, undoes it too (AtEOSubXact_Namespace).
-        fn rollbackTemporaryClaims(self: *Self, slot: u16, min_depth: usize) void {
-            const epoch = self.txs[slot].epoch;
-            for (&self.temp_spaces) |*space| {
-                if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch or space.claim_depth < min_depth) continue;
-                self.undoTemporaryClaim(space, slot);
-            }
-        }
-
-        fn undoTemporaryClaim(self: *Self, space: *TempSpace, slot: u16) void {
-            if (self.ownSession(slot)) |state| {
-                if (state.temp_namespace == space.oid) state.temp_namespace = 0;
-            }
-            space.session = 0;
-        }
-
         /// A temporary schema of another session (pg_is_other_temp_schema).
         pub fn otherTempNamespace(self: *const Self, oid: u32) bool {
-            return self.temporaryNamespace(oid) and oid != self.ownTempNamespace();
+            const index = self.tempSpaceOf(oid) orelse return false;
+            return !self.temp_spaces[index].provisional and oid != self.ownTempNamespace();
         }
 
         /// The session's temporary schema, claimed on first use (PostgreSQL's
@@ -20963,9 +20961,13 @@ pub fn Database(comptime config: Config) type {
         /// SessionCapacity (54000) when every Config.temp_sessions slot is
         /// held. Every CREATE into pg_temp (and a described one) claims
         /// here before binding.
-        fn claimTempNamespace(self: *Self, snap: Snapshot) Error!u32 {
+        fn claimTempNamespace(self: *Self, snap: Snapshot, executing: bool) Error!u32 {
             const owned = self.ownTempNamespace();
-            if (owned != 0) return owned;
+            if (owned != 0) {
+                const space = &self.temp_spaces[self.tempSpaceOf(owned).?];
+                self.attachTempNamespace(space, snap, executing);
+                return owned;
+            }
             try self.checkTemporaryPrivilege(self.session.role, snap);
             const state = self.sessionState();
             // Schemas a session left behind are emptied first (PostgreSQL
@@ -20998,14 +21000,46 @@ pub fn Database(comptime config: Config) type {
             }
             space.session = state.id;
             state.temp_namespace = space.oid;
-            if (!space.committed) {
-                if (self.active(snap.slot)) {
-                    space.claim_slot = snap.slot;
-                    space.claim_epoch = self.txs[snap.slot].epoch;
-                    space.claim_depth = self.txs[snap.slot].userSavepoints();
-                } else space.committed = true;
-            }
+            self.attachTempNamespace(space, snap, executing);
             return space.oid;
+        }
+
+        fn attachTempNamespace(self: *Self, space: *TempSpace, snap: Snapshot, executing: bool) void {
+            if (!executing or !space.provisional or space.creator != null or snap.epoch == 0) return;
+            const tx = &self.txs[snap.slot];
+            if (tx.active and tx.epoch == snap.epoch) {
+                space.creator = .{ .slot = snap.slot, .epoch = snap.epoch, .write_mark = tx.write_len };
+                self.pending_temp_namespaces += 1;
+            }
+        }
+
+        pub fn tempNamespaceVisible(space: *const TempSpace, snap: Snapshot) bool {
+            if (space.oid == 0) return false;
+            if (!space.provisional) return true;
+            const creator = space.creator orelse return false;
+            return snap.epoch != 0 and snap.slot == creator.slot and snap.epoch == creator.epoch;
+        }
+
+        /// Name binding may use a private parse reservation; catalog reads
+        /// instead use tempNamespaceVisible and the statement's snapshot.
+        pub fn temporarySchemaListed(self: *const Self, space: *const TempSpace) bool {
+            if (space.oid == 0) return false;
+            if (!space.provisional) return true;
+            const state = self.currentSession();
+            return state.id != 0 and space.session == state.id;
+        }
+
+        /// Runs after the corresponding objects have been undone. A schema
+        /// first created before this savepoint or statement survives it.
+        pub fn abortTemporaryNamespaces(self: *Self, slot: usize, write_start: usize) void {
+            if (self.pending_temp_namespaces == 0) return;
+            const epoch = self.txs[slot].epoch;
+            for (&self.temp_spaces) |*space| if (space.creator) |creator| {
+                if (creator.slot == slot and creator.epoch == epoch and creator.write_mark >= write_start) {
+                    space.* = .{};
+                    self.pending_temp_namespaces -= 1;
+                }
+            };
         }
 
         /// TEMPORARY on the database (wave-6 database ACL): PostgreSQL's
@@ -21300,6 +21334,10 @@ pub fn Database(comptime config: Config) type {
             const index = self.tempSpaceOf(namespace) orelse return;
             const space = &self.temp_spaces[index];
             if (state.id == 0 or space.session != state.id) return;
+            if (space.provisional and space.creator == null) {
+                space.* = .{};
+                return;
+            }
             space.session = 0;
             space.orphaned = true;
             self.cleanTemporarySchema(index);
@@ -21398,11 +21436,15 @@ pub fn Database(comptime config: Config) type {
         /// orphaned until a claim cleans them.
         fn copyTempSpaces(self: *Self, source: *const Self) void {
             self.temp_spaces = source.temp_spaces;
-            for (&self.temp_spaces) |*space| if (space.session != 0) {
-                space.session = 0;
-                // An uncommitted claim never happened in the copy.
-                space.orphaned = space.committed;
-            };
+            self.pending_temp_namespaces = 0;
+            for (&self.temp_spaces) |*space| {
+                if (space.provisional) {
+                    space.* = .{};
+                } else if (space.session != 0) {
+                    space.session = 0;
+                    space.orphaned = true;
+                }
+            }
         }
 
         /// pg_temp leads search_path: an unqualified CREATE makes a
@@ -21961,7 +22003,12 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
-                .my_temp_schema => return .{ .integer = self.ownTempNamespace() },
+                .my_temp_schema => {
+                    const oid = self.ownTempNamespace();
+                    const index = self.tempSpaceOf(oid) orelse return .{ .integer = 0 };
+                    const space = &self.temp_spaces[index];
+                    return .{ .integer = if (space.provisional and space.creator == null) 0 else oid };
+                },
                 .other_temp_schema => return .{ .integer = @intFromBool(x >= 0 and x <= 0xffffffff and self.otherTempNamespace(@intCast(x))) },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
                 .current_setting => {
@@ -28105,7 +28152,7 @@ pub fn Database(comptime config: Config) type {
             }
             // A described CREATE TEMP binds in the session's temporary
             // schema too (claimed as the execution would, F531).
-            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace(snap);
+            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace(snap, false);
             var statement_copy = parsed;
             // Describing checks no privileges (execution does), as parse analysis.
             const expanded = try expandRelations(self, &self.workspace, source, snap, &statement_copy, CO.bootstrap_role, &self.session);
