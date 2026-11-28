@@ -1,0 +1,106 @@
+# Temporary relations and DML gaps (B11 wave 5, temp)
+
+Branch `w5/temp`. Every behaviour below was checked against native
+PostgreSQL 18.7, statement by statement, in several concurrent sessions:
+values, NULLs, SQLSTATEs, NOTICE / WARNING levels and row order where the
+statement orders. `contract-sql-temp` (tests/test_sql_temp.sig) runs the
+recorded scenarios over store connections through the PostgreSQL wire,
+then checks durability against the engine itself: every committed record
+replays into a replica that must answer like the primary for the permanent
+relations, no record or checkpoint image names a temporary object, work on
+temporary objects alone publishes nothing, and a transaction mixing
+permanent and temporary writes publishes, byte for byte, the record a twin
+store publishes for its permanent statements alone.
+
+## Temporary relations (F531)
+
+| Area | Behaviour |
+|---|---|
+| Creation | `CREATE [LOCAL \| GLOBAL] {TEMP \| TEMPORARY} TABLE` (column lists, `AS` query, `PARTITION OF`, `INHERITS`, SERIAL / identity), `CREATE [OR REPLACE] TEMP VIEW`, `CREATE TEMP SEQUENCE`. GLOBAL raises PostgreSQL's WARNING 01000 and behaves as LOCAL. `CREATE TABLE pg_temp.x` and an unqualified CREATE while `pg_temp` leads search_path make temporary relations too. TEMP with another schema named is 42P16, another session's `pg_temp_N` 42P16, a missing schema 3F000. |
+| Schema | The session's `pg_temp_N` is claimed at its first temporary relation (`Config.temp_sessions` at once, then 54000) and keeps its OID for later sessions, as PostgreSQL keeps the namespace row. It holds `Config.temp_relations` tables, views and sequences (54000 beyond). |
+| Name resolution | Unqualified relation names search the temporary schema first, or where search_path lists `pg_temp`; routines, operators and types never search it. `pg_temp.x` names the session's own; another session's `pg_temp_N.x` is 0A000 for reads and writes and 42P16 for creation; before the session has a temporary schema `pg_temp.x` is 42P01. regclass input, pg_table_is_visible and regclass output follow the same path. |
+| Views | A view reading a temporary relation (directly or through another view) becomes temporary with PostgreSQL's NOTICE `view "v" will be a temporary view`; named in another schema it is 42P16, a materialized view over one is 0A000. A temporary view's stored text resolves its unqualified names in the temporary schema first, then public. |
+| ON COMMIT | `PRESERVE ROWS` (default), `DELETE ROWS` and `DROP`, on temporary tables only (42P16 otherwise, also for PRESERVE ROWS), also before `AS`. The actions run as a last statement of the committing transaction (store COMMIT, implicit commits and the database's autocommit calls): DELETE ROWS empties the tables when the transaction touched a temporary relation, after checking that no table outside that set references one (0A000 "unsupported ON COMMIT and foreign key combination", failing the commit as PostgreSQL does); DROP drops the table and its dependents (views, owned sequences). |
+| Persistence rules | Foreign keys reference tables of the same persistence (42P16 in both directions, CREATE and ALTER TABLE ADD FOREIGN KEY). A permanent table cannot inherit from, or be a partition of, a temporary one; a temporary partition of a permanent table is 42809; a temporary child of a permanent INHERITS parent is allowed. CREATE TABLE AS / LIKE over temporary tables make ordinary tables. |
+| READ ONLY | INSERT / UPDATE / DELETE / MERGE of a temporary table and nextval / setval of a temporary sequence run in READ ONLY transactions; DDL (CREATE TEMP, TRUNCATE, DROP) stays 25006. |
+| PREPARE TRANSACTION | 0A000 ("cannot PREPARE a transaction that has operated on temporary objects") once the transaction read or wrote a temporary relation (a lock or write on one), checked before the prepared-transaction limit as PostgreSQL does; the transaction rolls back. |
+| Session end | Store `Connection.disconnect()` (RAMSQL's connection close) drops every relation of the session's schema in a transaction of its own, with no record, and frees the schema slot. With no transaction slot free the schema stays orphaned: no session resolves into it, and the next claim of a temporary schema empties it first. A database copy (`copyFrom`) orphans the schemas it copies the same way. |
+| Catalog | `pg_class.relpersistence` `t` for temporary tables, views, sequences and indexes; `pg_namespace` and `information_schema.schemata` list claimed `pg_temp_N` schemas (owner the bootstrap superuser, no ACL); `information_schema.tables.table_type` is `LOCAL TEMPORARY` for the session's own relations, and information_schema's tables, columns, table_constraints and key_column_usage hide other sessions' temporary schemas (`NOT pg_is_other_temp_schema`). `pg_my_temp_schema()` (0 before the session has one) and `pg_is_other_temp_schema(oid)` (STRICT). |
+| Detached reads | A session holding a temporary schema reads on the serialized path (`detachedReadEligible` is false), so names resolve into its schema. |
+
+## Never durable
+
+Temporary relations live in the same table and sequence slots and the same
+MVCC catalog rows as permanent ones; what makes them private is name
+resolution, and what keeps them off disk and off replicas is one filter:
+
+- `encodeWrites` skips every write-set entry of a temporary object: row
+  inserts, updates and deletes, CREATE / DROP / ALTER TABLE (indexes are
+  part of the definition), TRUNCATE, sequences (definition, ALTER and
+  log-ahead values: nextval / setval of a temporary sequence never mark it
+  dirty), triggers and rules of temporary tables, and catalog objects that
+  name them (owners, grants, policies, statistics, comments on the
+  relation, its columns, constraints, triggers, rules and policies).
+- `readOnly(slot)` is true when every write is temporary, so the store
+  publishes such a transaction without calling the commit hook; the
+  database's autocommit conveniences skip their sink the same way.
+- Checkpoint images (`BaseSnapshot.write`) leave out temporary tables,
+  sequences, triggers, rules and catalog objects, and catalog counters list
+  durable tables only (`change_log.encodeDurableCounters`). A bank a
+  temporary table holds counts as vacant for the image's first-fit check.
+- Temporary tables take the last free table bank (ALTER copies too), so
+  permanent tables keep the first-fit banks replay gives them.
+- Prepared-transaction payloads are never written (0A000 above).
+
+No change-log op, value tag or definition format was added: ops 116-119
+stay unused. Temporary objects take OIDs from the shared counter; a
+replica never learns them, and replay accepts any unused OID above the
+counter, so later permanent OIDs replay unchanged.
+
+## DML gaps
+
+| Area | Behaviour |
+|---|---|
+| RETURNING subqueries | Scalar, EXISTS and IN subqueries in INSERT / UPDATE / DELETE RETURNING (also through inheritance and partition roots) run in the statement's subquery runner under the statement snapshot: the rows the statement wrote are invisible to them (an INSERT's `(SELECT max(n) FROM t)` excludes its own rows, an UPDATE's subquery reads the old values), correlated ones per returned row. 21000 rolls the statement back. |
+| Row IN subqueries | `(a, b) [NOT] IN (SELECT x, y ...)`, `ROW(...) IN`, `= ANY` and `<> ALL`: each field compares with its own output column, typed like a one-column IN (literal coercion, implicit comparison types, 22P02 for bad literals); a row with an unequal field does not match, one with only equal and NULL comparisons is unknown; TRUE on a match, else NULL when any row was unknown, else FALSE (NOT IN / <> ALL negate). A width mismatch is 42601. |
+| Three-part names | `schema.table.column` (and `catalog.schema.table.column`) matches an unaliased FROM item that is a table, view or system view of that schema (PostgreSQL's scanNameSpaceForRelid): another schema, an alias or a CTE / derived table is 42P01; a missing column of a matching relation 42703. Two same-named tables of different schemas are told apart. |
+
+## Errors
+
+Used: 42P16 InvalidTableDefinition, 42809 WrongObjectType, 0A000
+UnsupportedStatement, 42P01 TableNotFound, 3F000 UndefinedSchema, 25006
+ReadOnlyTransaction, 54000 SessionCapacity, 55000 (PREPARE without
+prepared transactions), 42601 Syntax, 21000, 22P02, 42703. NOTICE 00000
+and WARNING 01000 reach the client through the store's notice hook (a
+class-00 state is a NOTICE, class 01 a WARNING).
+
+## Capacities (Config)
+
+`temp_relations` 8: tables, views and sequences of one session's
+temporary schema. `temp_sessions` 8: sessions holding a temporary schema
+at once. Both are SessionCapacity (54000) beyond; temporary relations also
+count against `tables` and `sequences`.
+
+## Not done / deviations
+
+- Another session's temporary relation: PostgreSQL lets a superuser DROP
+  (and LOCK, and name through regclass) it; here every access through
+  `pg_temp_N` is 0A000 (creation 42P16).
+- Functions in `pg_temp` (`CREATE FUNCTION pg_temp.f`) are 3F000 here;
+  PostgreSQL creates temporary functions. Type names (a temporary table's
+  row type) do not search the temporary schema.
+- A permanent table's `DEFAULT nextval('temp_seq')` keeps its default when
+  the session ends (PostgreSQL's cascade drops it).
+- `ALTER ... SET SCHEMA` is not parsed; whoever adds it must reject moves
+  into or out of temporary schemas (0A000).
+- `pg_toast_temp_N` schemas are not listed.
+- `(a, b) < ANY (SELECT ...)` and the other ordering operators with row
+  subqueries stay 0A000; MySQL-dialect temporary tables with
+  AUTO_INCREMENT stay 0A000.
+- A permanent CREATE TABLE still waits for another session's uncommitted
+  CREATE of the same name in any schema, including temporary ones (the
+  catalog's creator check is name-wide); a temporary CREATE never waits.
+- The F531 feature probe's last open statement is
+  `information_schema.tables.table_type`'s type (text here, character_data
+  in PostgreSQL), which the catalog lane's information_schema rewrite
+  changes; its value is already `LOCAL TEMPORARY`.
