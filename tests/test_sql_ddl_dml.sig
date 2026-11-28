@@ -619,8 +619,9 @@ fn constraintCommands() !void {
     const valid = record[0..used];
     const version_at = (std.mem.indexOf(u8, valid, &[_]u8{ 3, 'n', 'v', 't', 7, 0 }) orelse return error.DefinitionVersionNotFound) + 4;
     @memcpy(crafted[0..used], valid);
-    // Version 8 is the ddl-alter lane's column-extension format (wave 5).
-    crafted[version_at] = 9;
+    // Version 8 is the ddl-alter lane's column-extension format (wave 5)
+    // and 9 the domains lane's enum columns (wave 6).
+    crafted[version_at] = 10;
     try check(replica.applyChangeRecord(crafted[0..used], &scratch) == error.UnsupportedLogVersion);
     const unique_at = (std.mem.indexOf(u8, valid, &[_]u8{ 2, 9, 'n', 'v', 't', '_', 'b', '_', 'k', 'e', 'y' }) orelse return error.ConstraintNotFound) + 11;
     @memcpy(crafted[0..used], valid);

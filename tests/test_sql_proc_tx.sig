@@ -724,7 +724,10 @@ fn searchCycle() !void {
         .{ "WITH RECURSIVE w(a, n) AS (SELECT 1, 1.5::numeric UNION ALL SELECT a + 1, n + 1 FROM w WHERE a < 3) CYCLE n SET m USING p SELECT a FROM w ORDER BY p", "E:0A000" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT json_agg(p) FROM w", "E:0A000" },
         .{ cte_w ++ "CYCLE a SET m USING p SELECT p || 'x' FROM w", "E:0A000" },
-        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT a FROM w WHERE o > ARRAY[ROW(1)]", "E:0A000" },
+        // Native PostgreSQL 18.7 returns 2 and 3: record[] comparison of a
+        // search path with anonymous rows is still a documented deviation
+        // (42883 since the records lane, wave 6; 0A000 before).
+        .{ cte_w ++ "SEARCH DEPTH FIRST BY a SET o SELECT a FROM w WHERE o > ARRAY[ROW(1)]", "E:42883" },
         .{ "WITH RECURSIVE w(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM w WHERE a < 120) CYCLE a SET m USING p SELECT a, p FROM w ORDER BY a DESC LIMIT 1", "E:54000" },
     });
     // A path the statement never reads is never built.

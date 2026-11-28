@@ -10909,7 +10909,9 @@ pub fn Binder(comptime config: types.Config) type {
                     p.collations[column] = switch (merged.state) {
                         .conflict => collation.none_oid,
                         .implicit, .explicit => merged.oid,
-                        else => collation.typeCollation(target),
+                        // Untyped literals in both branches resolve as text, with the
+                        // default collation (select_common_type; B11 wave 6).
+                        else => if (target == .unknown) collation.default_oid else collation.typeCollation(target),
                     };
                 }
             }

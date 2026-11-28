@@ -27361,116 +27361,164 @@ pub fn Database(comptime config: Config) type {
 
         fn objectViewRows(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             switch (view) {
-                .pg_proc => {
-                    for (catalog_module.builtin_callbacks) |callback| {
-                        var buffer: [43]u8 = undefined;
-                        var argtypes: CatalogTextWriter = .{ .out = &buffer };
-                        for (callback.args, 0..) |oid, index| {
-                            if (index != 0) argtypes.add(" ");
-                            var digits: [10]u8 = undefined;
-                            argtypes.add(std.fmt.bufPrint(&digits, "{d}", .{oid}) catch unreachable);
-                        }
-                        const acl = if (callback.owner_execute_only and sink.referencesColumn(12))
-                            try self.builtinRoutineAcl(callback.oid, snapshot, sink.valueBytes())
-                        else .null_value;
-                        try procRow(sink, &.{
-                            intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
-                            .{ .pg_internal_char = 'f' }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
-                            boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
-                            nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,
-                        });
-                    }
-                    for (catalog_module.access_methods) |am| {
-                        var args: [10]u8 = undefined;
-                        const arg_oid = std.fmt.bufPrint(&args, "{d}", .{catalog_module.internal_type_oid}) catch unreachable;
-                        try procRow(sink, &.{
-                            intCell(am.handler), nameCell(am.handler_name), intCell(catalog_module.catalog_namespace),
-                            .{ .pg_internal_char = 'f' }, intCell(operator_catalog.internal_language_oid), .{ .pg_internal_char = 'v' },
-                            boolCell(true), intCell(1), intCell(am.result), nameCell(arg_oid), nameCell(am.handler_name),
-                            intCell(CO.bootstrap_role), .null_value,
-                        });
-                    }
-                    for (operator_catalog.functions) |op| {
-                        var buffer: [24]u8 = undefined;
-                        const args = if (op.left == 0)
-                            std.fmt.bufPrint(&buffer, "{d}", .{op.right}) catch unreachable
-                        else
-                            std.fmt.bufPrint(&buffer, "{d} {d}", .{ op.left, op.right }) catch unreachable;
-                        try procRow(sink, &.{
-                            intCell(op.function_oid), nameCell(op.function_name), intCell(catalog_module.catalog_namespace),
-                            .{ .pg_internal_char = 'f' }, intCell(operator_catalog.internal_language_oid), .{ .pg_internal_char = op.volatility },
-                            boolCell(op.strict), intCell(if (op.left == 0) 1 else 2), intCell(op.result), nameCell(args),
-                            nameCell(op.function_name), intCell(CO.bootstrap_role), .null_value,
-                        });
-                    }
-                    for (&self.objects.routines) |*routine| {
-                        if (!routine.live or !routine.stamp.visible(snapshot)) continue;
-                        var argtypes: [12 * config.routine_args]u8 = undefined;
-                        var at: usize = 0;
-                        for (routine.args(), 0..) |oid, position| {
-                            if (position != 0) {
-                                argtypes[at] = ' ';
-                                at += 1;
-                            }
-                            var digits: [10]u8 = undefined;
-                            var length: usize = 0;
-                            var rest = oid;
-                            while (true) {
-                                digits[digits.len - 1 - length] = @intCast('0' + rest % 10);
-                                length += 1;
-                                rest /= 10;
-                                if (rest == 0) break;
-                            }
-                            @memcpy(argtypes[at..][0..length], digits[digits.len - length ..]);
-                            at += length;
-                        }
-                        const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
-                        const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                        try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
-                    }
-                },
-                .pg_trigger => for (&self.objects.triggers) |*trigger| {
-                    if (!trigger.live or !trigger.stamp.visible(snapshot)) continue;
-                    try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = 'O' }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
-                        intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
-                        if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
-                },
-                .pg_rewrite => {
-                    for (&self.objects.rules) |*rule| {
-                        if (!rule.live or !rule.stamp.visible(snapshot)) continue;
-                        try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = 'O' }, boolCell(rule.instead) });
-                    }
-                    var visible: [K.relation_rows]K.Found = undefined;
-                    const count = self.catalog.visibleRelations(snapshot, &visible);
-                    for (visible[0..count]) |relation| {
-                        if (relation.kind != 'v' and relation.kind != 'm') continue;
-                        const relation_oid = self.tables[relation.slot].oid;
-                        // Catalog identities are (class, OID). An explicit
-                        // rule uses a different allocated OID from its view.
-                        try sink.add(&.{ intCell(relation_oid), nameCell("_RETURN"), intCell(relation_oid), .{ .pg_internal_char = '1' }, .{ .pg_internal_char = 'O' }, boolCell(true) });
-                    }
-                },
-                .pg_rules => for (&self.objects.rules) |*rule| {
-                    if (!rule.live or !rule.stamp.visible(snapshot)) continue;
-                    const table_index = self.visibleTableSlot(rule.table_oid, snapshot) orelse continue;
-                    const table = &self.tables[table_index];
-                    const schema_name = self.namespaceName(table.namespace);
-                    const RuleText = struct {
-                        db: *const Self,
-                        rule: *const RC.Rule,
-                        snapshot: Snapshot,
-                        fn render(ptr: *anyopaque, _: u32, pretty: bool, out: []u8) Error!?usize {
-                            const context: *const @This() = @ptrCast(@alignCast(ptr));
-                            return context.db.ruleDefinition(context.rule, context.snapshot, pretty, out);
-                        }
-                    };
-                    var context: RuleText = .{ .db = self, .rule = rule, .snapshot = snapshot };
-                    const definition = try E.renderCatalogDefinition(&context, &RuleText.render, rule.oid, false, sink.valueBytes());
-                    try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(rule.name.slice()), definition });
-                },
+                .pg_proc => try self.viewRowsPgProc(snapshot, view, sink),
+                .pg_trigger => try self.viewRowsPgTrigger(snapshot, view, sink),
+                .pg_rewrite => try self.viewRowsPgRewrite(snapshot, view, sink),
+                .pg_rules => try self.viewRowsPgRules(snapshot, view, sink),
                 else => {},
             }
         }
+
+        /// pg_proc rows: one loop per noinline part (Debug gives every row
+        /// literal its own wide slot; 4 MiB stack gate).
+        noinline fn procCallbackRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (catalog_module.builtin_callbacks) |callback| {
+                var buffer: [43]u8 = undefined;
+                var argtypes: CatalogTextWriter = .{ .out = &buffer };
+                for (callback.args, 0..) |oid, index| {
+                    if (index != 0) argtypes.add(" ");
+                    var digits: [10]u8 = undefined;
+                    argtypes.add(std.fmt.bufPrint(&digits, "{d}", .{oid}) catch unreachable);
+                }
+                const acl = if (callback.owner_execute_only and sink.referencesColumn(12))
+                    try self.builtinRoutineAcl(callback.oid, snapshot, sink.valueBytes())
+                else .null_value;
+                try procRow(sink, &.{
+                    intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
+                    .{ .pg_internal_char = 'f' }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
+                    boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
+                    nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,
+                });
+            }
+        }
+
+        /// pg_proc rows: one loop per noinline part (Debug gives every row
+        /// literal its own wide slot; 4 MiB stack gate).
+        noinline fn procAccessMethodRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            _ = self;
+            _ = snapshot;
+            for (catalog_module.access_methods) |am| {
+                var args: [10]u8 = undefined;
+                const arg_oid = std.fmt.bufPrint(&args, "{d}", .{catalog_module.internal_type_oid}) catch unreachable;
+                try procRow(sink, &.{
+                    intCell(am.handler), nameCell(am.handler_name), intCell(catalog_module.catalog_namespace),
+                    .{ .pg_internal_char = 'f' }, intCell(operator_catalog.internal_language_oid), .{ .pg_internal_char = 'v' },
+                    boolCell(true), intCell(1), intCell(am.result), nameCell(arg_oid), nameCell(am.handler_name),
+                    intCell(CO.bootstrap_role), .null_value,
+                });
+            }
+        }
+
+        /// pg_proc rows: one loop per noinline part (Debug gives every row
+        /// literal its own wide slot; 4 MiB stack gate).
+        noinline fn procOperatorRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            _ = self;
+            _ = snapshot;
+            for (operator_catalog.functions) |op| {
+                var buffer: [24]u8 = undefined;
+                const args = if (op.left == 0)
+                    std.fmt.bufPrint(&buffer, "{d}", .{op.right}) catch unreachable
+                else
+                    std.fmt.bufPrint(&buffer, "{d} {d}", .{ op.left, op.right }) catch unreachable;
+                try procRow(sink, &.{
+                    intCell(op.function_oid), nameCell(op.function_name), intCell(catalog_module.catalog_namespace),
+                    .{ .pg_internal_char = 'f' }, intCell(operator_catalog.internal_language_oid), .{ .pg_internal_char = op.volatility },
+                    boolCell(op.strict), intCell(if (op.left == 0) 1 else 2), intCell(op.result), nameCell(args),
+                    nameCell(op.function_name), intCell(CO.bootstrap_role), .null_value,
+                });
+            }
+        }
+
+        /// pg_proc rows: one loop per noinline part (Debug gives every row
+        /// literal its own wide slot; 4 MiB stack gate).
+        noinline fn procRoutineRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.objects.routines) |*routine| {
+                if (!routine.live or !routine.stamp.visible(snapshot)) continue;
+                var argtypes: [12 * config.routine_args]u8 = undefined;
+                var at: usize = 0;
+                for (routine.args(), 0..) |oid, position| {
+                    if (position != 0) {
+                        argtypes[at] = ' ';
+                        at += 1;
+                    }
+                    var digits: [10]u8 = undefined;
+                    var length: usize = 0;
+                    var rest = oid;
+                    while (true) {
+                        digits[digits.len - 1 - length] = @intCast('0' + rest % 10);
+                        length += 1;
+                        rest /= 10;
+                        if (rest == 0) break;
+                    }
+                    @memcpy(argtypes[at..][0..length], digits[digits.len - length ..]);
+                    at += length;
+                }
+                const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
+                const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
+            }
+        }
+
+        /// .pg_proc rows (split out of objectViewRows for the 4 MiB stack gate).
+        noinline fn viewRowsPgProc(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            try self.procCallbackRows(snapshot, sink);
+            try self.procAccessMethodRows(snapshot, sink);
+            try self.procOperatorRows(snapshot, sink);
+            try self.procRoutineRows(snapshot, sink);
+        }
+
+        /// .pg_trigger rows (split out of objectViewRows for the 4 MiB stack gate).
+        noinline fn viewRowsPgTrigger(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.objects.triggers) |*trigger| {
+                if (!trigger.live or !trigger.stamp.visible(snapshot)) continue;
+                try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = 'O' }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
+                    intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
+                    if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
+            };
+        }
+
+        /// .pg_rewrite rows (split out of objectViewRows for the 4 MiB stack gate).
+        noinline fn viewRowsPgRewrite(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            for (&self.objects.rules) |*rule| {
+                if (!rule.live or !rule.stamp.visible(snapshot)) continue;
+                try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = 'O' }, boolCell(rule.instead) });
+            }
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &visible);
+            for (visible[0..count]) |relation| {
+                if (relation.kind != 'v' and relation.kind != 'm') continue;
+                const relation_oid = self.tables[relation.slot].oid;
+                // Catalog identities are (class, OID). An explicit
+                // rule uses a different allocated OID from its view.
+                try sink.add(&.{ intCell(relation_oid), nameCell("_RETURN"), intCell(relation_oid), .{ .pg_internal_char = '1' }, .{ .pg_internal_char = 'O' }, boolCell(true) });
+            }
+        }
+
+        /// .pg_rules rows (split out of objectViewRows for the 4 MiB stack gate).
+        noinline fn viewRowsPgRules(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.objects.rules) |*rule| {
+                if (!rule.live or !rule.stamp.visible(snapshot)) continue;
+                const table_index = self.visibleTableSlot(rule.table_oid, snapshot) orelse continue;
+                const table = &self.tables[table_index];
+                const schema_name = self.namespaceName(table.namespace);
+                const RuleText = struct {
+                    db: *const Self,
+                    rule: *const RC.Rule,
+                    snapshot: Snapshot,
+                    fn render(ptr: *anyopaque, _: u32, pretty: bool, out: []u8) Error!?usize {
+                        const context: *const @This() = @ptrCast(@alignCast(ptr));
+                        return context.db.ruleDefinition(context.rule, context.snapshot, pretty, out);
+                    }
+                };
+                var context: RuleText = .{ .db = self, .rule = rule, .snapshot = snapshot };
+                const definition = try E.renderCatalogDefinition(&context, &RuleText.render, rule.oid, false, sink.valueBytes());
+                try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(rule.name.slice()), definition });
+            };
+        }
+
 
         // ---- control commands and description ---------------------------
 
