@@ -2330,6 +2330,11 @@ pub fn Database(comptime config: Config) type {
         routine_volatility: u8 = 0,
         /// PostgreSQL's errdetail of the last view error (lastErrorDetail).
         error_detail: []const u8 = "",
+        /// Index walks of UPDATE / DELETE targets and unique-index probes
+        /// through a tree (ON CONFLICT arbiters, UNIQUE checks) since the
+        /// top-level statement began (wave 6 planner); contracts read it to
+        /// prove an index path was taken.
+        dml_index_walks: usize = 0,
         /// A RETURN QUERY / set-returning SQL body asks the next routine
         /// statement to keep all its rows (consumed by that statement).
         row_staging: ?*RowStaging = null,
@@ -2885,6 +2890,7 @@ pub fn Database(comptime config: Config) type {
             self.pending_notices.clear();
             self.cascade_count = 0;
             self.cascade_used = 0;
+            self.dml_index_walks = 0;
             // GRANT / REVOKE scratch (privileges lane) carries nothing over.
             self.privilege_scratch.column_count = 0;
             // A logical copy has fresh session/execution state. In particular,
@@ -3755,6 +3761,7 @@ pub fn Database(comptime config: Config) type {
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
+            if (self.nested_depth == 0) self.dml_index_walks = 0;
             try self.session.checkpoint();
             if (explain != null and self.dialect != .postgres) return error.UnsupportedStatement;
             switch (parsed.*) {
@@ -3990,6 +3997,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     try self.alterTable(slot, &definition, snap);
+                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -4098,6 +4106,27 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return count;
+        }
+
+        /// ALTER COLUMN TYPE through an inheritance parent or a partitioned
+        /// table (wave 6 planner), as PostgreSQL's recursion: every
+        /// descendant is bound again with the statement (USING over the
+        /// member's own columns; members share the root's column prefix)
+        /// and rewritten the same way, inside the statement.
+        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot) Error!void {
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root, snap, &members);
+            for (members[1..count]) |member| {
+                const top = try P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = .standard, .dialect = self.dialect });
+                var statement_copy = top.command;
+                var context = self.bindContext(source, .standard, snap);
+                context.family_target = member;
+                var bound: B.Bound = undefined;
+                try B.bindInto(&context, &statement_copy, &bound);
+                if (bound != .alter_table) return error.UnsupportedStatement;
+                try self.checkPrivileges(&bound, snap);
+                try self.alterTable(slot, &bound.alter_table, snap);
+            }
         }
 
         /// Parses and binds `original` again with `member` as its target
@@ -15700,6 +15729,7 @@ pub fn Database(comptime config: Config) type {
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
+            _ = try self.compileKeyPrograms(index, snap, .{});
             try self.assignConstraintOids(table, null);
             try C.assignDefaultOids(table.columns[0..table.column_count], &.{}, &.{}, &self.next_default_oid);
             // A foreign key to the table itself takes its OID now.
@@ -16047,6 +16077,19 @@ pub fn Database(comptime config: Config) type {
                 if (constraint.kind == .foreign and constraint.ref_oid == 0) constraint.ref_oid = copy.oid;
             }
             S.setExtras(copy, &alter.extras);
+            // Expression elements bind against the new columns (ALTER
+            // COLUMN TYPE re-binds them, wave 6) into each index's key
+            // program before any tree is built.
+            var strictness: KeyStrictness = .{};
+            if (alter.command == .create_index and alter.extras.index_count != 0) strictness.created = alter.extras.index_count - 1;
+            for (alter.rewrites[0..alter.count], 0..) |id, column| strictness.retyped[column] = id != ast.none;
+            _ = try self.compileKeyPrograms(index, snap, strictness);
+            // A unique index over expressions needs their values at every
+            // write: one outside the key-program subset is 0A000.
+            for (copy.indexes[0..copy.index_count]) |*created| {
+                if (created.unique and created.expressions.len != 0 and !created.ordersExpressions()) return error.UnsupportedStatement;
+            }
+            if (alter.command == .create_index and copy.index_count != 0) try S.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
             try C.assignDefaultOids(copy.columns[0..copy.column_count], source.columns[0..source.column_count], alter.sources[0..alter.count], &self.next_default_oid);
@@ -16062,7 +16105,7 @@ pub fn Database(comptime config: Config) type {
                 try self.rewriteRows(slot, copy, source, alter, snap);
                 // Every ordered index entry of the rewritten rows within
                 // index_key_bytes (54000) before the trees are rebuilt.
-                for (copy.indexes[0..copy.index_count]) |*ordered| if (!S.keysFit(copy, ordered)) return error.IndexCapacity;
+                for (copy.indexes[0..copy.index_count]) |*ordered| try S.keysAdmit(copy, ordered);
                 S.finishRelayout(copy);
             } else S.copyRelayout(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
             copy.live = true;
@@ -17523,7 +17566,10 @@ pub fn Database(comptime config: Config) type {
                     break :blk S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap);
                 },
                 .constraint => |index| S.uniqueCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
-                .index => |which| try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control),
+                .index => |which| blk: {
+                    if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
+                    break :blk try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control);
+                },
             };
             switch (state) {
                 .free => {},
@@ -17569,13 +17615,8 @@ pub fn Database(comptime config: Config) type {
             // UNIQUE indexes (CREATE UNIQUE INDEX) probe their own entries.
             for (table.indexes[0..table.index_count], 0..) |*index, which| {
                 if (!index.unique) continue;
-                if (old) |previous| {
-                    var changed = false;
-                    for (index.keyColumns()) |column| {
-                        if (@as(V.CellTag, previous[column]) != @as(V.CellTag, cells[column]) or V.compare(&previous[column], &cells[column]) != 0) changed = true;
-                    }
-                    if (!changed) continue;
-                }
+                if (old) |previous| if (!S.indexKeyChanged(index, previous, cells)) continue;
+                if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                 switch (try S.indexUniqueCheck(table, which, cells, own_slot, snap, self.session.control)) {
                     .free => {},
                     .taken => |version| {
@@ -18359,11 +18400,34 @@ pub fn Database(comptime config: Config) type {
                 .empty => {},
                 .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined),
                 .scan => {
+                    if (try self.dmlIndexRows(&ctx, update.table, &update.index, snap)) |versions| {
+                        for (versions) |version| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
                     const high = table.row_high;
                     for (0..high) |row| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, @intCast(row), snap, joined);
                 },
             }
             return affected;
+        }
+
+        /// UPDATE / DELETE through an index path (wave 6 planner): the
+        /// target's candidate versions in heap order, so rows are visited
+        /// in a scan's order and WHERE, SET and key checks interleave as
+        /// they do there. They stay in the query workspace until the
+        /// statement ends (nested statements keep refs below their floor).
+        /// Null to scan: no path, a bound that cannot be evaluated, or more
+        /// candidates than the workspace holds.
+        noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]const u32 {
+            if (path.which == B.no_index) return null;
+            const work = &self.workspace.query;
+            if (work.ref_high <= work.ref_low) return null;
+            const room = work.refs[work.ref_low..work.ref_high];
+            const count = (try X.dmlCandidates(ctx, &self.tables[table_index], path, snap, room, &self.session, &work.read_stats)) orelse return null;
+            const start = work.ref_low;
+            work.ref_low += count;
+            self.dml_index_walks += 1;
+            return work.refs[start..][0..count];
         }
 
         fn updateSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, update: *const B.Update, row: u32, snap: Snapshot, joined: ?Joined) Error!usize {
@@ -18478,6 +18542,10 @@ pub fn Database(comptime config: Config) type {
                 .empty => {},
                 .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined),
                 .scan => {
+                    if (try self.dmlIndexRows(&ctx, delete.table, &delete.index, snap)) |versions| {
+                        for (versions) |version| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
                     const high = table.row_high;
                     for (0..high) |row| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, @intCast(row), snap, joined);
                 },
@@ -26159,6 +26227,57 @@ pub fn Database(comptime config: Config) type {
             table.live = true;
             table.pending_create = false;
             _ = try self.catalog.create(index, table, .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+            self.replayKeyPrograms(index);
+        }
+
+        /// Which key-program binding errors a statement reports (wave 6):
+        /// see compileKeyPrograms. Replay reports none.
+        const KeyStrictness = struct { replay: bool = false, created: ?usize = null, retyped: [config.columns]bool = @splat(false) };
+
+        /// Replay (B11 wave 6): a logged definition carries expression
+        /// texts, not key programs; compile them as the primary did and
+        /// rebuild the slot's trees in that order. An expression that does
+        /// not bind here leaves its index unordered by it (no lookup uses
+        /// it), never the record unapplied.
+        fn replayKeyPrograms(self: *Self, index: usize) void {
+            self.workspace.nodes.reset();
+            const changed = self.compileKeyPrograms(index, storage.committed_view, .{ .replay = true }) catch false;
+            self.workspace.nodes.reset();
+            if (changed) S.rebuildSecondary(&self.tables[index]);
+        }
+
+        /// Compiles the expression elements of every ordered index of table
+        /// slot `table_index` into its key program (B11 wave 6,
+        /// index_key.sig), bound against the slot's current columns. A
+        /// binding error is reported for the index CREATE INDEX creates,
+        /// for an index over a column ALTER COLUMN TYPE retypes (PostgreSQL
+        /// re-parses exactly those definitions) and for a unique index
+        /// (its values must be computed at every write); any other index
+        /// keeps no program and stays unordered by its expressions. True
+        /// when any index has or had one (its trees must be built in the
+        /// new order).
+        noinline fn compileKeyPrograms(self: *Self, table_index: usize, snap: Snapshot, strictness: KeyStrictness) Error!bool {
+            const table = &self.tables[table_index];
+            var changed = false;
+            for (table.indexes[0..table.index_count], 0..) |*index, which| {
+                const before = index.program.ready();
+                index.program = .{};
+                defer changed = changed or before or index.program.ready();
+                if (index.hash or index.expressions.len == 0) continue;
+                var context = self.bindContext(index.expressions.slice(), .standard, snap);
+                var sources: [config.columns][]const u8 = undefined;
+                var roots: [config.columns]u16 = undefined;
+                const count = B.bindKeyExpressions(&context, table_index, index, &sources, &roots) catch |err| {
+                    if (!strictness.replay) {
+                        if (index.unique or strictness.created == which) return err;
+                        const used = B.keyExpressionColumns(&context, index, table.columns[0..table.column_count]);
+                        for (used, strictness.retyped) |uses, retyped| if (uses and retyped) return err;
+                    }
+                    continue;
+                };
+                _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);
+            }
+            return changed;
         }
 
         /// Replay hook: committed catalog rows for a sequence slot.
@@ -26179,6 +26298,7 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             _ = self.catalog.drop(index, old_count, storage.committed_view, .{ .epoch = self.epoch }, self.cid, csn, &changes);
             _ = try self.catalog.create(index, &self.tables[index], .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+            self.replayKeyPrograms(index);
         }
 
         /// Replay hook: a committed CREATE SCHEMA in schema slot `index`.

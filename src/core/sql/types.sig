@@ -304,6 +304,13 @@ pub const Config = struct {
     /// sequence slots with permanent relations.
     temp_relations: usize = 8,
     temp_sessions: usize = 8,
+    /// Index-key programs (B11 wave 6 planner, index_key.sig): ops of one
+    /// ordered index's compiled expression elements and the expression
+    /// elements one program covers. An index whose expressions need more
+    /// keeps them out of its order (the planner does not use them); no
+    /// statement fails.
+    index_key_ops: usize = 16,
+    index_key_expressions: usize = 2,
 };
 
 pub fn workRows(comptime config: Config) usize {
