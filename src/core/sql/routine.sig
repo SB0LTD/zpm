@@ -71,11 +71,16 @@ pub fn Routines(comptime config: types.Config) type {
             /// until CREATE resolves it to a composite type.
             user_type: UserType = .{} };
 
-        /// A composite type named in a DECLARE: its OID and where the name ends.
-        pub const UserTypeAt = struct { oid: u32, end: usize };
+        /// A user type named in a DECLARE: its OID and where the name ends;
+        /// the value type, typmod and domain of a domain or enum type
+        /// (B11 wave 6, domain-routines lane; a composite type: record).
+        pub const UserTypeAt = struct { oid: u32, end: usize, ty: types.Type = .record, typmod: i32 = -1, domain: u32 = 0 };
 
         /// `[schema.]name` of a user type, resolved when the statement runs.
         pub const UserType = struct { name: Name = .{}, schema: Name = .{}, has_schema: bool = false,
+            /// `name[]`: the type's array type (B11 wave 6, domain-routines
+            /// lane: domains and enums).
+            array: bool = false,
             pub fn named(self: *const UserType) bool {
                 return self.name.len != 0;
             }
@@ -532,8 +537,21 @@ pub fn Routines(comptime config: types.Config) type {
                     out.user_type.schema = out.user_type.name;
                     out.user_type.name = try cursor.identifier();
                 }
-                if (cursor.symbol(.lbracket) or cursor.symbol(.lparen)) return error.UnsupportedStatement;
+                if (cursor.symbol(.lparen)) return error.UnsupportedStatement;
+                // `name[]` (any bounds or dimensions name the array type, as
+                // in PostgreSQL; domain-routines lane).
+                try userArrayBounds(cursor, &out.user_type);
                 return out;
+            }
+        }
+
+        /// `[]`, `[n]` (repeated) after a user type name: its array type.
+        pub fn userArrayBounds(cursor: *Cursor, user: *UserType) Error!void {
+            while (cursor.symbol(.lbracket)) {
+                try cursor.advance();
+                if (cursor.current.kind == .integer) try cursor.advance();
+                try cursor.expectSymbol(.rbracket);
+                user.array = true;
             }
         }
 
@@ -603,6 +621,8 @@ pub fn Routines(comptime config: types.Config) type {
             for (params, 0..) |arg, index| {
                 if (arg.mode != 'v') continue;
                 if (index != last_input) return error.InvalidFunctionDefinition;
+                // VARIADIC over a user array type stays open (domain-routines lane).
+                if (arg.user_type.named()) return error.UnsupportedStatement;
                 const data = types.typeFromOid(arg.oid) orelse return error.InvalidFunctionDefinition;
                 if (types.elementData(data) == null) return error.InvalidFunctionDefinition;
             }
@@ -628,7 +648,10 @@ pub fn Routines(comptime config: types.Config) type {
                 break;
             };
             if (outputs == 1) {
-                if (out.returns and !table and (out.record or out.return_oid != first.oid)) return error.InvalidFunctionDefinition;
+                // A user type result and OUT parameter compare at CREATE,
+                // once resolved (B11 wave 6, domain-routines lane).
+                const deferred = out.return_user.named() and first.user_type.named();
+                if (!deferred and out.returns and !table and (out.record or out.return_oid != first.oid)) return error.InvalidFunctionDefinition;
                 out.return_oid = first.oid;
                 out.return_typmod = first.typmod;
             } else {
@@ -2312,7 +2335,7 @@ pub fn Routines(comptime config: types.Config) type {
                         typed = builtin;
                     } else |err| {
                         const user = (try self.host.routineUserType(self.source, c.start())) orelse return err;
-                        typed = .{ .spec = .{ .ty = .record, .typmod = @intCast(user.oid) }, .end = user.end };
+                        typed = .{ .spec = .{ .ty = user.ty, .typmod = if (user.ty == .record) @intCast(user.oid) else user.typmod }, .end = user.end, .domain = user.domain };
                     }
                     self.cursor = try Cursor.init(self.source, typed.end);
                     if (self.cursor.symbol(.percent)) return error.UnsupportedStatement;
@@ -2334,8 +2357,15 @@ pub fn Routines(comptime config: types.Config) type {
                     if (not_null and initial == null) return error.NullValueNotAllowed;
                     if (constant and initial == null) return error.Syntax;
                     const index = try self.frame.declare(name.slice(), typed.spec.ty, typed.spec.typmod);
+                    self.frame.variables.items[index].domain = typed.domain;
                     self.frame.constant[index] = constant;
                     self.frame.not_null[index] = not_null;
+                    // A domain variable without a default starts as NULL
+                    // assigned through the domain (a NOT NULL domain is 23502;
+                    // the domain's own DEFAULT is not used), as
+                    // exec_stmt_block (B11 wave 6, domain-routines lane).
+                    if (initial == null and typed.domain != 0 and mode == .run)
+                        try self.store(.{ .index = index, .ty = typed.spec.ty, .typmod = typed.spec.typmod }, .null_value, true);
                     if (initial) |span| {
                         if (mode == .run) {
                             // The default sees the variables declared before it.
@@ -2382,6 +2412,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const item = self.frame.variables.items[aliased];
                     const index = try self.frame.declare(name.slice(), item.ty, item.typmod);
                     self.frame.variables.items[index].alias = @intCast(aliased + 1);
+                    self.frame.variables.items[index].domain = item.domain;
                 }
 
                 /// `variable%TYPE` (B11 wave 6): the variable's type and the
@@ -2396,7 +2427,7 @@ pub fn Routines(comptime config: types.Config) type {
                     try c.advance();
                     const index = self.frame.variables.find(name.slice()) orelse return error.UndefinedObject;
                     const item = self.frame.variables.items[index];
-                    return .{ .spec = .{ .ty = item.ty, .typmod = item.typmod }, .end = c.start() };
+                    return .{ .spec = .{ .ty = item.ty, .typmod = item.typmod }, .end = c.start(), .domain = item.domain };
                 }
 
                 fn assignOperator(self: *Self) Error!bool {
@@ -2566,7 +2597,10 @@ pub fn Routines(comptime config: types.Config) type {
                         self.frame.cells[place.index] = value;
                         return;
                     }
-                    const column = columnOf(place.ty, place.typmod);
+                    var column = columnOf(place.ty, place.typmod);
+                    // A domain variable's value passes the domain's
+                    // constraints (domain-routines lane).
+                    if (place.record == 0) column.domain = self.frame.variables.items[place.index].domain;
                     const stored = try D.store(&column, value, self.host.routineSession());
                     switch (place.record) {
                         0 => {
@@ -2617,16 +2651,22 @@ pub fn Routines(comptime config: types.Config) type {
                         if (cell != .null_value and cell != .record) return error.TypeMismatch;
                         return self.store(place, cell, false);
                     }
-                    if (cell != .null_value and from != place.ty and from != .unknown) {
+                    // An enum's typmod is its type: labels are read with it
+                    // (domain-routines lane).
+                    const enum_typmod: i32 = if (types.enumType(place.ty)) place.typmod else -1;
+                    // Another enum type converts through its text, as
+                    // PL/pgSQL's I/O coercion.
+                    const other_enum = cell == .enum_value and place.ty == .enum_value and place.typmod > 0 and @as(i64, cell.enum_value.type_oid) != place.typmod;
+                    if (cell != .null_value and (from != place.ty or other_enum) and from != .unknown) {
                         const session = self.host.routineSession();
-                        if (value_module.castable(from, place.ty, .assignment) or (value_module.integral(from) and value_module.integral(place.ty))) {
-                            cell = try E.cast(cell, from, place.ty, -1, session);
+                        if (!other_enum and (value_module.castable(from, place.ty, .assignment) or (value_module.integral(from) and value_module.integral(place.ty)))) {
+                            cell = try E.cast(cell, from, place.ty, enum_typmod, session);
                         } else {
                             const text = try E.cast(cell, from, .text, -1, session);
-                            cell = try E.cast(text, .text, place.ty, -1, session);
+                            cell = try E.cast(text, .text, place.ty, enum_typmod, session);
                         }
                     } else if (cell != .null_value and from == .unknown and cell == .text and place.ty != .text) {
-                        cell = try E.cast(cell, .text, place.ty, -1, self.host.routineSession());
+                        cell = try E.cast(cell, .text, place.ty, enum_typmod, self.host.routineSession());
                     }
                     try self.store(place, cell, false);
                 }
@@ -3703,6 +3743,7 @@ pub fn Routines(comptime config: types.Config) type {
                                 for (self.outputs[0..count], 0..) |variable, column| {
                                     const item = &self.frame.variables.items[variable];
                                     columns[column] = columnOf(item.ty, item.typmod);
+                                    columns[column].domain = item.domain;
                                 }
                             } else columns[0] = self.return_column;
                             try self.host.routineContextEnter(.{ .kind = .statement, .source = self.source[begin..end] });
@@ -4240,6 +4281,7 @@ pub fn Routines(comptime config: types.Config) type {
                         for (self.outputs[0..count], 0..) |variable, column| {
                             const item = &self.frame.variables.items[variable];
                             columns[column] = columnOf(item.ty, item.typmod);
+                            columns[column].domain = item.domain;
                         }
                     } else columns[0] = self.return_column;
                     const text = string.text.slice();

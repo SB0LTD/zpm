@@ -125,6 +125,7 @@ const index_catalog = @import("sql/index_catalog.sig");
 const session_module = @import("sql/session.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
+const routine_types = @import("sql/routine_types.sig");
 const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
@@ -3142,6 +3143,19 @@ pub fn Database(comptime config: Config) type {
             for (0..returned.rows) |row| {
                 @memcpy(result.rows[row].cells[0..returned.count], self.workspace.query.cells[returned.base + row * returned.count ..][0..returned.count]);
             }
+            // An enum column (a CALL's enum OUT parameter; B11 wave 6,
+            // domain-routines lane) reports its enum type, as enumResult.
+            for (0..returned.count) |column| {
+                const data_type = returned.types[column];
+                const typmod = returned.typmods[column];
+                if ((data_type != .enum_value and types.elementData(data_type) != .enum_value) or typmod <= 0) continue;
+                if (!result.has_nominal_types) {
+                    @memset(result.nominal_types[0..result.column_count], .{});
+                    result.has_nominal_types = true;
+                }
+                const oid: u32 = @intCast(typmod);
+                result.nominal_types[column] = if (data_type == .enum_value) .{ .oid = oid, .len = 4 } else .{ .oid = oid + 1, .len = -1 };
+            }
         }
 
         // ---- transactions -------------------------------------------------
@@ -4969,6 +4983,12 @@ pub fn Database(comptime config: Config) type {
             if (doomed_types.count() != 0 and self.typedColumns(&doomed_types) != 0) {
                 if (!drop.cascade) return error.DependentObjects;
                 try self.dropTypedColumns(slot, &doomed_types, current);
+            }
+            // Other schemas' routines naming a domain or enum type of the
+            // schema (domain-routines lane): CASCADE drops them.
+            if (doomed_types.count() != 0 and try self.typedRoutines(&doomed_types, current) != 0) {
+                if (!drop.cascade) return error.DependentObjects;
+                try self.dropTypedRoutines(slot, &doomed_types, current);
             }
             try self.reserveWrites(slot, 2 + type_count + type_grants);
             for (&self.catalog_objects.items, 0..) |*o, index| {
@@ -7218,7 +7238,9 @@ pub fn Database(comptime config: Config) type {
         /// column, another domain or a routine uses (2BP01); CASCADE drops
         /// the dependent domains and columns (ALTER TABLE ... DROP COLUMN
         /// ... CASCADE, run as commands of the statement; domains lane, B11
-        /// wave 6). A routine using the type stays 2BP01 / 0A000.
+        /// wave 6) and the routines whose signatures name a dropped domain
+        /// or enum type (with their triggers and casts; domain-routines
+        /// lane). A routine using a composite type stays 2BP01 / 0A000.
         fn dropTypes(self: *Self, slot: u16, source: []const u8, drop: *const CO.DropTypes, domain_only: bool, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
             var doomed: std.StaticBitSet(O.capacity) = .empty;
@@ -7292,9 +7314,13 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.items[index].kind == .composite_type and self.routineUsesType(oid, snap))
                     return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
             }
+            // Routines naming a domain or enum type (domain-routines lane).
+            const routines = try self.typedRoutines(&doomed, snap);
+            if (routines != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             const columns = self.typedColumns(&doomed);
             if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             if (drop.cascade) self.noteTypeCascade(&named, snap);
+            if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
             if (columns != 0) {
                 try self.dropTypedColumns(slot, &doomed, snap);
             }
@@ -7333,7 +7359,7 @@ pub fn Database(comptime config: Config) type {
             var last: u32 = 0;
             while (true) {
                 var key: u32 = std.math.maxInt(u32);
-                var kind: enum { none, array_type, domain, table } = .none;
+                var kind: enum { none, array_type, domain, table, routine } = .none;
                 var at: usize = 0;
                 if (!array and oid +% 1 > last and oid +% 1 < key) {
                     key = oid +% 1;
@@ -7354,6 +7380,14 @@ pub fn Database(comptime config: Config) type {
                         break;
                     };
                 }
+                // Routines naming the type (domain-routines lane).
+                for (&self.objects.routines, 0..) |*routine, index| {
+                    if (!routine.live or !routine.stamp.visible(snap) or routine.oid <= last or routine.oid >= key) continue;
+                    if (!routineNamesType(routine, oid)) continue;
+                    key = routine.oid;
+                    kind = .routine;
+                    at = index;
+                }
                 last = key;
                 const type_name = self.typeText(oid, "", &other);
                 switch (kind) {
@@ -7368,6 +7402,20 @@ pub fn Database(comptime config: Config) type {
                             .restrict => {
                                 if (lines.* != 0) self.messages.append(.detail, "\n");
                                 self.messages.appendPrint(.detail, "type {s} depends on type {s}", .{ name, type_name });
+                            },
+                        }
+                        lines.* += 1;
+                    },
+                    .routine => {
+                        var signature: [2 * type_text_bytes]u8 = undefined;
+                        var writer: ContextWriter = .{ .out = &signature };
+                        self.writeRoutineSignature(&writer, at);
+                        const label = if (self.objects.routines[at].kind == 'p') "procedure" else "function";
+                        switch (mode) {
+                            .cascade => self.noteCascade("{s} {s}", .{ label, signature[0..writer.len] }),
+                            .restrict => {
+                                if (lines.* != 0) self.messages.append(.detail, "\n");
+                                self.messages.appendPrint(.detail, "{s} {s} depends on type {s}", .{ label, signature[0..writer.len], type_name });
                             },
                         }
                         lines.* += 1;
@@ -7410,6 +7458,55 @@ pub fn Database(comptime config: Config) type {
             var iterator = named.iterator(.{});
             while (iterator.next()) |index| self.typeDependents(self.catalog_objects.items[index].oid, false, 0, .restrict, &lines, snap);
             return error.DependentObjects;
+        }
+
+        /// Whether routine `routine` names user type `oid` (an argument, OUT
+        /// parameter or the result).
+        fn routineNamesType(routine: *const RC.Routine, oid: u32) bool {
+            if (routine.return_oid == oid) return true;
+            for (routine.arg_oids[0..routine.arg_count]) |arg| if (arg == oid) return true;
+            for (routine.out_oids[0..routine.out_count]) |out| if (out == oid) return true;
+            return false;
+        }
+
+        /// Whether a routine names a doomed domain or enum type (or its
+        /// array type).
+        fn routineNamesDoomed(self: *const Self, routine: *const RC.Routine, doomed: *const std.StaticBitSet(O.capacity)) bool {
+            var iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| {
+                const object = &self.catalog_objects.items[index];
+                if (object.kind != .domain and object.kind != .enum_type) continue;
+                if (routineNamesType(routine, object.oid) or routineNamesType(routine, object.oid +% 1)) return true;
+            }
+            return false;
+        }
+
+        /// How many routines name a doomed domain or enum type (B11 wave 6,
+        /// domain-routines lane). One another transaction is creating, or
+        /// committed after this snapshot, cannot go with them (40001; a
+        /// RESTRICT drop counts it as a dependent, 2BP01).
+        fn typedRoutines(self: *const Self, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) Error!usize {
+            var count: usize = 0;
+            for (&self.objects.routines) |*routine| {
+                if (!routine.live or ownDropped(&routine.stamp, snap) or !typeDependent(&routine.stamp, snap) or !self.routineNamesDoomed(routine, doomed)) continue;
+                count += 1;
+            }
+            return count;
+        }
+
+        /// DROP DOMAIN / TYPE ... CASCADE: the routines naming a doomed type
+        /// go (dropRoutineAt: their triggers and casts too).
+        noinline fn dropTypedRoutines(self: *Self, slot: u16, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) Error!void {
+            for (&self.objects.routines, 0..) |*routine, index| {
+                if (!routine.live or ownDropped(&routine.stamp, snap) or !typeDependent(&routine.stamp, snap) or !self.routineNamesDoomed(routine, doomed)) continue;
+                if (!routine.stamp.visible(snap)) return error.SerializationFailure;
+                try self.dropRoutineAt(slot, index, snap);
+            }
+        }
+
+        /// A routine version this statement (or transaction) already dropped.
+        fn ownDropped(stamp: *const routine_catalog.Stamp, snap: Snapshot) bool {
+            return stamp.xmax.epoch != 0 and stamp.xmax_csn == 0 and snap.own(stamp.xmax);
         }
 
         /// How many columns of live tables have a type of `doomed`.
@@ -12664,6 +12761,16 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// A routine signature type's name: a built-in's, else a user
+        /// type's format_type_be spelling (composite, domain and enum types;
+        /// B11 wave 6, domain-routines lane).
+        fn signatureTypeName(self: *const Self, oid: u32, out: *[type_text_bytes]u8) Error![]const u8 {
+            if (functionTypeName(oid)) |name| return name else |err| {
+                const len = (try postgresTypeName(@ptrCast(@constCast(self)), oid, out)) orelse return err;
+                return out[0..len];
+            }
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             // All supported SQL-language bodies use quoted source text;
             // none has a SQL-standard BEGIN ATOMIC expression tree.
@@ -12792,7 +12899,8 @@ pub fn Database(comptime config: Config) type {
                     writer.ident(name);
                     writer.add(" ");
                 }
-                writer.add(try functionTypeName(type_oid));
+                var type_name: [type_text_bytes]u8 = undefined;
+                writer.add(try self.signatureTypeName(type_oid, &type_name));
                 if (is_input) {
                     if (defaults and input >= routine.arg_count - routine.default_count) {
                         writer.add(" DEFAULT ");
@@ -12813,7 +12921,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn routineResult(self: *const Self, routine: *const RC.Routine, writer: *CatalogTextWriter) Error!void {
-            _ = self;
+            var type_name: [type_text_bytes]u8 = undefined;
             var table = false;
             for (routine.param_modes[0..routine.param_count]) |mode| table = table or mode == 't';
             if (routine.retset and table) {
@@ -12829,7 +12937,7 @@ pub fn Database(comptime config: Config) type {
                             writer.ident(routine.out_names[output].slice());
                             writer.add(" ");
                         }
-                        writer.add(try functionTypeName(routine.out_oids[output]));
+                        writer.add(try self.signatureTypeName(routine.out_oids[output], &type_name));
                     }
                     output += 1;
                 }
@@ -12837,7 +12945,7 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             if (routine.retset) writer.add("SETOF ");
-            writer.add(try functionTypeName(routine.return_oid));
+            writer.add(try self.signatureTypeName(routine.return_oid, &type_name));
         }
 
         /// A routine parameter's DEFAULT as pg_get_function_arguments shows
@@ -21912,7 +22020,12 @@ pub fn Database(comptime config: Config) type {
                 user.schema = user.name;
                 user.name = try cursor.identifier();
             }
-            const oid = (try self.userCompositeOid(&user, self.routine_snap)) orelse return null;
+            try R.userArrayBounds(&cursor, &user);
+            const oid = (try self.signatureUserOid(&user, self.routine_snap, false)) orelse return null;
+            // A domain or enum variable (domain-routines lane): its value
+            // type; a domain's assignments pass its constraints.
+            const typed = self.signatureType(oid, -1) orelse return null;
+            if (typed.scalarUser()) return .{ .oid = oid, .end = cursor.start(), .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
             return .{ .oid = oid, .end = cursor.start() };
         }
 
@@ -21952,7 +22065,8 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             for (table.columns[0..table.column_count]) |*column| {
                 if (!types.same(column.name.slice(), column_name.slice())) continue;
-                return .{ .spec = .{ .ty = types.typeOfData(column.data_type), .typmod = column.typmod }, .end = cursor.start() };
+                // A domain column's type is the domain (domain-routines lane).
+                return .{ .spec = .{ .ty = types.typeOfData(column.data_type), .typmod = column.typmod }, .end = cursor.start(), .domain = column.domain };
             }
             return error.ColumnNotFound;
         }
@@ -22835,27 +22949,55 @@ pub fn Database(comptime config: Config) type {
             tx.push(.{ .kind = .create_object, .table = @intCast(index), .new = @intFromEnum(class) }) catch unreachable;
         }
 
-        fn columnOfOid(oid: u32, typmod: i32) V.Column {
-            // A composite type (composite lane): record with its OID.
-            if (types.oidType(oid, typmod)) |typed| if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod };
-            const data = types.typeFromOid(oid) orelse .text;
-            return .{ .data_type = data, .typmod = typmod };
+        /// The value type of a routine signature type OID (B11 wave 6,
+        /// domain-routines lane): built-in, composite (record with its OID),
+        /// domain (its value type and typmod, and the domain) or enum.
+        fn signatureType(self: *const Self, oid: u32, typmod: i32) ?routine_types.ValueType {
+            return routine_types.resolve(&self.catalog_objects.items, oid, typmod);
         }
 
-        fn typeOfOid(oid: u32) types.Type {
-            if (types.oidType(oid, -1)) |typed| return typed.ty;
+        /// The column a value of signature type `oid` is stored as: a
+        /// composite type's record with its OID (composite lane), a domain's
+        /// value type and typmod with the domain, whose constraints D.store
+        /// checks (CoerceToDomain), an enum's own type.
+        fn columnOfOid(self: *const Self, oid: u32, typmod: i32) V.Column {
+            const typed = self.signatureType(oid, typmod) orelse return .{ .data_type = types.typeFromOid(oid) orelse .text, .typmod = typmod };
+            if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod, .domain = typed.domain };
+            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse .text else types.dataTypeOf(typed.ty);
+            return .{ .data_type = data, .typmod = typed.typmod, .domain = typed.domain };
+        }
+
+        fn typeOfOid(self: *const Self, oid: u32) types.Type {
+            if (self.signatureType(oid, -1)) |typed| return typed.ty;
             return .text;
         }
 
-        /// A parameter's typmod: a composite type's is its OID.
-        fn typmodOfOid(oid: u32, typmod: i32) i32 {
-            if (types.oidType(oid, typmod)) |typed| return typed.typmod;
+        /// A parameter's typmod: a composite type's is its OID, a domain's
+        /// its value typmod, an enum's its OID.
+        fn typmodOfOid(self: *const Self, oid: u32, typmod: i32) i32 {
+            if (self.signatureType(oid, typmod)) |typed| return typed.typmod;
             return typmod;
+        }
+
+        /// The domain a value of signature type `oid` passes (0: none).
+        fn domainOfOid(self: *const Self, oid: u32) u32 {
+            if (self.signatureType(oid, -1)) |typed| return typed.domain;
+            return 0;
+        }
+
+        /// Declares a routine variable of signature type `oid`.
+        fn declareSignature(self: *const Self, frame: *R.Frame, name: []const u8, oid: u32, typmod: i32) Error!usize {
+            const index = try frame.declare(name, self.typeOfOid(oid), self.typmodOfOid(oid, typmod));
+            frame.variables.items[index].domain = self.domainOfOid(oid);
+            return index;
         }
 
         /// Parameters (and FOUND for PL/pgSQL) of a routine frame.
         fn routineParameters(frame: *R.Frame, names: []const V.Name, oids: []const u32, typmods: []const i32, routine_name: V.Name, plpgsql: bool) Error!void {
-            for (names, oids, typmods) |*name, oid, typmod| _ = try frame.declare(name.slice(), typeOfOid(oid), typmodOfOid(oid, typmod));
+            for (names, oids, typmods) |*name, oid, typmod| {
+                const typed = types.oidType(oid, typmod);
+                _ = try frame.declare(name.slice(), if (typed) |known| known.ty else .text, if (typed) |known| known.typmod else typmod);
+            }
             frame.variables.parameters = names.len;
             frame.variables.routine_name = routine_name;
             frame.variables.conflict_error = plpgsql;
@@ -22969,30 +23111,86 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
-        /// CREATE FUNCTION naming user types: each becomes its composite
-        /// type's OID (typmod -1, as PostgreSQL); a RETURNS SETOF name
-        /// that is no type is a table's row type as before.
+        /// The type a routine signature's user type name denotes: a domain
+        /// or enum type (B11 wave 6, domain-routines lane) of the search
+        /// path's first schema with a user type or row type of that name,
+        /// else a composite or row type (compositeOidFor). `depended`: a
+        /// type another transaction is dropping is 40001.
+        fn signatureUserOid(self: *const Self, user: *const R.UserType, snap: Snapshot, depended: bool) Error!?u32 {
+            const name = user.name.slice();
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = try self.routineSearch(user.has_schema, user.schema, snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
+                    for (&self.catalog_objects.items) |*object| {
+                        if ((object.kind != .domain and object.kind != .enum_type) or object.target != namespace or !O.visible(object, snap)) continue;
+                        // `_name` spells the array type.
+                        const element = types.same(object.name.slice(), name);
+                        if (!element and !types.same(object.arrayName(), name)) continue;
+                        if (depended and object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+                        const oid = if (element and !user.array) object.oid else object.oid + 1;
+                        // An array of an array type (or of a domain over
+                        // one) stays open.
+                        if (!element and user.array) return error.UnsupportedStatement;
+                        if (oid != object.oid and self.signatureType(oid, -1) == null) return error.UnsupportedStatement;
+                        return oid;
+                    }
+                    break;
+                }
+                if (self.tableRowTypeSlot(namespace, name, snap) != null) break;
+            }
+            // Arrays of composite types stay open here.
+            if (user.array) {
+                _ = (try self.compositeOidFor(user, snap, depended)) orelse return null;
+                return error.UnsupportedStatement;
+            }
+            return self.compositeOidFor(user, snap, depended);
+        }
+
+        /// The type whose USAGE a signature type needs: an array type's
+        /// element type (domain-routines lane).
+        fn usageTypeOid(self: *const Self, oid: u32) u32 {
+            const typed = self.signatureType(oid, -1) orelse return oid;
+            return if (typed.kind == .domain_array or typed.kind == .enum_array) oid - 1 else oid;
+        }
+
+        /// CREATE FUNCTION naming user types: each becomes its type's OID
+        /// (typmod -1, as PostgreSQL): a composite type, a domain or an enum
+        /// type (domain-routines lane); a RETURNS SETOF name that is no type
+        /// is a table's row type as before. One OUT parameter makes the
+        /// result its type (42P13 when RETURNS names another), several make
+        /// it record.
         noinline fn createUserTypedRoutine(self: *Self, slot: u16, source: []const u8, given: *const R.CreateRoutine, snap: Snapshot) Error!void {
             var resolved = given.*;
             for (resolved.args[0..resolved.arg_count]) |*arg| {
                 if (!arg.user_type.named()) continue;
-                arg.oid = (try self.dependedCompositeOid(&arg.user_type, snap)) orelse return error.UndefinedObject;
+                arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse return error.UndefinedObject;
                 // interpret_function_parameter_list: USAGE on the type.
-                try self.needTypeUsage(arg.oid, snap);
+                try self.needTypeUsage(self.usageTypeOid(arg.oid), snap);
                 arg.typmod = -1;
                 arg.user_type = .{};
             }
+            const outputs = resolved.outputCount();
+            var single: ?R.Arg = null;
+            if (outputs == 1) for (resolved.args[0..resolved.arg_count]) |arg| if (R.outputMode(arg.mode)) {
+                single = arg;
+            };
             if (resolved.return_user.named()) {
-                if (try self.dependedCompositeOid(&resolved.return_user, snap)) |oid| {
-                    if (resolved.outputCount() != 0) return error.InvalidFunctionDefinition;
+                if (try self.signatureUserOid(&resolved.return_user, snap, true)) |oid| {
+                    // CREATE FUNCTION: the result agrees with the OUT
+                    // parameters (42P13).
+                    if (outputs > 1 or (single != null and single.?.oid != oid)) return error.InvalidFunctionDefinition;
                     // compute_return_type: USAGE on the result type.
-                    try self.needTypeUsage(oid, snap);
+                    try self.needTypeUsage(self.usageTypeOid(oid), snap);
                     resolved.return_oid = oid;
                     resolved.return_typmod = -1;
                     resolved.has_setof_table = false;
                 } else if (!resolved.has_setof_table) return error.UndefinedObject;
                 resolved.return_user = .{};
-            }
+            } else if (single) |output| if (!resolved.procedure) {
+                resolved.return_oid = output.oid;
+                resolved.return_typmod = output.typmod;
+            };
             if (resolved.has_setof_table) return self.createSetofRoutine(slot, source, &resolved, snap);
             return self.createRoutineFrom(slot, source, &resolved, snap);
         }
@@ -23132,7 +23330,7 @@ pub fn Database(comptime config: Config) type {
             var frame: R.Frame = .{};
             for (item.arg_count - item.default_count..item.arg_count) |input| {
                 const text = item.defaultText(input);
-                const column = columnOfOid(item.arg_oids[input], item.arg_typmods[input]);
+                const column = self.columnOfOid(item.arg_oids[input], item.arg_typmods[input]);
                 const pool = &self.workspace.nodes;
                 const mark = poolMark(pool);
                 defer poolRestore(pool, mark);
@@ -23326,19 +23524,19 @@ pub fn Database(comptime config: Config) type {
         fn routineDefault(self: *Self, routine: *const RC.Routine, input: usize) Error!V.Cell {
             var frame: R.Frame = .{};
             const text = routine.defaultText(input);
-            const column = columnOfOid(routine.arg_oids[input], routine.arg_typmods[input]);
+            const column = self.columnOfOid(routine.arg_oids[input], routine.arg_typmods[input]);
             const value = try self.routineEvaluate(&frame, text, 0, text.len, &column);
             return D.store(&column, value, &self.session);
         }
 
         /// Frame variables of a routine: its inputs, then OUT / TABLE
         /// parameters (NULL), then FOUND (PL/pgSQL).
-        fn routineFrame(frame: *R.Frame, routine: *const RC.Routine) Error!void {
-            for (routine.arg_names[0..routine.arg_count], routine.arg_oids[0..routine.arg_count], routine.arg_typmods[0..routine.arg_count]) |*name, oid, typmod| _ = try frame.declare(name.slice(), typeOfOid(oid), typmodOfOid(oid, typmod));
+        fn routineFrame(self: *const Self, frame: *R.Frame, routine: *const RC.Routine) Error!void {
+            for (routine.arg_names[0..routine.arg_count], routine.arg_oids[0..routine.arg_count], routine.arg_typmods[0..routine.arg_count]) |*name, oid, typmod| _ = try self.declareSignature(frame, name.slice(), oid, typmod);
             for (0..routine.out_count) |output| {
                 if (routine.out_inputs[output] != 0xff) continue;
                 // A row type's columns are no variables (no name binds them).
-                _ = try frame.declare(if (routine.rowtype) "" else routine.out_names[output].slice(), typeOfOid(routine.out_oids[output]), typmodOfOid(routine.out_oids[output], routine.out_typmods[output]));
+                _ = try self.declareSignature(frame, if (routine.rowtype) "" else routine.out_names[output].slice(), routine.out_oids[output], routine.out_typmods[output]);
             }
             frame.variables.parameters = frame.variables.count;
             frame.variables.routine_name = routine.name;
@@ -23367,7 +23565,7 @@ pub fn Database(comptime config: Config) type {
         fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot) Error!void {
             var frame: R.Frame = .{};
             const plpgsql = definition.language == 1;
-            try routineFrame(&frame, definition);
+            try self.routineFrame(&frame, definition);
             // LANGUAGE internal names a built-in (checked when parsed): nothing
             // else to validate, as PostgreSQL's fmgr_internal_validator.
             if (definition.language == R.internal_language) return;
@@ -23391,6 +23589,7 @@ pub fn Database(comptime config: Config) type {
             var statements: R.Statements = .{ .source = text_body };
             const analyzable = true;
             var final_type: ?types.Type = null;
+            var final_typmod: i32 = -1;
             var final_types: [config.routine_args]types.Type = @splat(.unknown);
             var final_count: usize = 0;
             var final_seen = false;
@@ -23400,6 +23599,7 @@ pub fn Database(comptime config: Config) type {
                 const text = text_body[span.start..span.end];
                 final_seen = true;
                 final_type = null;
+                final_typmod = -1;
                 final_count = 0;
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
@@ -23433,6 +23633,7 @@ pub fn Database(comptime config: Config) type {
                         const plan = &self.workspace.plans.items[root];
                         final_count = plan.count;
                         if (plan.count != 0) final_type = plan.tys[0];
+                        if (plan.count != 0) final_typmod = plan.typmods[0];
                         for (0..@min(plan.count, final_types.len)) |column| final_types[column] = plan.tys[column];
                     },
                     .insert => |*insert| if (insert.returning.count != 0) {
@@ -23457,7 +23658,7 @@ pub fn Database(comptime config: Config) type {
                 if (!analyzable) return;
                 if (final_count != definition.out_count or final_type == null) return error.InvalidFunctionDefinition;
                 for (final_types[0..final_count], definition.out_oids[0..final_count]) |result, oid| {
-                    const wanted = typeOfOid(oid);
+                    const wanted = self.typeOfOid(oid);
                     if (result != wanted and result != .unknown and !value_module.castable(result, wanted, .assignment) and !(value_module.integral(result) and value_module.integral(wanted)))
                         return error.InvalidFunctionDefinition;
                 }
@@ -23471,13 +23672,13 @@ pub fn Database(comptime config: Config) type {
             const result = final_type orelse return error.InvalidFunctionDefinition;
             // A composite result: one record column, or one column per
             // field, each assignment-coercible (composite lane).
-            if (typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {
+            if (self.typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {
                 const layout = value_module.compositeLayout(&self.session, definition.return_oid) orelse return error.UndefinedObject;
                 var fields: CO.CompositeFields = .{ .bytes = layout };
                 var position: usize = 0;
                 while (fields.next()) |field| : (position += 1) {
                     if (position == final_count) return error.InvalidFunctionDefinition;
-                    const field_type = typeOfOid(field.oid);
+                    const field_type = self.typeOfOid(field.oid);
                     const column = final_types[position];
                     if (column != field_type and column != .unknown and !value_module.castable(column, field_type, .assignment) and !(value_module.integral(column) and value_module.integral(field_type)))
                         return error.InvalidFunctionDefinition;
@@ -23486,7 +23687,9 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             if (final_count != 1) return error.InvalidFunctionDefinition;
-            const wanted = typeOfOid(definition.return_oid);
+            const wanted = self.typeOfOid(definition.return_oid);
+            // An enum result takes no other enum type (domain-routines lane).
+            if (types.enumType(wanted) and result == wanted and final_typmod > 0 and final_typmod != self.typmodOfOid(definition.return_oid, -1)) return error.InvalidFunctionDefinition;
             if (result != wanted and result != .unknown and !value_module.castable(result, wanted, .assignment) and !(value_module.integral(result) and value_module.integral(wanted)))
                 return error.InvalidFunctionDefinition;
         }
@@ -23526,7 +23729,7 @@ pub fn Database(comptime config: Config) type {
                 var args = drop.args;
                 for (drop.arg_users[0..drop.arg_count], 0..) |*user, position| {
                     if (!user.named()) continue;
-                    args[position] = (self.userCompositeOid(user, snap) catch |err| {
+                    args[position] = (self.signatureUserOid(user, snap, false) catch |err| {
                         if (drop.if_exists and err == error.UndefinedSchema) return null;
                         return err;
                     }) orelse {
@@ -23840,7 +24043,10 @@ pub fn Database(comptime config: Config) type {
 
         /// A routine argument value and its type (an untyped literal stays
         /// unknown for the resolution and is read as text).
-        const Argument = struct { cell: V.Cell, ty: types.Type, unknown: bool };
+        const Argument = struct { cell: V.Cell, ty: types.Type, unknown: bool,
+            /// Its typmod and domain (B11 wave 6, domain-routines lane).
+            typmod: i32 = -1,
+            nominal: u32 = 0 };
 
         fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
             const pool = &self.workspace.nodes;
@@ -23860,7 +24066,7 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
             const cell = try E.eval(&ctx, bound);
-            return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown };
+            return .{ .cell = cell, .ty = pool.nodes[bound].ty, .unknown = unknown, .typmod = pool.nodes[bound].typmod, .nominal = pool.nodes[bound].nominal };
         }
 
         /// CALL: the visible procedure whose parameters accept the
@@ -23873,7 +24079,7 @@ pub fn Database(comptime config: Config) type {
             var supplied: [config.routine_args]RC.Supplied = undefined;
             for (call.args[0..call.arg_count], 0..) |span, position| {
                 args[position] = try self.evaluateArgument(source, span);
-                supplied[position] = .{ .name = call.names[position], .ty = args[position].ty, .unknown = args[position].unknown };
+                supplied[position] = .{ .name = call.names[position], .ty = args[position].ty, .unknown = args[position].unknown, .typmod = args[position].typmod, .nominal = args[position].nominal };
                 for (call.names[0..position]) |earlier| {
                     if (earlier.len != 0 and types.same(earlier.slice(), call.names[position].slice())) return error.Syntax;
                 }
@@ -23891,6 +24097,7 @@ pub fn Database(comptime config: Config) type {
                 if (self.routineHidden(index, path[0..path_len], snap)) continue;
                 // CALL fills OUT parameters too (PostgreSQL 14+).
                 const count = RC.callParams(routine, routine.kind == 'p', &params);
+                RC.resolveParams(params[0..count], &self.catalog_objects.items);
                 if (!RC.matchCall(params[0..count], supplied[0..call.arg_count], call.variadic, &candidate)) continue;
                 if (routine.kind != 'p') {
                     function = true;
@@ -23907,6 +24114,7 @@ pub fn Database(comptime config: Config) type {
             const routine = &self.objects.routines[chosen];
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const param_count = RC.callParams(routine, true, &params);
+            RC.resolveParams(params[0..param_count], &self.catalog_objects.items);
             // Output arguments of a CALL inside a routine must be
             // variables: they receive the results (42601 otherwise).
             const caller = self.routine_frame;
@@ -23928,20 +24136,31 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_volatility = saved_volatility;
             self.routine_volatility = 'v';
             var frame: R.Frame = .{};
-            try routineFrame(&frame, routine);
+            try self.routineFrame(&frame, routine);
             // Arguments (and DEFAULTs) are evaluated as the caller.
             var scope: RoutineScope = .{};
             defer self.leaveScope(&scope);
             for (params[0..param_count], 0..) |param, position| {
                 if (param.input == RC.default_slot) continue;
                 const slot_arg = best_match.slots[position];
-                const to = typeOfOid(param.oid);
+                const to = self.typeOfOid(param.oid);
                 frame.cells[param.input] = if (slot_arg == RC.default_slot)
                     try self.routineDefault(routine, param.input)
                 else if (slot_arg == RC.expanded_slot)
                     // Expanding VARIADIC elements in CALL is not supported here.
                     return error.UnsupportedStatement
-                else blk: {
+                else if (param.value) |typed| blk: {
+                    // A domain or enum parameter (domain-routines lane): the
+                    // value type, then the domain's constraints.
+                    const arg = args[slot_arg];
+                    const column = self.columnOfOid(param.oid, typed.typmod);
+                    var cell = arg.cell;
+                    if (cell != .null_value) {
+                        const from: types.Type = if (arg.unknown) .text else arg.ty;
+                        if (from != to or types.enumType(to)) cell = try E.cast(cell, from, to, if (types.enumType(to)) typed.typmod else -1, &self.session);
+                    }
+                    break :blk try D.store(&column, cell, &self.session);
+                } else blk: {
                     const arg = args[slot_arg];
                     if (arg.cell == .null_value) break :blk .null_value;
                     const from: types.Type = if (arg.unknown) .text else arg.ty;
@@ -23982,7 +24201,8 @@ pub fn Database(comptime config: Config) type {
                 for (0..routine.out_count) |output| {
                     const variable = targets[output];
                     const item = &outer.variables.items[variable];
-                    outer.cells[variable] = try self.castCell(frame.cells[outputVariable(routine, output)], typeOfOid(routine.out_oids[output]), types.typeOid(types.dataTypeOf(item.ty)), item.typmod);
+                    const column: V.Column = .{ .data_type = types.dataTypeOf(item.ty), .typmod = item.typmod, .domain = item.domain };
+                    outer.cells[variable] = try self.castToColumn(frame.cells[outputVariable(routine, output)], self.typeOfOid(routine.out_oids[output]), &column);
                 }
                 return;
             }
@@ -23991,27 +24211,40 @@ pub fn Database(comptime config: Config) type {
             returned.* = .{ .count = routine.out_count, .rows = 1, .base = 0 };
             for (0..routine.out_count) |output| {
                 returned.names[output] = routine.out_names[output];
-                returned.types[output] = types.typeFromOid(routine.out_oids[output]) orelse .text;
-                returned.typmods[output] = routine.out_typmods[output];
+                // A domain reports its value type and typmod, an enum its
+                // type (domain-routines lane).
+                const column = self.columnOfOid(routine.out_oids[output], routine.out_typmods[output]);
+                returned.types[output] = if (column.data_type == .record) types.typeFromOid(routine.out_oids[output]) orelse .text else column.data_type;
+                returned.typmods[output] = if (column.data_type == .record) routine.out_typmods[output] else column.typmod;
                 self.workspace.query.cells[output] = frame.cells[outputVariable(routine, output)];
             }
         }
 
         /// A value of type `from` converted to type OID `oid` (assignment).
         fn castCell(self: *Self, value: V.Cell, from: types.Type, oid: u32, typmod: i32) Error!V.Cell {
-            const column = columnOfOid(oid, typmod);
+            const column = self.columnOfOid(oid, typmod);
+            return self.castToColumn(value, from, &column);
+        }
+
+        /// A value of type `from` converted (assignment) to `column`: its
+        /// type and typmod, then a domain's constraints (D.store).
+        fn castToColumn(self: *Self, value: V.Cell, from: types.Type, column: *const V.Column) Error!V.Cell {
             var cell = value;
-            const to = typeOfOid(oid);
+            const to = types.typeOfData(column.data_type);
             // A record result of a composite type takes that type (its
             // fields must have the declared types; composite lane).
-            if (to == .record and cell == .record) return E.cast(cell, .record, .record, column.typmod, &self.session);
+            if (to == .record and cell == .record) return D.store(column, try E.cast(cell, .record, .record, column.typmod, &self.session), &self.session);
+            // An enum's typmod is its type: casts read labels with it.
+            const typmod = column.typmod;
             if (cell != .null_value and from != to and from != .unknown) {
                 if (!value_module.castable(from, to, .assignment) and !(value_module.integral(from) and value_module.integral(to))) return error.TypeMismatch;
                 cell = try E.cast(cell, from, to, typmod, &self.session);
             } else if (cell != .null_value and from == .unknown and cell == .text and to != .text) {
                 cell = try E.cast(cell, .text, to, typmod, &self.session);
+            } else if (cell != .null_value and types.enumType(to)) {
+                cell = try E.cast(cell, from, to, typmod, &self.session);
             }
-            return D.store(&column, cell, &self.session);
+            return D.store(column, cell, &self.session);
         }
 
         /// The caller frame's variable a CALL argument names, if any.
@@ -24089,9 +24322,9 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_volatility = saved_volatility;
             self.routine_volatility = routine.volatility;
             var frame: R.Frame = .{};
-            try routineFrame(&frame, routine);
+            try self.routineFrame(&frame, routine);
             for (args[0..count], 0..) |cell, position| frame.cells[position] = cell;
-            const result_column = columnOfOid(routine.return_oid, routine.return_typmod);
+            const result_column = self.columnOfOid(routine.return_oid, routine.return_typmod);
             const text_body = routineText(routine);
             if (routine.language == 1) {
                 var interpreter: Interp = .{ .host = self, .source = text_body, .frame = &frame, .purpose = .function, .return_column = result_column, .void_result = routine.out_count != 0 or routine.retset or routine.return_oid == tg.void_oid, .retset = routine.retset, .rows = .{ .ptr = sink, .call = emit }, .routine_index = index, .routine_oid = routine.oid };
@@ -24134,12 +24367,12 @@ pub fn Database(comptime config: Config) type {
                 poolRestore(pool, mark);
                 var result_columns: [config.columns]V.Column = undefined;
                 if (columns > config.columns) return error.ColumnCapacity;
-                for (0..columns) |column| result_columns[column] = if (routine.out_count != 0) columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
+                for (0..columns) |column| result_columns[column] = if (routine.out_count != 0) self.columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
                 return self.sqlFunctionRows(&frame, text_body, result_columns[0..columns], routine.retset, .{ .ptr = sink, .call = emit }, index);
             };
             for (0..columns) |column| {
                 if (q.targets[column].star) return error.UnsupportedStatement;
-                const target_column = if (routine.out_count != 0) columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
+                const target_column = if (routine.out_count != 0) self.columnOfOid(routine.out_oids[column], routine.out_typmods[column]) else result_column;
                 const value = try self.routineValue(&frame, text_body, q.targets[column].expr, mark.len, &target_column, null);
                 row[column] = try D.store(&target_column, value, &self.session);
             }
@@ -24181,9 +24414,9 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_volatility = saved_volatility;
             self.routine_volatility = routine.volatility;
             var frame: R.Frame = .{};
-            try routineFrame(&frame, routine);
+            try self.routineFrame(&frame, routine);
             for (args[0..count], 0..) |cell, position| frame.cells[position] = cell;
-            const result_column = columnOfOid(routine.return_oid, routine.return_typmod);
+            const result_column = self.columnOfOid(routine.return_oid, routine.return_typmod);
             const text_body = routineText(routine);
             if (routine.language == 1) {
                 // A function with OUT parameters returns their final values.
@@ -24291,7 +24524,7 @@ pub fn Database(comptime config: Config) type {
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, types.record_oid);
             for (cells, 0..) |cell, output| {
-                const column = columnOfOid(routine.out_oids[output], routine.out_typmods[output]);
+                const column = self.columnOfOid(routine.out_oids[output], routine.out_typmods[output]);
                 const value = if (tys) |given| try self.castCell(cell, given[output], routine.out_oids[output], routine.out_typmods[output]) else cell;
                 try builder.append(column.data_type, column.typmod, &value);
             }
@@ -24424,7 +24657,8 @@ pub fn Database(comptime config: Config) type {
             writer.add("(");
             for (routine.args(), 0..) |oid, position| {
                 if (position != 0) writer.add(",");
-                writer.add(functionTypeName(oid) catch "?");
+                var type_name: [type_text_bytes]u8 = undefined;
+                writer.add(self.signatureTypeName(oid, &type_name) catch "?");
             }
             writer.add(")");
         }
@@ -25990,7 +26224,8 @@ pub fn Database(comptime config: Config) type {
                 report.append(.message, "(");
                 for (drop.args[0..drop.arg_count], 0..) |oid, position| {
                     if (position != 0) report.append(.message, ", ");
-                    report.append(.message, functionTypeName(oid) catch "?");
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    report.append(.message, self.signatureTypeName(oid, &type_name) catch "?");
                 }
                 report.append(.message, ")");
             }
