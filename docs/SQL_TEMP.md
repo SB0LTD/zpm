@@ -17,7 +17,7 @@ store publishes for its permanent statements alone.
 | Area | Behaviour |
 |---|---|
 | Creation | `CREATE [LOCAL \| GLOBAL] {TEMP \| TEMPORARY} TABLE` (column lists, `AS` query, `PARTITION OF`, `INHERITS`, SERIAL / identity), `CREATE [OR REPLACE] TEMP VIEW`, `CREATE TEMP SEQUENCE`. GLOBAL raises PostgreSQL's WARNING 01000 and behaves as LOCAL. `CREATE TABLE pg_temp.x` and an unqualified CREATE while `pg_temp` leads search_path make temporary relations too. TEMP with another schema named is 42P16, another session's `pg_temp_N` 42P16, a missing schema 3F000. |
-| Schema | The session's `pg_temp_N` is claimed at its first temporary relation (`Config.temp_sessions` at once, then 54000) and keeps its OID for later sessions, as PostgreSQL keeps the namespace row. It holds `Config.temp_relations` tables, views and sequences (54000 beyond). |
+| Schema | `CREATE SCHEMA` with a `pg_` name (pg_temp, pg_temp_N, pg_toast...) is 42939 before IF NOT EXISTS, as PostgreSQL's reserved-name check. The session's `pg_temp_N` is claimed at its first temporary relation (`Config.temp_sessions` at once, then 54000) and keeps its OID for later sessions, as PostgreSQL keeps the namespace row. It holds `Config.temp_relations` tables, views and sequences (54000 beyond). |
 | Name resolution | Unqualified relation names search the temporary schema first, or where search_path lists `pg_temp`; routines, operators and types never search it. `pg_temp.x` names the session's own; another session's `pg_temp_N.x` is 0A000 for reads and writes and 42P16 for creation; before the session has a temporary schema `pg_temp.x` is 42P01. regclass input, pg_table_is_visible and regclass output follow the same path. |
 | Views | A view reading a temporary relation (directly or through another view) becomes temporary with PostgreSQL's NOTICE `view "v" will be a temporary view`; named in another schema it is 42P16, a materialized view over one is 0A000. A temporary view's stored text resolves its unqualified names in the temporary schema first, then public. |
 | ON COMMIT | `PRESERVE ROWS` (default), `DELETE ROWS` and `DROP`, on temporary tables only (42P16 otherwise, also for PRESERVE ROWS), also before `AS`. The actions run as a last statement of the committing transaction, after deferred triggers and deferred constraint checks as in PostgreSQL (store COMMIT, implicit commits, a COMMIT inside a top-level CALL / DO through the store's statement transaction hook, and the database's autocommit calls): DELETE ROWS empties the tables when the transaction touched a temporary relation, after checking that no table outside that set references one (0A000 "unsupported ON COMMIT and foreign key combination", failing the commit as PostgreSQL does); DROP drops the table and its dependents (views, owned sequences). |
@@ -38,7 +38,8 @@ resolution, and what keeps them off disk and off replicas is one filter:
 - `encodeWrites` skips every write-set entry of a temporary object: row
   inserts, updates and deletes, CREATE / DROP / ALTER TABLE (indexes are
   part of the definition, B+tree ones included; their nodes go with the
-  table), TRUNCATE, sequences (definition, ALTER and
+  table; ALTER COLUMN TYPE's op 105 and DROP COLUMN ... CASCADE too),
+  TRUNCATE, sequences (definition, ALTER and
   log-ahead values: nextval / setval of a temporary sequence never mark it
   dirty), triggers (row, statement, transition-table and constraint
   triggers: ops 62, 120 and 63) and rules of temporary tables, and catalog objects that
