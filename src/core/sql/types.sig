@@ -662,6 +662,12 @@ pub const Error = error{
     /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
     /// wave 6, records lane).
     AmbiguousAlias,
+    /// A PL/pgSQL RAISE of a SQLSTATE no engine error has (B11 wave 6,
+    /// routines lane): the code is the database's raisedState().
+    RaisedCondition,
+    /// SQLSTATE 42P11: a statement that cannot be opened as a cursor (an
+    /// INSERT / UPDATE / DELETE without RETURNING; B11 wave 6).
+    InvalidCursorDefinition,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -730,7 +736,9 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     int4multirange, int8multirange, nummultirange, datemultirange, tsmultirange, tstzmultirange,
     // B11 wave 5 (composite lane): composite (row) values. The typmod holds
     // the composite type's OID, or -1 for an anonymous record.
-    record, _ };
+    record,
+    // B11 wave 6 (routines lane): refcursor, a portal name stored as text.
+    refcursor, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -740,7 +748,7 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     macaddr8,
     lseg, line, path, polygon, circle,
     int4multirange, int8multirange, nummultirange, datemultirange, tsmultirange, tstzmultirange,
-    record, _ };
+    record, refcursor, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -939,6 +947,7 @@ pub fn dataTypeOf(ty: Type) DataType {
         .tsmultirange => .tsmultirange,
         .tstzmultirange => .tstzmultirange,
         .record => .record,
+        .refcursor => .refcursor,
         _ => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1009,6 +1018,7 @@ pub fn typeOfData(data_type: DataType) Type {
         .tsmultirange => .tsmultirange,
         .tstzmultirange => .tstzmultirange,
         .record => .record,
+        .refcursor => .refcursor,
         _ => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
 }
@@ -1139,6 +1149,7 @@ fn baseInfo(data_type: DataType) TypeInfo {
         .tsmultirange => .{ .oid = 4533, .name = "tsmultirange", .len = -1, .category = 'R', .array = 6152, .alignment = 'd' },
         .tstzmultirange => .{ .oid = 4534, .name = "tstzmultirange", .len = -1, .category = 'R', .array = 6153, .alignment = 'd' },
         .record => .{ .oid = record_oid, .name = "record", .len = -1, .category = 'P', .array = record_array_oid, .alignment = 'd' },
+        .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
         _ => .{ .oid = 0, .name = "", .len = -1, .category = 'A', .array = 0 },
     };
 }
@@ -1237,6 +1248,7 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .tsmultirange => "tsmultirange",
         .tstzmultirange => "tstzmultirange",
         .record => "record",
+        .refcursor => "refcursor",
         _ => "",
     };
 }
@@ -1295,6 +1307,7 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .circle => "circle_in",
         .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => "multirange_in",
         .record => "record_in",
+        .refcursor => "textin",
         _ => "array_in",
     };
 }
@@ -1706,7 +1719,7 @@ pub fn Values(comptime config: Config) type {
             return switch (data_type) {
                 .integer, .integer32, .smallint, .oid, .xid => .integer,
                 .boolean => .boolean,
-                .text, .name, .json, .varchar, .jsonpath, .aclitem => .text,
+                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor => .text,
                 .real => .float4,
                 .double => .float8,
                 .numeric, .mysql_bigint_unsigned => .numeric,

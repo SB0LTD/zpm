@@ -550,7 +550,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const RoutineVariable = struct { name: V.Name = .{}, ty: ast.Type = .int4, typmod: i32 = -1,
             /// A PL/pgSQL `record` variable's row shape: record_shapes
             /// index + 1 (0: not assigned yet; composite lane).
-            shape: u8 = 0 };
+            shape: u8 = 0,
+            /// PL/pgSQL ALIAS FOR (B11 wave 6): the aliased variable's index + 1.
+            alias: u16 = 0 };
 
         /// The field names and types of the row a `record` variable last
         /// took (catalog_objects.CompositeFields layout).
@@ -597,7 +599,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var index = self.count;
                 while (index != 0) {
                     index -= 1;
-                    if (types.same(self.items[index].name.slice(), name)) return index;
+                    if (types.same(self.items[index].name.slice(), name)) return if (self.items[index].alias != 0) self.items[index].alias - 1 else index;
                 }
                 return null;
             }
@@ -1328,7 +1330,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (left == .unknown) return coerce(context, a.*, right);
             if (right == .unknown) return coerce(context, b.*, left);
-            if (left == .json or right == .json or left == .jsonpath or right == .jsonpath) return error.UndefinedFunction;
+            if (left == .json or right == .json or left == .jsonpath or right == .jsonpath or left == .refcursor or right == .refcursor) return error.UndefinedFunction;
             // point and box have no ordinary comparison operators here.
             if (geometricType(left) or geometricType(right) or left == .xml or right == .xml) return error.UndefinedFunction;
             // tsvector / tsquery comparison operators are not provided.
@@ -10295,7 +10297,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (ty == .json) return error.UndefinedFunction;
             // No btree or hash operator classes (could not identify an
             // ordering/equality operator: 42883).
-            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .tsvector or ty == .tsquery) return error.UndefinedFunction;
+            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor or ty == .tsvector or ty == .tsquery) return error.UndefinedFunction;
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 

@@ -376,6 +376,13 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    if (from == .refcursor or to == .refcursor) {
+        // refcursor has no pg_cast entries either (B11 wave 6): strings by
+        // I/O conversion only.
+        if (stringType(to)) return context != .implicit;
+        if (stringType(from)) return context == .explicit;
+        return false;
+    }
     if (from == .jsonpath or to == .jsonpath) {
         // jsonpath has no pg_cast entries: strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -556,7 +563,7 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     if (a == .point or b == .point or a == .box or b == .box) return null;
     if (a == .void or b == .void) return null;
     // xml and jsonpath have no comparison operators; tsvector/tsquery have none here.
-    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
+    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
         return if (characterType(other)) .text else null;
@@ -1093,7 +1100,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk if (value < 0) value + 4294967296 else value;
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
-                .text, .unknown, .json => blk: {
+                .text, .unknown, .json, .refcursor => blk: {
                     if (ty == .json) try J.validateJsonControlled(input, session.control);
                     break :blk try textCell(input);
                 },
@@ -1662,6 +1669,10 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .jsonpath => switch (cell) {
                     .text => |*value| try parse(.jsonpath, -1, value.slice(), session),
+                    else => return error.CannotCoerce,
+                },
+                .refcursor => switch (cell) {
+                    .text => cell,
                     else => return error.CannotCoerce,
                 },
                 .tsvector, .tsquery => switch (cell) {

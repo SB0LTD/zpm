@@ -253,6 +253,8 @@ pub const Keyword = enum {
     // NATIONAL CHARACTER [VARYING] / NCHAR [VARYING] (F421, wave 5).
     national,
     nchar,
+    // B11 wave 6 (routines lane).
+    refcursor,
 };
 
 /// Words that cannot be unquoted identifiers.

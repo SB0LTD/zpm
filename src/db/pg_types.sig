@@ -416,7 +416,7 @@ pub fn Types(comptime Result: type) type {
         /// are returned in place; others are rendered into `out`.
         pub fn receiveText(bytes: []const u8, data_type: DataType, out: []u8) Error![]const u8 {
             switch (data_type) {
-                .text, .name, .json, .varchar, .bpchar, .xml => return bytes,
+                .text, .name, .json, .varchar, .bpchar, .xml, .refcursor => return bytes,
                 .jsonb, .jsonpath => {
                     if (bytes.len == 0 or bytes[0] != 1) return error.ProtocolViolation;
                     return bytes[1..];

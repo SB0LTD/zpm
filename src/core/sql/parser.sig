@@ -2208,6 +2208,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => true,
                 .national, .nchar => true,
+                .refcursor => true,
                 else => false,
             };
         }
@@ -2528,6 +2529,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .box => .{ .ty = .box },
                 .xml => .{ .ty = .xml },
                 .jsonpath => .{ .ty = .jsonpath },
+                .refcursor => .{ .ty = .refcursor },
                 .tsvector => .{ .ty = .tsvector },
                 .tsquery => .{ .ty = .tsquery },
                 .void => .{ .ty = .void },

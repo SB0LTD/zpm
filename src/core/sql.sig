@@ -2322,6 +2322,9 @@ pub fn Database(comptime config: Config) type {
         /// A RETURN QUERY / set-returning SQL body asks the next routine
         /// statement to keep all its rows (consumed by that statement).
         row_staging: ?*RowStaging = null,
+        /// A PL/pgSQL OPEN / FOR over a query asks the next routine statement
+        /// to keep its rows as a portal (B11 wave 6; consumed by it).
+        portal_staging: ?*PortalStaging = null,
         /// SQL/XML scratch storage (B11 wave 5 xml lane, sql/xml_eval.sig):
         /// XML trees, XPath expressions and node sets, serialized results
         /// and table-mapping output, used in stack order within a
@@ -2857,6 +2860,7 @@ pub fn Database(comptime config: Config) type {
             self.ri_len = 0;
             self.ri_base = 0;
             self.row_staging = null;
+            self.portal_staging = null;
             self.xml_region = .{};
             self.routine_definer = null;
             self.routine_configured = 0;
@@ -16803,7 +16807,12 @@ pub fn Database(comptime config: Config) type {
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, ident, &name);
-            const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
+            var portal: []const u8 = name.slice();
+            // In PL/pgSQL a cursor variable names its portal (B11 wave 6).
+            if (self.routine_frame) |frame| if (frame.variables.find(portal)) |variable| {
+                if (frame.variables.items[variable].ty == .refcursor and frame.cells[variable] == .text) portal = frame.cells[variable].text.slice();
+            };
+            const index = self.cursors.find(state.id, portal) orelse return error.PortalNotFound;
             const cursor = &self.cursors.slots[index];
             if (cursor.committed) return error.InvalidCursorState;
             if (cursor.table == null or cursor.table_oid != self.tables[table_index].oid) return error.InvalidCursorState;
@@ -18961,6 +18970,26 @@ pub fn Database(comptime config: Config) type {
             self.outcome = .{ .command = .declare_cursor };
         }
 
+        /// The rows a FETCH / MOVE step covers from the cursor's position
+        /// (55000 for a backward step of a NO SCROLL cursor).
+        fn cursorStep(cursor: *const Sess.Cursor, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
+            const total = cursor.count;
+            const position = cursor.position;
+            const step: Sess.Move = switch (direction) {
+                .absolute => Sess.absoluteMove(total, count),
+                .relative => Sess.relativePosition(position, total, count),
+                .forward, .backward => blk: {
+                    var forward = direction == .forward;
+                    if (all) break :blk Sess.relativeMove(position, total, forward, 0xffffffffffffffff);
+                    if (count == 0) break :blk Sess.relativePosition(position, total, 0);
+                    if (count < 0) forward = !forward;
+                    break :blk Sess.relativeMove(position, total, forward, @abs(count));
+                },
+            };
+            if (!cursor.scroll and ((step.rows != 0 and step.first <= position) or step.position < position)) return error.ObjectNotInPrerequisiteState;
+            return step;
+        }
+
         /// FETCH / MOVE (PostgreSQL's cursor positions: 0 before the first
         /// row, count + 1 after the last). A NO SCROLL cursor never moves
         /// backward (55000, "cursor can only scan forward").
@@ -18970,20 +18999,7 @@ pub fn Database(comptime config: Config) type {
             try decodeIdent(source, fetch.name, &name);
             const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
             const cursor = &self.cursors.slots[index];
-            const total = cursor.count;
-            const position = cursor.position;
-            const step: Sess.Move = switch (fetch.direction) {
-                .absolute => Sess.absoluteMove(total, fetch.count),
-                .relative => Sess.relativePosition(position, total, fetch.count),
-                .forward, .backward => blk: {
-                    var forward = fetch.direction == .forward;
-                    if (fetch.all) break :blk Sess.relativeMove(position, total, forward, 0xffffffffffffffff);
-                    if (fetch.count == 0) break :blk Sess.relativePosition(position, total, 0);
-                    if (fetch.count < 0) forward = !forward;
-                    break :blk Sess.relativeMove(position, total, forward, @abs(fetch.count));
-                },
-            };
-            if (!cursor.scroll and ((step.rows != 0 and step.first <= position) or step.position < position)) return error.ObjectNotInPrerequisiteState;
+            const step = try cursorStep(cursor, fetch.direction, fetch.count, fetch.all);
             if (fetch.move) {
                 cursor.position = step.position;
                 self.outcome = .{ .affected = step.rows, .command = .move };
@@ -19204,7 +19220,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Write-set and lock-list watermark of an EXCEPTION block.
-        pub const RoutineMark = struct { writes: usize, locks: usize };
+        pub const RoutineMark = struct { writes: usize, locks: usize, cursors: u64 = 0 };
 
         pub fn routineCheckpoint(self: *Self) Error!void {
             return self.session.checkpoint();
@@ -19396,12 +19412,19 @@ pub fn Database(comptime config: Config) type {
 
         pub fn routineMark(self: *Self) RoutineMark {
             const tx = &self.txs[self.routine_slot];
-            return .{ .writes = tx.write_len, .locks = tx.lock_len };
+            return .{ .writes = tx.write_len, .locks = tx.lock_len, .cursors = self.cursors.next_sequence };
         }
 
         /// An EXCEPTION handler caught an error: undo the block's writes.
         pub fn routineRollback(self: *Self, mark: RoutineMark) void {
             M.abortSlice(self, self.routine_slot, mark.writes, mark.locks);
+            // Portals opened inside the block close with its subtransaction
+            // (PostgreSQL's AtSubAbort_Portals; B11 wave 6).
+            const session = self.sessionState().id;
+            for (0..config.cursors) |index| {
+                const cursor = &self.cursors.slots[index];
+                if (cursor.used and cursor.session == session and cursor.sequence >= mark.cursors and cursor.sequence != 0) self.cursors.close(index);
+            }
             self.wake_epoch +%= 1;
         }
 
@@ -19639,6 +19662,13 @@ pub fn Database(comptime config: Config) type {
             const modes = if (chain) self.chainCharacteristics(slot, false) else null;
             if (self.call_object_horizon == null) self.call_object_horizon = if (self.txs[slot].running_snap) |snap| snap.csn else self.csn;
             self.txs[slot].running_snap = null;
+            // A FOR loop's portal outlives the transaction (PostgreSQL
+            // holds pinned portals at a procedure's COMMIT / ROLLBACK;
+            // B11 wave 6): the loop releases it.
+            const session = self.sessionState().id;
+            for (&self.cursors.slots) |*cursor| {
+                if (cursor.used and cursor.pinned and cursor.session == session and cursor.slot == slot and cursor.epoch == self.txs[slot].epoch) cursor.committed = true;
+            }
             // Whatever the outcome the slot is inactive now: the statement
             // goes on (or unwinds) in a new transaction.
             const ended = hook.end(hook.context, slot, commit);
@@ -19767,6 +19797,8 @@ pub fn Database(comptime config: Config) type {
             // nested deeper inside it.
             const staging = self.row_staging;
             self.row_staging = null;
+            const portal = self.portal_staging;
+            self.portal_staging = null;
             // Routine DDL (CREATE FUNCTION, TRIGGER, RULE ...) runs nested
             // too (T651, B11 wave 5); a non-volatile routine runs none.
             if (read_only and kind != null) return error.UnsupportedStatement;
@@ -19834,7 +19866,7 @@ pub fn Database(comptime config: Config) type {
             };
             frame.variables.node_low = 0;
             frame.variables.node_high = self.workspace.nodes.len;
-            const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging);
+            const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
             try self.deferredCheck(slot, start, true, true);
             return rows;
         }
@@ -19860,7 +19892,14 @@ pub fn Database(comptime config: Config) type {
             return .{ .csn = csn, .slot = slot, .epoch = tx.epoch, .cid = cid };
         }
 
-        fn subStatement(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging) Error!usize {
+        fn subStatement(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, read_only: bool, staging: ?*RowStaging, portal: ?*PortalStaging) Error!usize {
+            // A query that locks rows (FOR UPDATE / SHARE), or a portal's
+            // simple query (WHERE CURRENT OF needs its rowids), runs on the
+            // row-locking select path (B11 wave 6).
+            if (parsed.* == .select and !read_only and staging == null) {
+                const query = &self.workspace.nodes.queries[parsed.select];
+                if (query.lock.strength != .none or (portal != null and query.order_count == 0)) return self.lockingSelect(slot, text, parsed, snap, capture, portal);
+            }
             if (parsed.* == .select) {
                 const top = parsed.select;
                 parsed.* = .{ .query = top };
@@ -19882,6 +19921,14 @@ pub fn Database(comptime config: Config) type {
                     var tys: [config.columns]types.Type = undefined;
                     for (0..returned.count) |column| tys[column] = types.typeOfData(returned.types[column]);
                     try self.stageRows(.{ .returned = .{ .base = returned.base, .rows = returned.rows } }, returned.count, tys[0..returned.count], out);
+                }
+                if (portal) |out| {
+                    const returned = &outcome.returning;
+                    // "cannot open INSERT query as cursor" without RETURNING.
+                    if (returned.count == 0) return error.InvalidCursorDefinition;
+                    var tys: [config.columns]types.Type = undefined;
+                    for (0..returned.count) |column| tys[column] = types.typeOfData(returned.types[column]);
+                    try self.stagePortal(.{ .returned = .{ .base = returned.base, .rows = returned.rows } }, returned.count, tys[0..returned.count], returned.typmods[0..returned.count], returned.names[0..returned.count], out, null);
                 }
                 if (capture) |out| {
                     const returned = &outcome.returning;
@@ -19929,6 +19976,10 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, plans, root, snap, &self.session, work);
             if (staging) |out| try self.stageRows(.{ .list = list }, plans.items[root].count, plans.items[root].tys[0..plans.items[root].count], out);
+            if (portal) |out| {
+                const plan = &plans.items[root];
+                try self.stagePortal(.{ .list = list }, plan.count, plan.tys[0..plan.count], plan.typmods[0..plan.count], plan.names[0..plan.count], out, null);
+            }
             if (capture) |out| {
                 const plan = &plans.items[root];
                 out.rows = list.count;
@@ -19944,6 +19995,40 @@ pub fn Database(comptime config: Config) type {
             }
             self.outcome = .{ .affected = 0, .command = .select };
             return list.count;
+        }
+
+        /// A routine query on the row-locking select path (B11 wave 6): a
+        /// FOR UPDATE / SHARE query of PL/pgSQL (SELECT INTO, OPEN, FOR)
+        /// locks its rows as a top-level one does, and a portal of a simple
+        /// single-table scan keeps its rows' rowids for WHERE CURRENT OF.
+        /// The statement's rows pass through the routine's result buffer.
+        noinline fn lockingSelect(self: *Self, slot: u16, text: []const u8, parsed: *A.Statement, snap: Snapshot, capture: ?*R.Capture, portal: ?*PortalStaging) Error!usize {
+            const result = self.routine_result orelse return error.UnsupportedStatement;
+            var rowids: CursorCapture = .{ .rowids = self.cursors.rowids[self.cursors.used_rows..] };
+            if (portal != null) self.cursor_capture = &rowids;
+            defer self.cursor_capture = null;
+            try self.body(slot, text, parsed, snap, result, .{ .mode = .standard });
+            defer result.clear(0);
+            const rows = result.row_count;
+            const columns = result.column_count;
+            if (columns > config.columns) return error.ColumnCapacity;
+            var tys: [config.columns]types.Type = undefined;
+            for (0..columns) |column| tys[column] = types.typeOfData(result.column_types[column]);
+            if (capture) |out| {
+                out.rows = rows;
+                out.count = columns;
+                if (rows != 0 and !out.rows_only) for (0..columns) |column| {
+                    out.cells[column] = try ownCell(result.rows[0].cells[column]);
+                    out.tys[column] = tys[column];
+                    out.names[column] = result.column_names[column];
+                };
+            }
+            if (portal) |out| {
+                const table = if (rowids.table != null and rowids.count == rows) rowids.table else null;
+                try self.stagePortal(.{ .result = result }, columns, tys[0..columns], result.column_typmods[0..columns], result.column_names[0..columns], out, table);
+            }
+            self.outcome = .{ .affected = 0, .command = .select };
+            return rows;
         }
 
         /// CREATE / DROP FUNCTION, PROCEDURE, TRIGGER, RULE, CALL and DO.
@@ -23619,7 +23704,7 @@ pub fn Database(comptime config: Config) type {
             tys: [config.columns]types.Type = @splat(.unknown),
         };
 
-        const StagedSource = union(enum) { list: X.List, returned: struct { base: usize, rows: usize } };
+        const StagedSource = union(enum) { list: X.List, returned: struct { base: usize, rows: usize }, result: *const Result };
 
         /// A value leaving a nested statement (INTO captures, kept rows)
         /// must own its bytes. Values up to Config.text_bytes are inline and
@@ -23644,6 +23729,7 @@ pub fn Database(comptime config: Config) type {
             const count: usize = switch (rows) {
                 .list => |list| list.count,
                 .returned => |returned| returned.rows,
+                .result => |result| result.row_count,
             };
             if (width > config.columns) return error.ColumnCapacity;
             const total = count * width;
@@ -23656,6 +23742,7 @@ pub fn Database(comptime config: Config) type {
                     work.cells[low + index * width + column] = try ownCell(switch (rows) {
                         .list => |list| X.rowAt(work, list, index)[column],
                         .returned => |returned| work.cells[returned.base + index * width + column],
+                        .result => |result| result.rows[index].cells[column],
                     });
                 }
             }
@@ -23747,6 +23834,197 @@ pub fn Database(comptime config: Config) type {
                 try sink.call(sink.ptr, &row);
             }
             return staged.rows;
+        }
+
+        // ---- PL/pgSQL cursors (B11 wave 6, routines lane) ------------------
+
+        /// A PL/pgSQL OPEN or FOR over a query: the next routine statement
+        /// keeps its rows as session cursor (portal) `name`.
+        pub const PortalStaging = struct {
+            done: bool = false,
+            index: usize = 0,
+            name: []const u8 = "",
+            text: []const u8 = "",
+            /// null: PostgreSQL's choice (scrollable unless the query has no
+            /// FROM, which a Result plan cannot scan backward, or locks rows).
+            scroll: ?bool = null,
+            pinned: bool = false,
+        };
+
+        /// Copies a routine statement's rows into the shared cursor pool as
+        /// the portal `out` names (42P03 when it is open already; 54000 when
+        /// the pool is full).
+        fn stagePortal(self: *Self, rows: StagedSource, width: usize, tys: []const types.Type, typmods: []const i32, names: []const Name, out: *PortalStaging, table: ?usize) Error!void {
+            const state = self.sessionState();
+            if (self.cursors.find(state.id, out.name) != null) return error.DuplicatePortal;
+            const index = self.cursors.free() orelse return error.SessionCapacity;
+            if (width > config.columns) return error.ColumnCapacity;
+            const work = &self.workspace.query;
+            const count: usize = switch (rows) {
+                .list => |list| list.count,
+                .returned => |returned| returned.rows,
+                .result => |result| result.row_count,
+            };
+            if (count > Sess.cursor_row_capacity - self.cursors.used_rows) return error.SessionCapacity;
+            var values: types.ValueBytes = .{ .bytes = &self.cursors.value_backing, .used = self.cursors.value_used };
+            const value_base = values.used;
+            for (0..count) |row| {
+                try self.session.checkpoint();
+                const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..width];
+                for (destination, 0..) |*to, column| {
+                    const from = switch (rows) {
+                        .list => |list| X.rowAt(work, list, row)[column],
+                        .returned => |returned| work.cells[returned.base + row * width + column],
+                        .result => |result| result.rows[row].cells[column],
+                    };
+                    to.* = if (V.largeBytes(&from)) |bytes| V.largeCell(&from, values.copy(bytes) catch return error.SessionCapacity) else from;
+                }
+            }
+            const statement_offset = values.used - value_base;
+            _ = values.copy(out.text) catch return error.SessionCapacity;
+            const tx = &self.txs[self.routine_slot];
+            const scroll = out.scroll orelse blk: {
+                var probe = R.Cursor.init(out.text, 0) catch break :blk true;
+                var depth: usize = 0;
+                var from = false;
+                var locks = false;
+                while (!probe.atEnd()) {
+                    if (probe.symbol(.lparen)) depth += 1;
+                    if (probe.symbol(.rparen) and depth > 0) depth -= 1;
+                    if (depth == 0 and probe.is("from")) from = true;
+                    if (depth == 0 and probe.is("for")) locks = true;
+                    probe.advance() catch break;
+                }
+                break :blk from and !locks;
+            };
+            const sequence = self.cursors.next_sequence;
+            self.cursors.next_sequence += 1;
+            const cursor = &self.cursors.slots[index];
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned };
+            @memcpy(cursor.name.bytes[0..out.name.len], out.name);
+            cursor.name.len = out.name.len;
+            for (0..width) |column| {
+                cursor.names[column] = names[column];
+                cursor.column_types[column] = types.dataTypeOf(if (tys[column] == .unknown) .text else tys[column]);
+                cursor.typmods[column] = typmods[column];
+            }
+            if (table) |scanned| {
+                cursor.table = scanned;
+                cursor.table_oid = self.tables[scanned].oid;
+            }
+            cursor.statement_offset = statement_offset;
+            cursor.statement_len = out.text.len;
+            cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+            self.cursors.used_rows += count;
+            self.cursors.value_used = values.used;
+            out.done = true;
+            out.index = index;
+        }
+
+        /// OPEN / FOR over a query: `text` runs as a statement of the routine
+        /// (its variables bound through `frame`) and its rows become portal
+        /// `given`, or a new "<unnamed portal N>" (the session's counter, as
+        /// PostgreSQL's CreateNewPortal); `name` receives the portal's name.
+        pub fn routineCursorOpen(self: *Self, frame: *R.Frame, text: []const u8, given: ?[]const u8, name: *V.Text, scroll: ?bool, pinned: bool) Error!R.PortalHandle {
+            const state = self.sessionState();
+            if (given) |portal| {
+                if (portal.len > config.name_bytes) return error.NameCapacity;
+                if (self.cursors.find(state.id, portal) != null) return error.DuplicatePortal;
+                R.setText(name, portal);
+            } else while (true) {
+                state.unnamed_portals +%= 1;
+                const generated = std.fmt.bufPrint(&name.bytes, "<unnamed portal {d}>", .{state.unnamed_portals}) catch return error.NameCapacity;
+                name.len = generated.len;
+                if (generated.len > config.name_bytes) return error.NameCapacity;
+                if (self.cursors.find(state.id, generated) == null) break;
+            }
+            var staging: PortalStaging = .{ .name = name.slice(), .text = text, .scroll = scroll, .pinned = pinned };
+            const saved = self.portal_staging;
+            defer self.portal_staging = saved;
+            self.portal_staging = &staging;
+            _ = try self.routineStatement(frame, text, null);
+            if (!staging.done) return error.InvalidCursorDefinition;
+            return .{ .index = staging.index, .sequence = self.cursors.slots[staging.index].sequence };
+        }
+
+        /// FETCH / MOVE of a portal by name (34000 when it is not open):
+        /// the rows stepped over (FETCH: the first one into `capture`).
+        pub fn routineCursorFetch(self: *Self, name: []const u8, direction: ast.FetchDirection, count: i64, all: bool, capture: ?*R.Capture) Error!usize {
+            const state = self.sessionState();
+            const index = self.cursors.find(state.id, name) orelse return error.PortalNotFound;
+            return self.portalStep(index, direction, count, all, capture);
+        }
+
+        /// The next row of a loop's portal (34000 once it was closed).
+        pub fn routineCursorNext(self: *Self, handle: R.PortalHandle, capture: *R.Capture) Error!usize {
+            const cursor = &self.cursors.slots[handle.index];
+            if (!cursor.used or cursor.sequence != handle.sequence) return error.PortalNotFound;
+            return self.portalStep(handle.index, .forward, 1, false, capture);
+        }
+
+        fn portalStep(self: *Self, index: usize, direction: ast.FetchDirection, count: i64, all: bool, capture: ?*R.Capture) Error!usize {
+            const cursor = &self.cursors.slots[index];
+            const step = try cursorStep(cursor, direction, count, all);
+            cursor.position = step.position;
+            if (capture) |out| {
+                out.count = cursor.column_count;
+                out.rows = @min(step.rows, 1);
+                if (step.rows != 0) {
+                    const row = &self.cursors.rows[cursor.base + step.first - 1];
+                    for (0..cursor.column_count) |column| {
+                        out.cells[column] = try ownCell(row.cells[column]);
+                        out.tys[column] = types.typeOfData(cursor.column_types[column]);
+                        out.names[column] = cursor.names[column];
+                    }
+                }
+            }
+            return step.rows;
+        }
+
+        /// CLOSE (34000 when the portal is not open).
+        pub fn routineCursorClose(self: *Self, name: []const u8) Error!void {
+            const state = self.sessionState();
+            const index = self.cursors.find(state.id, name) orelse return error.PortalNotFound;
+            self.cursors.close(index);
+        }
+
+        /// A loop's portal ends with the loop (if still open).
+        pub fn routineCursorRelease(self: *Self, handle: R.PortalHandle) void {
+            const cursor = &self.cursors.slots[handle.index];
+            if (cursor.used and cursor.sequence == handle.sequence) self.cursors.close(handle.index);
+        }
+
+        /// The SQLSTATE of error.RaisedCondition: the code the last RAISE
+        /// gave it (B11 wave 6).
+        pub fn raisedState(self: *const Self) [5]u8 {
+            if (self.routine_diag.err == error.RaisedCondition) return self.routine_diag.state;
+            return "P0001".*;
+        }
+
+        pub fn routineRaisedState(self: *Self) [5]u8 {
+            return self.raisedState();
+        }
+
+        /// plpgsql.check_asserts (default on): off skips ASSERT.
+        pub fn routineCheckAsserts(self: *Self) bool {
+            var buffer: [16]u8 = undefined;
+            const length = self.settingText(self.routine_slot, "plpgsql.check_asserts", &buffer) catch return true;
+            const value = buffer[0..length];
+            inline for (.{ "off", "false", "f", "no", "n", "0", "of" }) |word| {
+                if (types.keyword(value, word)) return false;
+            }
+            return true;
+        }
+
+        /// `table.column%TYPE` in a PL/pgSQL DECLARE (B11 wave 6): the
+        /// column's type (42P01 / 42703 when either is missing).
+        pub fn routineColumnType(self: *Self, table: *const R.TableName, column: []const u8) Error!struct { ty: types.Type, typmod: i32 } {
+            const index = try self.namedTable(table, self.routine_snap);
+            const item = &self.tables[index];
+            for (item.columns[0..item.column_count]) |*entry| {
+                if (types.same(entry.name.slice(), column)) return .{ .ty = types.typeOfData(entry.data_type), .typmod = entry.typmod };
+            }
+            return error.ColumnNotFound;
         }
 
         /// A SQL body that is not inlined, called in FROM: every statement
