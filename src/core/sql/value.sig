@@ -758,7 +758,6 @@ pub fn Io(comptime config: types.Config) type {
             var used: usize = 1;
             var reader = V.Records.Reader.init(bytes);
             var item: V.Records.Field = .{};
-            var field_text: [format_bytes]u8 = undefined;
             while (reader.next(&item)) {
                 if (reader.index > 1) {
                     if (used == buffer.len) return error.TextCapacity;
@@ -766,18 +765,68 @@ pub fn Io(comptime config: types.Config) type {
                     used += 1;
                 }
                 if (item.cell == .null_value) continue;
-                const text = try format(&item.cell, false, session, &field_text);
-                try record_module.appendQuoted(buffer, &used, text);
+                if (item.cell == .record) {
+                    // A nested record (records lane): its text goes straight
+                    // into the output and is quoted there (it always holds
+                    // parentheses), so the recursion keeps no buffer.
+                    if (used == buffer.len) return error.TextCapacity;
+                    buffer[used] = '"';
+                    used += 1;
+                    const inner = try formatRecord(item.cell.record.slice(), session, buffer[used..]);
+                    used = try quoteInPlace(buffer, used, inner.len);
+                } else used = try appendFieldText(&item.cell, session, buffer, used);
             }
             if (used == buffer.len) return error.TextCapacity;
             buffer[used] = ')';
             return buffer[0 .. used + 1];
         }
 
+        /// One non-record field's output text, quoted as record_out does,
+        /// after buffer[0..used]; its own frame holds the field text.
+        noinline fn appendFieldText(cell: *const V.Cell, session: *const Session, buffer: []u8, used: usize) Error!usize {
+            var field_text: [format_bytes]u8 = undefined;
+            const text = try format(cell, false, session, &field_text);
+            var at = used;
+            try record_module.appendQuoted(buffer, &at, text);
+            return at;
+        }
+
+        /// Doubles the quotes and backslashes of buffer[start..start + len]
+        /// in place and closes the quote; returns the end.
+        fn quoteInPlace(buffer: []u8, start: usize, len: usize) Error!usize {
+            var extra: usize = 0;
+            for (buffer[start..][0..len]) |byte| {
+                if (byte == '"' or byte == '\\') extra += 1;
+            }
+            if (start + len + extra + 1 > buffer.len) return error.TextCapacity;
+            var from = len;
+            var to = len + extra;
+            while (from > 0) {
+                from -= 1;
+                const byte = buffer[start + from];
+                to -= 1;
+                buffer[start + to] = byte;
+                if (byte == '"' or byte == '\\') {
+                    to -= 1;
+                    buffer[start + to] = byte;
+                }
+            }
+            buffer[start + len + extra] = '"';
+            return start + len + extra + 1;
+        }
+
         /// record_in (B11 wave 5, composite lane) of composite type `oid`
         /// whose fields are `layout`: 22P02 for malformed input (too few or
         /// too many columns, junk after the right parenthesis).
-        pub fn parseRecord(input: []const u8, oid: u32, layout: []const u8, session: *const Session) Error!V.Cell {
+        pub noinline fn parseRecord(input: []const u8, oid: u32, layout: []const u8, session: *const Session) Error!V.Cell {
+            var scratch: [format_bytes]u8 = undefined;
+            return parseRecordIn(input, oid, layout, session, &scratch, 1);
+        }
+
+        /// record_in over `scratch`: a nested record field's text is
+        /// unquoted into it and parsed from there with the rest of it, so
+        /// the recursion (at most record_depth levels) keeps no buffer.
+        fn parseRecordIn(input: []const u8, oid: u32, layout: []const u8, session: *const Session, scratch: []u8, level: usize) Error!V.Cell {
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
@@ -785,7 +834,6 @@ pub fn Io(comptime config: types.Config) type {
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, oid);
             var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
-            var field_text: [format_bytes]u8 = undefined;
             var first = true;
             while (fields.next()) |field| {
                 if (!first) {
@@ -794,10 +842,16 @@ pub fn Io(comptime config: types.Config) type {
                     at += 1;
                 }
                 first = false;
-                const data_type = types.typeFromOid(field.oid) orelse return error.UnsupportedStatement;
-                const scanned = try record_module.scanField(input, &at, &field_text);
-                const cell: V.Cell = if (scanned.null_value) .null_value else try parse(types.typeOfData(data_type), field.typmod, field_text[0..scanned.len], session);
-                try builder.append(data_type, field.typmod, &cell);
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                const data_type = types.dataTypeOf(typed.ty);
+                const scanned = try record_module.scanField(input, &at, scratch);
+                const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
+                    // A nested composite field (records lane).
+                    if (level >= V.record_depth) return error.StatementTooComplex;
+                    const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
+                    break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
+                } else try parse(typed.ty, field.typmod, scratch[0..scanned.len], session);
+                try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
             if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
             at += 1;
@@ -1329,6 +1383,13 @@ pub fn Io(comptime config: types.Config) type {
             }
             if ((to == .regtype or to == .regproc) and cell == .text) return parse(to, -1, cell.text.slice(), session);
             if (cell == .array and types.isArray(to)) {
+                // record[] (records lane): elements convert to the composite
+                // type the typmod names (castRecord).
+                if (types.recordArray(to)) {
+                    if (!types.recordArray(from)) return error.CannotCoerce;
+                    if (typmod <= 0) return cell;
+                    return ArrayText.cast(cell.array.slice(), .record, .record, typmod, session);
+                }
                 if (from == to) return applyTypmodExplicit(cell, to, typmod);
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
@@ -1605,9 +1666,10 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                // Arrays from text by array_in (array -> array is above).
+                // Arrays from text by array_in (array -> array is above); a
+                // record[]'s typmod is its element's composite type.
                 _ => switch (cell) {
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| try parse(to, if (types.recordArray(to)) typmod else -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .bit, .varbit => switch (cell) {

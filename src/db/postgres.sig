@@ -2574,6 +2574,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_rule => "DROP RULE",
                 .create_cast => "CREATE CAST",
                 .drop_cast => "DROP CAST",
+                .alter_type => "ALTER TYPE",
                 else => "",
             };
         }
@@ -2779,6 +2780,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "SequenceLimit")) return "2200H";
     if (equal(name, "SequenceNotReady")) return "55000";
     if (equal(name, "WrongObjectType")) return "42809";
+    if (equal(name, "AmbiguousAlias")) return "42P09";
     if (equal(name, "DependentObjects")) return "2BP01";
     if (equal(name, "UndefinedObject")) return "42704";
     if (equal(name, "UndefinedFile")) return "58P01";

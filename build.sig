@@ -295,6 +295,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-composite-catalog", "tests/test_sql_composite_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 5 composite lane: composite values, user casts, ProjectSet.
     _ = try addContract(ctx, test_sql, "contract-sql-composite", "tests/test_sql_composite.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 records lane: table row types, nested records, arrays of
+    // composite values, record operators, ALTER TYPE on composites.
+    _ = try addContract(ctx, test_sql, "contract-sql-records", "tests/test_sql_records.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Privileges lane (B11 wave 5): programs recorded from native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-privileges", "tests/test_sql_privileges.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),

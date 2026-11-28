@@ -355,9 +355,30 @@ pub fn Rows(comptime config: types.Config) type {
                 const UserType = struct { schema: []const u8, name: []const u8 };
 
                 fn compositeType(self: *const Self, oid: u32) ?UserType {
+                    // A table's row type (records lane).
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        return .{ .schema = self.namespaceName(table.namespace), .name = table.name.slice() };
+                    }
                     const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
                     const object = &self.objects().items[index];
                     return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
+                }
+
+                /// The array type over composite or row type `oid` (records
+                /// lane): its schema and `_name` (written into `buffer` for a
+                /// table's).
+                fn compositeArrayType(self: *const Self, oid: u32, buffer: *[64]u8) ?UserType {
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        buffer[0] = '_';
+                        const kept = @min(table.name.len, 62);
+                        @memcpy(buffer[1..][0..kept], table.name.slice()[0..kept]);
+                        return .{ .schema = self.namespaceName(table.namespace), .name = buffer[0 .. kept + 1] };
+                    }
+                    const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
+                    const object = &self.objects().items[index];
+                    return .{ .schema = self.namespaceName(object.target), .name = object.arrayName() };
                 }
 
                 fn namespaceName(self: *const Self, oid: u32) []const u8 {
@@ -959,8 +980,10 @@ pub fn Rows(comptime config: types.Config) type {
                     const stored = if (column.collation_oid != 0) self.storedCollation(column.collation_oid) else null;
                     const collation_name = if (stored) |pair| pair[1] else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
                     const collation_schema = if (stored) |pair| pair[0] else "pg_catalog";
+                    var array_name: [64]u8 = undefined;
+                    const composite_array: ?UserType = if (types.elementData(data_type) == .record and typmod > 0) self.compositeArrayType(@intCast(typmod), &array_name) else null;
                     const composite: ?UserType = if (data_type == .record and typmod > 0) self.compositeType(@intCast(typmod)) else null;
-                    const udt = if (composite) |known| known.name else udtName(data_type);
+                    const udt = if (composite) |known| known.name else if (composite_array) |known| known.name else udtName(data_type);
                     var identity_cells: [5]Cell = @splat(.null_value);
                     var cycle: Cell = try yesNo(false);
                     if (column.seq_index) |slot| {
@@ -982,7 +1005,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (collation_name != null) try self.text(collation_schema) else .null_value, try self.optionalText(collation_name),
                         if (column.domain != null) try self.catalogName() else .null_value, if (column.domain != null) try static("information_schema") else .null_value,
                         if (column.domain) |domain| try static(IS.domainName(domain)) else .null_value, try self.catalogName(),
-                        if (composite) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
+                        if (composite) |known| try self.text(known.schema) else if (composite_array) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
                         .null_value,                                    .null_value,
                         .null_value,                                    .null_value,
                         try self.number(@intCast(column.position)),     try yesNo(false),
@@ -2040,6 +2063,23 @@ pub fn Rows(comptime config: types.Config) type {
                                 try yesNo(self.roleHasRole(entry.grantee, o.owner) or entry.options & CO.priv_usage != 0) });
                         }
                     }
+                    // Table and view row types (records lane): their default
+                    // ACL (the owner's and PUBLIC's USAGE).
+                    for (self.relations) |found| {
+                        if (found.kind == 'S') continue;
+                        const table = &self.db.tables[found.slot];
+                        if (!@import("row_types.sig").hasRowType(table.relkind)) continue;
+                        const owner = self.objects().owner(table.oid, self.snap);
+                        var cursor: AclCursor = .{ .kind = .type_acl, .target = @import("row_types.sig").rowTypeOf(table.oid), .owner = owner };
+                        while (cursor.next(self)) |entry| {
+                            if (entry.flags & CO.priv_usage == 0) continue;
+                            if (!self.showsGrant(entry.grantor, entry.grantee)) continue;
+                            if (role_grants and !self.enabledGrant(entry.grantor, entry.grantee)) continue;
+                            try self.add(&.{ try self.text(self.roleName(entry.grantor)), try self.text(self.roleName(entry.grantee)), try self.catalogName(),
+                                try self.text(self.namespaceName(table.namespace)), try self.text(table.name.slice()), try static("TYPE USAGE"),
+                                try yesNo(self.roleHasRole(entry.grantee, owner) or entry.options & CO.priv_usage != 0) });
+                        }
+                    }
                 }
 
                 fn attributes(self: *Self) Error!void {
@@ -2050,6 +2090,30 @@ pub fn Rows(comptime config: types.Config) type {
                         var fields = o.compositeFields();
                         var position: usize = 1;
                         while (fields.next()) |field| : (position += 1) {
+                            // A composite field, or an array of one (records lane).
+                            var array_name: [64]u8 = undefined;
+                            const nested: ?UserType = if (types.typeFromOid(field.oid) == null) self.compositeType(field.oid) else if (field.oid == types.record_array_oid and field.typmod > 0) self.compositeArrayType(@intCast(field.typmod), &array_name) else null;
+                            if (nested) |known| {
+                                try self.add(&.{
+                                    try self.catalogName(),                               try self.text(schema),
+                                    try self.text(o.name.slice()),                        try self.text(field.name),
+                                    int(@intCast(position)),                              .null_value,
+                                    try yesNo(true),                                          try static(if (field.oid == types.record_array_oid) "ARRAY" else "USER-DEFINED"),
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    try self.catalogName(),                               try self.text(known.schema),
+                                    try self.text(known.name),                            .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          try self.number(@intCast(position)),
+                                    try yesNo(false),
+                                });
+                                continue;
+                            }
                             const data_type = types.typeFromOid(field.oid) orelse continue;
                             const typmod = field.typmod;
                             const collation_name = collationName(data_type, null);

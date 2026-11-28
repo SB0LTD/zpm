@@ -458,6 +458,15 @@ pub fn Eval(comptime config: types.Config) type {
             return textCell(buffer[index..]);
         }
 
+        /// A user type's name through the catalog hook (its own frame).
+        noinline fn userTypeName(ctx: *const Context, oid: u32) Error!?V.Cell {
+            const hook = ctx.session.sequences orelse return null;
+            const name = hook.type_name orelse return null;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try name(hook.ptr, oid, &buffer)) orelse return null;
+            return try textCell(buffer[0..length]);
+        }
+
         /// format_type(oid, typmod): the SQL spelling with NUMERIC(p,s) and
         /// TIMESTAMP[TZ](p) modifiers; `???` for an unknown OID.
         fn formatType(oid: i64, modifier: ?i64, quote_all: bool) Error!V.Cell {
@@ -724,6 +733,11 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .format_type => {
                     const second = try eval(ctx, ctx.pool.nodes[n.b].next);
+                    // A user type or a table's row type: its regtype name
+                    // (B11 wave 6, records lane).
+                    if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
+                        if (try userTypeName(ctx, @intCast(first.integer))) |cell| return cell;
+                    }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },
                 .pg_get_expr => return first,
@@ -1185,6 +1199,26 @@ pub fn Eval(comptime config: types.Config) type {
                     };
                 },
                 .binary => {
+                    switch (n.op) {
+                        // record_image_* (records lane): binary images.
+                        .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
+                            const left = try eval(ctx, n.a);
+                            const right = try eval(ctx, n.b);
+                            if (left == .null_value or right == .null_value) return null;
+                            if (left != .record or right != .record) return error.TypeMismatch;
+                            const a = left.record.slice();
+                            const b = right.record.slice();
+                            if (n.op == .image_eq or n.op == .image_ne) return try V.Records.imageEqual(a, b) == (n.op == .image_eq);
+                            const order = try V.Records.imageCompare(a, b);
+                            return switch (n.op) {
+                                .image_lt => order < 0,
+                                .image_le => order <= 0,
+                                .image_gt => order > 0,
+                                else => order >= 0,
+                            };
+                        },
+                        else => {},
+                    }
                     if (n.op == .text_match) {
                         const left = try eval(ctx, n.a);
                         const right = try eval(ctx, n.b);
@@ -1212,6 +1246,9 @@ pub fn Eval(comptime config: types.Config) type {
                         // Conflicting implicit collations (B11 wave 6): 42P22
                         // when two values meet (texteq is strict).
                         if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return error.IndeterminateCollation;
+                        // record_eq / record_cmp check the column counts and
+                        // types of two record values (42804; records lane).
+                        if (left.* == .record and right.* == .record) try V.Records.comparable(left.record.slice(), right.record.slice());
                         return compareOp(n.op, left, right);
                     }
                     if (n.op == .contains or n.op == .contained or n.op == .exists or n.op == .overlap or n.op == .over_left or n.op == .over_right or n.op == .adjacent or n.op == .within_eq or n.op == .contains_eq or n.op == .same or
@@ -1483,6 +1520,7 @@ pub fn Eval(comptime config: types.Config) type {
         fn evalBinaryGeneral(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
             switch (n.op) {
                 .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .contains, .contained, .exists, .overlap, .over_left, .over_right, .adjacent, .within_eq, .contains_eq, .same, .regex_match, .text_match => return boolCell(try truth(ctx, id)),
+                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => return boolCell(try truth(ctx, id)),
                 .distance => {
                     const left = try eval(ctx, n.a);
                     const right = try eval(ctx, n.b);
@@ -2029,7 +2067,8 @@ pub fn Eval(comptime config: types.Config) type {
             while (item != none) : (item = node(ctx, item).next) {
                 const field = node(ctx, item);
                 const cell = try eval(ctx, item);
-                const typmod: i32 = switch (field.kind) {
+                // A record field keeps its composite type (records lane).
+                const typmod: i32 = if (field.ty == .record) field.typmod else switch (field.kind) {
                     .cast, .column => field.typmod,
                     else => -1,
                 };

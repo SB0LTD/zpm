@@ -580,12 +580,10 @@ New SQLSTATE mappings: none. Used: 42846, 42809, 42703, 42804, 42P16,
 
 Not covered (open):
 
-- Records of records (a composite field of a composite or row type),
-  arrays of composite types, domain and enum table columns.
-- A table's row type: PostgreSQL gives every table a pg_type row; this
-  catalog has none, so `SELECT t FROM t`, `t.*` as a function argument,
-  `DECLARE r t` and `RETURNS t` stay 42703 / 42704. `(ROW(1,'a')).*` on
-  a constant row constructor works here where PostgreSQL raises XX000.
+- Domain and enum table columns. (Records of records, arrays of
+  composite types and table row types: the records lane below.)
+- `(ROW(1,'a')).*` on a constant row constructor works here where
+  PostgreSQL raises XX000.
 - DROP TYPE ... CASCADE over columns, routines or casts (0A000); field
   assignment in UPDATE (`SET d.body = ...`); `FOR r IN SELECT` loops.
 - S211's probe also creates a domain over NUMERIC(10,2) and a function
@@ -595,6 +593,144 @@ Not covered (open):
   (`generate_series(1, generate_series(1, 3))`) is 0A000 where PostgreSQL
   stacks ProjectSet nodes. JSON set-returning functions (json_each,
   jsonb_array_elements, ...) and string_to_table do not exist yet.
+
+## Wave 6: table row types, nested records, composite arrays (records lane)
+
+`contract-sql-records` (tests/test_sql_records.sig) covers this section with
+values in PostgreSQL text output, column names and type OIDs, exact errors
+(the SQLSTATE through the error name), atomicity after a failure, replay
+(every committed record is applied to a replica that must answer every
+probe like the primary) and corrupted records that must fail closed. Every
+expectation was checked against native PostgreSQL 18.7.
+
+- **Table row types (S211 surroundings).** Every table, view, materialized
+  view and partitioned table has a composite pg_type row (typtype `c`,
+  category `C`, typrelid the relation, record_in) and an array type over it
+  (`_name`, array_in); pg_class.reltype names it. Their OIDs are derived
+  from the relation's OID (`src/core/sql/row_types.sig`: row type =
+  relation + 2^29, array = relation + 2^30) instead of being taken from the
+  OID counter, so existing OIDs, change records and catalog images stay
+  byte-identical and old logs gain row types on replay. Allocated OIDs stay
+  below 2^29 (TableCapacity, 54000) and replay refuses records naming OIDs
+  there. A type name resolves to a table's row type wherever a composite
+  type name does: casts (`ROW(...)::t`, `'(1,x)'::t`), column, parameter,
+  result and variable types, regtype input (`t`, `t[]`, `_t`) and output,
+  format_type and pg_typeof. CREATE TYPE / DOMAIN with a table's name is
+  42710 as before.
+- **Whole-row references.** A name no column binds that names a FROM item
+  is its whole row (transformWholeRowRef: innermost query block first;
+  42P09 when two items share it): `SELECT t FROM t`, `t.*` as a function
+  argument or field operand, `(t).col`, `(t.*).col`; `ROW(t.*, 9)` expands
+  the columns. A table's or view's whole row has its row type; a derived
+  table's or CTE's is an anonymous record whose fields keep the column
+  names. The column is named after the reference.
+- **Table types in use.** A table type is a column type (stored as a
+  record of that type), a parameter and result type (`RETURNS t`, `SETOF
+  t`) and a PL/pgSQL variable type; `name%ROWTYPE` (a table's, view's or
+  composite type's row type; 42P01 for none) and `table.column%TYPE`
+  (42703 without the column), optionally schema-qualified, declare
+  variables. DROP TABLE is 2BP01 while a column, routine, cast or composite
+  field uses its row type (CASCADE over them 0A000). ALTER TABLE adding,
+  dropping or retyping a column of a row type another table stores is
+  0A000 (PostgreSQL refuses ALTER COLUMN TYPE the same way and reshapes
+  stored values for ADD / DROP COLUMN); RENAME COLUMN works. A column may
+  not contain its own table's row type, directly or nested (42P16).
+- **Composite parameters and results.** `$n.field` and `$n[i]` parse in
+  routine bodies; `(p).field` and `p.field` in SQL and PL/pgSQL bodies. A
+  routine returning a composite or SETOF composite (or a table's row type)
+  is one column per field in FROM: an inlined SQL body may give the field
+  columns or one record column, other bodies yield a record per row that
+  the scan spreads (a NULL record: NULLs); RETURNS TABLE / OUT columns may
+  be composite. RETURNS SETOF composite from a SQL body or RETURN QUERY
+  works in the select list too. SELECT ... INTO a composite variable takes
+  the columns as its fields even from one record column (converted through
+  its text, as PL/pgSQL's I/O coercion: 22P02 for a record into an integer
+  field); SELECT ... INTO a `record` variable takes the row, a record
+  column becoming a nested record field. CREATE CAST ... WITH FUNCTION over
+  composite types works end to end (the S211 probe's composite half).
+- **Nested records.** A record field may be a record (`ROW(ROW(1,2),3)`,
+  CREATE TYPE fields naming composite or table row types, tables storing
+  them, whole rows holding them, OUT parameters): its typmod is the
+  composite type's OID (-1 anonymous). record_out quotes nested text in
+  place and record_in parses nested fields from one scratch buffer, so the
+  recursion keeps no buffer per level. Nesting is bounded by
+  Config.record_depth (8 levels; StatementTooComplex, 54001, beyond) and
+  checked without recursion when a value is built. In a row-wise
+  comparison a pair of nested rows compares with the record operators
+  (`ROW(ROW(1,2),3) = ROW(ROW(1,2),3)` is true); record_eq over anonymous
+  records with an untyped field is 42883, and record_eq / record_cmp of two
+  record values check their column counts and types at run time (42804).
+  A nested row inside a row IN list stays 0A000 because
+  `test_sql_row_membership` (evidence-pinned) still expects that;
+  PostgreSQL answers it.
+- **Arrays of composite values.** `record[]` exists (typmod: the element's
+  composite type, -1 for an anonymous record): ARRAY[...] of records (row
+  constructors take the first composite type; two different composite
+  types are 42846), ARRAY(subquery), array_agg, `x::pt[]` (array_in with
+  record_in elements; record[] converts explicitly only), `pt[]` columns,
+  CREATE TYPE fields and ALTER TYPE attributes, subscripts and slices,
+  `= ANY`, comparisons, array functions and `||` (keeping the composite
+  type), to_json, unnest in the select list and in FROM (one column per
+  field for one composite array, WITH ORDINALITY). pg_typeof, RowDescription,
+  pg_attribute and information_schema.columns (`ARRAY`, `_pt`) name the
+  array type (a composite type's array OID is its OID + 1, a table's is
+  derived as above).
+- **record_image operators.** `*= *<> *< *<= *> *>=` compare two records'
+  binary images as rowtypes.c does: by-value types as unsigned Datums
+  (sign-extended integers, float bits), fixed-length ones bytewise in
+  memory order (interval, timetz, uuid, macaddr, point, box), varlena ones
+  bytewise then shorter first (text, bytea, bit strings, inet, numeric in
+  PostgreSQL's short or long digit format), NULLs last. Equality compares
+  the stored bytes of every field type; ordering a field whose image is not
+  modelled (jsonb, arrays, ranges, records) is 0A000. Two row constructors
+  stay row-wise (42883 for scalar operands).
+- **ALTER TYPE on composite types.** ADD ATTRIBUTE, DROP ATTRIBUTE [IF
+  EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (several comma-separated,
+  applied in order), RENAME ATTRIBUTE ... TO, RENAME TO (the array type is
+  renamed too), OWNER TO (grants follow) and SET SCHEMA, with PostgreSQL's
+  errors (42701, 42703, 42P16, 42P07 / 42710, 42501, 42809 for a table,
+  42P01 / 42704 for none). CASCADE / RESTRICT are accepted; typed tables
+  (CREATE TABLE OF) do not exist here. Each change is a new catalog version
+  of the type under its OID.
+
+Durability: value tag 49 carries a record with record fields (each a
+composite type OID with that OID as its typmod, or 2249 with -1, holding
+NULL, a flat tag-57 record of that type or another tag-49 record),
+decoded with an explicit stack into one output; flat records keep tag 57.
+Arrays of records use value tag 21 with element type 2249 (NULLs and
+tag-57 / tag-49 records); a record's array field holds flat records only,
+which V.validate requires of stored values (0A000 otherwise), so decoding
+never recurses beyond two fixed levels. ALTER TYPE writes ops 71 + 70 (drop
+and re-create the object version); replay checks a dropped composite
+type's users only at the end of the record, so a re-created version keeps
+them. Composite fields (including record[] fields, type 2287 with the
+element's OID as typmod) must name live composite or row types. No new op
+or object kind was needed (113-114 and 123-124 stay reserved); value tag
+50 stays reserved. Existing records, the table definition format and
+catalog images are unchanged.
+
+New Config constant: `record_depth` (8). New SQLSTATE mapping: 42P09
+(AmbiguousAlias). Used: 42P09, 42P16, 42P01, 42P07, 42701, 42703, 42704,
+42710, 42804, 42809, 42846, 42883, 2BP01, 22P02, 0A000, 54000, 54001,
+42501, 3F000.
+
+Not covered (open):
+
+- PostgreSQL rewrites stored values when ALTER TABLE adds or drops a
+  column of a row type another table stores, or when ALTER TYPE adds or
+  drops an attribute of a stored type; both are 0A000 here.
+- A record nests at most 8 levels; an array of records inside a record
+  holds flat records only (0A000 when storing deeper structures).
+- A whole-row reference to the null-extended side of an outer join is a
+  row of NULLs here, where PostgreSQL gives NULL (its `IS NULL` agrees).
+- `(ROW(1,'a')).*` expands the anonymous record where PostgreSQL raises an
+  internal error (XX000), which is not copied.
+- `variable.*` of a PL/pgSQL composite variable, FOR r IN query loops
+  (routines lane) and typed tables (CREATE TABLE OF) are not provided.
+- record_image ordering over jsonb, arrays, ranges and nested records.
+- Composite attributes carry no collation (COLLATE on an ALTER TYPE
+  attribute is 0A000).
+- S211's probe also needs a NUMERIC domain (domains lane).
 
 ## Not covered (open)
 

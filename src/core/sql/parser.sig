@@ -438,7 +438,11 @@ pub fn Parser(comptime config: types.Config) type {
             return .{ .spec = spec, .end = end };
         }
 
-        pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize };
+        pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize,
+            /// A composite (or table row) type's `[schema.]name` (records
+            /// lane): spec is `record` until the caller resolves it.
+            user_name: ast.Ident = .{},
+            user_schema: ast.Ident = .{} };
 
         /// One composite attribute in a body already delimited by CREATE
         /// TYPE. Use the same built-in names, arrays and typmods as columns.
@@ -447,15 +451,41 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
             if (self.current.kind == .end) return null;
             const name = try self.identifier();
-            if (!typeWord(self.current) and !(try self.catalogTypeAhead())) {
-                if (self.current.kind == .word or self.current.kind == .quoted_word) return error.UnsupportedStatement;
-                return error.Syntax;
-            }
-            const spec = try self.typeName();
-            if (self.current.kind == .end) return .{ .name = name, .spec = spec, .next = null };
+            var out: CompositeFieldAt = .{ .name = name, .spec = undefined, .next = null };
+            // A built-in type, or a user type name (records lane: nested
+            // composite fields and arrays of them).
+            try self.fieldType(&out);
+            if (self.current.kind == .end) return out;
             if (!try self.takeSymbol(.comma)) return error.UnsupportedStatement;
             if (self.current.kind == .end) return error.Syntax;
-            return .{ .name = name, .spec = spec, .next = self.current.start - self.current.prefix };
+            out.next = self.current.start - self.current.prefix;
+            return out;
+        }
+
+        /// A composite attribute's type alone (ALTER TYPE ... ALTER
+        /// ATTRIBUTE ... TYPE; records lane): a built-in type or a user
+        /// type name, optionally `[]`; `name` stays empty.
+        pub fn parseFieldTypeAt(source: []const u8, start: usize, pool: *Ast.Pool) Error!CompositeFieldAt {
+            var self = Self{ .tokens = .{ .source = source, .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source, .mode = .standard };
+            try self.advance();
+            var out: CompositeFieldAt = .{ .name = .{}, .spec = undefined, .next = null };
+            try self.fieldType(&out);
+            if (self.current.kind != .end) return error.Syntax;
+            return out;
+        }
+
+        /// A composite field's type into `out` (built-in, or a user type
+        /// name with an optional `[]`).
+        fn fieldType(self: *Self, out: *CompositeFieldAt) Error!void {
+            if (!typeWord(self.current) and !(try self.catalogTypeAhead())) {
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                out.user_name = try self.identifier();
+                if (try self.takeSymbol(.dot)) {
+                    out.user_schema = out.user_name;
+                    out.user_name = try self.identifier();
+                }
+                out.spec = .{ .ty = if (try self.userArraySuffix()) types.arrayType(.record).? else .record };
+            } else out.spec = try self.typeName();
         }
 
         fn statement(self: *Self) Error!Ast.Statement {
@@ -1157,8 +1187,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (!typeWord(self.current) and !(try self.catalogTypeAhead()) and
                 (self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))) {
                 const named = try self.qualifiedName();
+                const array_of = try self.userArraySuffix();
                 if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = .record, .user_type = named.name, .user_type_schema = named.schema orelse .{} } };
+                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = if (array_of) types.arrayType(.record).? else .record, .user_type = named.name, .user_type_schema = named.schema orelse .{} } };
                 if (try self.takeRaw("using")) {
                     const start = self.tokenStart();
                     _ = try self.expression();
@@ -2788,8 +2819,10 @@ pub fn Parser(comptime config: types.Config) type {
                     // (composite lane); arrays of user types stay open.
                     if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
                     const named = try self.qualifiedName();
+                    // `name[]`: an array of a composite type (records lane).
+                    const array_of = try self.userArraySuffix();
                     if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-                    column.type_name = .record;
+                    column.type_name = if (array_of) types.arrayType(.record).? else .record;
                     column.user_type = named.name;
                     column.user_type_schema = named.schema orelse .{};
                 } else {
@@ -4685,6 +4718,12 @@ pub fn Parser(comptime config: types.Config) type {
                     .at_question => .path_exists,
                     .at_at => .path_match,
                     .tilde, .regex_icase, .not_regex, .not_regex_icase => .regex_match,
+                    .star_eq => .image_eq,
+                    .star_ne => .image_ne,
+                    .star_lt => .image_lt,
+                    .star_le => .image_le,
+                    .star_gt => .image_gt,
+                    .star_ge => .image_ge,
                     else => if (qualified) switch (symbol) {
                         .plus => .add,
                         .minus => .sub,
@@ -4911,8 +4950,24 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             const named = try self.qualifiedName();
+            // `name[]` (records lane): `star` marks an array of the user
+            // type; the binder accepts composite types.
+            const array_of = self.tokens.dialect == .postgres and try self.userArraySuffix();
             if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-            return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = named.name, .qualifier = named.schema orelse .{} });
+            return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = named.name, .qualifier = named.schema orelse .{}, .star = array_of });
+        }
+
+        /// `[]` / `[n]` after a user type name, repeated (PostgreSQL ignores
+        /// the sizes); whether any was there.
+        fn userArraySuffix(self: *Self) Error!bool {
+            var found = false;
+            while (self.isSymbol(.lbracket)) {
+                try self.advance();
+                if (self.current.kind == .integer) try self.advance();
+                try self.expectSymbol(.rbracket);
+                found = true;
+            }
+            return found;
         }
 
         /// Parses `( expr, ... )` arguments into a list; returns its head.
@@ -5939,7 +5994,10 @@ pub fn Parser(comptime config: types.Config) type {
                 },
                 .parameter => {
                     try self.advance();
-                    return self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer) });
+                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer) });
+                    // `$1.field` / `$1[i]` (ParamRef indirection; B11 wave 6
+                    // records lane).
+                    return self.fieldTail(try self.subscriptTail(param));
                 },
                 .symbol => {
                     if (token.symbol != .lparen) return error.Syntax;

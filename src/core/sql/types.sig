@@ -285,6 +285,9 @@ pub const Config = struct {
     xpath_nodes: usize = 256,
     xpath_depth: usize = 64,
     xml_bytes: usize = 65536,
+    /// Nesting of record values (B11 wave 6, records lane): a record whose
+    /// field is a record counts 2. Deeper is StatementTooComplex (54001).
+    record_depth: usize = 8,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -640,6 +643,9 @@ pub const Error = error{
     /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
     /// DATABASE, has_database_privilege; privileges lane, wave 6).
     DatabaseNotFound,
+    /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
+    /// wave 6, records lane).
+    AmbiguousAlias,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -775,7 +781,9 @@ pub fn pseudoColumn(ty: Type, typmod: i32) bool {
 /// The array type of a named element type (null for an array).
 pub fn arrayData(element: DataType) ?DataType {
     const raw = @intFromEnum(element);
-    if (element == .mysql_bigint_unsigned or element == .void or element == .record or raw >= data_type_count) return null;
+    // record[] (B11 wave 6, records lane): arrays of composite values; the
+    // typmod holds the element's composite type OID.
+    if (element == .mysql_bigint_unsigned or element == .void or raw >= data_type_count) return null;
     return @enumFromInt(raw | array_bit);
 }
 
@@ -784,12 +792,12 @@ pub fn elementData(data_type: DataType) ?DataType {
     const raw = @intFromEnum(data_type);
     if (raw < array_bit or raw & ~array_bit >= data_type_count) return null;
     const element: DataType = @enumFromInt(raw & ~array_bit);
-    return if (element == .mysql_bigint_unsigned or element == .void or element == .record) null else element;
+    return if (element == .mysql_bigint_unsigned or element == .void) null else element;
 }
 
 pub fn arrayType(element: Type) ?Type {
     const raw = @intFromEnum(element);
-    if (element == .unknown or element == .mysql_bigint_unsigned or element == .void or element == .record or raw >= type_count) return null;
+    if (element == .unknown or element == .mysql_bigint_unsigned or element == .void or raw >= type_count) return null;
     return @enumFromInt(raw | array_bit);
 }
 
@@ -797,11 +805,17 @@ pub fn elementType(ty: Type) ?Type {
     const raw = @intFromEnum(ty);
     if (raw < array_bit or raw & ~array_bit >= type_count or raw & ~array_bit == 0) return null;
     const element: Type = @enumFromInt(raw & ~array_bit);
-    return if (element == .mysql_bigint_unsigned or element == .void or element == .record) null else element;
+    return if (element == .mysql_bigint_unsigned or element == .void) null else element;
 }
 
 pub fn isArray(ty: Type) bool {
     return elementType(ty) != null;
+}
+
+/// An array of composite values (records lane): its typmod is the element
+/// composite type's OID, -1 for record[].
+pub fn recordArray(ty: Type) bool {
+    return elementType(ty) == .record;
 }
 
 /// Types of the B11 wave-4 types-ext lane without a btree or hash
@@ -1412,7 +1426,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     create_collation, alter_collation, drop_collation,
     // B11 wave 6 (privileges lane): ALTER VIEW / MATERIALIZED VIEW OWNER TO,
     // DROP OWNED, REASSIGN OWNED.
-    alter_view, alter_materialized_view, drop_owned, reassign_owned };
+    alter_view, alter_materialized_view, drop_owned, reassign_owned,
+    // B11 wave 6 (records lane).
+    alter_type };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -1620,7 +1636,24 @@ pub fn Values(comptime config: Config) type {
         pub const Multiranges = @import("multirange.sig").Multiranges(@This());
 
         /// Composite values of these cells (record.sig).
+        /// Every element of an array of records has no record or record[]
+        /// field (records lane).
+        fn flatElements(bytes: []const u8) Error!void {
+            var reader = Arrays.Reader.init(bytes);
+            var element: Cell = undefined;
+            while (reader.next(&element)) {
+                if (element != .record) continue;
+                var fields = Records.Reader.init(element.record.slice());
+                var item: Records.Field = .{};
+                while (fields.next(&item)) {
+                    if (item.data_type == .record or elementData(item.data_type) == .record) return error.UnsupportedStatement;
+                }
+            }
+        }
+
         pub const Records = @import("record.sig").Records(@This());
+        /// Nesting of record values (records lane).
+        pub const record_depth = config.record_depth;
 
         pub const Row = struct {
             cells: [config.columns]Cell = @splat(.null_value),
@@ -1910,10 +1943,13 @@ pub fn Values(comptime config: Config) type {
             if (value.* == .record) {
                 // A composite column (B11 wave 5): the value's type and
                 // every field's own checks (CHAR(n), VARCHAR(n), BIT(n)).
-                if (Records.typeOf(value.record.slice()) != recordTypeOid(column.typmod)) return error.TypeMismatch;
+                if (column.typmod > 0 and Records.typeOf(value.record.slice()) != recordTypeOid(column.typmod)) return error.TypeMismatch;
                 var reader = Records.Reader.init(value.record.slice());
                 var item: Records.Field = .{};
                 while (reader.next(&item)) {
+                    // An array of records inside a record holds flat records
+                    // (records lane: what the change log carries; 0A000).
+                    if (item.cell == .array and elementData(item.data_type) == .record) try flatElements(item.cell.array.slice());
                     const member: Column = .{ .data_type = item.data_type, .typmod = item.typmod };
                     try validate(&member, &item.cell);
                 }

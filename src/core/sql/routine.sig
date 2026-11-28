@@ -2216,6 +2216,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (c.is("record")) {
                         try c.advance();
                         typed = .{ .spec = .{ .ty = .record, .typmod = -1 }, .end = c.start() };
+                    } else if (try self.host.routinePercentType(self.source, c.start())) |copied| {
+                        // %ROWTYPE / %TYPE (B11 wave 6, records lane).
+                        typed = copied;
                     } else if (self.host.routineType(self.source, c.start())) |builtin| {
                         typed = builtin;
                     } else |err| {
@@ -2377,6 +2380,23 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                 }
 
+                /// A record column bound for a field of another type converts
+                /// through its text, as PL/pgSQL's I/O coercion (records lane:
+                /// `SELECT row INTO composite` assigns the row to the first
+                /// field).
+                fn ioRecordColumns(self: *Self, place: Target, capture: *Capture) Error!void {
+                    const item = &self.frame.variables.items[place.index];
+                    const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                    var column: usize = 0;
+                    while (fields.next()) |field| : (column += 1) {
+                        if (column == capture.count) break;
+                        if (capture.tys[column] != .record or types.typeFromOid(field.oid) == null) continue;
+                        if (capture.cells[column] != .null_value) capture.cells[column] = try E.cast(capture.cells[column], .record, .text, -1, self.host.routineSession());
+                        capture.tys[column] = .unknown;
+                    }
+                }
+
                 /// The record a SELECT INTO gives a lone composite or `record`
                 /// target from separate columns: a composite variable's type,
                 /// or the row's own shape for a `record` variable.
@@ -2388,7 +2408,16 @@ pub fn Routines(comptime config: types.Config) type {
                     const shape = try self.shapeOf(place.index);
                     for (0..capture.count) |column| {
                         const ty: types.Type = if (capture.tys[column] == .unknown) .text else capture.tys[column];
-                        if (ty == .record) return error.UnsupportedStatement;
+                        if (ty == .record) {
+                            // A record column is a nested record field (records
+                            // lane) of its value's composite type.
+                            const cell = &capture.cells[column];
+                            const oid = if (cell.* == .record) V.Records.typeOf(cell.record.slice()) else types.record_oid;
+                            const typmod: i32 = if (oid == types.record_oid) -1 else @intCast(oid);
+                            try builder.append(.record, typmod, cell);
+                            try shapeAppend(shape, capture.names[column].slice(), oid, typmod);
+                            continue;
+                        }
                         try builder.append(types.dataTypeOf(ty), -1, &capture.cells[column]);
                         try shapeAppend(shape, capture.names[column].slice(), types.typeOid(types.dataTypeOf(ty)), -1);
                     }
@@ -2432,7 +2461,10 @@ pub fn Routines(comptime config: types.Config) type {
                         var builder = try V.Records.Builder.begin(&out, @intCast(item.typmod));
                         var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                         const nothing: V.Cell = .null_value;
-                        while (fields.next()) |entry| try builder.append(types.typeFromOid(entry.oid) orelse return error.UnsupportedStatement, entry.typmod, &nothing);
+                        while (fields.next()) |entry| {
+                            const typed = types.oidType(entry.oid, entry.typmod) orelse return error.UnsupportedStatement;
+                            try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &nothing);
+                        }
                         current = .{ .record = out };
                     }
                     if (current != .record) return error.TypeMismatch;
@@ -3205,7 +3237,11 @@ pub fn Routines(comptime config: types.Config) type {
                         if (strict and capture.rows == 0) return error.NoDataFound;
                         if (strict and capture.rows > 1) return error.TooManyRows;
                         const lone = targets[0];
-                        if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and !(capture.count == 1 and capture.tys[0] == .record)) {
+                        // A composite variable takes the columns as its fields
+                        // even from one record column (records lane: PostgreSQL
+                        // assigns that record to the first field).
+                        if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                            if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
                             const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
                             // A record variable keeps the row's own shape.
                             if (lone.typmod <= 0) {
