@@ -266,11 +266,28 @@ pub const File = struct {
     pub fn sync(self: *File) Error!void {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
+        return self.flushStable();
+    }
+
+    /// Group commit: the same stable flush as sync, callable by one flusher
+    /// thread while the owner keeps appending under its own lock. It never
+    /// reads or writes `poisoned`; on error the owner must poison the handle
+    /// (under that lock) and treat every unflushed record as uncertain.
+    pub fn syncConcurrent(self: *const File) Error!void {
+        return self.flushStable();
+    }
+
+    fn flushStable(self: *const File) Error!void {
         if (windows) {
             if (Win.FlushFileBuffers(self.handle) == 0) return error.FileSyncFailed;
         } else if (builtin.os.tag == .linux) {
+            // fdatasync (PostgreSQL's default wal_sync_method on Linux):
+            // the data and the metadata needed to read it back, including
+            // the file size after appends and truncation, reach stable
+            // storage; only timestamps are skipped. New names are made
+            // durable separately (syncParent).
             while (true) {
-                switch (linux.errno(linux.fsync(self.handle))) {
+                switch (linux.errno(linux.fdatasync(self.handle))) {
                     .SUCCESS => return,
                     .INTR => continue,
                     else => return error.FileSyncFailed,

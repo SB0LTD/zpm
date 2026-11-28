@@ -394,11 +394,21 @@ fn testCheckpointSuffix() !void {
         try rejectCheckpoint(&file, &scratch, marker, &replay, error.CorruptLogRecord);
         try check(!replay.verified);
 
+        // A garbled final record is a torn tail (RB-17): it is discarded
+        // after the verified prefix, exactly as a short final record is.
         file = original;
         file.bytes[end_of_first + log.header_size] ^= 1;
         replay = .{};
+        const garbled = try log.recoverAfterFrame(&file, &scratch, marker, &replay, CheckpointReplay.verify, CheckpointReplay.apply, CheckpointReplay.finish, checkpoint_suffix_kinds);
+        try check(garbled.truncated_tail and garbled.corrupt_tail and garbled.sequence == 3 and garbled.valid_bytes == end_of_first);
+        try check(replay.verified and replay.finished and replay.replayed == 1 and file.len == end_of_first);
+
+        // The same damage before a valid later record is mid-log corruption.
+        file = original;
+        file.bytes[end_of_marker + log.header_size] ^= 1;
+        replay = .{};
         try rejectCheckpoint(&file, &scratch, marker, &replay, error.CorruptLogRecord);
-        try check(replay.verified and replay.replayed == 1);
+        try check(replay.verified and replay.replayed == 0);
 
         file = original;
         file.len = end_of_marker;
@@ -409,8 +419,43 @@ fn testCheckpointSuffix() !void {
     }
 }
 
+fn referenceChecksum(bytes: []const u8) u32 {
+    var crc: u32 = 0xffffffff;
+    for (bytes) |byte| {
+        crc ^= byte;
+        for (0..8) |_| crc = (crc >> 1) ^ (if (crc & 1 != 0) @as(u32, 0xedb88320) else 0);
+    }
+    return ~crc;
+}
+
 pub fn main(init: std.process.Init) !void {
     try check(log.checksum("123456789") == 0xcbf43926);
+    // Slicing-by-8 (PERF-19) keeps the format's CRC-32 values bit for bit,
+    // at every length and alignment.
+    var crc_input: [517]u8 = undefined;
+    var crc_state: u32 = 0x12345678;
+    for (&crc_input) |*byte| {
+        crc_state = crc_state *% 1103515245 +% 12345;
+        byte.* = @truncate(crc_state >> 16);
+    }
+    for (0..crc_input.len + 1) |length| {
+        try check(log.checksum(crc_input[0..length]) == referenceChecksum(crc_input[0..length]));
+        if (length > 3) try check(log.checksum(crc_input[3..length]) == referenceChecksum(crc_input[3..length]));
+    }
+    // Group commit writes a complete frame without a stable flush; the
+    // owner's later sync makes it durable and recovery replays it.
+    {
+        var unsynced: Mock = .{};
+        try log.appendKindUnsynced(&unsynced, 1, "first", 1);
+        try log.appendKindUnsynced(&unsynced, 2, "second", 1);
+        try check(unsynced.sync_calls == 0 and unsynced.stable == 0);
+        try unsynced.sync();
+        var unsynced_scratch: [64]u8 = undefined;
+        var unsynced_replay: Replay = .{};
+        const recovered_unsynced = try log.recover(&unsynced, &unsynced_scratch, &unsynced_replay, Replay.apply);
+        try check(recovered_unsynced.sequence == 2 and unsynced_replay.count == 2 and !recovered_unsynced.truncated_tail);
+        if (log.appendKindUnsynced(&unsynced, 0, "x", 1)) |_| return error.InvalidSequenceAccepted else |err| try check(err == error.InvalidSequence);
+    }
     try testPositionedFrames();
     try testClone();
     try testAppendBatch();
@@ -454,15 +499,57 @@ pub fn main(init: std.process.Init) !void {
         try check(file.len == boundaries[expected] and result.valid_bytes == file.len);
         try check(result.truncated_tail == (cut != file.len));
     }
-    // A bit flip anywhere in a complete log must never be silently accepted.
+    // A bit flip in any record followed by a valid record is mid-log
+    // corruption and never accepted. One in the final record is a garbled
+    // torn tail (RB-17): only that record is discarded, and it is reported.
     for (0..original.len) |at| {
         for (0..8) |bit| {
             var file = original;
             file.bytes[at] ^= @as(u8, 1) << @intCast(bit);
             replay = .{};
-            if (log.recover(&file, &scratch, &replay, Replay.apply)) |_| return error.CorruptionAccepted else |_| {}
-            try check(file.len == original.len);
+            if (at < boundaries[2]) {
+                if (log.recover(&file, &scratch, &replay, Replay.apply)) |_| return error.CorruptionAccepted else |_| {}
+                try check(file.len == original.len);
+            } else {
+                const torn = try log.recover(&file, &scratch, &replay, Replay.apply);
+                try check(torn.sequence == 2 and torn.truncated_tail and torn.corrupt_tail and replay.count == 2);
+                try check(file.len == boundaries[2] and torn.valid_bytes == boundaries[2] and file.stable == file.len);
+            }
         }
+    }
+    // Zero-filled tails (a never-written extent after power loss) of any
+    // length, and a fully zeroed final record, are torn tails.
+    for ([_]usize{ log.header_size, log.overhead, 200 }) |zeros| {
+        var file = original;
+        @memset(file.bytes[original.len..][0..zeros], 0);
+        file.len = original.len + zeros;
+        replay = .{};
+        const torn = try log.recover(&file, &scratch, &replay, Replay.apply);
+        try check(torn.sequence == 3 and torn.truncated_tail and torn.corrupt_tail and file.len == original.len);
+    }
+    {
+        var file = original;
+        @memset(file.bytes[boundaries[2]..original.len], 0);
+        replay = .{};
+        const torn = try log.recover(&file, &scratch, &replay, Replay.apply);
+        try check(torn.sequence == 2 and torn.corrupt_tail and file.len == boundaries[2]);
+        // A zeroed payload under a valid header is a garbled final record.
+        file = original;
+        @memset(file.bytes[boundaries[2] + log.header_size .. original.len - log.trailer_size], 0);
+        replay = .{};
+        const zeroed = try log.recover(&file, &scratch, &replay, Replay.apply);
+        try check(zeroed.sequence == 2 and zeroed.corrupt_tail and file.len == boundaries[2]);
+        // Garbage before a valid, complete later frame fails closed, even
+        // when the frame no longer starts at a record boundary.
+        file = original;
+        const tail_len = original.len - boundaries[2];
+        std.mem.copyBackwards(u8, file.bytes[boundaries[2] + 40 ..][0..tail_len], original.bytes[boundaries[2]..][0..tail_len]);
+        @memset(file.bytes[boundaries[2]..][0..40], 0);
+        file.len = original.len + 40;
+        const shifted = file;
+        replay = .{};
+        if (log.recover(&file, &scratch, &replay, Replay.apply)) |_| return error.MidLogCorruptionAccepted else |err| try check(err == error.CorruptLogHeader);
+        try check(file.len == shifted.len and std.mem.eql(u8, &file.bytes, &shifted.bytes));
     }
     // Disk full/short write at every append boundary, then reopen/recover.
     const payload = "INSERT INTO test VALUES (3)";
