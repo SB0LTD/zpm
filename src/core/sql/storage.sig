@@ -751,6 +751,11 @@ pub fn Storage(comptime config: types.Config) type {
             row_generation: u32 = 0,
             row_high: usize = 0,
             row_used: usize = 0,
+            /// Freed row slots below row_high (PERF-12): slot + 1 of the
+            /// most recently freed, 0 when none. A free slot's `rowid`
+            /// links to the next. Slots are reused only once the directory
+            /// is full, so ordinary inserts still append.
+            row_free: u32 = 0,
             version_high: usize = 0,
             version_used: usize = 0,
             version_free: u32 = 0,
@@ -2319,6 +2324,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_generation = source.row_generation;
             destination.row_high = source.row_high;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -2343,6 +2349,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_generation = source.row_generation;
             destination.row_high = source.row_high;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -2553,6 +2560,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_high = 0;
             table.seqscan_hint.slot = 0;
             table.row_used = 0;
+            table.row_free = 0;
             table.version_high = 0;
             table.version_used = 0;
             table.version_free = 0;
@@ -2597,6 +2605,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_high = source.row_high;
             destination.seqscan_hint.slot = 0;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -3282,8 +3291,13 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn allocRow(table: *Table, rowid: u64) u32 {
-            const slot: u32 = @intCast(table.row_high);
-            table.row_high += 1;
+            var slot: u32 = @intCast(table.row_high);
+            if (table.row_high == table.rows.len and table.row_free != 0) {
+                // A full directory reuses the most recently freed slot.
+                slot = table.row_free - 1;
+                const next = table.rows[slot].rowid;
+                table.row_free = if (next <= table.rows.len) @intCast(next) else 0;
+            } else table.row_high += 1;
             table.row_used += 1;
             table.row_generation +%= 1;
             table.rows[slot] = .{ .rowid = rowid, .generation = table.row_generation, .newest = 0 };
@@ -3298,6 +3312,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_generation +%= 1;
             table.rows[slot].generation = table.row_generation;
             table.row_used -= 1;
+            table.rows[slot].rowid = table.row_free;
+            table.row_free = slot + 1;
         }
 
         /// Unlink, unindex and free one version; frees its row if empty.
@@ -3415,6 +3431,7 @@ pub fn Storage(comptime config: types.Config) type {
                 write += 1;
             }
             table.row_high = write;
+            table.row_free = 0;
             if (maintain_projection) {
                 table.scan_high = write;
                 rebuildPresence(table);
@@ -3431,11 +3448,16 @@ pub fn Storage(comptime config: types.Config) type {
             if (!indexRoom(table, count)) return error.IndexCapacity;
         }
 
-        /// On-demand reclamation and compaction so one new row slot fits.
+        /// On-demand reclamation so one new row slot fits. A full directory
+        /// reuses a freed slot (O(1), PERF-12); it compacts only when at
+        /// least half its slots are free, so compaction's O(rows) cost is
+        /// amortized over as many inserts and scans stay proportional to
+        /// the live rows.
         pub fn ensureRowSlot(table: *Table, horizon: u64) Error!void {
             if (table.row_high < table.rows.len) return;
             if (table.row_used == table.rows.len) _ = vacuum(table, horizon);
             if (table.row_used == table.rows.len) return error.RowCapacity;
+            if (table.row_free != 0 and table.row_used * 2 > table.rows.len) return;
             compact(table);
         }
 
