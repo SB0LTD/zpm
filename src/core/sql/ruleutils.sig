@@ -741,8 +741,25 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 else => return error.UnsupportedStatement,
             }
-            if (n.collate_clause) {
-                if (!collation.known(n.collation)) return error.UnsupportedStatement;
+            if (n.collate_clause) _ = try self.collationRef(n);
+        }
+
+        /// A COLLATE clause the printer can name (deparse.sig's rule,
+        /// collations lane): a built-in collation, or a user collation as
+        /// written (qualified when it was).
+        const CollationRef = union(enum) { builtin: usize, named: *const ast.CollationName };
+
+        fn collationRef(self: *const Self, n: *const ast.Node) Error!CollationRef {
+            switch (n.collation_state) {
+                .explicit => return .{ .builtin = collation.builtinIndex(n.collation) orelse return error.UnsupportedStatement },
+                .pending => {
+                    if (n.collation >= self.pool.collation_name_len) return error.UnsupportedStatement;
+                    const ref = &self.pool.collation_names[n.collation];
+                    if (ref.unsupported) return error.UnsupportedStatement;
+                    if (ref.builtin != 0) return .{ .builtin = collation.builtinIndex(ref.builtin) orelse return error.UnsupportedStatement };
+                    return .{ .named = ref };
+                },
+                else => return error.UnsupportedStatement,
             }
         }
 
@@ -1208,7 +1225,18 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     if (!self.flags.paren) try self.out.byte('(');
                     try self.exprBody(id, show_implicit);
                     try self.add(" COLLATE ");
-                    try self.add(collation.sql_names[n.collation - 1]);
+                    switch (try self.rules.collationRef(n)) {
+                        .builtin => |index| try self.add(collation.sql_names[index]),
+                        .named => |ref| {
+                            if (ref.schema.len != 0) {
+                                const schema = decodeIdent(self.rules.source, ref.schema);
+                                try self.quote(schema.slice());
+                                try self.add(".");
+                            }
+                            const name = decodeIdent(self.rules.source, ref.name);
+                            try self.quote(name.slice());
+                        },
+                    }
                     if (!self.flags.paren) try self.out.byte(')');
                     return;
                 }

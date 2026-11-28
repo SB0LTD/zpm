@@ -25,3 +25,14 @@ DROP INDEX multi_expr;
 SELECT count(*) FROM pg_class WHERE relname LIKE 'multi_expr%';
 ALTER TABLE multi DROP CONSTRAINT multi_c_uq;
 SELECT relname FROM pg_class WHERE relname LIKE 'multi%' ORDER BY relname;
+
+-- COLLATE index elements: PostgreSQL strips a top-level COLLATE clause
+-- into indcollation, so a collated column stays a simple attribute.
+CREATE TABLE coll_idx (a text, b text, n integer);
+CREATE INDEX coll_idx_a ON coll_idx (a COLLATE "C");
+CREATE INDEX coll_idx_ab ON coll_idx ((a || b) COLLATE "POSIX", n);
+CREATE INDEX coll_idx_b ON coll_idx (b COLLATE "C" DESC, (lower(a)));
+SELECT indexrelid::regclass::text, indnatts, indkey, indcollation, indclass, indoption, pg_get_expr(indexprs, indrelid) FROM pg_index WHERE indrelid = 'coll_idx'::regclass ORDER BY indexrelid::regclass::text;
+SELECT c.relname, a.attnum, a.attname, a.atttypid::regtype, a.attcollation FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname LIKE 'coll_idx_%' ORDER BY c.relname, a.attnum;
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'coll_idx' ORDER BY indexname;
+SELECT pg_get_indexdef('coll_idx_ab'::regclass, 1, true), pg_get_indexdef('coll_idx_b'::regclass, 1, true), pg_get_indexdef('coll_idx_b'::regclass, 2, true);

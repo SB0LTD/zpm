@@ -4949,6 +4949,10 @@ pub fn Database(comptime config: Config) type {
             return .{ .span = .{ .start = ident.span.start, .len = ident.span.len }, .quoted = ident.quoted, .len = ident.len };
         }
 
+        fn catalogIdent(ident: ast.Ident) CO.Ident {
+            return .{ .span = .{ .start = ident.span.start, .len = ident.span.len }, .quoted = ident.quoted, .len = ident.len };
+        }
+
         fn objectName(source: []const u8, ident: CO.Ident) Name {
             return identName(source, objectIdent(ident));
         }
@@ -13446,18 +13450,85 @@ pub fn Database(comptime config: Config) type {
         };
 
         /// The type, typmod and collation of an index key element.
-        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "" };
+        /// An index key: its type and collation, and either the table
+        /// column it reads (`attribute`) or its expression text.
+        const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?u8 = null };
 
         fn indexKey(self: *const Self, table: *const S.Table, column: u8, expressions: *[]const u8) IndexKey {
-            if (column != S.expression_key) {
-                const definition = &table.columns[column];
-                const default_collation = collation.typeCollation(types.typeOfData(definition.data_type));
-                return .{ .data_type = definition.data_type, .typmod = definition.typmod, .collation = if (definition.collation != 0) definition.collation else default_collation };
-            }
-            const source = takeIndexExpression(expressions);
-            const found = self.deparseExpressionType(table, source) orelse return .{ .data_type = .text, .collation = 100, .expression = source };
+            if (column != S.expression_key) return columnIndexKey(table, column, null);
+            const element = self.indexElement(table, takeIndexExpression(expressions));
+            if (element.attribute) |attribute| return columnIndexKey(table, attribute, element.collation);
+            const source = element.expression;
+            const found = self.deparseExpressionType(table, source) orelse return .{ .data_type = .text, .collation = element.collation orelse 100, .expression = source };
             const data_type = types.typeFromOid(found.oid) orelse DataType.text;
-            return .{ .data_type = data_type, .typmod = found.typmod, .collation = collation.typeCollation(types.typeOfData(data_type)), .expression = source };
+            return .{ .data_type = data_type, .typmod = found.typmod, .collation = element.collation orelse collation.typeCollation(types.typeOfData(data_type)), .expression = source };
+        }
+
+        fn columnIndexKey(table: *const S.Table, column: u8, explicit: ?u32) IndexKey {
+            const definition = &table.columns[column];
+            const default_collation = collation.typeCollation(types.typeOfData(definition.data_type));
+            const declared = if (definition.collation != 0) definition.collation else default_collation;
+            return .{ .data_type = definition.data_type, .typmod = definition.typmod, .collation = explicit orelse declared, .attribute = column };
+        }
+
+        /// A stored index expression element. PostgreSQL strips a
+        /// top-level COLLATE clause into indcollation (ComputeIndexAttrs),
+        /// so `column COLLATE name` (collations lane, wave 6) stays a simple
+        /// attribute and `(expr) COLLATE name` keeps `expr` as the
+        /// expression (indexprs, pg_get_expr).
+        const IndexElement = struct { attribute: ?u8 = null, expression: []const u8, collation: ?u32 = null };
+
+        fn indexElement(self: *const Self, table: *const S.Table, element: []const u8) IndexElement {
+            const at = indexCollateAt(element) orelse return .{ .expression = element };
+            const oid = self.indexElementCollation(element);
+            if (element[0] == '(') return .{ .expression = element[1 .. at - 1], .collation = oid };
+            var name: Name = .{};
+            const written = element[0..at];
+            if (written[0] == '"') {
+                var index: usize = 1;
+                while (index + 1 < written.len) : (index += 1) {
+                    if (written[index] == '"') index += 1;
+                    if (name.len == name.bytes.len) return .{ .expression = element, .collation = oid };
+                    name.bytes[name.len] = written[index];
+                    name.len += 1;
+                }
+            } else {
+                if (written.len > name.bytes.len) return .{ .expression = element, .collation = oid };
+                for (written, 0..) |byte, index| name.bytes[index] = types.lower(byte);
+                name.len = written.len;
+            }
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (std.mem.eql(u8, column.name.slice(), name.slice())) return .{ .attribute = @intCast(index), .expression = element, .collation = oid };
+            }
+            return .{ .expression = element, .collation = oid };
+        }
+
+        /// The OID of an index element's top-level COLLATE clause
+        /// (get_collation_oid), null when it does not resolve.
+        noinline fn indexElementCollation(self: *const Self, element: []const u8) ?u32 {
+            const pool = @constCast(&self.workspace.nodes);
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const id = P.parseExpression(element, pool) catch return null;
+            const n = &pool.nodes[id];
+            if (!n.collate_clause) return null;
+            switch (n.collation_state) {
+                .explicit => return n.collation,
+                .pending => {
+                    if (n.collation >= pool.collation_name_len) return null;
+                    const ref = pool.collation_names[n.collation];
+                    if (ref.unsupported) return null;
+                    if (ref.builtin != 0) return ref.builtin;
+                    const qualified: CO.Qualified = .{ .has_schema = ref.schema.len != 0, .schema = catalogIdent(ref.schema), .name = catalogIdent(ref.name) };
+                    const found = (self.findCollation(element, qualified, self.seq_snap) catch return null) orelse return null;
+                    return switch (found) {
+                        .builtin => |oid| oid,
+                        .foreign => null,
+                        .user => |index| self.catalog_objects.items[index].oid,
+                    };
+                },
+                else => return null,
+            }
         }
 
         /// An int2vector / oidvector cell: a one-dimensional array with
@@ -13483,12 +13554,12 @@ pub fn Database(comptime config: Config) type {
             var expression_text: V.Text = .{};
             var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = self.session.quote_all_identifiers };
             for (entry.keys, 0..) |column, position| {
-                keys[position] = if (column == S.expression_key) 0 else @as(i64, column) + 1;
                 const key = self.indexKey(table, column, &expressions);
+                keys[position] = if (key.attribute) |attribute| @as(i64, attribute) + 1 else 0;
                 collations[position] = key.collation;
                 classes[position] = if (entry.hash()) index_catalog.hashClass(key.data_type) else index_catalog.btreeClass(key.data_type);
                 options[position] = entry.option(position);
-                if (column == S.expression_key) expression_writer.add(" ");
+                if (key.attribute == null) expression_writer.add(" ");
             }
             for (includes, entry.keys.len..) |column, position| keys[position] = @as(i64, column) + 1;
             var expression_reference: [48]u8 = undefined;
@@ -13512,7 +13583,6 @@ pub fn Database(comptime config: Config) type {
             });
         }
 
-        /// A pg_indexes row.
         /// A pg_indexes row. indexdef wider than a text cell lives in the
         /// statement's value region (54000 only once that is exhausted).
         noinline fn indexesRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry, schema_name: []const u8) Error!void {
@@ -13542,7 +13612,7 @@ pub fn Database(comptime config: Config) type {
                 var attnum: usize = 0;
                 for (entry.keys) |column| {
                     const key = self.indexKey(table, column, &expressions);
-                    names[attnum] = if (column == S.expression_key) self.indexExpressionName(key.expression, names[0..attnum]) else table.columns[column].name;
+                    names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else self.indexExpressionName(key.expression, names[0..attnum]);
                     attnum += 1;
                     try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation });
                 }
@@ -13838,9 +13908,10 @@ pub fn Database(comptime config: Config) type {
                     } else {
                         var expressions = index.expressions.slice();
                         while (expressions.len != 0) {
-                            const source = takeIndexExpression(&expressions);
+                            const element = self.indexElement(table, takeIndexExpression(&expressions));
+                            if (element.attribute != null) continue;
                             if (text.len != 0) text.add(", ");
-                            if (!self.writeDeparsed(&text, table, source, 0, false, pretty)) text.add(source);
+                            if (!self.writeDeparsed(&text, table, element.expression, 0, false, pretty)) text.add(element.expression);
                         }
                     }
                 },
