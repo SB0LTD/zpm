@@ -370,13 +370,17 @@ pub fn Sessions(comptime config: types.Config) type {
             pinned: bool = false,
         };
 
+        /// Out-of-cell value bytes of the cursor pool (the same area with
+        /// Config.external_cursors, whose rows are bound at run time).
+        pub const cursor_value_bytes = types.catalogValueBytes(config) / 2;
+        const external = config.external_cursors;
         pub const Cursors = struct {
             slots: [config.cursors]Cursor = @splat(.{}),
-            rows: [cursor_rows]Row = undefined,
+            rows: if (external) []Row else [cursor_rows]Row = if (external) &.{} else undefined,
             /// Source rowid of each row of a simply updatable cursor.
-            rowids: [cursor_rows]u64 = undefined,
+            rowids: if (external) []u64 else [cursor_rows]u64 = if (external) &.{} else undefined,
             used_rows: usize = 0,
-            value_backing: [types.catalogValueBytes(config) / 2]u8 = undefined,
+            value_backing: if (external) []u8 else [cursor_value_bytes]u8 = if (external) &.{} else undefined,
             value_used: usize = 0,
             /// The next PL/pgSQL open's sequence number (B11 wave 6).
             next_sequence: u64 = 1,
@@ -420,7 +424,7 @@ pub fn Sessions(comptime config: types.Config) type {
                     for (self.rows[other.base..][0..other.count]) |*row| {
                         for (row.cells[0..other.column_count]) |*cell| {
                             if (V.largeBytes(cell)) |bytes| {
-                                const offset = @intFromPtr(bytes.ptr) - @intFromPtr(&self.value_backing);
+                                const offset = @intFromPtr(bytes.ptr) - @intFromPtr(self.value_backing[0..].ptr);
                                 cell.* = V.largeCell(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
                             }
                         }
@@ -471,9 +475,11 @@ pub fn Sessions(comptime config: types.Config) type {
                     }
                 }
                 if (free_slots <= slot_reserve and held_slots >= slot_reserve) return false;
-                const free_rows = cursor_rows - @min(self.used_rows, cursor_rows);
+                const capacity = self.rows.len;
+                const row_reserve_now = if (external) @max(1, capacity / config.pool_reserve_divisor) else row_reserve;
+                const free_rows = capacity - @min(self.used_rows, capacity);
                 if (rows > free_rows) return false;
-                return free_rows - rows >= row_reserve or held_rows + rows <= row_reserve;
+                return free_rows - rows >= row_reserve_now or held_rows + rows <= row_reserve_now;
             }
 
             pub fn openCount(self: *const Cursors) usize {

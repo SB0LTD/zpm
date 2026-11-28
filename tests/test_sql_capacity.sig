@@ -121,12 +121,54 @@ var write_result: WriteDB.Result = .{};
 const WD = Driver(WriteDB, &write_db, &write_result);
 var write_backing: [24 << 20]u8 align(64) = undefined;
 var write_sets: [WriteDB.transaction_capacity * 9000 * 16]u8 align(64) = undefined;
+// A replica replays every record: its overlay must hold the largest one.
+var write_replica: WriteDB = .{};
+var replica_backing: [24 << 20]u8 align(64) = undefined;
+var replica_overlay: [8 << 20]u8 align(64) = undefined;
+var replay_scratch: WriteDB.ReplayScratch = .{};
+var replay_record: [4 << 20]u8 = undefined;
+
+/// Commits `slot` and replays its record on the replica.
+fn commitReplicated(slot: u16) !void {
+    try write_db.deferredViolation(slot);
+    if (!write_db.readOnly(slot)) {
+        const payload = try write_db.prepareCommit(slot, &replay_record);
+        try write_replica.applyChangeRecord(payload, &replay_scratch);
+    }
+    write_db.publishCommit(slot);
+}
+
+fn replicated(source: []const u8) !void {
+    const slot = try write_db.begin();
+    _ = WD.run(slot, source) catch |err| {
+        write_db.abort(slot);
+        return err;
+    };
+    try commitReplicated(slot);
+}
+
+fn replicaExpect(source: []const u8, wanted: []const u8) !void {
+    const slot = try write_replica.begin();
+    defer write_replica.abort(slot);
+    try write_replica.statement(slot, source, &write_result, .{});
+    const got = try Render(WriteDB).of(&write_result);
+    if (!same(got, wanted)) std.debug.print("replica {s}\n  got  {s}\n  want {s}\n", .{ source, got, wanted });
+    try check(same(got, wanted));
+}
 
 fn writeSets() !void {
     const rows = 8192;
     const required = try WriteDB.backingBytes(rows, rows * 2, 65536);
     try check(required <= write_backing.len);
     try write_db.bindMemory(write_backing[0..required], rows, rows * 2, 65536);
+    try write_replica.bindMemory(replica_backing[0..required], rows, rows * 2, 65536);
+    // An unbound replay overlay refuses every record (it would validate
+    // nothing); a bound one is sized for the largest record.
+    if (write_replica.applyChangeRecord("", &replay_scratch)) |_| return error.LimitNotEnforced else |err| try check(err == error.WorkspaceCapacity or err == error.InvalidChangeRecord);
+    const overlay = try WriteDB.replayScratchBytes(9000);
+    try check(overlay <= replica_overlay.len);
+    if (WriteDB.bindReplayScratch(&replay_scratch, replica_overlay[0 .. overlay - 1], 9000)) |_| return error.LimitNotEnforced else |err| try check(err == error.WorkspaceCapacity);
+    try WriteDB.bindReplayScratch(&replay_scratch, replica_overlay[0..overlay], 9000);
     // Unbound write sets: every write is 53200 and nothing changes.
     try check(write_db.writeSetCapacity() == 0);
     try WD.autofails("CREATE TABLE big (id INT PRIMARY KEY, v INT, s TEXT)", error.WriteSetCapacity);
@@ -145,9 +187,15 @@ fn writeSets() !void {
     try check(write_db.writeSetCapacity() == 9000);
     // Far more rows per transaction than Config.tx_writes (64) or the
     // slot's own 512 entries: the transaction moves into the bulk slice.
-    try WD.autocommit("CREATE TABLE big (id INT PRIMARY KEY, v INT, s TEXT)");
-    try WD.autocommit("INSERT INTO big SELECT i, i, 'r' FROM generate_series(1, 6000) AS g(i)");
+    try replicated("CREATE TABLE big (id INT PRIMARY KEY, v INT, s TEXT)");
+    try replicated("INSERT INTO big SELECT i, i, 'r' FROM generate_series(1, 6000) AS g(i)");
     try WD.autoexpect("SELECT count(*), sum(v) FROM big", "6000|18003000");
+    // Records past Config.tx_writes (64) replay on a bound overlay.
+    try replicaExpect("SELECT count(*), sum(v) FROM big", "6000|18003000");
+    try replicated("UPDATE big SET v = v + 1 WHERE id > 1000");
+    try replicaExpect("SELECT count(*), sum(v) FROM big", "6000|18008000");
+    try replicated("UPDATE big SET v = v - 1 WHERE id > 1000");
+    try replicaExpect("SELECT count(*), sum(v) FROM big", "6000|18003000");
     const tx = try write_db.begin();
     try WD.expect(tx, "UPDATE big SET v = v + 1 WHERE id <= 3000", "");
     try check(write_result.affected_rows == 3000);
@@ -303,10 +351,50 @@ fn poolQuotas() !void {
     try check(quota_db.sessionUsage().cursors == 0);
 }
 
+// ---- runtime cursor pool (LIM-14) ----------------------------------------
+
+const CursorConfig: sql.Config = .{ .tables = 2, .columns = 2, .rows_per_table = 64, .text_bytes = 32, .name_bytes = 32,
+    .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .work_rows = 4096, .result_rows = 4096,
+    .expr_nodes = 1024, .cursors = 4, .cursor_rows = 64, .external_cursors = true, .routines = 8 };
+const CursorDB = sql.Database(CursorConfig);
+var cursor_db: CursorDB = .{};
+var cursor_result: CursorDB.Result = .{};
+const CD = Driver(CursorDB, &cursor_db, &cursor_result);
+var cursor_region: [1 << 20]u8 align(64) = undefined;
+
+fn cursorPool() !void {
+    // Unbound: no cursor rows at all.
+    var t = try cursor_db.begin();
+    try CD.fails(t, "DECLARE c CURSOR FOR SELECT 1", error.SessionCapacity);
+    cursor_db.abort(t);
+    if (CursorDB.cursorBytes(0)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    const bytes = try CursorDB.cursorBytes(3000);
+    try check(bytes <= cursor_region.len);
+    if (cursor_db.bindCursorMemory(cursor_region[0 .. bytes - 1], 3000)) |_| return error.LimitNotEnforced else |err| try check(err == error.WorkspaceCapacity);
+    try cursor_db.bindCursorMemory(cursor_region[0..bytes], 3000);
+    // 3,000 shared rows, far more than Config.cursor_rows (64).
+    t = try cursor_db.begin();
+    try CD.expect(t, "DECLARE c CURSOR FOR SELECT g FROM generate_series(1, 2500) AS s(g)", "");
+    try CD.expect(t, "FETCH 2 FROM c", "1;2");
+    try CD.expect(t, "FETCH LAST FROM c", "2500");
+    try CD.fails(t, "DECLARE d CURSOR FOR SELECT g FROM generate_series(1, 600) AS s(g)", error.SessionCapacity);
+    // Rebinding needs every cursor closed.
+    if (cursor_db.bindCursorMemory(cursor_region[0..bytes], 3000)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    try CD.expect(t, "CLOSE c", "");
+    try CD.expect(t, "DECLARE d CURSOR FOR SELECT g FROM generate_series(1, 2900) AS s(g)", "");
+    try CD.expect(t, "MOVE ABSOLUTE 2899 IN d", "");
+    try CD.expect(t, "FETCH NEXT FROM d", "2900");
+    cursor_db.abort(t);
+    // A PL/pgSQL FOR loop over a query uses the same pool.
+    try CD.autocommit("CREATE FUNCTION loop_sum() RETURNS int LANGUAGE plpgsql AS $$ DECLARE total int := 0; r record; BEGIN FOR r IN SELECT g FROM generate_series(1, 2000) AS s(g) LOOP total := total + r.g; END LOOP; RETURN total; END $$");
+    try CD.autoexpect("SELECT loop_sum()", "2001000");
+}
+
 pub fn main() !void {
     try writeSets();
     try snapshotIntervals();
     try poolQuotas();
+    try cursorPool();
     std.debug.print("capacity contract: {d} assertions\n", .{assertions});
     if (assertions == 0) return error.NoAssertions;
 }

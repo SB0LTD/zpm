@@ -43,8 +43,43 @@ try db.bindWriteSets(region[0..bytes], budget);    // no transaction active
   (`InvalidParameterValue` otherwise).
 
 `Config.tx_writes` still sizes the inline write sets when the option is off,
-and replay's large-object page overlay. A prepared transaction restored at
-startup needs a write set as large as the one that prepared it.
+and replay's large-object page overlay. A transaction that writes large-object
+pages therefore stays within `Config.tx_writes` entries (53200 beyond). A
+prepared transaction restored at startup needs a write set as large as the
+one that prepared it.
+
+A record can now hold more rows than `Config.tx_writes`. With
+`external_write_sets` the replay validation overlay (`ReplayScratch`) is
+therefore caller-bound too:
+
+```zig
+const bytes = try DB.replayScratchBytes(entries);   // largest record's rows
+try DB.bindReplayScratch(&scratch, region[0..bytes], entries);
+```
+
+Size `entries` for the largest transaction and the largest table, because an
+ALTER TABLE rewrite record lists every row of its table. The overlay takes 48
+bytes per entry, at least `4 x entries` entries, rounded up to a power of two.
+An unbound overlay rejects every record with WorkspaceCapacity rather than
+validating nothing. The inline overlay, sized from `tx_writes`, is also
+smaller than an ALTER rewrite record of a table with more than about
+`2 x tx_writes` rows. That follows from the code; it was not reproduced.
+
+## Runtime cursor pool (`Config.external_cursors`, LIM-14)
+
+DECLARE and PL/pgSQL `FOR ... IN query` loops materialize their rows into a
+pool shared by every session. Before wave 7 this pool held `Config.cursor_rows`
+rows inline: RAMSQL used 1,024, so a loop over more rows failed with 54000.
+With `external_cursors = true` the caller binds the rows, their rowids and the
+pool's value area at run time:
+
+```zig
+const bytes = try DB.cursorBytes(rows);
+try db.bindCursorMemory(region[0..bytes], rows);   // no cursor open
+```
+
+An unbound pool refuses every DECLARE (54000). `Config.cursors` still bounds
+the number of open cursors, and the fair shares below apply to the rows.
 
 ## Reclamation by snapshot intervals (RB-13, RB-21)
 
