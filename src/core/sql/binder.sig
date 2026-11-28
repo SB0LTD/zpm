@@ -4051,6 +4051,25 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .array_subscript => {
                     const base_ty = context.node(n.b).ty;
+                    if (base_ty == .jsonb) {
+                        // jsonb[...] (jsonb_subscript_fetch): integer
+                        // subscripts stay int4, the others are text.
+                        if (array_module.Subscripts.decode(n.integer).slice()) return error.TypeMismatch;
+                        var link = &context.node(n.b).next;
+                        while (link.* != none) {
+                            const id = link.*;
+                            const after = context.node(id).next;
+                            const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
+                            if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
+                            link.* = subscript;
+                            context.node(subscript).next = after;
+                            link = &context.node(subscript).next;
+                        }
+                        n.ty = .jsonb;
+                        n.typmod = -1;
+                        n.constant = listConstant(context, n.b);
+                        return;
+                    }
                     const element: ast.Type = switch (base_ty) {
                         .name => .pg_internal_char,
                         // Fixed-length geometric "arrays" (B11 wave 4).
@@ -4207,6 +4226,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // array (both by assignment); subscripts are int4.
                     const base = n.b;
                     const base_ty = context.node(base).ty;
+                    if (base_ty == .jsonb) return typeJsonbAssignment(context, n);
                     const element = types.elementType(base_ty) orelse return error.TypeMismatch;
                     const layout = array_module.Subscripts.decode(n.integer);
                     const assigned = context.node(base).next;
@@ -4232,6 +4252,34 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_transform): the
+        /// value as jsonb by assignment; integer subscripts stay int4, the
+        /// others are text; slices are 42804.
+        fn typeJsonbAssignment(context: *const Context, n: *ast.Node) Error!void {
+            const base = n.b;
+            const layout = array_module.Subscripts.decode(n.integer);
+            if (layout.slice()) return error.TypeMismatch;
+            const assigned = context.node(base).next;
+            const rest = context.node(assigned).next;
+            context.node(assigned).next = none;
+            const converted = try convert(context, assigned, .jsonb, -1, .assignment);
+            context.node(base).next = converted;
+            var link = &context.node(converted).next;
+            link.* = rest;
+            while (link.* != none) {
+                const id = link.*;
+                const next = context.node(id).next;
+                const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
+                if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
+                link.* = subscript;
+                context.node(subscript).next = next;
+                link = &context.node(subscript).next;
+            }
+            n.ty = .jsonb;
+            n.typmod = -1;
+            n.constant = false;
         }
 
         fn overlapSignatureScore(input: [4]ast.Type, params: [4]ast.Type) ?u8 {

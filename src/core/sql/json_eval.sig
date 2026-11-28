@@ -326,6 +326,94 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             };
         }
 
+        /// jsonb[...] (jsonb_get_element): keys of objects, integer indexes
+        /// of arrays (negative from the end; a non-integer step is NULL),
+        /// NULL when a step is missing, NULL or reaches a scalar.
+        pub fn subscriptFetch(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const base = try E.eval(ctx, n.b);
+            var item = node(ctx, n.b).next;
+            var cells: [J.max_path]V.Cell = undefined;
+            var count: usize = 0;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == cells.len) return error.StatementTooComplex;
+                cells[count] = try E.eval(ctx, item);
+                count += 1;
+            }
+            if (base == .null_value) return .null_value;
+            const bytes = base.jsonb.slice();
+            var at: usize = 0;
+            for (cells[0..count]) |*cell| {
+                if (cell.* == .null_value) return .null_value;
+                switch (@as(jsonb.Tag, @enumFromInt(bytes[at]))) {
+                    .object => {
+                        if (cell.* == .integer) return .null_value;
+                        const key = cell.text.slice();
+                        var members = jsonb.Members.init(bytes, at);
+                        const found = while (members.next()) |member| {
+                            if (types.same(member.key, key)) break member.value;
+                        } else return .null_value;
+                        at = found;
+                    },
+                    .array => {
+                        const length: i64 = @intCast(jsonb.countAt(bytes, at));
+                        var index: i64 = switch (cell.*) {
+                            .integer => |value_index| value_index,
+                            else => J.pathIndex(cell.text.slice()) orelse return .null_value,
+                        };
+                        if (index < 0) index += length;
+                        if (index < 0 or index >= length) return .null_value;
+                        var members = jsonb.Members.init(bytes, at);
+                        var position: i64 = 0;
+                        while (members.next()) |member| : (position += 1) {
+                            if (position == index) {
+                                at = member.value;
+                                break;
+                            }
+                        }
+                    },
+                    else => return .null_value,
+                }
+            }
+            var out: J.Buffer = .{};
+            try out.append(bytes[at..][0..jsonb.sizeAt(bytes, at)]);
+            return jsonbCell(&out);
+        }
+
+        /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_assign): a NULL
+        /// column becomes an empty array (first subscript an integer) or
+        /// object, a NULL value is JSON null, a NULL subscript 22004.
+        pub fn subscriptAssign(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const base = try E.eval(ctx, n.b);
+            const value_id = node(ctx, n.b).next;
+            const assigned = try E.eval(ctx, value_id);
+            var texts: [J.max_path][24]u8 = undefined;
+            var steps: [J.max_path][]const u8 = undefined;
+            var cells: [J.max_path]V.Cell = undefined;
+            var count: usize = 0;
+            var item = node(ctx, value_id).next;
+            const expect_array = item != none and node(ctx, item).ty == .int4;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == steps.len) return error.StatementTooComplex;
+                cells[count] = try E.eval(ctx, item);
+                switch (cells[count]) {
+                    .null_value => return error.NullValueNotAllowed,
+                    .integer => |index| {
+                        const text = @import("std").fmt.bufPrint(&texts[count], "{d}", .{index}) catch return error.TextCapacity;
+                        steps[count] = text;
+                    },
+                    else => steps[count] = cells[count].text.slice(),
+                }
+                count += 1;
+            }
+            var empty: [5]u8 = .{ @intFromEnum(if (expect_array) jsonb.Tag.array else jsonb.Tag.object), 0, 0, 0, 0 };
+            const source: []const u8 = if (base == .null_value) &empty else base.jsonb.slice();
+            const null_value = [_]u8{@intFromEnum(jsonb.Tag.null_value)};
+            const replacement: []const u8 = if (assigned == .null_value) &null_value else assigned.jsonb.slice();
+            var out: J.Buffer = .{};
+            try J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control);
+            return jsonbCell(&out);
+        }
+
         // ---- JSON_TABLE (B11 json-agg lane) ---------------------------------
 
         pub const RowSink = struct {

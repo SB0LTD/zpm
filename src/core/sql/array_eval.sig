@@ -11,6 +11,7 @@ const ast = @import("ast.sig");
 const array = @import("array.sig");
 const value = @import("value.sig");
 const geometry = @import("geometry.sig");
+const json_eval = @import("json_eval.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -43,7 +44,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
         pub fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             return switch (n.func) {
                 .array_constructor => construct(ctx, n),
-                .array_subscript => subscript(ctx, n),
+                .array_subscript => if (node(ctx, n.b).ty == .jsonb) json_eval.JsonEval(config, E).subscriptFetch(ctx, n) else subscript(ctx, n),
                 .array_any => any(ctx, n),
                 .array_append, .array_prepend, .array_cat => blk: {
                     const first = try E.eval(ctx, n.b);
@@ -491,6 +492,7 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
         /// NULL base is an empty array; a one-dimensional (or empty) array
         /// extends with NULLs, other subscripts must be in range (2202E).
         fn assign(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            if (n.ty == .jsonb) return json_eval.JsonEval(config, E).subscriptAssign(ctx, n);
             const base = try E.eval(ctx, n.b);
             const value_id = node(ctx, n.b).next;
             const assigned = try E.eval(ctx, value_id);
