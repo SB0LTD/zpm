@@ -244,7 +244,7 @@ pub fn scalarInput(ty: types.Type) bool {
 /// The input function's message for `input` rejected by type `ty`
 /// (int4in, numeric_in, float8in, date_in ...); other errors and types
 /// are left undescribed.
-pub fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
     if (!scalarInput(ty)) return;
     const name = types.sqlTypeName(types.dataTypeOf(ty));
     switch (err) {

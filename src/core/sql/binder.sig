@@ -1190,7 +1190,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        fn coerceLiteral(context: *const Context, n: *ast.Node, target: ast.Type) Error!void {
+        inline fn coerceLiteral(context: *const Context, n: *ast.Node, target: ast.Type) Error!void {
             {
                 const text = E.literalText(context.source, n.text);
                 switch (target) {
