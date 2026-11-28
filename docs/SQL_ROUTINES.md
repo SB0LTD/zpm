@@ -819,9 +819,10 @@ committed change record, answers the section's probe like the primary.
   events fires them at commit above its staged rows and returns them (it
   was 0A000).
 - **ALTER VIEW.** `ALTER VIEW [IF EXISTS] v RENAME TO n`, `RENAME [COLUMN]
-  a TO b`, `ALTER [COLUMN] c SET DEFAULT e | DROP DEFAULT`, `OWNER TO
-  role`, `SET SCHEMA s` and `SET (check_option = local | cascaded,
-  security_barrier [= bool], security_invoker [= bool]) / RESET (...)`;
+  a TO b`, `ALTER [COLUMN] c SET DEFAULT e | DROP DEFAULT`, `SET SCHEMA
+  s` and `SET (check_option = local | cascaded,
+  security_barrier [= bool], security_invoker [= bool]) / RESET (...)`
+  (OWNER TO is the privileges lane's, wave 6);
   `CREATE VIEW ... WITH (...)` takes the same options and ALTER TABLE
   accepts RENAME, column defaults and SET SCHEMA on a view. A table is
   42809, an unknown option or a bad value 22023, a taken name 42P07. View
