@@ -47,6 +47,9 @@ pub const Conv = enum {
     snorm16_rgb,
     /// snorm8s to f32 (max(v / 127, -1)): Direct3D's R8 to R8G8B8A8_SNORM
     snorm8,
+    /// an alpha byte to RGBA bytes (0, 0, 0, a): Direct3D's A8_UNORM,
+    /// which reads so (GL's ALPHA swizzles an R8 store instead)
+    alpha8,
     /// 8- and 16-bit ints widened
     int8,
     uint8,
@@ -275,6 +278,9 @@ pub fn convert(up: Upload, src: []const u8, dst: []u8, n: u32) void {
             const v = @max(@as(f32, @floatFromInt(@as(i8, @bitCast(src[j])))) / 127.0, -1);
             std.mem.writeInt(u32, dst[j * 4 ..][0..4], @bitCast(v), .little);
         },
+        .alpha8 => for (0..n) |i| {
+            dst[i * 4 ..][0..4].* = .{ 0, 0, 0, src[i] };
+        },
         .rgb10a2, .r11g11b10f, .rgb9e5 => for (0..n) |i| {
             const v = std.mem.readInt(u32, src[i * 4 ..][0..4], .little);
             const px = packed32(up.conv, v);
@@ -395,6 +401,14 @@ test "texfmt: snorm8 texels widen to -1..1 (-128 and -127 both -1)" {
     convert(up, &src, &dst, 1);
     const want = [4]f32{ 1, -1, -1, 0 };
     for (want, 0..) |w, c| try std.testing.expectEqual(w, @as(f32, @bitCast(std.mem.readInt(u32, dst[c * 4 ..][0..4], .little))));
+}
+
+test "texfmt: alpha8 bytes widen to RGBA (0, 0, 0, a)" {
+    const up = Upload{ .store = .rgba8, .conv = .alpha8, .client_bytes = 1 };
+    const src = [2]u8{ 7, 255 };
+    var dst: [8]u8 = undefined;
+    convert(up, &src, &dst, 2);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 7, 0, 0, 0, 255 }, &dst);
 }
 
 test "texfmt: EXT_texture_norm16's uploads, normalised to floats" {
