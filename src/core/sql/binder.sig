@@ -32,6 +32,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -452,6 +453,12 @@ pub fn Binder(comptime config: types.Config) type {
             /// columns and reads none of them; the statement's references
             /// record their own reads.
             star_exempt: u16 = none,
+            /// Client messages (B11 wave 6): where a failing lookup
+            /// describes its error; null drops descriptions.
+            report: ?*messages.Report = null,
+            /// NOTICEs the statement sends when it runs (IF [NOT] EXISTS
+            /// skips); null drops them.
+            notices: ?*PendingNotices = null,
 
             fn node(self: *const Context, id: u16) *ast.Node {
                 return &self.pool.nodes[id];
@@ -948,6 +955,149 @@ pub fn Binder(comptime config: types.Config) type {
                 lexer.decodeQuotedIdentifier(context.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &out.bytes);
             } else for (raw, 0..) |byte, index| out.bytes[index] = types.lower(byte);
             return out;
+        }
+
+        // ---- client messages (B11 wave 6, messages.sig) ------------------
+
+        /// Describe the error about to be returned (messages lane).
+        fn fail(context: *const Context, err: Error) messages.Builder {
+            const report = context.report orelse return .{ .report = null, .err = err };
+            return report.begin(err);
+        }
+
+        /// As `fail`, with the statement position of `offset` in the bound
+        /// text when it lies in the client's statement (not in view or
+        /// policy text appended after it).
+        fn failAt(context: *const Context, err: Error, offset: usize) messages.Builder {
+            const builder = fail(context, err);
+            if (context.stored_source_start != 0 and offset >= context.stored_source_start) return builder;
+            return builder.position(offset);
+        }
+
+        pub const PendingNotices = messages.Pending(config.notices, config.message_bytes);
+
+        /// A NOTICE for the statement to send when it runs.
+        fn skipNotice(context: *const Context, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) void {
+            const pending = context.notices orelse return;
+            pending.add(state, format, args);
+        }
+
+        /// DropErrorMsgNonExistent (tablecmds.c): DROP / ALTER of a missing
+        /// relation is `<kind> "name" does not exist` (`, skipping` as a
+        /// NOTICE with IF EXISTS); a qualifier naming no schema is reported
+        /// as the missing schema instead.
+        noinline fn relationAbsent(context: *const Context, schema: ?ast.Ident, name: ast.Ident, kind: []const u8, err: Error, missing_ok: bool) Error {
+            if (schema) |qualifier| {
+                const missing = if (specifiedNamespace(context, qualifier)) |_| false else |problem| problem == error.UndefinedSchema;
+                if (missing) {
+                    const schema_name = toName(context, qualifier);
+                    if (missing_ok) {
+                        skipNotice(context, "00000", "schema \"{s}\" does not exist, skipping", .{schema_name.slice()});
+                        return err;
+                    }
+                    return fail(context, error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema_name.slice()}).raise();
+                }
+            }
+            const relation = toName(context, name);
+            if (missing_ok) {
+                skipNotice(context, "00000", "{s} \"{s}\" does not exist, skipping", .{ kind, relation.slice() });
+                return err;
+            }
+            return fail(context, err).message("{s} \"{s}\" does not exist", .{ kind, relation.slice() }).raise();
+        }
+
+        /// DropErrorMsgWrongType: `"v" is not a table` with the DROP that
+        /// removes what it is.
+        noinline fn wrongRelationKind(context: *const Context, name: ast.Ident, comptime kind: []const u8, relkind: u8) Error {
+            const relation = toName(context, name);
+            const builder = fail(context, error.WrongObjectType).message("\"{s}\" is not " ++ kind, .{relation.slice()});
+            _ = switch (relkind) {
+                'v' => builder.hint("Use DROP VIEW to remove a view.", .{}),
+                'm' => builder.hint("Use DROP MATERIALIZED VIEW to remove a materialized view.", .{}),
+                'S' => builder.hint("Use DROP SEQUENCE to remove a sequence.", .{}),
+                'r', 'p' => builder.hint("Use DROP TABLE to remove a table.", .{}),
+                'i', 'I' => builder.hint("Use DROP INDEX to remove an index.", .{}),
+                'f' => builder.hint("Use DROP FOREIGN TABLE to remove a foreign table.", .{}),
+                'c' => builder.hint("Use DROP TYPE to remove a type.", .{}),
+                else => builder,
+            };
+            return error.WrongObjectType;
+        }
+
+        /// `relation "name" already exists` (42P07), or its NOTICE.
+        noinline fn relationExists(context: *const Context, name: []const u8, skip: bool) Error {
+            if (skip) {
+                skipNotice(context, "42P07", "relation \"{s}\" already exists, skipping", .{name});
+                return error.TableExists;
+            }
+            return fail(context, error.TableExists).message("relation \"{s}\" already exists", .{name}).raise();
+        }
+
+        /// The first byte of an identifier as written (its opening quote).
+        fn identStart(ident: ast.Ident) usize {
+            return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
+        }
+
+        /// parserOpenTable's 42P01 for a relation name as written.
+        noinline fn relationMissing(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error {
+            const relation = toName(context, name);
+            const builder = failAt(context, error.TableNotFound, identStart(schema orelse name));
+            if (schema) |qualifier| {
+                const schema_name = toName(context, qualifier);
+                return builder.message("relation \"{s}.{s}\" does not exist", .{ schema_name.slice(), relation.slice() }).raise();
+            }
+            return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// errorMissingColumn (parse_relation.c): the message, and a HINT
+        /// naming the one or two closest columns of the FROM items in
+        /// scope (Levenshtein distance at most 3 and at most half the
+        /// name's length, a qualifier's distance to the item's name added).
+        noinline fn missingColumn(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
+            const wanted = toName(context, n.name);
+            const qualified = n.qualifier.len != 0;
+            const qualifier = if (qualified) toName(context, n.qualifier) else V.Name{};
+            const builder = failAt(context, error.ColumnNotFound, identStart(if (qualified) n.qualifier else n.name));
+            if (qualified) {
+                _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
+            } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
+            const Match = struct { rel: *const Relation, column: usize };
+            var distance: usize = 4;
+            var first: ?Match = null;
+            var second: ?Match = null;
+            var current: ?*const Scope = scope;
+            while (current) |s| : (current = s.parent) {
+                for (s.rels[0..s.rel_count]) |*rel| {
+                    const penalty = if (qualified) messages.levenshtein(qualifier.slice(), rel.name.slice(), 4) else 0;
+                    if (penalty > distance) continue;
+                    for (0..relationWidth(context, rel)) |column| {
+                        const actual = relationColumnName(context, rel, column);
+                        if (actual.len == 0) continue;
+                        // An exact name that was not visible here: no guess.
+                        if (penalty == 0 and types.same(actual, wanted.slice())) return builder.raise();
+                        var found = messages.levenshtein(actual, wanted.slice(), distance + 1);
+                        if (found > wanted.len / 2) continue;
+                        found += penalty;
+                        if (found < distance) {
+                            distance = found;
+                            first = .{ .rel = rel, .column = column };
+                            second = null;
+                        } else if (found == distance) {
+                            if (second != null) {
+                                first = null;
+                                second = null;
+                            } else if (first != null) second = .{ .rel = rel, .column = column };
+                        }
+                    }
+                }
+            }
+            if (first) |one| {
+                if (second) |two| {
+                    _ = builder.hint("Perhaps you meant to reference the column \"{s}.{s}\" or the column \"{s}.{s}\".", .{
+                        one.rel.name.slice(), relationColumnName(context, one.rel, one.column), two.rel.name.slice(), relationColumnName(context, two.rel, two.column) });
+                } else _ = builder.hint("Perhaps you meant to reference the column \"{s}.{s}\".", .{ one.rel.name.slice(), relationColumnName(context, one.rel, one.column) });
+            }
+            return builder.raise();
         }
 
         fn literalName(text: []const u8) V.Name {
@@ -7102,6 +7252,13 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn resolveRelation(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!K.Found {
+            return lookupRelation(context, schema, name) catch |err| {
+                if (err == error.TableNotFound) return relationMissing(context, schema, name);
+                return err;
+            };
+        }
+
+        fn lookupRelation(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!K.Found {
             // PostgreSQL reports a relation in a missing schema as 42P01.
             const namespace = if (schema != null) qualifierNamespace(context, schema) catch |err| {
                 return if (err == error.UndefinedSchema) error.TableNotFound else err;
@@ -7322,8 +7479,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
+                    const described = relationExists(context, definition.name.slice(), create.if_not_exists);
                     if (create.if_not_exists) return .{ .noop = .create_index };
-                    return error.TableExists;
+                    return described;
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), create.unique, entry.indexes[0..entry.index_count]);
             if (entry.index_count == S.index_capacity or !S.index_storage) return error.IndexCapacity;
@@ -7336,7 +7494,11 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindDropIndex(context: *const Context, drop: *const Ast.Drop) Error!Bound {
             const namespace = indexPathNamespace(context, drop.schema, drop.name) catch |err| {
-                if (err == error.UndefinedSchema and drop.if_exists) return .{ .noop = .drop_index };
+                if (err == error.UndefinedSchema) {
+                    const described = relationAbsent(context, drop.schema, drop.name, "index", error.UndefinedObject, drop.if_exists);
+                    if (drop.if_exists) return .{ .noop = .drop_index };
+                    return described;
+                }
                 return err;
             };
             const wanted = toName(context, drop.name);
@@ -7356,9 +7518,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // A constraint's index is dropped with the constraint (2BP01).
             if (indexNameTaken(context, namespace, wanted.slice())) return error.DependentObjects;
-            if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot) != null) return error.WrongObjectType;
+            if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot)) |found| return wrongRelationKind(context, drop.name, "an index", found.kind);
+            const described = relationAbsent(context, drop.schema, drop.name, "index", error.UndefinedObject, drop.if_exists);
             if (drop.if_exists) return .{ .noop = .drop_index };
-            return error.UndefinedObject;
+            return described;
         }
 
         fn scopeFor(context: *const Context, from: ?Ast.TableRef) Error!Scope {
@@ -8948,11 +9111,11 @@ pub fn Binder(comptime config: types.Config) type {
                         for (s.using[0..s.using_count]) |*entry| {
                             if (entry.item == item and types.same(entry.name.slice(), wanted.slice())) return bindUsing(context, scope, n, s, level, entry);
                         }
-                        return error.ColumnNotFound;
+                        return missingColumn(context, scope, n);
                     }
                     for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                         if (!types.same(rel.name.slice(), q.slice())) continue;
-                        const column = selectableColumn(context, rel, wanted.slice(), true) orelse return error.ColumnNotFound;
+                        const column = selectableColumn(context, rel, wanted.slice(), true) orelse return missingColumn(context, scope, n);
                         try opaqueColumn(context, scope, rel, column);
                         return bindColumn(context, scope, n, s, level, index, column);
                     }
@@ -8968,7 +9131,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var found: ?[2]usize = null;
                 for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                     const column = selectableColumn(context, rel, wanted.slice(), false) orelse continue;
-                    if (found != null) return error.AmbiguousColumn;
+                    if (found != null) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                     found = .{ index, column };
                 }
                 if (found) |hit| {
@@ -8977,7 +9140,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             if (qualifier == null) if (try wholeRowReference(context, scope, n, wanted.slice())) return;
-            return if (qualifier != null) error.TableNotFound else error.ColumnNotFound;
+            if (qualifier) |q| return failAt(context, error.TableNotFound, identStart(n.qualifier)).message("missing FROM-clause entry for table \"{s}\"", .{q.slice()}).raise();
+            return missingColumn(context, scope, n);
         }
 
         // ---- whole-row references (B11 wave 6, records lane) ---------------
@@ -12287,8 +12451,9 @@ pub fn Binder(comptime config: types.Config) type {
                         try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, plain);
                     }
                     if (context.catalog.findIn(namespace, table_name.slice(), context.snapshot) != null) {
+                        const described = relationExists(context, table_name.slice(), create.if_not_exists);
                         if (create.if_not_exists) return setBound(bound, .noop, if (create.as_query != none) .create_table_as else .create_table);
-                        return error.TableExists;
+                        return described;
                     }
                     // PRIMARY KEY and UNIQUE create an index through a lookup
                     // of the newly created relation. PostgreSQL requires USAGE
@@ -12312,7 +12477,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (create.columns[0..create.count], 0..) |*definition, index| {
                         var column: V.Column = .{ .name = toName(context, definition.name), .not_null = definition.not_null, .primary_key = definition.primary_key, .typmod = definition.typmod, .default_kind = definition.default_kind, .virtual = definition.virtual };
                         for (out.columns[0..index]) |*previous|
-                            if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
+                            if (types.same(previous.name.slice(), column.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                         try columnAttributes(context, table_name, definition, &column);
                         column.data_type = columnType(context, definition);
                         if (column.data_type == .record or types.elementData(column.data_type) == .record) column.typmod = try compositeColumnTypmod(context, definition);
@@ -12425,14 +12590,19 @@ pub fn Binder(comptime config: types.Config) type {
                     const drop = statement.drop_table;
                     const wanted = toName(context, drop.name);
                     const namespace = relationPathNamespace(context, drop.schema, drop.name) catch |err| {
-                        if ((err == error.UndefinedSchema or err == error.TableNotFound) and drop.if_exists) return setBound(bound, .noop, .drop_table);
+                        if (err == error.UndefinedSchema or err == error.TableNotFound) {
+                            const described = relationAbsent(context, drop.schema, drop.name, "table", error.TableNotFound, drop.if_exists);
+                            if (drop.if_exists) return setBound(bound, .noop, .drop_table);
+                            return described;
+                        }
                         return err;
                     };
                     const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
+                        const described = relationAbsent(context, drop.schema, drop.name, "table", error.TableNotFound, drop.if_exists);
                         if (drop.if_exists) return setBound(bound, .noop, .drop_table);
-                        return error.TableNotFound;
+                        return described;
                     };
-                    if (found.kind != 'r' and found.kind != 'p') return error.WrongObjectType;
+                    if (found.kind != 'r' and found.kind != 'p') return wrongRelationKind(context, drop.name, "a table", found.kind);
                     if (drop.cascade) return setBound(bound, .drop_relation, .{ .slot = found.slot, .cascade = true, .command = .drop_table });
                     return setBound(bound, .drop_table, found.slot);
                 },
@@ -12447,18 +12617,23 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     if (context.catalog.findIn(namespace, name.slice(), context.snapshot) != null or
                         indexNameTaken(context, namespace, name.slice())) {
+                        const described = relationExists(context, name.slice(), create.if_not_exists);
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
-                        return error.TableExists;
+                        return described;
                     }
                     return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = try sequence.resolve(create.options) });
                 },
                 .drop_sequence => {
                     const drop = statement.drop_sequence;
                     const found = resolveRelation(context, drop.schema, drop.name) catch |err| {
-                        if (err == error.TableNotFound and drop.if_exists) return setBound(bound, .noop, .drop_sequence);
+                        if (err == error.TableNotFound) {
+                            const described = relationAbsent(context, drop.schema, drop.name, "sequence", error.TableNotFound, drop.if_exists);
+                            if (drop.if_exists) return setBound(bound, .noop, .drop_sequence);
+                            return described;
+                        }
                         return err;
                     };
-                    if (found.kind != 'S') return error.WrongObjectType;
+                    if (found.kind != 'S') return wrongRelationKind(context, drop.name, "a sequence", found.kind);
                     return setBound(bound, .drop_sequence, found.slot);
                 },
                 .insert => {
@@ -12625,8 +12800,11 @@ pub fn Binder(comptime config: types.Config) type {
                     var exists = context.catalog.findSchema(name.slice(), context.snapshot) != null;
                     for (catalog.namespaces) |namespace| exists = exists or types.same(namespace.name, name.slice());
                     if (exists) {
-                        if (create.if_not_exists) return setBound(bound, .noop, .create_schema);
-                        return error.DuplicateSchema;
+                        if (create.if_not_exists) {
+                            skipNotice(context, "42P06", "schema \"{s}\" already exists, skipping", .{name.slice()});
+                            return setBound(bound, .noop, .create_schema);
+                        }
+                        return fail(context, error.DuplicateSchema).message("schema \"{s}\" already exists", .{name.slice()}).raise();
                     }
                     return setBound(bound, .create_schema, .{ .name = name, .owner = if (create.owner) |ident| toName(context, ident) else null, .owner_special = create.owner_special, .elements = create.elements.slice(context.source) });
                 },
@@ -12635,8 +12813,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const name = toName(context, drop.name);
                     for (catalog.namespaces) |namespace| if (types.same(namespace.name, name.slice())) return error.UnsupportedStatement;
                     const found = context.catalog.findSchema(name.slice(), context.snapshot) orelse {
-                        if (drop.if_exists) return setBound(bound, .noop, .drop_schema);
-                        return error.UndefinedSchema;
+                        if (drop.if_exists) {
+                            skipNotice(context, "00000", "schema \"{s}\" does not exist, skipping", .{name.slice()});
+                            return setBound(bound, .noop, .drop_schema);
+                        }
+                        return fail(context, error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
                     };
                     return setBound(bound, .drop_schema, .{ .slot = found.slot, .oid = found.oid, .cascade = drop.cascade });
                 },
@@ -12671,7 +12852,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .alter_sequence => {
                     const alter = &statement.alter_sequence;
                     const found = resolveRelation(context, alter.name.schema, alter.name.name) catch |err| {
-                        if (err == error.TableNotFound and alter.if_exists) return setBound(bound, .noop, .alter_sequence);
+                        if (err == error.TableNotFound and alter.if_exists) {
+                            if (relationAbsent(context, alter.name.schema, alter.name.name, "relation", error.TableNotFound, true) == error.TableNotFound) {}
+                            return setBound(bound, .noop, .alter_sequence);
+                        }
                         return err;
                     };
                     if (found.kind != 'S') return error.WrongObjectType;
@@ -13133,12 +13317,17 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable) Error!Bound {
             const wanted = toName(context, alter.table.name);
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
-                if ((err == error.UndefinedSchema or err == error.TableNotFound) and alter.if_exists) return .{ .noop = .alter_table };
+                if (err == error.UndefinedSchema or err == error.TableNotFound) {
+                    const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
+                    if (alter.if_exists) return .{ .noop = .alter_table };
+                    return described;
+                }
                 return err;
             };
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
+                const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
                 if (alter.if_exists) return .{ .noop = .alter_table };
-                return error.TableNotFound;
+                return described;
             };
             const index = found.slot;
             if (alter.count == 1) switch (alter.actions[0]) {
@@ -13198,8 +13387,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const definition = &add.column;
                     const name = toName(context, definition.name);
                     if (alterColumn(&out, name.slice()) != null) {
-                        if (add.if_not_exists) continue;
-                        return error.DuplicateColumn;
+                        if (add.if_not_exists) {
+                            skipNotice(context, "42701", "column \"{s}\" of relation \"{s}\" already exists, skipping", .{ name.slice(), out.name.slice() });
+                            continue;
+                        }
+                        return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
                     }
                     if (out.count == config.columns) return error.ColumnCapacity;
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
@@ -13231,8 +13423,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .drop_column => |*drop| {
                     const name = toName(context, drop.name);
                     const position = alterColumn(&out, name.slice()) orelse {
-                        if (drop.if_exists) continue;
-                        return error.ColumnNotFound;
+                        if (drop.if_exists) {
+                            skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), out.name.slice() });
+                            continue;
+                        }
+                        return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                     };
                     if (drop.cascade) out.drop_cascade = true;
                     try dropAlterColumn(context, entry, &out, position, drop.cascade);
@@ -13240,7 +13435,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .rename_column => |*rename| {
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
-                    const position = alterColumn(&out, from.slice()) orelse return error.ColumnNotFound;
+                    const position = alterColumn(&out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
                     if (alterColumn(&out, to.slice()) != null) return error.DuplicateColumn;
                     // A NOT NULL constraint keeps the name it was created with.
                     freezeNotNullName(out.name, &out.columns[position]);
@@ -13378,11 +13573,14 @@ pub fn Binder(comptime config: types.Config) type {
                         dropped = true;
                         break;
                     };
-                    if (!dropped and !drop.if_exists) return error.UndefinedObject;
+                    if (!dropped) {
+                        if (!drop.if_exists) return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
+                        skipNotice(context, "00000", "constraint \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), out.name.slice() });
+                    }
                 },
                 .rename_table => |ident| {
                     const name = toName(context, ident);
-                    if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return error.TableExists;
+                    if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return relationExists(context, name.slice(), false);
                     for (out.columns[0..out.count]) |*column| freezeNotNullName(out.name, column);
                     // PostgreSQL keeps the index name `<old>_pkey`.
                     var primary = false;
@@ -14153,8 +14351,11 @@ pub fn Binder(comptime config: types.Config) type {
             const tag: types.CommandTag = if (create.materialized) .create_materialized_view else .create_view;
             const existing_view = context.catalog.findIn(namespace, name.slice(), context.snapshot);
             if (relationNameTaken(context, namespace, name.slice())) {
-                if (create.if_not_exists) return .{ .noop = tag };
-                if (!create.replace) return error.TableExists;
+                if (create.if_not_exists) {
+                    if (relationExists(context, name.slice(), true) == error.TableExists) {}
+                    return .{ .noop = tag };
+                }
+                if (!create.replace) return relationExists(context, name.slice(), false);
                 // PostgreSQL also requires CREATE in the target namespace;
                 // owning the existing view alone does not authorize replacement.
                 if (context.dialect == .postgres) if (context.namespace_create) |privilege|
@@ -14286,16 +14487,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// DROP VIEW / DROP MATERIALIZED VIEW (42809 for another kind).
         fn bindDropView(context: *const Context, drop: *const Ast.Drop, materialized: bool) Error!Bound {
             const tag: types.CommandTag = if (materialized) .drop_materialized_view else .drop_view;
+            const kind = if (materialized) "materialized view" else "view";
             const namespace = relationPathNamespace(context, drop.schema, drop.name) catch |err| {
-                if ((err == error.UndefinedSchema or err == error.TableNotFound) and drop.if_exists) return .{ .noop = tag };
+                if (err == error.UndefinedSchema or err == error.TableNotFound) {
+                    const described = relationAbsent(context, drop.schema, drop.name, kind, error.TableNotFound, drop.if_exists);
+                    if (drop.if_exists) return .{ .noop = tag };
+                    return described;
+                }
                 return err;
             };
             const wanted = toName(context, drop.name);
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
+                const described = relationAbsent(context, drop.schema, drop.name, kind, error.TableNotFound, drop.if_exists);
                 if (drop.if_exists) return .{ .noop = tag };
-                return error.TableNotFound;
+                return described;
             };
-            if (found.kind != @as(u8, if (materialized) 'm' else 'v')) return error.WrongObjectType;
+            if (found.kind != @as(u8, if (materialized) 'm' else 'v'))
+                return if (materialized) wrongRelationKind(context, drop.name, "a materialized view", found.kind) else wrongRelationKind(context, drop.name, "a view", found.kind);
             return .{ .drop_relation = .{ .slot = found.slot, .cascade = drop.cascade, .command = tag } };
         }
 

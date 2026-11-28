@@ -33,6 +33,7 @@ const jsonpath = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -108,6 +109,9 @@ pub const Session = struct {
     /// xmlbinary (B11 wave 5 xml lane): bytea values map to hex instead of
     /// base64 in SQL/XML.
     xml_binary_hex: bool = false,
+    /// Client messages (B11 wave 6): where evaluation describes the error
+    /// it raises (set by the Database for each statement; null drops it).
+    report: ?*messages.Report = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();

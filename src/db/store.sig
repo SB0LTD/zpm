@@ -138,14 +138,91 @@ pub const ClientMessageLevel = enum {
     }
 };
 
-/// Bytes of one engine notice message a connection keeps.
+/// Bytes of one engine notice message a connection keeps (engines without
+/// their own notice capacities).
 pub const notice_capacity: usize = 256;
 
 pub const ClientNotice = struct {
     level: ClientMessageLevel = .warning,
     state: []const u8,
     message: []const u8,
+    /// DETAIL, HINT and CONTEXT (messages lane, B11 wave 6); empty: none.
+    detail: []const u8 = "",
+    hint: []const u8 = "",
+    context: []const u8 = "",
 };
+
+/// The notices one session queues while a statement runs (messages lane,
+/// B11 wave 6), sent in order before its CommandComplete: at most
+/// `entries` notices with `capacity` bytes of text in all. A notice past
+/// either is dropped and a long one is cut at a UTF-8 boundary: a
+/// diagnostic never fails a statement.
+pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
+    if (entries == 0 or capacity == 0 or capacity > std.math.maxInt(u32)) @compileError("notice queue capacities must be non-zero");
+    return struct {
+        const Self = @This();
+        const Span = struct { start: u32 = 0, len: u32 = 0 };
+        const Entry = struct {
+            level: ClientMessageLevel = .notice,
+            state: [5]u8 = "00000".*,
+            /// message, detail, hint, context
+            spans: [4]Span = @splat(.{}),
+        };
+        items: [entries]Entry = undefined,
+        head: usize = 0,
+        len: usize = 0,
+        used: usize = 0,
+        dropped: usize = 0,
+        bytes: [capacity]u8 = undefined,
+
+        pub fn clear(self: *Self) void {
+            self.head = 0;
+            self.len = 0;
+            self.used = 0;
+            self.dropped = 0;
+        }
+
+        pub fn push(self: *Self, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8) void {
+            if (self.head + self.len == entries or self.used == capacity or state.len != 5) {
+                self.dropped += 1;
+                return;
+            }
+            var entry: Entry = .{ .level = level };
+            @memcpy(&entry.state, state[0..5]);
+            for (fields, 0..) |value, index| {
+                var length = @min(value.len, capacity - self.used);
+                if (length < value.len) while (length > 0 and (value[length] & 0xc0) == 0x80) {
+                    length -= 1;
+                };
+                @memcpy(self.bytes[self.used..][0..length], value[0..length]);
+                entry.spans[index] = .{ .start = @intCast(self.used), .len = @intCast(length) };
+                self.used += length;
+            }
+            self.items[self.head + self.len] = entry;
+            self.len += 1;
+        }
+
+        /// The oldest queued notice; its texts stay valid until `clear`.
+        pub fn pop(self: *Self) ?ClientNotice {
+            if (self.len == 0) return null;
+            const entry = &self.items[self.head];
+            self.head += 1;
+            self.len -= 1;
+            return .{
+                .level = entry.level,
+                .state = &entry.state,
+                .message = self.slice(entry.spans[0]),
+                .detail = self.slice(entry.spans[1]),
+                .hint = self.slice(entry.spans[2]),
+                .context = self.slice(entry.spans[3]),
+            };
+        }
+
+        fn slice(self: *const Self, span: Span) []const u8 {
+            return self.bytes[span.start..][0..span.len];
+        }
+    };
+}
 
 /// Session settings this store implements. Times are milliseconds.
 pub fn SettingsOf(comptime Zone: type) type {
@@ -439,6 +516,9 @@ pub fn Store(comptime Raw: type) type {
     const EngineSession = if (has_engine_session) Raw.SessionState else struct {};
     const NotificationType = if (has_engine_session) Raw.Notification else struct {};
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
+    // Client messages (B11 wave 6): the engine's notice and error records.
+    const MessageNotice = if (@hasDecl(Raw, "MessageNotice")) Raw.MessageNotice else void;
+    const Notices = NoticeQueue(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity);
     const PreparedWal = if (@hasDecl(Raw, "PreparedWal")) Raw.PreparedWal else void;
     return struct {
         const Self = @This();
@@ -758,10 +838,9 @@ pub fn Store(comptime Raw: type) type {
             execution: ExecutionControl = .{},
             execution_deadline_ns: ?i64 = null,
             transaction_deadline_ns: ?i64 = null,
-            pending_notice: ?ClientNotice = null,
-            /// Engine notices carry formatted text (privilege warnings name
-            /// their object); the connection keeps a copy until it is sent.
-            notice_bytes: [notice_capacity]u8 = undefined,
+            /// Notices of the running statement until they are sent
+            /// (messages lane: every one, in order, with its fields).
+            notices: Notices = .{},
             /// Savepoint depth of the last ROLLBACK TO, for the codec's portals.
             rolled_back_to: ?usize = null,
             /// Wall-clock start of the open (or implicit) transaction and of
@@ -1034,6 +1113,7 @@ pub fn Store(comptime Raw: type) type {
                     raw.settings_provider = .{ .context = @ptrCast(self), .show = &providerShow, .set = &providerSet };
                     if (comptime @hasField(@TypeOf(raw.settings_provider.?), "warn")) raw.settings_provider.?.warn = &providerWarn;
                     if (comptime @hasField(@TypeOf(raw.settings_provider.?), "notice")) raw.settings_provider.?.notice = &providerNotice;
+                    if (comptime MessageNotice != void and @hasField(@TypeOf(raw.settings_provider.?), "message")) raw.settings_provider.?.message = &providerMessage;
                     if (comptime has_session and @hasField(Raw.SessionValues, "restricted_relation_kinds")) {
                         raw.session.restricted_relation_kinds = self.engine_session.values.restricted_relation_kinds;
                     }
@@ -1210,20 +1290,23 @@ pub fn Store(comptime Raw: type) type {
                 return if (self.failed) 'E' else 'T';
             }
 
-            /// A bounded diagnostic for the command just executed. Error,
-            /// fatal, and asynchronous notifications have separate wire paths.
+            /// The next notice of the command just executed, in the order
+            /// raised. Error, fatal, and asynchronous notifications have
+            /// separate wire paths.
             pub fn takeNotice(self: *Connection) ?ClientNotice {
-                const notice = self.pending_notice orelse return null;
-                self.pending_notice = null;
-                return if (notice.level.visibleAt(self.settings.client_min_messages)) notice else null;
+                return self.notices.pop();
+            }
+
+            /// Queue a notice the session shows at client_min_messages (as
+            /// PostgreSQL's elog decides when the message is raised).
+            fn queueNotice(self: *Connection, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8) void {
+                if (self.dialect != .postgres) return;
+                if (!level.visibleAt(self.settings.client_min_messages)) return;
+                self.notices.push(level, state, fields);
             }
 
             fn warn(self: *Connection, state: []const u8, message: []const u8) void {
-                if (self.dialect != .postgres) return;
-                // One notice per statement (the latest); cut at the buffer.
-                const length = @min(message.len, self.notice_bytes.len);
-                @memcpy(self.notice_bytes[0..length], message[0..length]);
-                self.pending_notice = .{ .state = state, .message = self.notice_bytes[0..length] };
+                self.queueNotice(.warning, state, .{ message, "", "", "" });
             }
 
             fn providerWarn(context: ?*anyopaque, state: []const u8, message: []const u8) void {
@@ -1233,8 +1316,33 @@ pub fn Store(comptime Raw: type) type {
 
             fn providerNotice(context: ?*anyopaque, state: []const u8, message: []const u8) void {
                 const self: *Connection = @ptrCast(@alignCast(context.?));
-                self.warn(state, message);
-                if (self.pending_notice) |*pending| pending.level = .notice;
+                self.queueNotice(.notice, state, .{ message, "", "", "" });
+            }
+
+            fn providerMessage(context: ?*anyopaque, notice: *const MessageNotice) void {
+                const self: *Connection = @ptrCast(@alignCast(context.?));
+                const level: ClientMessageLevel = switch (notice.level) {
+                    .debug => .debug1,
+                    .log => .log,
+                    .info => .info,
+                    .notice => .notice,
+                    .warning => .warning,
+                };
+                self.queueNotice(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context });
+            }
+
+            /// The engine's description of `err` for the client (messages
+            /// lane, B11 wave 6): message, DETAIL, HINT, position, CONTEXT
+            /// and object names. Null: the error's fixed text applies.
+            pub const ErrorReport = if (@hasDecl(Raw, "MessageReport")) Raw.MessageReport else void;
+
+            /// Forget the engine's error description (a protocol frame starts).
+            pub fn clearMessages(self: *Connection) void {
+                if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
+            }
+            pub fn errorReport(self: *Connection, err: anyerror) ?*const ErrorReport {
+                if (comptime ErrorReport == void) return null;
+                return self.store.database.errorReport(err);
             }
 
             /// Current PostgreSQL idle limit in an open or failed block.
@@ -2216,7 +2324,8 @@ pub fn Store(comptime Raw: type) type {
             }
 
             fn executeMode(self: *Connection, source: []const u8, result: *Result, extended: bool) !void {
-                self.pending_notice = null;
+                self.notices.clear();
+                if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
                 if (self.id == 0) return error.InvalidConnection;
                 if (source.len == 0 or source.len > max_statement_bytes) return error.Syntax;
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {

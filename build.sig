@@ -303,6 +303,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // Messages lane (B11 wave 6): ErrorResponse / NoticeResponse fields
+    // recorded from native PostgreSQL 18.7, checked as wire bytes.
+    _ = try addContract(ctx, test_sql, "contract-sql-messages", "tests/test_sql_messages.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     // Generated SQL-standard feature probes (tests/sql_conformance/generate_feature_contract.py):
     // fails only when a probe the committed scoreboard records as passing regresses.
     // information_schema and CURRENT_CATALOG / CURRENT_SCHEMA (B11 wave 5,

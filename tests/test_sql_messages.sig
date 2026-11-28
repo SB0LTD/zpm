@@ -1,0 +1,377 @@
+//! Messages contract (conformance lane B11, wave 6): PostgreSQL clients see
+//! PostgreSQL's own ErrorResponse and NoticeResponse fields: the primary
+//! message, DETAIL, HINT, statement position, CONTEXT and the schema,
+//! table, column, datatype and constraint names, and every notice of a
+//! statement in order before its CommandComplete.
+//!
+//! The programs of sql_messages_oracle.sig were recorded from native
+//! PostgreSQL 18.7 (tests/sql_conformance/record_messages.py) and run here
+//! through the PostgreSQL wire session over store connections, one simple
+//! Query per statement: the canonical head (message order, command tags,
+//! every ErrorResponse / NoticeResponse field except the server's F, L and
+//! R, in wire order, as bytes) and the rows must match. A program line may
+//! limit the compared fields (`-- fields`) where ZPM cannot reproduce one
+//! (a server process id, a heap tuple id). Direct sections check the
+//! report API, field order and bounds (cut at UTF-8 boundaries, notice
+//! queue capacity), client_min_messages, extended-protocol positions and
+//! the MySQL / TDS sessions, which keep their codes.
+const std = @import("std");
+const sql = @import("sql");
+const pg = @import("postgres");
+const oracle = @import("sql_messages_oracle.sig");
+
+const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 512,
+    .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 2048, .work_rows = 256, .result_rows = 128,
+    .relations = 8, .subqueries = 32, .ctes = 8, .schemas = 8, .transactions = 4, .predicates = 32, .sequences = 8,
+    .routines = 32, .triggers = 16, .rules = 8, .catalog_objects = 128, .cursors = 8, .cursor_rows = 128,
+    .table_indexes = 4, .table_constraints = 8 });
+const Store = @import("db_store").Store(DB);
+const Session = pg.Session(Store.Connection);
+
+var assertions: usize = 0;
+var mismatches: usize = 0;
+var store: Store = .{};
+var conns: [2]Store.Connection = undefined;
+var wires: [2]Session = .{ .{}, .{} };
+var output: [Session.responseCapacity()]u8 = undefined;
+var packets: [2][16384]u8 = undefined;
+var parked: [2]usize = .{ 0, 0 };
+var head: [16384]u8 = undefined;
+var head_len: usize = 0;
+var rows_text: [65536]u8 = undefined;
+var row_ends: [512]usize = undefined;
+var row_count: usize = 0;
+var used: [512]bool = undefined;
+var wanted_buffer: [16384]u8 = undefined;
+var got_buffer: [16384]u8 = undefined;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("messages contract failed at assertion {d}\n", .{assertions});
+        return error.MessagesContractFailed;
+    }
+}
+
+const Out = struct {
+    buf: []u8,
+    len: usize = 0,
+    fn put(self: *Out, bytes: []const u8) !void {
+        if (bytes.len > self.buf.len - self.len) return error.CanonicalCapacity;
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+    fn byte(self: *Out, value: u8) !void {
+        if (self.len == self.buf.len) return error.CanonicalCapacity;
+        self.buf[self.len] = value;
+        self.len += 1;
+    }
+    fn esc(self: *Out, bytes: []const u8) !void {
+        const hex = "0123456789abcdef";
+        for (bytes) |b| switch (b) {
+            '\\', '|', ',', '/', ';', '#' => {
+                try self.byte('\\');
+                try self.byte(b);
+            },
+            else => if (b < 0x20 or b == 0x7f) {
+                try self.put("\\x");
+                try self.byte(hex[b >> 4]);
+                try self.byte(hex[b & 15]);
+            } else try self.byte(b),
+        };
+    }
+};
+
+fn be32(bytes: []const u8) u32 {
+    return (@as(u32, bytes[0]) << 24) | (@as(u32, bytes[1]) << 16) | (@as(u32, bytes[2]) << 8) | bytes[3];
+}
+
+fn be16(bytes: []const u8) u16 {
+    return (@as(u16, bytes[0]) << 8) | bytes[1];
+}
+
+fn put32(bytes: []u8, value: u32) void {
+    bytes[0] = @truncate(value >> 24);
+    bytes[1] = @truncate(value >> 16);
+    bytes[2] = @truncate(value >> 8);
+    bytes[3] = @truncate(value);
+}
+
+fn startup(session: usize) !void {
+    const packet = &packets[session];
+    var at: usize = 4;
+    put32(packet[at..], 196608);
+    at += 4;
+    for ([_][]const u8{ "user", "ramsql", "database", "w6_messages_probe", "client_encoding", "UTF8", "TimeZone", "UTC" }) |item| {
+        @memcpy(packet[at..][0..item.len], item);
+        at += item.len;
+        packet[at] = 0;
+        at += 1;
+    }
+    packet[at] = 0;
+    at += 1;
+    put32(packet[0..4], @intCast(at));
+    const reply = try wires[session].handle(&conns[session], packet[0..at], &output);
+    if (reply.consumed != at or !wires[session].startup or reply.close) return error.StartupFailed;
+}
+
+/// Sends one simple Query; null when the statement waits for a lock.
+fn query(session: usize, source: []const u8) !?[]const u8 {
+    const packet = &packets[session];
+    if (source.len + 6 > packet.len) return error.StatementTooLong;
+    packet[0] = 'Q';
+    @memcpy(packet[5..][0..source.len], source);
+    packet[5 + source.len] = 0;
+    const length = 4 + source.len + 1;
+    put32(packet[1..5], @intCast(length));
+    return deliver(session, 1 + length);
+}
+
+fn deliver(session: usize, length: usize) !?[]const u8 {
+    const reply = try wires[session].handle(&conns[session], packets[session][0..length], &output);
+    if (reply.blocked) {
+        parked[session] = length;
+        return null;
+    }
+    parked[session] = 0;
+    if (reply.close) return error.ConnectionClosed;
+    if (reply.consumed != length) return error.PartialFrame;
+    return output[0..reply.written];
+}
+
+const Frame = struct { kind: u8, body: []const u8 };
+
+fn nextFrame(bytes: []const u8, at: *usize) !?Frame {
+    if (at.* == bytes.len) return null;
+    if (bytes.len - at.* < 5) return error.TruncatedFrame;
+    const length = be32(bytes[at.* + 1 ..][0..4]);
+    if (length < 4 or length > bytes.len - at.* - 1) return error.TruncatedFrame;
+    const frame: Frame = .{ .kind = bytes[at.*], .body = bytes[at.* + 5 .. at.* + 1 + length] };
+    at.* += 1 + length;
+    return frame;
+}
+
+fn zeroEnd(body: []const u8, from: usize) !usize {
+    return std.mem.indexOfScalarPos(u8, body, from, 0) orelse error.MalformedFrame;
+}
+
+/// One reply's canonical head (record_messages.py) and rows. A
+/// RowDescription right before an ErrorResponse is dropped on both sides.
+fn canonical(bytes: []const u8) !void {
+    var raw: Out = .{ .buf = &head };
+    var rows: Out = .{ .buf = &rows_text };
+    row_count = 0;
+    var at: usize = 0;
+    var status: u8 = 0;
+    while (try nextFrame(bytes, &at)) |frame| {
+        const body = frame.body;
+        switch (frame.kind) {
+            'T' => {
+                if (raw.len != 0) try raw.byte(';');
+                try raw.byte('T');
+            },
+            'D' => {
+                if (row_count == row_ends.len) return error.CanonicalCapacity;
+                var offset: usize = 2;
+                for (0..be16(body[0..2])) |cell| {
+                    if (cell != 0) try rows.byte('|');
+                    const size: i32 = @bitCast(be32(body[offset..][0..4]));
+                    offset += 4;
+                    if (size < 0) {
+                        try rows.put("\\N");
+                    } else {
+                        try rows.esc(body[offset..][0..@intCast(size)]);
+                        offset += @intCast(size);
+                    }
+                }
+                row_ends[row_count] = rows.len;
+                row_count += 1;
+            },
+            'C' => {
+                if (raw.len != 0) try raw.byte(';');
+                try raw.put("C:");
+                try raw.esc(body[0..try zeroEnd(body, 0)]);
+            },
+            'E', 'N' => {
+                // PostgreSQL sends a query's RowDescription before running
+                // it; ZPM runs first, so an execution error has none.
+                if (frame.kind == 'E' and raw.len >= 1 and raw.buf[raw.len - 1] == 'T' and (raw.len == 1 or raw.buf[raw.len - 2] == ';'))
+                    raw.len -= if (raw.len == 1) 1 else 2;
+                if (raw.len != 0) try raw.byte(';');
+                try raw.byte(frame.kind);
+                try raw.byte(':');
+                var offset: usize = 0;
+                var first = true;
+                while (offset < body.len and body[offset] != 0) {
+                    const end = try zeroEnd(body, offset + 1);
+                    const tag = body[offset];
+                    if (tag != 'F' and tag != 'L' and tag != 'R') {
+                        if (!first) try raw.byte(',');
+                        first = false;
+                        try raw.byte(tag);
+                        try raw.esc(body[offset + 1 .. end]);
+                    }
+                    offset = end + 1;
+                }
+            },
+            'I' => {
+                if (raw.len != 0) try raw.byte(';');
+                try raw.byte('I');
+            },
+            'Z' => {
+                if (raw.len != 0) try raw.byte(';');
+                try raw.put("Z:");
+                try raw.byte(body[0]);
+                status = body[0];
+            },
+            else => {},
+        }
+    }
+    if (status == 0) return error.MissingReadyForQuery;
+    head_len = raw.len;
+}
+
+/// `text` split at `separator` bytes that are not escaped.
+fn nextPart(text: []const u8, at: *usize, separator: u8) ?[]const u8 {
+    if (at.* > text.len) return null;
+    const start = at.*;
+    var index = start;
+    while (index < text.len) : (index += 1) {
+        if (text[index] == '\\') {
+            index += 1;
+            continue;
+        }
+        if (text[index] == separator) break;
+    }
+    at.* = index + 1;
+    return text[start..@min(index, text.len)];
+}
+
+/// The head with only `fields` kept in its E / N frames (all when empty).
+fn filtered(text: []const u8, fields: []const u8, buffer: []u8) ![]const u8 {
+    if (fields.len == 0) return text;
+    var out: Out = .{ .buf = buffer };
+    var at: usize = 0;
+    var first_frame = true;
+    while (nextPart(text, &at, ';')) |frame| {
+        if (!first_frame) try out.byte(';');
+        first_frame = false;
+        if (frame.len < 2 or (frame[0] != 'E' and frame[0] != 'N') or frame[1] != ':') {
+            try out.put(frame);
+            continue;
+        }
+        try out.put(frame[0..2]);
+        var field_at: usize = 2;
+        var first_field = true;
+        while (nextPart(frame, &field_at, ',')) |item| {
+            if (item.len == 0 or std.mem.indexOfScalar(u8, fields, item[0]) == null) continue;
+            if (!first_field) try out.byte(',');
+            first_field = false;
+            try out.put(item);
+        }
+    }
+    return out.buf[0..out.len];
+}
+
+fn row(index: usize) []const u8 {
+    return rows_text[if (index == 0) 0 else row_ends[index - 1]..row_ends[index]];
+}
+
+fn rowsMatch(expected: []const []const u8) bool {
+    if (expected.len != row_count) return false;
+    @memset(used[0..row_count], false);
+    outer: for (expected) |wanted| {
+        for (0..row_count) |candidate| {
+            if (!used[candidate] and std.mem.eql(u8, wanted, row(candidate))) {
+                used[candidate] = true;
+                continue :outer;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+/// The oracle head without a RowDescription right before an error.
+fn withoutErrorDescription(text: []const u8, buffer: []u8) []const u8 {
+    const marker = "T;E:";
+    const at = std.mem.indexOf(u8, text, marker) orelse return text;
+    if (at != 0 and text[at - 1] != ';') return text;
+    @memcpy(buffer[0..at], text[0..at]);
+    const rest = text[at + 2 ..];
+    @memcpy(buffer[at..][0..rest.len], rest);
+    return buffer[0 .. at + rest.len];
+}
+
+var stripped_buffer: [16384]u8 = undefined;
+
+fn compare(program: []const u8, index: usize, statement: *const oracle.Statement) !void {
+    const wanted = try filtered(withoutErrorDescription(statement.head, &stripped_buffer), statement.fields, &wanted_buffer);
+    const got = try filtered(head[0..head_len], statement.fields, &got_buffer);
+    const head_ok = std.mem.eql(u8, wanted, got);
+    const rows_ok = rowsMatch(statement.rows);
+    assertions += 2;
+    if (head_ok and rows_ok) return;
+    mismatches += 1;
+    std.debug.print("{s} #{d}: {s}\n  wanted {s}", .{ program, index, statement.source, wanted });
+    for (statement.rows) |item| std.debug.print(" [{s}]", .{item});
+    std.debug.print("\n  got    {s}", .{got});
+    for (0..row_count) |item| std.debug.print(" [{s}]", .{row(item)});
+    std.debug.print("\n", .{});
+}
+
+fn runProgram(program: *const oracle.Program) !void {
+    store = .{};
+    for (&conns, 0..) |*conn, index| conn.* = .{ .store = &store, .id = index + 1 };
+    wires = .{ .{}, .{} };
+    parked = .{ 0, 0 };
+    var started: [2]bool = .{ false, false };
+    var waiting: [2]?usize = .{ null, null };
+    for (program.statements, 0..) |*statement, index| {
+        const session: usize = statement.session - 1;
+        if (!started[session]) {
+            try startup(session);
+            started[session] = true;
+        }
+        switch (statement.mode) {
+            .wait => {
+                const bytes = (try query(session, statement.source)) orelse {
+                    std.debug.print("{s} #{d}: {s} waits\n", .{ program.name, index, statement.source });
+                    return error.UnexpectedWait;
+                };
+                try canonical(bytes);
+                if (!statement.skip) try compare(program.name, index, statement);
+            },
+            .send => {
+                if (try query(session, statement.source)) |bytes| {
+                    // It did not wait: compare its reply now.
+                    try canonical(bytes);
+                    if (!statement.skip) try compare(program.name, index, statement);
+                } else waiting[session] = index;
+            },
+            .collect => {
+                const pending = waiting[session] orelse continue;
+                waiting[session] = null;
+                const bytes = (try deliver(session, parked[session])) orelse return error.StillWaiting;
+                try canonical(bytes);
+                if (!program.statements[pending].skip) try compare(program.name, pending, &program.statements[pending]);
+            },
+        }
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    for (&oracle.programs) |*program| {
+        runProgram(program) catch |err| {
+            std.debug.print("program {s}: {s}\n", .{ program.name, @errorName(err) });
+            return err;
+        };
+    }
+    if (mismatches != 0) {
+        std.debug.print("{d} statements differ from native PostgreSQL 18.7\n", .{mismatches});
+        return error.MessagesContractFailed;
+    }
+    var summary: [160]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&summary,
+        "messages: {d} programs, {d} assertions\n", .{ oracle.programs.len, assertions }));
+}

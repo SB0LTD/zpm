@@ -72,8 +72,49 @@ pub fn Parser(comptime config: types.Config) type {
 
         pub fn parseWithOptions(source: []const u8, pool: *Ast.Pool, options: Options) Error!Ast.Statement {
             var self: Self = undefined;
-            try initParser(source, pool, options, &self);
-            return self.statement();
+            self.pool = pool;
+            self.source = &.{};
+            pool.syntax_kind = .none;
+            initParser(source, pool, options, &self) catch |err| return self.noteSyntax(err);
+            return self.statement() catch |err| self.noteSyntax(err);
+        }
+
+        /// Records where a syntax error was found (messages lane): the
+        /// token being scanned when the tokenizer failed, else the current
+        /// token (gram.y reports the lookahead token).
+        fn noteSyntax(self: *Self, err: Error) Error {
+            if (err != error.Syntax or self.source.len == 0) return err;
+            const pool = self.pool;
+            const failure = self.tokens.failure;
+            if (failure != .none) {
+                pool.syntax_start = self.tokens.token_start;
+                pool.syntax_end = self.source.len;
+                pool.syntax_kind = switch (failure) {
+                    .unterminated_string => .unterminated_string,
+                    .unterminated_identifier => .unterminated_identifier,
+                    .unterminated_dollar => .unterminated_dollar,
+                    .unterminated_comment => .unterminated_comment,
+                    else => .token,
+                };
+                if (pool.syntax_kind == .token) {
+                    // The offending bytes up to the next space.
+                    var end = @min(self.tokens.token_start + 1, self.source.len);
+                    while (end < self.source.len and !lexer.isSpace(self.source[end])) end += 1;
+                    pool.syntax_end = end;
+                }
+                return err;
+            }
+            const token = self.current;
+            if (token.kind == .end) {
+                pool.syntax_kind = .end_of_input;
+                pool.syntax_start = self.source.len;
+                pool.syntax_end = self.source.len;
+            } else {
+                pool.syntax_kind = .token;
+                pool.syntax_start = token.start - token.prefix;
+                pool.syntax_end = token.end + token.suffix;
+            }
+            return err;
         }
 
         const DatabaseName = types.Values(config).Name;
@@ -207,7 +248,15 @@ pub fn Parser(comptime config: types.Config) type {
 
         pub fn parseTopWithOptions(source: []const u8, pool: *Ast.Pool, options: Options) Error!Parsed {
             var self: Self = undefined;
-            try initParser(source, pool, options, &self);
+            self.pool = pool;
+            self.source = &.{};
+            pool.syntax_kind = .none;
+            initParser(source, pool, options, &self) catch |err| return self.noteSyntax(err);
+            return self.parseTopBody(options) catch |err| self.noteSyntax(err);
+        }
+
+        fn parseTopBody(self: *Self, options: Options) Error!Parsed {
+            const pool = self.pool;
             if (options.mode != .standard or !try self.takeRaw("explain")) return .{ .command = try self.statement() };
             const explain = try self.explainOptions();
             if (!self.isWord("SELECT")) return error.UnsupportedStatement;
@@ -291,7 +340,12 @@ pub fn Parser(comptime config: types.Config) type {
         fn peek(self: *Self) Error!Token {
             if (!self.has_peek) {
                 var copy = self.tokens;
-                self.peeked = try copy.next();
+                self.peeked = copy.next() catch |err| {
+                    self.tokens.failure = copy.failure;
+                    self.tokens.token_start = copy.token_start;
+                    self.tokens.position = copy.position;
+                    return err;
+                };
                 self.after_peek = copy;
                 self.has_peek = true;
             }

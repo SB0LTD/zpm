@@ -131,6 +131,8 @@ const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
 const array_module = @import("sql/array.sig");
 const text_search_module = @import("sql/text_search.sig");
+/// Client messages (B11 wave 6, messages lane).
+pub const messages = @import("sql/messages.sig");
 
 /// The canonical SQL tokenizer, also used by wire parameter binding.
 /// Source and token spans remain caller-owned; tokenization allocates nothing.
@@ -300,6 +302,13 @@ pub fn Database(comptime config: Config) type {
         pub const Zone = temporal_module.Zone;
         pub const SessionValues = value_module.Session;
         pub const ExecutionControl = types.ExecutionControl;
+        /// Client messages (B11 wave 6): the error report the running
+        /// statement fills, the notices it raises and the queue a session
+        /// keeps them in until they are sent.
+        pub const MessageReport = messages.Report;
+        pub const MessageNotice = messages.Notice;
+        pub const notice_entries = config.notices;
+        pub const notice_bytes = config.notice_bytes;
         pub const tzif = tzif_module;
         /// btree comparison of two non-NULL cells of the same type.
         pub const compareCells = V.compare;
@@ -2297,6 +2306,21 @@ pub fn Database(comptime config: Config) type {
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
+        /// Client messages (B11 wave 6, sql/messages.sig): the description
+        /// of the running statement's error (fail / errorReport) and the
+        /// record a notice is built in (notice), each with its storage.
+        messages: messages.Report = .{},
+        message_storage: [config.message_bytes]u8 = undefined,
+        notice_record: messages.Report = .{},
+        notice_storage: [config.message_bytes]u8 = undefined,
+        /// A value's text output while a message describes it.
+        message_scratch: [Io.format_bytes]u8 = undefined,
+        /// The unique rule a new key met (uniqueTaken leaves it for the
+        /// 23505 message).
+        unique_hit: UniqueHit = .primary,
+        /// NOTICEs binding decided on (IF [NOT] EXISTS skips), sent once
+        /// the statement is bound.
+        pending_notices: B.PendingNotices = .{},
 
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
@@ -2322,6 +2346,9 @@ pub fn Database(comptime config: Config) type {
             /// A NOTICE-level message (privileges lane: role grants that
             /// already exist; text-json-time: the 42622 identifier truncation).
             notice: ?*const fn (?*anyopaque, []const u8, []const u8) void = null,
+            /// Any notice with all its fields (messages lane, B11 wave 6);
+            /// when set it receives every notice instead of warn / notice.
+            message: ?*const fn (?*anyopaque, *const messages.Notice) void = null,
         };
 
         const storage_fields = .{ "rows", "versions", "row_index", "key_index", "scan_values", "scan_nonnull", "scan_live", "scan_presence", "index_slots" } ++
@@ -2791,6 +2818,11 @@ pub fn Database(comptime config: Config) type {
             self.routine_path_len = 0;
             self.routine_diag = .{};
             self.error_detail = "";
+            // Client messages (wave 6): a copy describes no error.
+            self.messages = .{};
+            self.notice_record = .{};
+            self.unique_hit = .primary;
+            self.pending_notices.clear();
             // GRANT / REVOKE scratch (privileges lane) carries nothing over.
             self.privilege_scratch.column_count = 0;
             // A logical copy has fresh session/execution state. In particular,
@@ -3027,7 +3059,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Encodes the transaction's change record into `buffer`. Fallible,
         /// changes nothing (overflow is TransactionLogCapacity).
-        pub fn prepareCommit(self: *const Self, slot: u16, buffer: []u8) Error![]const u8 {
+        pub fn prepareCommit(self: *Self, slot: u16, buffer: []u8) Error![]const u8 {
             try self.deferredViolation(slot);
             var writer = try change_log.Writer.init(buffer, 0);
             try self.encodeWrites(&writer, slot);
@@ -3437,9 +3469,15 @@ pub fn Database(comptime config: Config) type {
             var statements: PostgresStatements = .{ .source = source };
             var count: usize = 0;
             var unsupported = false;
+            self.clearMessages();
             while (try statements.next()) |part| {
                 count += 1;
                 self.parsePostgresEnvelope(part.slice(source)) catch |err| {
+                    if (err == error.Syntax) {
+                        // Positions count from the start of the whole Query.
+                        self.syntaxFailure(part.slice(source));
+                        if (self.messages.position != 0) self.messages.position += @intCast(part.start);
+                    }
                     if (err != error.UnsupportedStatement) return err;
                     unsupported = true;
                 };
@@ -3449,7 +3487,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn parsePostgresEnvelope(self: *Self, source: []const u8) Error!void {
-            if (try large_object_command.parseSql(source) != null) return;
+            self.workspace.nodes.syntax_kind = .none;
+            // A text the large-object scanner rejects is not a call: the
+            // statement parser reports it.
+            if (large_object_command.parseSql(source) catch null) |_| return;
             const options: parser_module.Options = .{ .dialect = .postgres };
             if (try P.parseDatabaseCommand(source, options)) |_| return;
             if (R.classify(source) != null) {
@@ -3465,6 +3506,7 @@ pub fn Database(comptime config: Config) type {
         /// (atomicity) and leaves `result` untouched; WouldBlock keeps it
         /// open with its versions and locks (re-deliver with .resume).
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            if (!options.@"resume") self.clearMessages();
             if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_storage) if (self.workspace.query.refs.len == 0) return error.InvalidParameterValue;
@@ -3475,6 +3517,7 @@ pub fn Database(comptime config: Config) type {
             const routine = options.mode == .standard and R.classify(source) != null;
             const top: P.Parsed = if (routine) .{ .command = .{ .control = .commit } } else P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect }) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
+                if (err == error.Syntax) self.syntaxFailure(source);
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -3535,6 +3578,7 @@ pub fn Database(comptime config: Config) type {
             self.routine_fresh_transaction = false;
             // Other entry points (COPY rows, detached reads) never see them.
             defer {
+                self.session.report = null;
                 self.statement_control = null;
                 self.call_commits = 0;
                 self.call_object_horizon = null;
@@ -3558,6 +3602,7 @@ pub fn Database(comptime config: Config) type {
                     tx.pin = snap;
                     return err;
                 }
+                self.failureContext(err);
                 self.dropStatement(slot);
                 self.wake_epoch +%= 1;
                 return legacy(options.mode, err);
@@ -3566,6 +3611,7 @@ pub fn Database(comptime config: Config) type {
             // DEFERRABLE constraints in IMMEDIATE mode and the foreign keys
             // a row could not satisfy yet: end of statement.
             self.deferredCheck(slot, start, true, true) catch |err| {
+                self.failureContext(err);
                 self.dropStatement(slot);
                 self.wake_epoch +%= 1;
                 return err;
@@ -3598,6 +3644,9 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn bindContext(self: *Self, source: []const u8, mode: ParseMode, snap: Snapshot) B.Context {
+            // Messages lane: positions name the client's statement only.
+            self.messageStorage();
+            self.messages.positions = self.nested_depth == 0 and self.routine_depth == 0;
             self.routine_path_len = self.routinePath(snap, &self.routine_path_items);
             const catalog_rank = self.routineCatalogRank(snap);
             const inlined = self.workspace.inline_count != 0 and source.ptr == &self.workspace.expansion and source.len == self.workspace.inline_source_len;
@@ -3605,7 +3654,8 @@ pub fn Database(comptime config: Config) type {
                 .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
-                .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate } };
+                .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate },
+                .report = &self.messages, .notices = &self.pending_notices };
         }
 
         fn evalContext(self: *const Self, source: []const u8) E.Context {
@@ -3687,6 +3737,7 @@ pub fn Database(comptime config: Config) type {
             if ((parsed.* == .select or statement_copy == .query) and self.routine_frame == null and self.active_params == null) context.user_type_catalog = &self.catalog_objects;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
+            self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
             if (self.txs[slot].read_only and (explain == null or explain.?.analyze)) try readOnlyCheck(&bound, &self.workspace.plans);
             if (view_owner) |owner| {
@@ -6023,13 +6074,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn largeObjectGrantWarning(self: *Self, revoke: bool, partial: bool) void {
-            const provider = self.settings_provider orelse return;
-            const warn = provider.warn orelse return;
-            warn(provider.context, if (revoke) "01006" else "01007",
+            self.notice(.warning).state(if (revoke) "01006" else "01007").message("{s}", .{
                 if (revoke)
                     (if (partial) "not all privileges could be revoked" else "no privileges could be revoked")
                 else
-                    (if (partial) "not all privileges were granted" else "no privileges were granted"));
+                    (if (partial) "not all privileges were granted" else "no privileges were granted"),
+            }).send();
         }
 
         fn grantLargeObjects(self: *Self, slot: u16, source: []const u8, grant: *const CO.Grant, revoke: bool, snap: Snapshot) Error!void {
@@ -6345,7 +6395,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingUserTypeName(namespace, name, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
-            if (self.catalog_objects.userTypeNameTaken(namespace, name, latest)) return error.DuplicateObject;
+            if (self.catalog_objects.userTypeNameTaken(namespace, name, latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name}).raise();
         }
 
         const UserTypePayload = union(enum) { none, enum_labels: CO.Span, composite_fields: CO.Span };
@@ -6369,7 +6419,7 @@ pub fn Database(comptime config: Config) type {
             if (name.len == 0) return error.Syntax;
             if (name.len > config.text_bytes) return error.NameCapacity;
             if (self.pendingTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
-            if (self.typeNameOccupied(namespace, name.slice(), latest)) return error.DuplicateObject;
+            if (self.typeNameOccupied(namespace, name.slice(), latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
             if (object.kind == .composite_type and self.catalog.findIn(namespace, name.slice(), latest) != null) return error.TableExists;
             object.target = namespace;
             object.owner = owner;
@@ -6899,7 +6949,14 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             for (drop.names[0..drop.count]) |name| {
                 const namespace = self.typeNamespace(source, name, snap) catch |err| {
-                    if (err == error.UndefinedSchema and drop.if_exists) continue;
+                    if (err == error.UndefinedSchema) {
+                        const schema_name = objectName(source, name.schema);
+                        if (drop.if_exists) {
+                            self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{schema_name.slice()}).send();
+                            continue;
+                        }
+                        return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema_name.slice()}).raise();
+                    }
                     return err;
                 };
                 const wanted = objectName(source, name.name);
@@ -6908,11 +6965,14 @@ pub fn Database(comptime config: Config) type {
                     self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) orelse
                     self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse {
                     if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
-                    if (drop.if_exists) continue;
-                    return error.UndefinedObject;
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("type \"{s}\" does not exist, skipping", .{wanted.slice()}).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
                 };
                 const object = &self.catalog_objects.items[index];
-                if (domain_only and object.kind != .domain) return error.WrongObjectType;
+                if (domain_only and object.kind != .domain) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a domain", .{wanted.slice()}).raise();
                 if (object.xmax_csn > snap.csn) return error.SerializationFailure;
                 // A composite type a table column or a routine uses
                 // (composite lane): 2BP01; CASCADE would drop them, which is
@@ -7516,7 +7576,7 @@ pub fn Database(comptime config: Config) type {
             var role: O.Object = .{ .kind = .role, .flags = flags, .grant_flags = @bitCast(spec.connlimit) };
             try role.setName(name.slice());
             if (self.catalog_objects.pendingConflict(&role, snap)) |other| return self.objectPark(slot, other);
-            if (self.catalog_objects.roleByName(name.slice(), snap) != null) return error.DuplicateObject;
+            if (self.catalog_objects.roleByName(name.slice(), snap) != null) return self.raiseWith(error.DuplicateObject).message("role \"{s}\" already exists", .{name.slice()}).raise();
             var groups: [CO.list_capacity]u32 = undefined;
             for (spec.in_roles[0..spec.in_count], 0..) |group, index| {
                 groups[index] = self.catalog_objects.roleByName(objectName(source, group).slice(), snap) orelse return error.UndefinedObject;
@@ -7655,8 +7715,12 @@ pub fn Database(comptime config: Config) type {
             const superuser = actor & CO.role_superuser != 0;
             for (drop.names[0..drop.count]) |ident| {
                 const oid = self.catalog_objects.roleByName(objectName(source, ident).slice(), snap) orelse {
-                    if (drop.if_exists) continue;
-                    return error.UndefinedObject;
+                    const role_name = objectName(source, ident);
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("role \"{s}\" does not exist, skipping", .{role_name.slice()}).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{role_name.slice()}).raise();
                 };
                 if (oid == self.session.role or oid == self.session.session_role) return error.ObjectInUse;
                 // The bootstrap superuser and the predefined roles are
@@ -8509,18 +8573,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A WARNING with PostgreSQL's text (sent after the command).
-        fn privilegeWarning(self: *Self, state: []const u8, comptime format: []const u8, args: anytype) void {
-            const provider = self.settings_provider orelse return;
-            const warn = provider.warn orelse return;
-            var buffer: [256]u8 = undefined;
-            warn(provider.context, state, std.fmt.bufPrint(&buffer, format, args) catch return);
+        fn privilegeWarning(self: *Self, comptime state: []const u8, comptime format: []const u8, args: anytype) void {
+            self.notice(.warning).state(state[0..5]).message(format, args).send();
         }
 
         fn privilegeNotice(self: *Self, comptime format: []const u8, args: anytype) void {
-            const provider = self.settings_provider orelse return;
-            const notice = provider.notice orelse return;
-            var buffer: [256]u8 = undefined;
-            notice(provider.context, "00000", std.fmt.bufPrint(&buffer, format, args) catch return);
+            self.notice(.notice).message(format, args).send();
         }
 
         /// restrict_and_check_grant's warnings for an object or a column.
@@ -9325,8 +9383,12 @@ pub fn Database(comptime config: Config) type {
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
             const index = self.catalog_objects.byName(.policy, table.oid, objectName(source, policy.name).slice(), snap) orelse {
-                if (policy.if_exists) return null;
-                return error.UndefinedObject;
+                const policy_name = objectName(source, policy.name);
+                if (policy.if_exists) {
+                    self.notice(.notice).message("policy \"{s}\" for relation \"{s}\" does not exist, skipping", .{ policy_name.slice(), table.name.slice() }).send();
+                    return null;
+                }
+                return self.raiseWith(error.UndefinedObject).message("policy \"{s}\" for table \"{s}\" does not exist", .{ policy_name.slice(), table.name.slice() }).raise();
             };
             if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
             if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
@@ -11780,6 +11842,11 @@ pub fn Database(comptime config: Config) type {
             text.ident(name);
             if (text.shortened) return error.TextCapacity;
             return text.len;
+        }
+
+        /// The slot of a table in `tables`.
+        fn tableSlotOf(self: *const Self, table: *const S.Table) usize {
+            return (@intFromPtr(table) - @intFromPtr(&self.tables[0])) / @sizeOf(S.Table);
         }
 
         /// The primary-key index (and constraint) name: CONSTRAINT name, else
@@ -14930,14 +14997,14 @@ pub fn Database(comptime config: Config) type {
             }
             if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap)) {
                 .free => {},
-                .taken => return error.PrimaryKeyViolation,
+                .taken => return self.uniqueViolation(table_index, .primary, &cells),
                 .wait => |owner| {
                     var waits: L.Set = .{};
                     waits.add(owner);
                     return self.park(slot, waits);
                 },
             };
-            if (try self.uniqueTaken(slot, table_index, &cells, 0xffffffff, null, snap)) |_| return error.PrimaryKeyViolation;
+            if (try self.uniqueTaken(slot, table_index, &cells, 0xffffffff, null, snap)) |_| return self.uniqueViolation(table_index, self.unique_hit, &cells);
             try self.exclusionTaken(slot, table_index, &cells, 0xffffffff, null, snap);
             try self.checkReferences(slot, table_index, &cells, null, snap);
             try self.viewChecks(ctx, table_index, &cells);
@@ -14953,6 +15020,117 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return 1 + @as(usize, @intFromBool(replaced));
+        }
+
+        // ---- constraint messages (B11 wave 6, messages lane) ---------------
+
+        const UniqueHit = union(enum) { primary, constraint: usize, index: usize };
+
+        /// A value's text output appended to the error's DETAIL.
+        fn appendCellText(self: *Self, cell: *const Cell) void {
+            D.appendValue(&self.messages, &self.session, cell, 0);
+        }
+
+        /// BuildIndexValueDescription: `(a, b)=(1, 2)` (quote_identifier
+        /// names) of `columns` with the values of `cells[values[i]]`.
+        fn appendKey(self: *Self, table: *const S.Table, columns: []const u8, cells: *const E.Row, values: []const u8) void {
+            const report = &self.messages;
+            report.append(.detail, "(");
+            for (columns, 0..) |column, index| {
+                if (index != 0) report.append(.detail, ", ");
+                if (column >= table.column_count) return;
+                report.appendPrint(.detail, "{f}", .{messages.ident(table.columns[column].name.slice())});
+            }
+            report.append(.detail, ")=(");
+            for (values, 0..) |column, index| {
+                if (index != 0) report.append(.detail, ", ");
+                if (column >= table.column_count) return;
+                self.appendCellText(&cells[column]);
+            }
+            report.append(.detail, ")");
+        }
+
+        /// _bt_check_unique's 23505: the constraint (or unique index) the
+        /// new key collides with, and `Key (a)=(1) already exists.`
+        noinline fn uniqueViolation(self: *Self, table_index: usize, hit: UniqueHit, cells: *const E.Row) Error {
+            const table = &self.tables[table_index];
+            var primary_name: Name = .{};
+            var single: [1]u8 = undefined;
+            var name: []const u8 = "";
+            var columns: []const u8 = &.{};
+            switch (hit) {
+                .primary => {
+                    primary_name = indexName(table) catch return error.PrimaryKeyViolation;
+                    name = primary_name.slice();
+                    if (table.primary_column) |column| {
+                        single[0] = @intCast(column);
+                        columns = &single;
+                    } else if (S.primaryConstraint(table)) |index| columns = table.constraints[index].keyColumns();
+                },
+                .constraint => |index| {
+                    name = table.constraints[index].name.slice();
+                    columns = table.constraints[index].keyColumns();
+                },
+                .index => |index| {
+                    name = table.indexes[index].name.slice();
+                    columns = table.indexes[index].keyColumns();
+                },
+            }
+            _ = self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"{s}\"", .{name});
+            self.messages.put(.detail, "Key ");
+            self.appendKey(table, columns, cells, columns);
+            self.messages.append(.detail, " already exists.");
+            _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
+            return error.PrimaryKeyViolation;
+        }
+
+        /// check_exclusion_or_unique_constraint's 23P01.
+        noinline fn exclusionViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32) Error {
+            _ = self.raiseWith(error.ExclusionViolation).message("conflicting key value violates exclusion constraint \"{s}\"", .{constraint.name.slice()});
+            self.messages.put(.detail, "Key ");
+            self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
+            self.messages.append(.detail, " conflicts with existing key (");
+            for (constraint.keyColumns(), 0..) |column, index| {
+                if (index != 0) self.messages.append(.detail, ", ");
+                self.messages.appendPrint(.detail, "{f}", .{messages.ident(table.columns[column].name.slice())});
+            }
+            self.messages.append(.detail, ")=(");
+            for (constraint.keyColumns(), 0..) |column, index| {
+                if (index != 0) self.messages.append(.detail, ", ");
+                var temporary: V.Cell = undefined;
+                self.appendCellText(S.borrowVersionCell(table, existing, column, &temporary));
+            }
+            self.messages.append(.detail, ").");
+            _ = self.amendFailure(error.ExclusionViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
+            return error.ExclusionViolation;
+        }
+
+        /// ri_ReportViolation for a referencing row: `insert or update on
+        /// table "c" violates foreign key constraint "f"`, `Key (a)=(1) is
+        /// not present in table "p".`
+        noinline fn foreignKeyViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, snap: Snapshot) Error {
+            const parent_name: []const u8 = if (self.visibleTableSlot(constraint.ref_oid, snap)) |index| self.tables[index].name.slice() else "";
+            _ = self.raiseWith(error.ForeignKeyViolation).message("insert or update on table \"{s}\" violates foreign key constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() });
+            self.messages.put(.detail, "Key ");
+            self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
+            self.messages.appendPrint(.detail, " is not present in table \"{s}\".", .{parent_name});
+            _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
+            return error.ForeignKeyViolation;
+        }
+
+        /// ri_ReportViolation for a referenced key: `update or delete on
+        /// table "p" violates [RESTRICT setting of ]foreign key constraint
+        /// "f" on table "c"`, `Key (id)=(1) is [still ]referenced from table
+        /// "c".` (the referencing table's schema, table and constraint).
+        noinline fn referencedViolation(self: *Self, parent: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, old: *const E.Row, restrict: bool) Error {
+            const err: Error = if (restrict) error.RestrictViolation else error.ForeignKeyViolation;
+            _ = self.raiseWith(err).message("update or delete on table \"{s}\" violates {s}foreign key constraint \"{s}\" on table \"{s}\"", .{
+                parent.name.slice(), if (restrict) "RESTRICT setting of " else "", constraint.name.slice(), child.name.slice() });
+            self.messages.put(.detail, "Key ");
+            self.appendKey(parent, constraint.refColumns(), old, constraint.refColumns());
+            self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
+            _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(constraint.name.slice());
+            return err;
         }
 
         // ---- exclusion constraints -----------------------------------------
@@ -14972,7 +15150,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 switch (try exclusionCheck(table, constraint, cells, own_slot, snap)) {
                     .free => {},
-                    .taken => return error.ExclusionViolation,
+                    .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -15279,7 +15457,7 @@ pub fn Database(comptime config: Config) type {
             const row = table.versions[old].rowSlot();
             if (table.primary_column) |column| if (!S.versionCellEquals(table, old, column, &cells[column])) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
                 .free => {},
-                .taken => return error.PrimaryKeyViolation,
+                .taken => return self.uniqueViolation(table_index, .primary, cells),
                 .wait => |owner| {
                     var waits: L.Set = .{};
                     waits.add(owner);
@@ -15288,7 +15466,7 @@ pub fn Database(comptime config: Config) type {
             };
             var row_scratch: S.VersionRowScratch = undefined;
             const old_cells = S.borrowVersionRow(table, old, &row_scratch);
-            if ((try self.uniqueTaken(slot, table_index, cells, row, old_cells, snap)) != null) return error.PrimaryKeyViolation;
+            if ((try self.uniqueTaken(slot, table_index, cells, row, old_cells, snap)) != null) return self.uniqueViolation(table_index, self.unique_hit, cells);
             try self.exclusionTaken(slot, table_index, cells, row, old_cells, snap);
             if (check != .none) try self.checkReferences(slot, table_index, cells, if (check == .all) null else old_cells, snap);
             try self.referencedChange(slot, table_index, old_cells, cells, snap);
@@ -15352,7 +15530,7 @@ pub fn Database(comptime config: Config) type {
         /// removed under a deferrable NO ACTION foreign key (23503). A
         /// conflicting version of another live transaction is left to that
         /// transaction's own check, which then sees this commit.
-        pub fn deferredViolation(self: *const Self, slot: u16) Error!void {
+        pub fn deferredViolation(self: *Self, slot: u16) Error!void {
             // SERIALIZABLE: a doomed transaction or pivot cannot commit.
             if (self.active(slot)) if (self.txs[slot].ssi) |index| try self.ssi.check(index);
             return self.deferredCheck(slot, 0, false, false);
@@ -15364,7 +15542,7 @@ pub fn Database(comptime config: Config) type {
         /// left for the end of its statement (PostgreSQL's RI triggers fire
         /// then): a missing referenced row, a removed key that NO ACTION
         /// rows still reference, and one RESTRICT rows reference at all.
-        fn deferredCheck(self: *const Self, slot: u16, start: usize, immediate_only: bool, statement_end: bool) Error!void {
+        fn deferredCheck(self: *Self, slot: u16, start: usize, immediate_only: bool, statement_end: bool) Error!void {
             const tx = &self.txs[slot];
             var row_scratch: S.VersionRowScratch = undefined;
             var new_scratch: S.VersionRowScratch = undefined;
@@ -15385,7 +15563,7 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn deferredRow(self: *const Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        fn deferredRow(self: *Self, slot: u16, table: *const S.Table, cells: *const E.Row, row: u32, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                 if (constraint.not_enforced) continue;
                 if (constraint.deferrable) {
@@ -15393,19 +15571,19 @@ pub fn Database(comptime config: Config) type {
                 } else if (constraint.kind != .foreign or !statement_end) continue;
                 switch (constraint.kind) {
                     .unique, .primary => switch (S.uniqueCheck(table, constraint, cells, row, snap)) {
-                        .taken => return error.PrimaryKeyViolation,
+                        .taken => return self.uniqueViolation(self.tableSlotOf(table), if (constraint.kind == .primary) .primary else .{ .constraint = position }, cells),
                         .free, .wait => {},
                     },
                     .exclusion => switch (try exclusionCheck(table, constraint, cells, row, snap)) {
-                        .taken => return error.ExclusionViolation,
+                        .taken => |version| return self.exclusionViolation(table, constraint, cells, version),
                         .free, .wait => {},
                     },
                     .foreign => {
                         var has_null = false;
                         for (constraint.keyColumns()) |column| has_null = has_null or cells[column] == .null_value;
                         if (has_null) continue;
-                        const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation;
-                        if (liveKey(&self.tables[parent_index], constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return error.ForeignKeyViolation;
+                        const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
+                        if (liveKey(&self.tables[parent_index], constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },
                     else => {},
                 }
@@ -15417,7 +15595,7 @@ pub fn Database(comptime config: Config) type {
         /// again, no live row may reference it through a deferrable NO
         /// ACTION foreign key, nor (at statement end) a non-deferrable one;
         /// a RESTRICT key that changed may not be referenced at all.
-        fn deferredParent(self: *const Self, slot: u16, table: *const S.Table, old: *const E.Row, new: ?*const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+        fn deferredParent(self: *Self, slot: u16, table: *const S.Table, old: *const E.Row, new: ?*const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -15446,7 +15624,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     } else if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) continue;
                     if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
-                        return if (action == .restrict) error.RestrictViolation else error.ForeignKeyViolation;
+                        return self.referencedViolation(table, child, constraint, old, action == .restrict);
                 }
             }
         }
@@ -15568,14 +15746,16 @@ pub fn Database(comptime config: Config) type {
                 if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
                 // A DEFERRABLE constraint is checked at the end of the
                 // statement (IMMEDIATE) or at COMMIT (DEFERRED).
-                _ = position;
                 if (constraint.deferrable) {
                     self.txs[slot].deferred_checks = true;
                     continue;
                 }
                 switch (S.uniqueCheck(table, constraint, cells, own_slot, snap)) {
                     .free => {},
-                    .taken => |version| return version,
+                    .taken => |version| {
+                        self.unique_hit = if (constraint.kind == .primary) .primary else .{ .constraint = position };
+                        return version;
+                    },
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -15595,7 +15775,10 @@ pub fn Database(comptime config: Config) type {
                 }
                 switch (try S.indexUniqueCheck(table, which, cells, own_slot, snap, self.session.control)) {
                     .free => {},
-                    .taken => |version| return version,
+                    .taken => |version| {
+                        self.unique_hit = .{ .index = which };
+                        return version;
+                    },
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -15999,6 +16182,10 @@ pub fn Database(comptime config: Config) type {
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
             self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid };
             self.session.sequences = &self.seq_hook;
+            // Evaluation describes its errors here (messages lane).
+            self.messageStorage();
+            self.session.report = &self.messages;
+            self.pending_notices.clear();
             // A statement starts with the whole XML scratch region free.
             self.xml_region = .{ .bytes = &self.xml_backing };
             self.session.xml_scratch = &self.xml_region;
@@ -16111,7 +16298,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &row.cells[column], 0xffffffff, snap)) {
                 .free => {},
-                .taken => return error.PrimaryKeyViolation,
+                .taken => return self.uniqueViolation(table_index, .primary, &row.cells),
                 .wait => |owner| {
                     var waits: L.Set = .{};
                     waits.add(owner);
@@ -16440,7 +16627,7 @@ pub fn Database(comptime config: Config) type {
             if (table.primary_column) |column| {
                 if (update.values[column] != ast.none) switch (S.primaryKeyCheck(table, &cells[column], row, snap)) {
                     .free => {},
-                    .taken => return error.PrimaryKeyViolation,
+                    .taken => return self.uniqueViolation(update.table, .primary, &cells),
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -16448,7 +16635,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 };
             }
-            if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return error.PrimaryKeyViolation;
+            if ((try self.uniqueTaken(slot, update.table, &cells, row, old_cells, snap)) != null) return self.uniqueViolation(update.table, self.unique_hit, &cells);
             try self.exclusionTaken(slot, update.table, &cells, row, old_cells, snap);
             try self.checkReferences(slot, update.table, &cells, old_cells, snap);
             try self.referencedChange(slot, update.table, old_cells, &cells, snap);
@@ -18406,6 +18593,18 @@ pub fn Database(comptime config: Config) type {
         pub fn routineRaise(self: *Self, diag: *const R.Diagnostics) void {
             self.routine_diag = diag.*;
             self.routine_diag.active = true;
+            // The client's ErrorResponse when no handler catches it.
+            _ = self.raiseWith(diag.err).state(&diag.state).field(.message, diag.message.slice()).field(.detail, diag.detail.slice()).field(.hint, diag.hint.slice())
+                .schema(diag.schema.slice()).table(diag.table.slice()).column(diag.column.slice()).datatype(diag.datatype.slice()).constraint(diag.constraint.slice());
+        }
+
+        /// RAISE DEBUG / LOG / INFO / NOTICE / WARNING: a notice with the
+        /// RAISE's fields and the routine context, sent to the session.
+        pub fn routineNotice(self: *Self, level: messages.Level, diag: *const R.Diagnostics, has_state: bool) void {
+            var builder = self.notice(level).field(.message, diag.message.slice()).field(.detail, diag.detail.slice()).field(.hint, diag.hint.slice());
+            if (has_state) builder = builder.state(&diag.state);
+            if (self.renderContext(&self.message_scratch)) |length| builder = builder.field(.context, self.message_scratch[0..length]);
+            builder.send();
         }
 
         /// What a handler that caught an error sees: the pending RAISE /
@@ -18413,7 +18612,26 @@ pub fn Database(comptime config: Config) type {
         pub fn routineDiagnostics(self: *Self, err: Error, out: *R.Diagnostics) void {
             if (self.routine_diag.active and self.routine_diag.err == err) {
                 out.* = self.routine_diag;
-            } else R.Diagnostics.describe(err, out);
+            } else {
+                R.Diagnostics.describe(err, out);
+                // The statement error's own description (messages lane):
+                // SQLERRM and the stacked diagnostics PostgreSQL reports.
+                if (self.messages.describes(err)) {
+                    const report = &self.messages;
+                    if (report.sqlstate()) |code| out.state = code[0..5].*;
+                    R.setText(&out.message, report.text(.message));
+                    R.setText(&out.detail, report.text(.detail));
+                    R.setText(&out.hint, report.text(.hint));
+                    R.setText(&out.schema, report.text(.schema));
+                    R.setText(&out.table, report.text(.table));
+                    R.setText(&out.column, report.text(.column));
+                    R.setText(&out.datatype, report.text(.datatype));
+                    R.setText(&out.constraint, report.text(.constraint));
+                    if (report.namespace != 0 and report.text(.schema).len == 0) R.setText(&out.schema, self.namespaceName(report.namespace));
+                }
+            }
+            // A caught error no longer describes the statement's outcome.
+            if (self.messages.active and self.messages.err == err) self.messages.reset();
             self.routine_diag.active = false;
             // The context the error had where it was raised.
             out.context = .{};
@@ -19074,7 +19292,7 @@ pub fn Database(comptime config: Config) type {
             const existing = self.objects.findRoutine(namespace, name, args, snap);
             const kind = built.kind;
             if (existing) |index| {
-                if (!definition.replace) return error.DuplicateFunction;
+                if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
                 if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
                 if (old.kind != kind) return error.WrongObjectType;
@@ -19858,10 +20076,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropRoutine(self: *Self, slot: u16, drop: *const R.DropRoutine, snap: Snapshot) Error!void {
-            const index = (try self.findRoutineTarget(slot, drop, snap)) orelse {
-                if (drop.if_exists) return;
-                return error.UndefinedFunction;
-            };
+            const index = (try self.findRoutineTarget(slot, drop, snap)) orelse return self.routineMissing(drop);
             const routine = &self.objects.routines[index];
             if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
             for (&self.objects.triggers, 0..) |*trigger, position| {
@@ -21165,8 +21380,8 @@ pub fn Database(comptime config: Config) type {
 
         /// A table or view named by a trigger / rule statement.
         fn namedTable(self: *Self, name: *const R.TableName, snap: Snapshot) Error!usize {
-            const namespace = (try self.relationNamespace(self.session.role, if (name.schema.len != 0) name.schema.slice() else null, name.name.slice(), snap)) orelse return error.TableNotFound;
-            const found = self.catalog.findIn(namespace, name.name.slice(), snap) orelse return error.TableNotFound;
+            const namespace = (try self.relationNamespace(self.session.role, if (name.schema.len != 0) name.schema.slice() else null, name.name.slice(), snap)) orelse return self.relationMissing(name);
+            const found = self.catalog.findIn(namespace, name.name.slice(), snap) orelse return self.relationMissing(name);
             if (found.kind == 'S') return error.WrongObjectType;
             return found.slot;
         }
@@ -21180,8 +21395,11 @@ pub fn Database(comptime config: Config) type {
             const oid = self.tables[table_index].oid;
             if (self.objects.triggerWriter(oid, drop.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const index = self.objects.findTrigger(oid, drop.name.slice(), snap) orelse {
-                if (drop.if_exists) return;
-                return error.UndefinedObject;
+                if (drop.if_exists) {
+                    self.notice(.notice).message("trigger \"{s}\" for relation \"{s}\" does not exist, skipping", .{ drop.name.slice(), self.tables[table_index].name.slice() }).send();
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ drop.name.slice(), self.tables[table_index].name.slice() }).raise();
             };
             try self.dropObject(slot, .trigger, index, snap);
         }
@@ -21284,8 +21502,11 @@ pub fn Database(comptime config: Config) type {
             const oid = self.tables[table_index].oid;
             if (self.objects.ruleWriter(oid, drop.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const index = self.objects.findRule(oid, drop.name.slice(), snap) orelse {
-                if (drop.if_exists) return;
-                return error.UndefinedObject;
+                if (drop.if_exists) {
+                    self.notice(.notice).message("rule \"{s}\" for relation \"{s}\" does not exist, skipping", .{ drop.name.slice(), self.tables[table_index].name.slice() }).send();
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("rule \"{s}\" for relation \"{s}\" does not exist", .{ drop.name.slice(), self.tables[table_index].name.slice() }).raise();
             };
             try self.dropObject(slot, .rule, index, snap);
         }
@@ -21822,6 +22043,170 @@ pub fn Database(comptime config: Config) type {
             pub const no_columns = "Views that have no updatable columns are not automatically updatable.";
             pub const column = "View columns that are not columns of their base relation are not updatable.";
         };
+
+        // ---- client messages (B11 wave 6, sql/messages.sig) ---------------
+
+        /// Describe the error a raise site is about to return, in one line:
+        /// `return self.raiseWith(error.X).message("...", .{...}).detail(...).raise();`
+        pub fn raiseWith(self: *Self, err: Error) messages.Builder {
+            self.messageStorage();
+            return self.messages.begin(err);
+        }
+
+        fn messageStorage(self: *Self) void {
+            self.messages.bytes = &self.message_storage;
+            self.messages.scratch = &self.message_scratch;
+        }
+
+        /// Add fields to the recorded description of `err` (none when a
+        /// different error, or none, was described).
+        pub fn amendFailure(self: *Self, err: Error) messages.Builder {
+            return self.messages.amend(err);
+        }
+
+        /// The description of `err` when the running (or last) statement
+        /// recorded one for it.
+        pub fn errorReport(self: *const Self, err: anyerror) ?*const messages.Report {
+            return if (self.messages.describes(err)) &self.messages else null;
+        }
+
+        /// scan.l / gram.y's message for the syntax error the parser
+        /// recorded in the statement's node pool.
+        fn syntaxFailure(self: *Self, source: []const u8) void {
+            const pool = &self.workspace.nodes;
+            if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
+            const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
+            const builder = self.raiseWith(error.Syntax).position(pool.syntax_start);
+            _ = switch (pool.syntax_kind) {
+                .end_of_input => builder.message("syntax error at end of input", .{}),
+                .unterminated_string => builder.message("unterminated quoted string at or near \"{s}\"", .{near}),
+                .unterminated_identifier => builder.message("unterminated quoted identifier at or near \"{s}\"", .{near}),
+                .unterminated_dollar => builder.message("unterminated dollar-quoted string at or near \"{s}\"", .{near}),
+                .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
+                else => builder.message("syntax error at or near \"{s}\"", .{near}),
+            };
+        }
+
+        /// The routine context (CONTEXT, W) an error had where it was
+        /// raised, for the client (PostgreSQL's error context callbacks).
+        fn failureContext(self: *Self, err: Error) void {
+            if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
+                self.messages.put(.schema, self.namespaceName(self.messages.namespace));
+            if (!self.context_captured or self.context_error != err or self.context_overflow) return;
+            const length = @min(self.context_bytes_len, self.context_bytes.len);
+            if (length == 0) return;
+            const builder = if (self.messages.active and self.messages.err == err) self.messages.amend(err) else self.raiseWith(err);
+            _ = builder.field(.context, self.context_bytes[0..length]);
+        }
+
+        /// Forget the recorded description (a new statement or protocol
+        /// exchange starts).
+        pub fn clearMessages(self: *Self) void {
+            self.messages.reset();
+            self.messages.positions = true;
+        }
+
+        /// Build a notice and `send()` it to the session (dropped when the
+        /// caller installed no message sink): `self.notice(.notice).message(...).send()`.
+        pub fn notice(self: *Self, level: messages.Level) NoticeBuilder {
+            self.notice_record.bytes = &self.notice_storage;
+            const builder = self.notice_record.begin(error.Syntax);
+            return .{ .builder = builder, .db = self, .level = level };
+        }
+
+        pub const NoticeBuilder = struct {
+            builder: messages.Builder,
+            db: *Self,
+            level: messages.Level,
+            code: [5]u8 = "00000".*,
+
+            pub fn message(self: NoticeBuilder, comptime format: []const u8, args: anytype) NoticeBuilder {
+                _ = self.builder.message(format, args);
+                return self;
+            }
+
+            pub fn detail(self: NoticeBuilder, comptime format: []const u8, args: anytype) NoticeBuilder {
+                _ = self.builder.detail(format, args);
+                return self;
+            }
+
+            pub fn hint(self: NoticeBuilder, comptime format: []const u8, args: anytype) NoticeBuilder {
+                _ = self.builder.hint(format, args);
+                return self;
+            }
+
+            pub fn field(self: NoticeBuilder, which: messages.Field, value: []const u8) NoticeBuilder {
+                _ = self.builder.field(which, value);
+                return self;
+            }
+
+            /// SQLSTATE (00000 for NOTICE / INFO / LOG / DEBUG, 01000 for a
+            /// WARNING unless set).
+            pub fn state(self: NoticeBuilder, code: *const [5]u8) NoticeBuilder {
+                var copy = self;
+                copy.code = code.*;
+                return copy;
+            }
+
+            pub fn send(self: NoticeBuilder) void {
+                const record = &self.db.notice_record;
+                var code = self.code;
+                if (self.level == .warning and std.mem.eql(u8, &code, "00000")) code = "01000".*;
+                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context) });
+            }
+        };
+
+        /// Send the NOTICEs binding decided on, in order.
+        fn flushPendingNotices(self: *Self) void {
+            const pending = &self.pending_notices;
+            for (0..pending.count) |index| {
+                self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).send();
+            }
+            pending.clear();
+        }
+
+        /// Hand a notice to the session's message sink (Store.Connection
+        /// queues it; older providers get WARNING / NOTICE text only).
+        fn emitNotice(self: *Self, item: *const messages.Notice) void {
+            if (self.dialect != .postgres) return;
+            const provider = self.settings_provider orelse return;
+            if (provider.message) |sink| return sink(provider.context, item);
+            switch (item.level) {
+                .warning => if (provider.warn) |warn| warn(provider.context, &item.state, item.message),
+                .notice => if (provider.notice) |sink| sink(provider.context, &item.state, item.message),
+                else => {},
+            }
+        }
+
+        /// `relation "[schema.]name" does not exist` (42P01).
+        fn relationMissing(self: *Self, name: *const R.TableName) Error {
+            if (name.schema.len != 0) return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ name.schema.slice(), name.name.slice() }).raise();
+            return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{name.name.slice()}).raise();
+        }
+
+        /// DROP FUNCTION / PROCEDURE / ROUTINE of no such routine:
+        /// `function f(integer, text) does not exist` (42883), or its
+        /// NOTICE with IF EXISTS.
+        noinline fn routineMissing(self: *Self, drop: *const R.DropRoutine) Error!void {
+            const kind = if (drop.procedure) "procedure" else if (drop.any_kind) "routine" else "function";
+            _ = self.raiseWith(error.UndefinedFunction);
+            const report = &self.messages;
+            report.print(.message, "{s} ", .{kind});
+            if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
+            report.append(.message, drop.name.slice());
+            if (drop.has_args) {
+                report.append(.message, "(");
+                for (drop.args[0..drop.arg_count], 0..) |oid, position| {
+                    if (position != 0) report.append(.message, ", ");
+                    report.append(.message, functionTypeName(oid) catch "?");
+                }
+                report.append(.message, ")");
+            }
+            report.append(.message, if (drop.if_exists) " does not exist, skipping" else " does not exist");
+            if (!drop.if_exists) return error.UndefinedFunction;
+            self.notice(.notice).message("{s}", .{report.text(.message)}).send();
+            report.reset();
+        }
 
         /// The detail of the last view updatability error (empty: none).
         pub fn lastErrorDetail(self: *const Self) []const u8 {
@@ -23104,7 +23489,10 @@ pub fn Database(comptime config: Config) type {
         /// ordinary statement. Syntax errors in a control command return.
         pub fn control(self: *Self, source: []const u8) Error!Control {
             if (!controlWord(source)) return .none;
-            const parsed = try P.parseWithOptions(source, &self.workspace.nodes, .{ .dialect = self.dialect });
+            const parsed = P.parseWithOptions(source, &self.workspace.nodes, .{ .dialect = self.dialect }) catch |err| {
+                if (err == error.Syntax) self.syntaxFailure(source);
+                return err;
+            };
             const command = switch (parsed) {
                 .control => |command| command,
                 else => return .none,

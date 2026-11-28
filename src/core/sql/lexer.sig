@@ -406,6 +406,11 @@ pub const Token = struct {
     }
 };
 
+/// SQL whitespace (scan.l's `space`).
+pub fn isSpace(byte: u8) bool {
+    return space(byte);
+}
+
 fn space(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n' or byte == 0x0b or byte == 0x0c;
 }
@@ -420,12 +425,20 @@ fn lineCommentEnd(source: []const u8, first: usize) usize {
     return at;
 }
 
+/// Why scanning a token failed (B11 wave 6, messages lane: scan.l's
+/// "unterminated ..." errors; `token` is any other bad token).
+pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+
 pub const Tokenizer = struct {
     source: []const u8,
     position: usize = 0,
     /// Decoded string literals beyond this raise TextCapacity.
     text_limit: usize,
     dialect: types.Dialect = .postgres,
+    /// Start of the token being scanned, and why the last scan failed with
+    /// a syntax error (messages lane).
+    token_start: usize = 0,
+    failure: ScanFailure = .none,
 
     fn skip(self: *Tokenizer) Error!void {
         const source = self.source;
@@ -442,6 +455,7 @@ pub const Tokenizer = struct {
                 }
             } else if (byte == '/' and self.position + 1 < source.len and source[self.position + 1] == '*') {
                 // PostgreSQL block comments nest.
+                self.token_start = self.position;
                 self.position += 2;
                 var depth: usize = 1;
                 while (depth != 0) {
@@ -656,9 +670,33 @@ pub const Tokenizer = struct {
     }
 
     pub fn next(self: *Tokenizer) Error!Token {
+        return self.scanToken() catch |err| {
+            if (err == error.Syntax and self.failure == .none) self.failure = self.classifyFailure();
+            return err;
+        };
+    }
+
+    /// scan.l's message for the token that failed at `token_start`.
+    fn classifyFailure(self: *const Tokenizer) ScanFailure {
+        const source = self.source;
+        const start = self.token_start;
+        if (start >= source.len) return .token;
+        const at_end = self.position >= source.len;
+        const byte = source[start];
+        if (byte == '/' and start + 1 < source.len and source[start + 1] == '*') return .unterminated_comment;
+        if (byte == '\'' or ((byte == 'e' or byte == 'E') and start + 1 < source.len and source[start + 1] == '\'') or
+            ((byte == 'u' or byte == 'U') and start + 2 < source.len and source[start + 1] == '&' and source[start + 2] == '\''))
+            return if (at_end) .unterminated_string else .token;
+        if (byte == '"') return if (at_end) .unterminated_identifier else .token;
+        if (byte == '$' and start + 1 < source.len and !types.digit(source[start + 1]) and at_end) return .unterminated_dollar;
+        return .token;
+    }
+
+    fn scanToken(self: *Tokenizer) Error!Token {
         try self.skip();
         const source = self.source;
         const start = self.position;
+        self.token_start = start;
         if (start == source.len) return .{ .kind = .end, .start = start, .end = start };
         const byte = source[start];
         if ((byte == 'e' or byte == 'E') and start + 1 < source.len and source[start + 1] == '\'') return self.escapeString();

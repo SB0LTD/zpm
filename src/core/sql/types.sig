@@ -288,6 +288,15 @@ pub const Config = struct {
     /// Nesting of record values (B11 wave 6, records lane): a record whose
     /// field is a record counts 2. Deeper is StatementTooComplex (54001).
     record_depth: usize = 8,
+    /// Client messages (B11 wave 6, messages lane, messages.sig): bytes of
+    /// the running statement's error description (message, DETAIL, HINT,
+    /// CONTEXT and object names together) and of one notice being built;
+    /// the notices a session queues per statement and their text bytes.
+    /// Text past these is cut at a UTF-8 boundary and notices past the
+    /// queue are dropped: a diagnostic never fails a statement.
+    message_bytes: usize = 2048,
+    notices: usize = 16,
+    notice_bytes: usize = 4096,
 };
 
 pub fn workRows(comptime config: Config) usize {
