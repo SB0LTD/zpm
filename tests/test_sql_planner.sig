@@ -743,8 +743,35 @@ fn collatedElements() !void {
     try both("DROP TABLE cx");
 }
 
+/// Privileges are checked before any row is read, whatever the access
+/// path: an UPDATE or DELETE through an index needs SELECT on the columns
+/// its WHERE reads, as on a scan (42501). Checked against native
+/// PostgreSQL 18.7.
+fn dmlPrivileges() !void {
+    try both("CREATE TABLE pv (id INT PRIMARY KEY, a INT, c TEXT)");
+    try both("INSERT INTO pv SELECT g, g % 10, 'x' FROM generate_series(1, 50) g");
+    try primary("CREATE INDEX pv_a ON pv (a)");
+    try both("CREATE ROLE w6p_r");
+    try both("GRANT UPDATE (c) ON pv TO w6p_r");
+    try both("SET ROLE w6p_r");
+    try rejectsBoth("UPDATE pv SET c = 'z' WHERE a = 3", error.InsufficientPrivilege);
+    try rejectsBoth("DELETE FROM pv WHERE a = 3", error.InsufficientPrivilege);
+    try both("RESET ROLE");
+    try both("GRANT SELECT (a) ON pv TO w6p_r");
+    try both("SET ROLE w6p_r");
+    try modify("UPDATE pv SET c = 'z' WHERE a = 3", true, "SELECT 1");
+    try both("RESET ROLE");
+    try expect(&with, "SELECT count(*) FROM pv WHERE c = 'z'", "5");
+    try agree("SELECT id, a, c FROM pv ORDER BY id");
+    try replicated("SELECT id, a, c FROM pv ORDER BY id");
+    try both("REVOKE ALL ON pv FROM w6p_r");
+    try both("DROP TABLE pv");
+    try both("DROP ROLE w6p_r");
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try dmlPrivileges();
     try collatedElements();
     try expressionCatalog();
     try uniqueExpressions();
