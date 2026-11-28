@@ -1055,7 +1055,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .create_schema => .create_schema,
                 .drop_schema => .drop_schema,
                 .control => |control| switch (control) {
-                    .maintenance => |spec| if (spec.operation == .vacuum) .vacuum else .analyze,
+                    .maintenance => |spec| switch (spec.operation) {
+                        .vacuum => .vacuum,
+                        .analyze => .analyze,
+                        .reindex => .reindex,
+                        .cluster => .cluster,
+                        .checkpoint => .checkpoint,
+                    },
                     .begin, .set_transaction => .begin,
                     .commit, .commit_chain => .commit,
                     .rollback, .rollback_to, .rollback_chain => .rollback,

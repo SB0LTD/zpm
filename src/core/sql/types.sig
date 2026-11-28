@@ -1540,7 +1540,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 6 (records lane).
     alter_type,
     // B11 wave 6 (domains lane).
-    alter_domain };
+    alter_domain,
+    // B12 wave 7 (ddl-compat lane).
+    reindex, cluster, checkpoint };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

@@ -264,12 +264,78 @@ fn lockingErrors() !void {
     try empty();
 }
 
+// ---- U-19: maintenance commands -----------------------------------------
+
+/// Autocommit statement with its command tag.
+fn tagged(source: []const u8, tag: anytype) !void {
+    try exec(source);
+    const got = db.lastOutcome().command;
+    if (got != tag) std.debug.print("{s}: tag {s}\n", .{ source, @tagName(got) });
+    try check(got == tag);
+}
+
+fn maintenanceCommands() !void {
+    try exec("CREATE TABLE m1 (a INT PRIMARY KEY, b TEXT)");
+    try exec("CREATE TABLE m2 (a INT)");
+    try exec("CREATE INDEX m1_b ON m1 (b)");
+    try exec("CREATE TABLE mp (a INT, b INT) PARTITION BY RANGE (a)");
+    try exec("CREATE TABLE mp1 PARTITION OF mp FOR VALUES FROM (0) TO (10)");
+    try exec("INSERT INTO m1 VALUES (1, 'x'), (2, 'y')");
+    try exec("INSERT INTO mp VALUES (1, 1)");
+    try exec("UPDATE m1 SET b = 'z' WHERE a = 2");
+    for ([_][]const u8{ "VACUUM", "VACUUM m1", "VACUUM FULL m1", "VACUUM ANALYZE m1", "VACUUM (VERBOSE, ANALYZE) m1", "VACUUM (FULL, FREEZE) m1, m2", "VACUUM (INDEX_CLEANUP off, PARALLEL 2) m1", "VACUUM VERBOSE m1", "VACUUM mp", "VACUUM ONLY mp1" }) |source| try tagged(source, .vacuum);
+    for ([_][]const u8{ "ANALYZE", "ANALYZE m1", "ANALYZE VERBOSE m1", "ANALYZE m1 (b)", "ANALYZE (SKIP_LOCKED) m1 (a, b), m2", "ANALYZE mp" }) |source| try tagged(source, .analyze);
+    for ([_][]const u8{ "REINDEX TABLE m1", "REINDEX INDEX m1_b", "REINDEX INDEX m1_pkey", "REINDEX SCHEMA public", "REINDEX DATABASE", "REINDEX SYSTEM", "REINDEX TABLE CONCURRENTLY m1", "REINDEX (VERBOSE) TABLE m1", "REINDEX TABLE mp" }) |source| try tagged(source, .reindex);
+    for ([_][]const u8{ "CLUSTER m1 USING m1_b", "CLUSTER", "CLUSTER VERBOSE m1 USING m1_pkey" }) |source| try tagged(source, .cluster);
+    try tagged("CHECKPOINT", .checkpoint);
+    try expect("SELECT a, b FROM m1 ORDER BY a", "1|x;2|z");
+    try fails("ANALYZE m1 (zz)", error.ColumnNotFound, "column \"zz\" of relation \"m1\" does not exist");
+    try fails("VACUUM m1 (b)", error.Syntax, "ANALYZE option must be specified when a column list is provided");
+    try fails("VACUUM nosuch", error.TableNotFound, null);
+    try fails("VACUUM (bogus) m1", error.Syntax, "unrecognized VACUUM option \"bogus\"");
+    try fails("ANALYZE (full) m1", error.Syntax, "unrecognized ANALYZE option \"full\"");
+    try fails("REINDEX TABLE nosuch", error.TableNotFound, "relation \"nosuch\" does not exist");
+    try fails("REINDEX INDEX nosuch", error.TableNotFound, "relation \"nosuch\" does not exist");
+    try fails("REINDEX DATABASE other", error.UnsupportedStatement, "can only reindex the currently open database");
+    try fails("CLUSTER m2", error.UndefinedObject, "there is no previously clustered index for table \"m2\"");
+    try fails("CLUSTER m1 USING nosuch", error.UndefinedObject, "index \"nosuch\" for table \"m1\" does not exist");
+    // Transaction blocks.
+    const t = try db.begin();
+    try failsOn(t, "VACUUM m1", error.ActiveSqlTransaction, "VACUUM cannot run inside a transaction block");
+    db.abort(t);
+    const u = try db.begin();
+    try failsOn(u, "REINDEX TABLE CONCURRENTLY m1", error.ActiveSqlTransaction, "REINDEX CONCURRENTLY cannot run inside a transaction block");
+    db.abort(u);
+    const v = try db.begin();
+    try failsOn(v, "CLUSTER", error.ActiveSqlTransaction, "CLUSTER cannot run inside a transaction block");
+    db.abort(v);
+    const w = try db.begin();
+    _ = try run(w, "CLUSTER m1 USING m1_b");
+    _ = try run(w, "REINDEX TABLE m1");
+    _ = try run(w, "CHECKPOINT");
+    db.abort(w);
+    // Privileges: VACUUM / ANALYZE skip with a WARNING; REINDEX, CLUSTER
+    // and CHECKPOINT refuse (42501).
+    try exec("CREATE ROLE m_user");
+    try exec("SET ROLE m_user");
+    try tagged("VACUUM m1", .vacuum);
+    try tagged("ANALYZE m1", .analyze);
+    try fails("REINDEX TABLE m1", error.InsufficientPrivilege, "permission denied for table m1");
+    try fails("REINDEX INDEX m1_b", error.InsufficientPrivilege, "permission denied for index m1_b");
+    try fails("CLUSTER m1 USING m1_b", error.InsufficientPrivilege, "permission denied for table m1");
+    try fails("REINDEX SCHEMA public", error.InsufficientPrivilege, "must be owner of schema public");
+    try fails("CHECKPOINT", error.InsufficientPrivilege, "permission denied to execute CHECKPOINT command");
+    try exec("RESET ROLE");
+    try empty();
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "row locking", .run = &rowLocking },
         .{ .name = "job queue", .run = &jobQueue },
         .{ .name = "locked views", .run = &lockedViews },
         .{ .name = "locking errors", .run = &lockingErrors },
+        .{ .name = "maintenance", .run = &maintenanceCommands },
     };
     for (sections) |section| {
         section.run() catch |err| {

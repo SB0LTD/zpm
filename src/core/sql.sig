@@ -21848,47 +21848,213 @@ pub fn Database(comptime config: Config) type {
             return .{ .cursors = self.cursors.openCount(), .cursor_rows = self.cursors.used_rows, .listeners = listeners, .pending_notifications = self.notify.pendingCount(), .queued_notifications = self.notify.head - self.notify.tail(), .advisory_locks = self.locks.advisoryUsed(), .serializable_records = self.ssi.used() };
         }
 
+        // ---- maintenance (B12 wave 7, ddl-compat) ------------------------
+
+        /// VACUUM / ANALYZE / REINDEX / CLUSTER / CHECKPOINT. VACUUM
+        /// compacts dead versions (FULL and FREEZE alike); ANALYZE rebuilds
+        /// the table statistics; CLUSTER compacts the table; REINDEX checks
+        /// its targets and privileges and has nothing to rebuild (indexes
+        /// are maintained with every write); CHECKPOINT has nothing to
+        /// flush in the engine (durability belongs to the change log).
+        /// Command tags, privileges, transaction-block rules and errors are
+        /// PostgreSQL's.
+        noinline fn maintenance(self: *Self, slot: u16, source: []const u8, spec: *const ast.Maintenance, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            const tag: types.CommandTag = switch (spec.operation) {
+                .vacuum => .vacuum,
+                .analyze => .analyze,
+                .reindex => .reindex,
+                .cluster => .cluster,
+                .checkpoint => .checkpoint,
+            };
+            if (spec.bad_option) |span| {
+                const words: []const u8 = switch (spec.operation) {
+                    .vacuum => "VACUUM",
+                    .analyze => "ANALYZE",
+                    .reindex => "REINDEX",
+                    .cluster => "CLUSTER",
+                    .checkpoint => "CHECKPOINT",
+                };
+                return self.raiseWith(error.Syntax).message("unrecognized {s} option \"{s}\"", .{ words, source[span.start..][0..span.len] }).position(span.start).raise();
+            }
+            if (spec.columns_without_analyze) return self.raiseWith(error.Syntax).message("ANALYZE option must be specified when a column list is provided", .{}).raise();
+            const role = self.session.role;
+            switch (spec.operation) {
+                .checkpoint => {
+                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, 4544, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to execute {s} command", .{"CHECKPOINT"}).detail("Only roles with privileges of the \"{s}\" role may execute this command.", .{"pg_checkpoint"}).raise();
+                },
+                .vacuum, .analyze => {
+                    if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
+                    if (spec.target_count == 0) {
+                        // Every table of the database the role may maintain.
+                        for (0..config.tables) |index| {
+                            const table = &self.tables[index];
+                            if (!table.live or (table.relkind != 'r' and table.relkind != 'm')) continue;
+                            if (self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                            if (self.temporaryNamespace(table.namespace) and table.namespace != self.ownTempNamespace()) continue;
+                            try self.maintainTable(slot, index, spec, false, snap);
+                        }
+                    } else for (spec.targets[0..spec.target_count]) |*item| {
+                        const context = self.bindContext(source, .standard, snap);
+                        const index = try B.resolveQualified(&context, item.schema, item.name);
+                        const table = &self.tables[index];
+                        if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return error.WrongObjectType;
+                        for (spec.columns[item.column_start..][0..item.column_count]) |column| {
+                            const name = identName(source, column);
+                            var known = false;
+                            for (table.columns[0..table.column_count]) |*entry| known = known or std.mem.eql(u8, entry.name.slice(), name.slice());
+                            if (!known) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise();
+                        }
+                        // A partitioned or inheritance parent: every member
+                        // (ONLY: the parent alone).
+                        if (!item.only and (table.relkind == 'p' or self.hasChildren(table.oid, snap))) {
+                            for (0..config.tables) |member| {
+                                if (member == index or !self.tables[member].live or self.tables[member].relkind == 'p') continue;
+                                if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(self.tables[member].namespace, self.tables[member].name.slice(), snap) == null) continue;
+                                try self.maintainTable(slot, member, spec, true, snap);
+                            }
+                        }
+                        if (table.relkind != 'p') try self.maintainTable(slot, index, spec, true, snap);
+                    }
+                },
+                .reindex => {
+                    if (spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
+                    switch (spec.reindex) {
+                        .index, .table => {
+                            const context = self.bindContext(source, .standard, snap);
+                            const item = &spec.targets[0];
+                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            const table = &self.tables[found.table];
+                            if (spec.reindex == .index and found.index == null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{identName(source, item.name).slice()}).raise();
+                            if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
+                            if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
+                            try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                        },
+                        .schema => {
+                            const name = identName(source, spec.targets[0].name);
+                            const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
+                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
+                            if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
+                        },
+                        .database, .system => {
+                            if (spec.database) |ident| {
+                                const name = identName(source, ident);
+                                if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
+                            }
+                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
+                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
+                            if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
+                        },
+                        .none => return error.Syntax,
+                    }
+                },
+                .cluster => {
+                    if (spec.target_count == 0) {
+                        // Re-clusters the tables clustered before: the engine
+                        // records none (pg_index.indisclustered stays false).
+                        if (!self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
+                    } else {
+                        const context = self.bindContext(source, .standard, snap);
+                        const item = &spec.targets[0];
+                        const index = try B.resolveQualified(&context, item.schema, item.name);
+                        const table = &self.tables[index];
+                        if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return self.raiseWith(error.WrongObjectType).message("cannot cluster \"{s}\"", .{table.name.slice()}).raise();
+                        if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for table {s}", .{table.name.slice()}).raise();
+                        const using = spec.using orelse return self.raiseWith(error.UndefinedObject).message("there is no previously clustered index for table \"{s}\"", .{table.name.slice()}).raise();
+                        const index_name = identName(source, using);
+                        if (!namesIndex(table, index_name.slice())) return self.raiseWith(error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ index_name.slice(), table.name.slice() }).raise();
+                        try self.lockTable(slot, index, .access_exclusive);
+                        try self.compactTable(table);
+                    }
+                },
+            }
+            self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// The relation (and index) a REINDEX INDEX / TABLE names.
+        const ReindexFound = struct { table: usize, index: ?usize };
+        fn reindexTarget(self: *Self, context: *const B.Context, source: []const u8, item: *const ast.MaintenanceTarget, snap: Snapshot) Error!?ReindexFound {
+            if (B.resolveQualified(context, item.schema, item.name)) |table| return .{ .table = table, .index = null } else |err| if (err != error.TableNotFound) return err;
+            const name = identName(source, item.name);
+            for (0..config.tables) |slot| {
+                const table = &self.tables[slot];
+                if (!table.live or self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                if (namesIndex(table, name.slice())) return .{ .table = slot, .index = 0 };
+            }
+            return null;
+        }
+
+        /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
+        /// PRIMARY KEY / UNIQUE constraint indexes and the implicit
+        /// `<table>_pkey`.
+        fn namesIndex(table: *const S.Table, name: []const u8) bool {
+            for (table.indexes[0..table.index_count]) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return true;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if ((constraint.kind == .primary or constraint.kind == .unique) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
+            }
+            if (table.primary_column != null) {
+                const primary = indexName(table) catch return false;
+                if (std.mem.eql(u8, primary.slice(), name)) return true;
+            }
+            return false;
+        }
+
+        /// vacuum_is_permitted_for_relation (PostgreSQL 17+): the database
+        /// owner, a superuser or MAINTAIN on the relation.
+        fn maintainPermitted(self: *const Self, role: u32, table: *const S.Table, snap: Snapshot) bool {
+            return self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
+                self.catalog_objects.superuser(role, snap) or
+                self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
+        }
+
+        /// One table of VACUUM / ANALYZE: without the privilege a WARNING
+        /// and the table is skipped.
+        fn maintainTable(self: *Self, slot: u16, index: usize, spec: *const ast.Maintenance, named: bool, snap: Snapshot) Error!void {
+            _ = named;
+            const table = &self.tables[index];
+            if (!self.maintainPermitted(self.session.role, table, snap)) {
+                self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
+                return;
+            }
+            try self.lockTable(slot, index, if (spec.full) .access_exclusive else .share_update_exclusive);
+            if (spec.operation == .vacuum) try self.compactTable(table);
+            if ((spec.operation == .analyze or spec.analyze) and table.summary.valid) try self.analyzeTable(table);
+        }
+
+        /// Whether table `member` is a partition or inheritance child,
+        /// at any depth, of the table with `root_oid`.
+        fn descendsFrom(self: *const Self, member: usize, root_oid: u32) bool {
+            var oid = self.tables[member].parent;
+            var steps: usize = 0;
+            while (oid != 0 and steps < config.tables) : (steps += 1) {
+                if (oid == root_oid) return true;
+                oid = for (&self.tables) |*entry| {
+                    if (entry.live and entry.oid == oid) break entry.parent;
+                } else 0;
+            }
+            return false;
+        }
+
+        /// Reclaims versions no snapshot can see (VACUUM, VACUUM FULL, CLUSTER).
+        fn compactTable(self: *Self, table: *S.Table) Error!void {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            var first: usize = 0;
+            while (first < table.version_high) {
+                const count = @min(table.version_high - first, 256);
+                try self.session.checkpoints(count);
+                _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
+                first += count;
+            }
+        }
+
         // ---- statements --------------------------------------------------
 
         fn runControl(self: *Self, slot: u16, source: []const u8, command: ast.Control, snap: Snapshot, result: *Result) Error!void {
             switch (command) {
-                .maintenance => |spec| {
-                    if (self.dialect != .postgres) return error.UnsupportedStatement;
-                    if (spec.operation == .vacuum and !self.statement_implicit) return error.ActiveSqlTransaction;
-                    const context = self.bindContext(source, .standard, snap);
-                    const index = try B.resolveQualified(&context, spec.schema, spec.name);
-                    const table = &self.tables[index];
-                    if (table.relkind != 'r' and table.relkind != 'm') return error.WrongObjectType;
-                    if (self.hasChildren(table.oid, snap)) return error.UnsupportedStatement;
-                    // vacuum_is_permitted_for_relation (PostgreSQL 17+): the
-                    // database owner or MAINTAIN on the relation; otherwise a
-                    // WARNING and the relation is skipped.
-                    const role = self.session.role;
-                    const permitted = self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
-                        self.catalog_objects.superuser(role, snap) or
-                        self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
-                    if (!permitted) {
-                        self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
-                        self.outcome = .{ .command = if (spec.operation == .vacuum) .vacuum else .analyze, .noop = true };
-                        return;
-                    }
-                    try self.lockTable(slot, index, .share_update_exclusive);
-                    if (spec.operation == .analyze) {
-                        try self.analyzeTable(table);
-                        self.outcome = .{ .command = .analyze, .noop = true };
-                        return;
-                    }
-                    var points: SnapshotPoints = undefined;
-                    self.snapshotPoints(&points);
-                    var first: usize = 0;
-                    while (first < table.version_high) {
-                        const count = @min(table.version_high - first, 256);
-                        try self.session.checkpoints(count);
-                        _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
-                        first += count;
-                    }
-                    self.outcome = .{ .command = .vacuum, .noop = true };
-                },
+                .maintenance => |*spec| try self.maintenance(slot, source, spec, snap),
                 // Already in a transaction block: PostgreSQL warns and ignores it.
                 // An implicit (autocommit) statement cannot open a block: it
                 // would commit at once while the caller believes it is open.

@@ -1900,14 +1900,143 @@ pub fn Parser(comptime config: types.Config) type {
             return chain;
         }
 
-        fn controlStatement(self: *Self) Error!ast.Control {
-            if (self.mode == .standard and (self.rawWord("vacuum") or self.rawWord("analyze") or self.rawWord("analyse"))) {
-                const vacuum = self.rawWord("vacuum");
+        /// `( option [value], ... )` of VACUUM / ANALYZE / REINDEX / CLUSTER
+        /// (PostgreSQL's utility_option_list): known options set flags; the
+        /// first unknown one is recorded for the engine's 42601.
+        fn maintenanceOptions(self: *Self, out: *ast.Maintenance) Error!void {
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (self.current.kind != .word) return error.Syntax;
+                const start = self.tokenStart();
+                const word = self.current.raw(self.source);
                 try self.advance();
-                if (self.current.kind == .end or self.isSymbol(.lparen)) return error.UnsupportedStatement;
-                const target = try self.qualifiedName();
-                self.finish() catch return error.UnsupportedStatement;
-                return .{ .maintenance = .{ .operation = if (vacuum) .vacuum else .analyze, .schema = target.schema, .name = target.name } };
+                var on = true;
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                    if (self.isWord("FALSE") or self.rawWord("off") or (self.current.kind == .integer and self.current.integer == 0)) on = false;
+                    try self.advance();
+                }
+                const vacuum = out.operation == .vacuum;
+                const known = if (types.keyword(word, "verbose")) blk: {
+                    out.verbose = on;
+                    break :blk true;
+                } else if (types.keyword(word, "full") and vacuum) blk: {
+                    out.full = on;
+                    break :blk true;
+                } else if ((types.keyword(word, "analyze") or types.keyword(word, "analyse")) and vacuum) blk: {
+                    out.analyze = on;
+                    break :blk true;
+                } else if (types.keyword(word, "concurrently") and out.operation == .reindex) blk: {
+                    out.concurrently = on;
+                    break :blk true;
+                } else if (vacuum) blk: {
+                    const words = [_][]const u8{ "freeze", "disable_page_skipping", "skip_locked", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "buffer_usage_limit" };
+                    var found = false;
+                    for (words) |option| found = found or types.keyword(word, option);
+                    break :blk found;
+                } else if (out.operation == .analyze) types.keyword(word, "skip_locked") or types.keyword(word, "buffer_usage_limit") else if (out.operation == .reindex) types.keyword(word, "tablespace") else false;
+                if (!known and out.bad_option == null) out.bad_option = .{ .start = @intCast(start), .len = @intCast(word.len) };
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// `[ONLY] name [*] [(column, ...)]`, comma-separated, to the end.
+        fn maintenanceTargets(self: *Self, out: *ast.Maintenance, columns: bool) Error!void {
+            if (self.current.kind == .end or self.isSymbol(.semicolon)) return;
+            while (true) {
+                if (out.target_count == ast.maintenance_targets) return error.StatementTooComplex;
+                var target: ast.MaintenanceTarget = .{ .only = try self.takeWord("ONLY") };
+                const ref = try self.qualifiedName();
+                target.schema = ref.schema;
+                target.name = ref.name;
+                _ = try self.takeSymbol(.star);
+                if (columns and self.isSymbol(.lparen)) {
+                    try self.advance();
+                    target.column_start = out.column_count;
+                    while (true) {
+                        if (out.column_count == ast.maintenance_columns) return error.StatementTooComplex;
+                        out.columns[out.column_count] = try self.identifier();
+                        out.column_count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
+                    try self.expectSymbol(.rparen);
+                    target.column_count = out.column_count - target.column_start;
+                }
+                out.targets[out.target_count] = target;
+                out.target_count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+        }
+
+        /// VACUUM [(options)] [FULL] [FREEZE] [VERBOSE] [ANALYZE] [targets]
+        /// and ANALYZE [(options)] [VERBOSE] [targets] (B12 wave 7).
+        fn vacuumStatement(self: *Self) Error!ast.Maintenance {
+            const vacuum = self.rawWord("vacuum");
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = if (vacuum) .vacuum else .analyze };
+            if (self.isSymbol(.lparen)) {
+                try self.maintenanceOptions(&out);
+            } else if (vacuum) {
+                if (try self.takeRaw("full")) out.full = true;
+                _ = try self.takeRaw("freeze");
+                if (try self.takeRaw("verbose")) out.verbose = true;
+                if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) out.analyze = true;
+            } else if (try self.takeRaw("verbose")) out.verbose = true;
+            try self.maintenanceTargets(&out, true);
+            if (vacuum and !out.analyze and out.column_count != 0) out.columns_without_analyze = true;
+            try self.finish();
+            return out;
+        }
+
+        /// REINDEX [(options)] {INDEX | TABLE | SCHEMA} [CONCURRENTLY] name
+        /// and REINDEX [(options)] {DATABASE | SYSTEM} [CONCURRENTLY] [name].
+        fn reindexStatement(self: *Self) Error!ast.Maintenance {
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = .reindex };
+            if (self.isSymbol(.lparen)) try self.maintenanceOptions(&out);
+            if (try self.takeRaw("index")) out.reindex = .index else if (try self.takeWord("TABLE")) out.reindex = .table else if (try self.takeRaw("schema")) out.reindex = .schema else if (try self.takeRaw("database")) out.reindex = .database else if (try self.takeRaw("system")) out.reindex = .system else return error.Syntax;
+            if (try self.takeRaw("concurrently")) out.concurrently = true;
+            switch (out.reindex) {
+                .database, .system => if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
+                    out.database = try self.identifier();
+                },
+                .schema => {
+                    out.targets[0] = .{ .name = try self.identifier() };
+                    out.target_count = 1;
+                },
+                else => {
+                    const ref = try self.qualifiedName();
+                    out.targets[0] = .{ .schema = ref.schema, .name = ref.name };
+                    out.target_count = 1;
+                },
+            }
+            try self.finish();
+            return out;
+        }
+
+        /// CLUSTER [(options)] [VERBOSE] [table [USING index]].
+        fn clusterStatement(self: *Self) Error!ast.Maintenance {
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = .cluster };
+            if (self.isSymbol(.lparen)) try self.maintenanceOptions(&out) else if (try self.takeRaw("verbose")) out.verbose = true;
+            if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
+                const ref = try self.qualifiedName();
+                out.targets[0] = .{ .schema = ref.schema, .name = ref.name };
+                out.target_count = 1;
+                if (try self.takeWord("USING")) out.using = try self.identifier();
+            }
+            try self.finish();
+            return out;
+        }
+
+        fn controlStatement(self: *Self) Error!ast.Control {
+            if (self.mode == .standard and (self.rawWord("vacuum") or self.rawWord("analyze") or self.rawWord("analyse"))) return .{ .maintenance = try self.vacuumStatement() };
+            if (self.mode == .standard and self.rawWord("reindex")) return .{ .maintenance = try self.reindexStatement() };
+            if (self.mode == .standard and self.rawWord("cluster")) return .{ .maintenance = try self.clusterStatement() };
+            if (self.mode == .standard and self.rawWord("checkpoint")) {
+                try self.advance();
+                try self.finish();
+                return .{ .maintenance = .{ .operation = .checkpoint } };
             }
             // Trailing text after plain transaction control stays an
             // unsupported statement (0A000), as before the pipeline split.

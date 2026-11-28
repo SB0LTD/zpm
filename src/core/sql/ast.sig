@@ -1630,8 +1630,43 @@ pub const SettingValue = struct {
 /// by a single statement.
 pub const PreparedTransactionAction = enum { prepare, commit, rollback };
 
+/// VACUUM / ANALYZE / REINDEX / CLUSTER / CHECKPOINT (B12 wave 7,
+/// ddl-compat): options, targets and ANALYZE column lists.
+pub const maintenance_targets = 8;
+pub const maintenance_columns = 16;
+pub const MaintenanceOperation = enum { vacuum, analyze, reindex, cluster, checkpoint };
+pub const ReindexKind = enum { none, index, table, schema, database, system };
+pub const MaintenanceTarget = struct {
+    schema: ?Ident = null,
+    name: Ident = .{},
+    only: bool = false,
+    column_start: u8 = 0,
+    column_count: u8 = 0,
+};
+pub const Maintenance = struct {
+    operation: MaintenanceOperation,
+    full: bool = false,
+    /// VACUUM ... ANALYZE.
+    analyze: bool = false,
+    verbose: bool = false,
+    concurrently: bool = false,
+    reindex: ReindexKind = .none,
+    /// REINDEX DATABASE / SYSTEM name, when given.
+    database: ?Ident = null,
+    /// CLUSTER table USING index.
+    using: ?Ident = null,
+    /// An option PostgreSQL does not know (42601 with its position).
+    bad_option: ?Span = null,
+    /// A column list without ANALYZE (VACUUM; 42601).
+    columns_without_analyze: bool = false,
+    target_count: u8 = 0,
+    targets: [maintenance_targets]MaintenanceTarget = undefined,
+    column_count: u8 = 0,
+    columns: [maintenance_columns]Ident = undefined,
+};
+
 pub const Control = union(enum) {
-    maintenance: struct { operation: enum { vacuum, analyze }, schema: ?Ident, name: Ident },
+    maintenance: Maintenance,
     begin: Characteristics,
     commit: void,
     rollback: void,
