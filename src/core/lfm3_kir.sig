@@ -11,6 +11,8 @@
 //! | `matrix(.q4_k, T)`   | out[t][row] = Q4_K row . Q8_K activations t, T = 1..8 |
 //! | `matrix(.q6_k, T)`   | out[t][row] = Q6_K row . Q8_K activations t           |
 //! | `matrix(.q8_0, T)`   | out[t][row] = Q8_0 row . Q8_0 activations t           |
+//! | `matrixTiled(f, G)`  | the same, Q4_K/Q6_K, 32 rows x 8 G tokens a workgroup |
+//! | `matrixMma(f)`       | the same on the tensor cores (Caps.mma), 32 x 32      |
 //! | `quant(.plain)`      | rows of f32 to Q8_K (quantizeQ8K)                     |
 //! | `quant(.norm)`       | RMSNorm, the normalized rows out, then Q8_K           |
 //! | `quant(.swiglu)`     | silu(gate) * up, then Q8_K (SwiGluQuantizeTask)       |
@@ -38,6 +40,10 @@
 //!   elements 4l..4l+3 of every 32), the same integer sums (dot4), the same
 //!   float epilogue per block in the CPU's order, and the lanes added in the
 //!   CPU's order: Q4_K and Q6_K are the CPU's to the bit under any Caps.
+//!   The tiled and tensor-core kernels make the same integers other ways
+//!   (dot4 from shared memory; mma with the scales folded into the quants,
+//!   see "Tensor-core matrices") and convert them exactly (smallF32's
+//!   1.5 * 2^23 where they are under 2^22, as the tests' extremes prove).
 //!   Q8_0's epilogue is the CPU's fused multiply-add: ffma where
 //!   Caps.fused_fma, otherwise an exact emulation (Builder.fma): the CPU's
 //!   bits either way.
@@ -1963,6 +1969,12 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
         const blk_in = b.add(R(b.shl(R(j), 1)), U(@intCast(q)));
         a_off[q][h] = b.add(R(a_tok), R(b.shl(R(b.add(R(b.add(R(b.shl(R(blk_in), 1)), U(@intCast(h)))), R(b.shr(R(blk_in), 2)))), 4)));
     };
+    // (the loop's shared bases, made once: the backend does not fold an
+    // address's shifted sum)
+    const rd8 = b.shl(R(rd), 3);
+    const rd32 = b.shl(R(rd), 5);
+    const g4 = b.shl(R(g), 2);
+    const g32 = b.shl(R(g), 5);
 
     const blk = b.mov(.u32, U(0));
     {
@@ -1979,9 +1991,9 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
         var dd: [2]V = undefined;
         var fmn: [2][2]V = undefined;
         for (0..2) |i| {
-            const r_ = b.add(R(rd), U(@intCast(i)));
-            dd[i] = b.lds(.f32, R(b.shl(R(r_), 3)), SH.d, 2);
-            for (0..2) |h| fmn[i][h] = b.lds(.f32, R(b.shl(R(r_), 5)), SH.fm + @as(u32, @intCast(16 * h)), 4);
+            const iu: u32 = @intCast(i);
+            dd[i] = b.lds(.f32, R(rd8), SH.d + 8 * iu, 2);
+            for (0..2) |h| fmn[i][h] = b.lds(.f32, R(rd32), SH.fm + 32 * iu + @as(u32, @intCast(16 * h)), 4);
         }
         // (the code is issued in the order written: the slices are
         // pipelined, step k making slice k's first products, slice k - 1's
@@ -1990,19 +2002,18 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
         // registers for sm_75)
         const GroupLoads = struct { av: [2][2]V, ad: V, fp: [2]V };
         const groupLoads = struct {
-            fn f(bb: *Builder, tb: u32, ao: [2][2]V, gv: V) GroupLoads {
+            fn f(bb: *Builder, tb: u32, ao: [2][2]V, gv4: V, gv32: V) GroupLoads {
                 var o: GroupLoads = undefined;
                 for (0..2) |q| for (0..2) |h| {
                     o.av[q][h] = bb.lds(.u32, R(ao[q][h]), SH.a + tb * SH.A_TOKEN, 4);
                 };
-                const tokl = bb.add(R(gv), U(tb));
-                o.ad = bb.lds(.f32, R(bb.shl(R(tokl), 2)), SH.ad, 1);
-                for (0..2) |h| o.fp[h] = bb.lds(.f32, R(bb.shl(R(tokl), 5)), SH.fp + @as(u32, @intCast(16 * h)), 4);
+                o.ad = bb.lds(.f32, R(gv4), SH.ad + 4 * tb, 1);
+                for (0..2) |h| o.fp[h] = bb.lds(.f32, R(gv32), SH.fp + 32 * tb + @as(u32, @intCast(16 * h)), 4);
                 return o;
             }
         }.f;
         for (0..MAX_TILE_GROUPS) |tg| {
-            const cur = groupLoads(&b, @intCast(tg * 8), a_off, g);
+            const cur = groupLoads(&b, @intCast(tg * 8), a_off, g4, g32);
             const av = cur.av;
             const ad = cur.ad;
             const fp = cur.fp;
@@ -2014,6 +2025,8 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
             var hi0: [8]V = undefined;
             var lo: [8]V = undefined;
             var hi: [8]V = undefined;
+            // (the epilogue two slices at a time, every other step from
+            // the fourth: its four outputs side by side)
             for (0..8 + 3) |step| {
                 if (step < 8) {
                     const sl = step;
@@ -2027,24 +2040,27 @@ pub fn matrixMma(s: kir.Storage, caps: Caps, format: Format) Error!kir.Kernel {
                     lo[sl] = b.k.mma(.s8u8, a1, b_lo[1][sl], lo0[sl]);
                     hi[sl] = b.k.mma(.s8u8, a1, b_hi[1][sl], hi0[sl]);
                 }
-                if (step >= 3) {
-                    const sl = step - 3;
-                    const fpv = at(fp[sl / 4], sl % 4);
+                if (step >= 4 and step % 2 == 0) {
+                    const s0 = step - 4;
                     // f32(I) exactly (16 hi + lo + 1.5 * 2^23, less it);
-                    // f32(M) = min * pair exactly (< 2^24)
-                    var fmv: [2]V = undefined;
-                    var bits: [2]V = undefined;
-                    var fi: [2]V = undefined;
-                    var px: [2]V = undefined;
-                    var y: [2]V = undefined;
-                    var cv: [2]V = undefined;
-                    for (0..2) |i| fmv[i] = b.fmul(R(at(fmn[i][sl / 4], sl % 4)), R(fpv));
-                    for (0..2) |i| bits[i] = b.op3(.imad, .i32, R(at(hi[sl], @intCast(i))), I(16), R(at(lo[sl], @intCast(i))));
-                    for (0..2) |i| y[i] = b.fmul(R(dm[i]), R(fmv[i]));
-                    for (0..2) |i| fi[i] = b.fsub(R(b.as(.f32, bits[i])), F(12582912.0));
-                    for (0..2) |i| px[i] = b.fmul(R(da[i]), R(fi[i]));
-                    for (0..2) |i| cv[i] = b.fsub(R(px[i]), R(y[i]));
-                    for (0..2) |i| b.set(acc[tg][sl][i], .fadd, .f32, R(acc[tg][sl][i]), R(cv[i]), NO);
+                    // f32(M) = min * pair exactly (< 2^24); output o is
+                    // slice s0 + o / 2's row o % 2
+                    var fmv: [4]V = undefined;
+                    var bits: [4]V = undefined;
+                    var fi: [4]V = undefined;
+                    var px: [4]V = undefined;
+                    var y: [4]V = undefined;
+                    var cv: [4]V = undefined;
+                    for (0..4) |o| {
+                        const sl = s0 + o / 2;
+                        fmv[o] = b.fmul(R(at(fmn[o % 2][sl / 4], sl % 4)), R(at(fp[sl / 4], sl % 4)));
+                    }
+                    for (0..4) |o| bits[o] = b.op3(.imad, .i32, R(at(hi[s0 + o / 2], @intCast(o % 2))), I(16), R(at(lo[s0 + o / 2], @intCast(o % 2))));
+                    for (0..4) |o| y[o] = b.fmul(R(dm[o % 2]), R(fmv[o]));
+                    for (0..4) |o| fi[o] = b.fsub(R(b.as(.f32, bits[o])), F(12582912.0));
+                    for (0..4) |o| px[o] = b.fmul(R(da[o % 2]), R(fi[o]));
+                    for (0..4) |o| cv[o] = b.fsub(R(px[o]), R(y[o]));
+                    for (0..4) |o| b.set(acc[tg][s0 + o / 2][o % 2], .fadd, .f32, R(acc[tg][s0 + o / 2][o % 2]), R(cv[o]), NO);
                 }
             }
         }
@@ -2274,6 +2290,12 @@ pub fn matrixMma6(s: kir.Storage, caps: Caps) Error!kir.Kernel {
     };
     const a_tok = b.mul(R(g), U(AT));
     const w_row = b.mul(R(rb), U(AT));
+    // (the loop's shared bases, made once: the backend does not fold an
+    // address's shifted sum)
+    const rd4 = b.shl(R(rd), 2);
+    const rd64 = b.shl(R(rd), 6);
+    const g4 = b.shl(R(g), 2);
+    const g64 = b.shl(R(g), 6);
 
     const blk = b.mov(.u32, U(0));
     {
@@ -2292,10 +2314,10 @@ pub fn matrixMma6(s: kir.Storage, caps: Caps) Error!kir.Kernel {
         // 2 j + 1 (both halves), the d rows' d, each group's d * ad
         const suv = b.lds(.u32, R(b.add(R(b.shl(R(rb), 6)), R(b.shl(R(j), 4)))), SH.su, 4);
         var dv: [2]V = undefined;
-        for (0..2) |i| dv[i] = b.lds(.f32, R(b.shl(R(b.add(R(rd), U(@intCast(i)))), 2)), SH.d, 1);
+        for (0..2) |i| dv[i] = b.lds(.f32, R(rd4), SH.d + @as(u32, @intCast(4 * i)), 1);
         var ds: [MAX_TILE_GROUPS][2]V = undefined;
         for (0..MAX_TILE_GROUPS) |tg| {
-            const adv = b.lds(.f32, R(b.shl(R(g), 2)), SH.ad + @as(u32, @intCast(tg * 32)), 1);
+            const adv = b.lds(.f32, R(g4), SH.ad + @as(u32, @intCast(tg * 32)), 1);
             for (0..2) |i| ds[tg][i] = b.fmul(R(dv[i]), R(adv));
         }
         // step st = 4 sl + tg: slice sl's b fragments made at its first
@@ -2333,11 +2355,11 @@ pub fn matrixMma6(s: kir.Storage, caps: Caps) Error!kir.Kernel {
                         bh[sl][q] = b.bor(R(b.band(R(b.shr(R(pe), 7)), U(0x007f007f))), R(b.shl(R(b.band(R(b.shr(R(po), 7)), U(0x007f007f))), 8)));
                     }
                     // the d rows' scales 2 sl and 2 sl + 1, as f32
-                    for (0..2) |i| fsv[sl][i] = b.lds(.f32, R(b.shl(R(b.add(R(rd), U(@intCast(i)))), 6)), SH.fs + @as(u32, @intCast(8 * sl)), 2);
+                    for (0..2) |i| fsv[sl][i] = b.lds(.f32, R(rd64), SH.fs + @as(u32, @intCast(64 * i + 8 * sl)), 2);
                 }
                 const tb: u32 = @intCast(tg * 8 * AT);
                 for (0..2) |q| av[st][q] = b.lds(.u32, R(b.add(R(a_tok), R(c_off[q][sl / 4]))), SH.a + tb + @as(u32, @intCast(4 * (sl % 4))), 1);
-                fbv[st] = b.lds(.f32, R(b.shl(R(b.add(R(g), U(@intCast(tg * 8)))), 6)), SH.fb + @as(u32, @intCast(8 * sl)), 2);
+                fbv[st] = b.lds(.f32, R(g64), SH.fb + @as(u32, @intCast(512 * tg + 8 * sl)), 2);
                 q0[st] = b.k.mma(.s8u8, av[st][0], bq[sl][0], null);
                 l0[st] = b.k.mma(.s8u8, av[st][0], bl[sl][0], null);
                 h0[st] = b.k.mma(.s8u8, av[st][0], bh[sl][0], null);
