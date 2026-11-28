@@ -61,7 +61,12 @@ Rules for raise sites:
   different error is harmless.
 - Keep big buffers off the stack: the record formats into the Database's
   storage, and a value's text output uses `report.scratch`
-  (`message_scratch`).
+  (`message_scratch`). Put the describing code in a `noinline` function
+  called from the raise site, and do not wrap a hot or recursive function
+  (casts, input functions, evaluation) to describe its errors: the extra
+  frame lies on the statement -> executeQuery -> sourceRows -> catalog
+  view path that the 4 MiB stack gate measures (it already needs between
+  3968 and 4096 KiB in Debug on main).
 
 ## Wire format
 
