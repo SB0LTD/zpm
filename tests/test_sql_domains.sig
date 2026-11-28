@@ -534,6 +534,46 @@ fn collations() !void {
     try sameState(&.{"SELECT typname FROM pg_type WHERE typname IN ('dk','dn') ORDER BY 1"});
 }
 
+// ---- DROP OWNED / REASSIGN OWNED (wave 6 privileges lane) --------------------
+
+fn owned() !void {
+    reset();
+    try run("CREATE ROLE w6d_o");
+    try run("CREATE ROLE w6d_p");
+    try run("GRANT USAGE, CREATE ON SCHEMA public TO w6d_o, w6d_p");
+    try run("SET ROLE w6d_o");
+    try run("CREATE DOMAIN od AS INT CONSTRAINT od_pos CHECK (VALUE > 0)");
+    try run("CREATE DOMAIN od2 AS od");
+    try run("CREATE TYPE oe AS ENUM ('a', 'b')");
+    try run("CREATE TABLE ot(a od, b oe)");
+    try run("RESET ROLE");
+    try run("SET ROLE w6d_p");
+    try run("CREATE TABLE pt(x INT, a od, b oe, c od[])");
+    try run("CREATE DOMAIN pd AS od");
+    try run("RESET ROLE");
+    // Another role's columns and domain depend on the types (2BP01);
+    // CASCADE drops them with the types and their constraints.
+    try rejects("DROP OWNED BY w6d_o", error.DependentObjects);
+    try rejects("DROP OWNED BY w6d_o RESTRICT", error.DependentObjects);
+    try run("DROP OWNED BY w6d_o CASCADE");
+    try expect("SELECT typname FROM pg_type WHERE typname IN ('od', 'od2', 'oe', 'pd', '_od') ORDER BY 1", "");
+    try expect("SELECT relname FROM pg_class WHERE relname IN ('ot', 'pt') ORDER BY 1", "pt");
+    try expect("SELECT attname FROM pg_attribute WHERE attrelid = 'pt'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "x");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname = 'od_pos'", "0");
+    try run("GRANT USAGE, CREATE ON SCHEMA public TO w6d_o");
+    try run("SET ROLE w6d_o");
+    try run("CREATE DOMAIN od AS INT CONSTRAINT od_pos CHECK (VALUE > 0)");
+    try run("CREATE TABLE ot(a od)");
+    try run("RESET ROLE");
+    // REASSIGN OWNED moves the domain and its array type.
+    try run("REASSIGN OWNED BY w6d_o TO w6d_p");
+    try expect("SELECT t.typname, r.rolname FROM pg_type t JOIN pg_roles r ON r.oid = t.typowner WHERE t.typname IN ('od', '_od') ORDER BY 1", "_od|w6d_p;od|w6d_p");
+    try run("DROP OWNED BY w6d_p");
+    try expect("SELECT typname FROM pg_type WHERE typname IN ('od', '_od') ORDER BY 1", "");
+    try expect("SELECT count(*) FROM pg_constraint WHERE conname = 'od_pos'", "0");
+    try sameState(&.{ "SELECT relname FROM pg_class WHERE relname IN ('ot', 'pt') ORDER BY 1", "SELECT typname FROM pg_type WHERE typname IN ('od', 'od2', 'oe', 'pd') ORDER BY 1" });
+}
+
 // ---- crafted records ----------------------------------------------------------
 
 fn rejectRecord(bytes: []const u8, wanted: anyerror) !void {
@@ -718,6 +758,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "arrays", .run = &arrays },
         .{ .name = "usage", .run = &usage },
         .{ .name = "collations", .run = &collations },
+        .{ .name = "owned", .run = &owned },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

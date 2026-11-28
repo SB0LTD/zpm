@@ -9395,7 +9395,8 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (!O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
                 switch (o.kind) {
-                    .domain, .enum_type, .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
+                    .domain, .enum_type => try self.dropOwnedType(slot, index, s),
+                    .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
                     // A collation after the relations: what still uses it
                     // belongs to another role (2BP01, or dropped by CASCADE).
                     .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
@@ -9463,6 +9464,11 @@ pub fn Database(comptime config: Config) type {
                 }
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.data_type == .record and column.typmod > 0 and Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
+                    // A column of a domain (or its array type) or of an
+                    // enum the roles own (domains lane).
+                    if (column.domain != 0 and (Owned.has(self, roles, column.domain, snap) or Owned.has(self, roles, column.domain -% 1, snap))) return error.DependentObjects;
+                    if ((column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value) and column.typmod > 0 and
+                        Owned.has(self, roles, @intCast(column.typmod), snap)) return error.DependentObjects;
                 }
                 for (&self.objects.triggers) |*trigger| {
                     if (!trigger.live or trigger.table_oid != table.oid or !trigger.stamp.visible(snap)) continue;
@@ -9480,6 +9486,9 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| {
                 if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
                 if ((CO.userType(o.kind) or o.kind == .collation) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                // A domain over a type the roles own (domains lane).
+                if (o.kind == .domain and o.domain.version != 1 and o.domain.base_oid >= change_log.first_oid and
+                    (Owned.has(self, roles, o.domain.base_oid, snap) or Owned.has(self, roles, o.domain.base_oid -% 1, snap))) return error.DependentObjects;
                 if (o.kind == .server) {
                     if (self.catalog_objects.byOid(.fdw, o.target, snap)) |fdw| {
                         if (std.mem.indexOfScalar(u32, roles, self.catalog_objects.items[fdw].owner) != null) return error.DependentObjects;
@@ -9512,6 +9521,18 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, 1);
             self.objectDelete(slot, at, current);
             try self.dropObjectsOf(slot, oid, current);
+        }
+
+        /// A domain or enum type the roles own (domains lane): DROP DOMAIN /
+        /// TYPE ... CASCADE, so its constraints, grants and comment, the
+        /// domains over it and the columns of it go too (ownedDependents
+        /// refused other roles' dependents unless CASCADE was written).
+        fn dropOwnedType(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
+            const o = &self.catalog_objects.items[index];
+            if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+            if (o.kind == .domain) {
+                try self.collationCommand(slot, &.{ "DROP DOMAIN ", null, " CASCADE" }, &.{o.name.slice()}, o.target);
+            } else try self.collationCommand(slot, &.{ "DROP TYPE ", null, " CASCADE" }, &.{o.name.slice()}, o.target);
         }
 
         /// DROP of a type, statistics object, publication, server or wrapper
