@@ -631,6 +631,9 @@ pub const Error = error{
     InvalidArgumentForWidthBucket,
     /// SQLSTATE 42712: a JSON_TABLE column or path name used twice.
     DuplicateAlias,
+    /// SQLSTATE 22031: a jsonpath datetime method's input is not a string
+    /// or matches no datetime format.
+    InvalidArgumentForSqlJsonDatetimeFunction,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent

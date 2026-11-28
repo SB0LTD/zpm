@@ -14,6 +14,7 @@
 //! 22008 for out-of-range fields, 22P02 when no digits remain, 22003 when
 //! the value exceeds the template's precision, 42601 for two decimal points.
 //! All loops are bounded by the template and input and call the checkpoint.
+const std = @import("std");
 const types = @import("types.sig");
 const temporal = @import("temporal.sig");
 const Error = types.Error;
@@ -183,6 +184,12 @@ const Fields = struct {
     us: i64 = 0,
     pm: i64 = 0,
     twelve: bool = false,
+    // SQL/JSON (standard mode) zone and fraction fields.
+    tzsign: i64 = 0,
+    tzh: i64 = 0,
+    tzm: i64 = 0,
+    /// The FFn precision, 0 when none was used.
+    ff: i64 = 0,
 };
 
 /// from_char_set_int: a field set twice to different values is 22007.
@@ -404,6 +411,320 @@ fn fromChar(input: []const u8, template: []const u8, out: *Fields, control: Cont
     }
 }
 
+// ---- SQL/JSON datetime templates (parse_datetime, standard mode) --------
+
+pub const DatetimeKind = enum(u8) { date, time, timetz, timestamp, timestamptz };
+
+/// A parsed SQL/JSON datetime: `value` is days (date), microseconds of
+/// the day (time, timetz), local microseconds (timestamp) or UTC
+/// microseconds (timestamptz); `tz` is seconds WEST of UTC (timetz,
+/// timestamptz); `typmod` the FFn precision or -1.
+pub const Datetime = struct { kind: DatetimeKind, value: i64, tz: i32 = 0, typmod: i32 = -1 };
+
+const StdKey = enum { other, tzh, tzm, tz, of, ff };
+
+/// One node of a standard-mode template (parse_format with STD_FLAG):
+/// keywords, the separators `-./,':; ` and double-quoted literals.
+const StdNode = struct {
+    kind: NodeKind = .end,
+    keyword: Keyword = undefined,
+    std: StdKey = .other,
+    ff: u8 = 0,
+    fill: bool = false,
+    th: bool = false,
+    /// The literal / separator character (CHAR, SEPARATOR, SPACE).
+    char: []const u8 = "",
+};
+
+const StdTemplate = struct {
+    text: []const u8,
+    at: usize = 0,
+    quoted: bool = false,
+
+    fn next(self: *StdTemplate) Error!StdNode {
+        const text = self.text;
+        while (true) {
+            if (self.quoted) {
+                if (self.at >= text.len) {
+                    self.quoted = false;
+                    return .{};
+                }
+                if (text[self.at] == '"') {
+                    self.at += 1;
+                    self.quoted = false;
+                    continue;
+                }
+                if (text[self.at] == '\\' and self.at + 1 < text.len) self.at += 1;
+                const width = utf8Width(text, self.at);
+                const node: StdNode = .{ .kind = .char, .char = text[self.at..][0..width] };
+                self.at += width;
+                return node;
+            }
+            if (self.at >= text.len) return .{};
+            const plain = nodeAt(text, self.at);
+            switch (plain.kind) {
+                .end => return .{},
+                .skip => {
+                    self.at += plain.width;
+                    continue;
+                },
+                .action => {
+                    var node: StdNode = .{ .kind = .action, .keyword = plain.keyword, .fill = plain.fill, .th = plain.th };
+                    if (plain.keyword.key == .unsupported) {
+                        const name = plain.keyword.name;
+                        if (name.len == 3 and (name[0] == 'F' or name[0] == 'f')) {
+                            node.std = .ff;
+                            node.ff = name[2] - '0';
+                        } else if (types.keyword(name, "tzh")) {
+                            node.std = .tzh;
+                        } else if (types.keyword(name, "tzm")) {
+                            node.std = .tzm;
+                        } else if (types.keyword(name, "tz")) {
+                            node.std = .tz;
+                        } else if (types.keyword(name, "of")) {
+                            node.std = .of;
+                        } else return error.UnsupportedStatement;
+                    }
+                    self.at += plain.width;
+                    return node;
+                },
+                else => {
+                    const byte = text[self.at];
+                    if (byte == '"') {
+                        self.at += 1;
+                        self.quoted = true;
+                        continue;
+                    }
+                    // Standard mode allows only these separators.
+                    if (std.mem.indexOfScalar(u8, "-./,':; ", byte) == null) return error.InvalidDatetimeFormat;
+                    const node: StdNode = .{ .kind = if (byte == ' ') .space else .separator, .char = text[self.at..][0..1] };
+                    self.at += 1;
+                    return node;
+                },
+            }
+        }
+    }
+};
+
+/// is_next_separator for a standard-mode node: the following node is not
+/// a digit field.
+fn stdNextIsSeparator(node: StdNode, after: StdTemplate) Error!bool {
+    if (node.th) return true;
+    var probe = after;
+    const next = try probe.next();
+    return switch (next.kind) {
+        .end, .skip => true,
+        .action => !next.keyword.digits,
+        else => !(next.char.len == 1 and digit(next.char[0])),
+    };
+}
+
+/// from_char_parse_int_len in standard mode: spaces, then an integer of
+/// exactly `len` characters, or all digits when slurping.
+fn stdInt(input: []const u8, at: *usize, len: usize, slurp: bool) Error!i64 {
+    while (at.* < input.len and input[at.*] == ' ') at.* += 1;
+    return parseInt(input, at, len, slurp);
+}
+
+/// DCH_from_char in standard mode (FX on, separators and literals must
+/// match, nothing may remain on either side).
+fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8, control: Control) Error!void {
+    var t: StdTemplate = .{ .text = template };
+    var s: usize = 0;
+    while (true) {
+        try tick(control);
+        const node = try t.next();
+        if (node.kind == .end) break;
+        if (s >= input.len) return error.InvalidDatetimeFormat;
+        switch (node.kind) {
+            .space, .separator, .char => {
+                if (input.len - s < node.char.len or !types.same(input[s..][0..node.char.len], node.char)) return error.InvalidDatetimeFormat;
+                s += node.char.len;
+                continue;
+            },
+            else => {},
+        }
+        const slurp = node.fill or try stdNextIsSeparator(node, t);
+        switch (node.std) {
+            .tzh, .of, .tz => {
+                if (node.std == .tz) {
+                    // A UTC abbreviation; otherwise the numeric OF form.
+                    var matched = false;
+                    for ([_][]const u8{ "UTC", "GMT", "UT", "Z" }) |abbrev| {
+                        if (input.len - s >= abbrev.len and std.ascii.eqlIgnoreCase(input[s..][0..abbrev.len], abbrev)) {
+                            s += abbrev.len;
+                            out.tzsign = 1;
+                            out.tzh = 0;
+                            out.tzm = 0;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) {
+                        flags.* |= 4;
+                        continue;
+                    }
+                    if (std.ascii.isAlphabetic(input[s])) return error.InvalidDatetimeFormat;
+                }
+                if (input[s] == '+' or input[s] == '-' or input[s] == ' ') {
+                    out.tzsign = if (input[s] == '-') -1 else 1;
+                    s += 1;
+                } else out.tzsign = 1;
+                out.tzh = try stdInt(input, &s, 2, slurp);
+                if (node.std != .tzh and s < input.len and input[s] == ':') {
+                    s += 1;
+                    out.tzm = try stdInt(input, &s, 2, true);
+                }
+                flags.* |= 4;
+            },
+            .tzm => {
+                if (out.tzsign == 0) out.tzsign = 1;
+                out.tzm = try stdInt(input, &s, 2, slurp);
+                flags.* |= 4;
+            },
+            .ff => {
+                const start = s;
+                const value = try stdInt(input, &s, node.ff, slurp);
+                const used = s - start;
+                const scales = [_]i64{ 1, 100000, 10000, 1000, 100, 10, 1 };
+                try setField(&out.us, value * scales[@min(used, 6)]);
+                out.ff = node.ff;
+                flags.* |= 2;
+            },
+            .other => {
+                const len = node.keyword.len;
+                switch (node.keyword.key) {
+                    .fx, .q => {},
+                    .am, .ampm_long, .hh, .hh12, .hh24, .mi, .ss, .ssss, .ms, .us => flags.* |= 2,
+                    else => flags.* |= 1,
+                }
+                switch (node.keyword.key) {
+                    .unsupported => return error.UnsupportedStatement,
+                    .fx => {},
+                    .am => {
+                        const value = try seqSearch(input, &s, &.{ "am", "pm", "AM", "PM" });
+                        try setField(&out.pm, @mod(value, 2));
+                        out.twelve = true;
+                    },
+                    .ampm_long => {
+                        const value = try seqSearch(input, &s, &.{ "a.m.", "p.m.", "A.M.", "P.M." });
+                        try setField(&out.pm, @mod(value, 2));
+                        out.twelve = true;
+                    },
+                    .ad => try setField(&out.bc, @mod(try seqSearch(input, &s, &.{ "ad", "bc", "AD", "BC" }), 2)),
+                    .adbc_long => try setField(&out.bc, @mod(try seqSearch(input, &s, &.{ "a.d.", "b.c.", "A.D.", "B.C." }), 2)),
+                    .month => try setField(&out.mm, try seqSearch(input, &s, &month_names) + 1),
+                    .mon => try setField(&out.mm, try seqSearch(input, &s, &month_abbrevs) + 1),
+                    .day => try setField(&out.d, try seqSearch(input, &s, &day_names) + 1),
+                    .dy => try setField(&out.d, try seqSearch(input, &s, &day_abbrevs) + 1),
+                    .y_yyy => {
+                        const thousands = strtol(input, s, input.len);
+                        if (thousands.end == s or thousands.end >= input.len or input[thousands.end] != ',') return error.InvalidDatetimeFormat;
+                        const rest = strtol(input, thousands.end + 1, @min(input.len, thousands.end + 4));
+                        if (rest.end == thousands.end + 1) return error.InvalidDatetimeFormat;
+                        try setField(&out.year, thousands.value * 1000 + rest.value);
+                        out.yysz = 4;
+                        s = rest.end;
+                    },
+                    else => {
+                        const start = s;
+                        const value = try stdInt(input, &s, len, slurp);
+                        const used = s - start;
+                        switch (node.keyword.key) {
+                            .yyyy => {
+                                try setField(&out.year, value);
+                                out.yysz = 4;
+                            },
+                            .yyy, .yy, .y => {
+                                try setField(&out.year, if (used < 4) adjustYear(value) else value);
+                                out.yysz = switch (node.keyword.key) {
+                                    .yyy => 3,
+                                    .yy => 2,
+                                    else => 1,
+                                };
+                            },
+                            .cc => try setField(&out.cc, value),
+                            .mm => try setField(&out.mm, value),
+                            .dd => try setField(&out.dd, value),
+                            .ddd => try setField(&out.ddd, value),
+                            .d => try setField(&out.d, value),
+                            .j => try setField(&out.j, value),
+                            .q => {},
+                            .w => try setField(&out.w, value),
+                            .ww => try setField(&out.ww, value),
+                            .hh, .hh12 => {
+                                try setField(&out.hh, value);
+                                out.twelve = true;
+                            },
+                            .hh24 => try setField(&out.hh, value),
+                            .mi => try setField(&out.mi, value),
+                            .ss => try setField(&out.ss, value),
+                            .ssss => try setField(&out.ssss, value),
+                            .ms => try setField(&out.ms, value * @as(i64, if (used == 1) 100 else if (used == 2) 10 else 1)),
+                            .us => try setField(&out.us, value * @as(i64, switch (used) {
+                                1 => 100000,
+                                2 => 10000,
+                                3 => 1000,
+                                4 => 100,
+                                5 => 10,
+                                else => 1,
+                            })),
+                            else => unreachable,
+                        }
+                    },
+                }
+                skipTh(input, &s, Node{ .th = node.th });
+            },
+        }
+    }
+    while (s < input.len and space(input[s])) s += 1;
+    if (s < input.len) return error.InvalidDatetimeFormat;
+}
+
+/// parse_datetime(text, template, strict): the value in the best fitting
+/// type for the template's fields (dated / timed / zoned).
+pub fn parseDatetime(input: []const u8, template: []const u8, control: Control) Error!Datetime {
+    var f: Fields = .{};
+    var flags: u8 = 0;
+    try fromCharStd(input, template, &f, &flags, control);
+    const tm = try assemble(&f);
+    const typmod: i32 = if (f.ff != 0) @intCast(f.ff) else -1;
+    // gmtoffset, seconds west of UTC.
+    const west: i64 = if (f.tzsign != 0) (if (f.tzsign > 0) -1 else @as(i64, 1)) * (f.tzh * 3600 + f.tzm * 60) else 0;
+    if (west <= -16 * 3600 or west >= 16 * 3600) return error.InvalidTimeZoneDisplacement;
+    const dated = flags & 1 != 0;
+    const timed = flags & 2 != 0;
+    const zoned = flags & 4 != 0;
+    if (dated and timed) {
+        const local = try toLocalTimestamp(tm);
+        if (zoned) {
+            const utc = local + west * temporal.usecs_per_second;
+            if (!temporal.validTimestamp(utc)) return error.DatetimeFieldOverflow;
+            return .{ .kind = .timestamptz, .value = temporal.roundTimestamp(utc, typmod), .tz = @intCast(west), .typmod = typmod };
+        }
+        return .{ .kind = .timestamp, .value = temporal.roundTimestamp(local, typmod), .typmod = typmod };
+    }
+    if (dated) {
+        if (zoned) return error.InvalidDatetimeFormat;
+        return .{ .kind = .date, .value = try toDate(tm) };
+    }
+    if (timed) {
+        const time = ((tm.hour * 60 + tm.minute) * 60 + tm.second) * temporal.usecs_per_second + tm.usec;
+        const rounded = roundTime(time, typmod);
+        if (zoned) return .{ .kind = .timetz, .value = rounded, .tz = @intCast(west), .typmod = typmod };
+        return .{ .kind = .time, .value = rounded, .typmod = typmod };
+    }
+    return error.InvalidDatetimeFormat;
+}
+
+/// AdjustTimeForTypmod: round half up to `precision` digits.
+pub fn roundTime(us: i64, precision: i32) i64 {
+    if (precision < 0 or precision >= 6) return us;
+    var scale: i64 = 1;
+    for (0..@intCast(6 - precision)) |_| scale *= 10;
+    return @divTrunc(us + @divTrunc(scale, 2), scale) * scale;
+}
+
 /// adjust_partial_year_to_2020.
 fn adjustYear(year: i64) i64 {
     if (year < 70) return year + 2000;
@@ -429,6 +750,12 @@ pub const Parsed = struct { year: i64, month: i64, day: i64, hour: i64, minute: 
 pub fn parseTimestamp(input: []const u8, template: []const u8, control: Control) Error!Parsed {
     var f: Fields = .{};
     if (template.len != 0) try fromChar(input, template, &f, control);
+    return assemble(&f);
+}
+
+/// do_to_timestamp's field assembly and validation.
+fn assemble(fields: *const Fields) Error!Parsed {
+    var f = fields.*;
     var tm: Parsed = .{ .year = 0, .month = 1, .day = 1, .hour = 0, .minute = 0, .second = 0, .usec = 0 };
     var has_year = false;
     var has_month = false;

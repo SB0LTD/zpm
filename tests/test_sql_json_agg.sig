@@ -441,7 +441,8 @@ fn jsonPath() !void {
     try rejects("SELECT jsonb_path_query_first('2.5', '$.boolean()')", error.NonNumericSqlJsonItem);
     // keyvalue() and like_regex (wave 4 text-json; native PostgreSQL 18.7).
     try expect("SELECT jsonb_path_query_first('{}', '$.keyvalue()')", "NULL");
-    try rejects("SELECT jsonb_path_query_first('\"2024-01-01\"', '$.datetime()')", error.UnsupportedStatement);
+    // Datetime methods (wave 5; native PostgreSQL 18.7).
+    try expect("SELECT jsonb_path_query_first('\"2024-01-01\"', '$.datetime()')", "\"2024-01-01\"");
     // .** levels, filters, exists, starts with, comparison semantics.
     try expect("SELECT jsonb_path_query_array('{\"a\":{\"b\":{\"c\":1}}}', '$.**.c'), jsonb_path_query_array('{\"a\":{\"b\":{\"c\":1}}}', '$.**{2}'), jsonb_path_query_array('{\"a\":{\"b\":{\"c\":1}}}', '$.**{last}')", "[1]|[{\"c\": 1}]|[1]");
     try expect("SELECT jsonb_path_query_array('{\"a\":{\"b\":1}}', '$.**'), jsonb_path_query_array('{\"a\":[1,{\"b\":2}]}', '$.**{1 to 2}')", "[{\"a\": {\"b\": 1}}, {\"b\": 1}, 1]|[[1, {\"b\": 2}], 1, {\"b\": 2}]");

@@ -2862,6 +2862,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "Syntax")) return "42601";
     if (equal(name, "InvalidArgumentForWidthBucket")) return "2201G";
     if (equal(name, "DuplicateAlias")) return "42712";
+    if (equal(name, "InvalidArgumentForSqlJsonDatetimeFunction")) return "22031";
     if (equal(name, "UnsupportedStatement") or equal(name, "UnsupportedMessage") or equal(name, "UnsupportedProtocol") or equal(name, "UnsupportedEncoding") or equal(name, "UnsupportedBinaryType")) return "0A000";
     return null;
 }

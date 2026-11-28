@@ -199,7 +199,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     if (args.any_null) return .null_value;
                     const silent = n.func == .jsonb_path_exists_op or n.func == .jsonb_path_match_op or (args.count > 3 and args.cells[3].boolean);
                     const vars: ?[]const u8 = if (args.count > 2) args.cells[2].jsonb.slice() else null;
-                    return pathCall(n.func, args.cells[0].jsonb.slice(), args.cells[1].text.slice(), vars, silent, ctx.session);
+                    return pathCall(n.func, args.cells[0].jsonb.slice(), args.cells[1].text.slice(), vars, silent, timeZoneCall(ctx, n), ctx.session);
                 },
                 else => return error.UnsupportedStatement,
             }
@@ -228,13 +228,21 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// jsonb_path_*_tz: the call's name ends in `_tz`.
+        fn timeZoneCall(ctx: *const E.Context, n: *const ast.Node) bool {
+            var buffer: [64]u8 = undefined;
+            const name = identifier(ctx, n.name, &buffer) catch return false;
+            return name.len > 3 and types.same(name[name.len - 3 ..], "_tz");
+        }
+
         /// One SQL/JSON path evaluation (jsonb_path_* and @? / @@): a
         /// silent call turns suppressible errors into NULL.
-        pub fn pathCall(func: ast.Func, document: []const u8, text: []const u8, vars: ?[]const u8, silent: bool, session: *const value.Session) Error!V.Cell {
+        pub fn pathCall(func: ast.Func, document: []const u8, text: []const u8, vars: ?[]const u8, silent: bool, use_tz: bool, session: *const value.Session) Error!V.Cell {
             var path: JP.P = undefined;
             try path.parse(text, session.control);
             var context: JP.Context = undefined;
             try JP.init(&context, &path, document, vars, session.control, session);
+            context.use_tz = use_tz;
             var out: J.Buffer = .{};
             var header: usize = 0;
             var state: Collect = .{ .out = &out, .mode = switch (func) {
@@ -309,6 +317,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try path.parse(args.cells[1].text.slice(), session.control);
             var evaluation: JP.Context = undefined;
             try JP.init(&evaluation, &path, args.cells[0].jsonb.slice(), vars, session.control, session);
+            evaluation.use_tz = timeZoneCall(ctx, n);
             var state: RowState = .{ .context = context, .row = row };
             const sink: JP.Sink = .{ .context = &state, .emit = rowItemEmit };
             _ = JP.run(&evaluation, &sink) catch |err| {

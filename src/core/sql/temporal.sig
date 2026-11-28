@@ -509,6 +509,45 @@ pub fn formatTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
     return out.slice();
 }
 
+/// JsonEncodeDateTime (XSD style) of a SQL/JSON datetime: kind 0 date
+/// `YYYY-MM-DD`, 1 time `HH:MM:SS[.f]`, 2 timetz with `+HH:MM[:SS]`, 3
+/// timestamp `YYYY-MM-DDTHH:MM:SS[.f]`, 4 timestamptz shown at its own
+/// offset (`tz_west` seconds west of UTC); BC years end in ` BC`.
+pub fn formatXsd(kind: u8, value: i64, tz_west: i32, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    switch (kind) {
+        0 => return formatDate(@intCast(value), buffer),
+        1, 2 => writeTime(&out, value),
+        else => {
+            if (value == timestamp_no_end) return copyText(buffer, "infinity");
+            if (value == timestamp_no_begin) return copyText(buffer, "-infinity");
+            const local = if (kind == 4) value - @as(i64, tz_west) * usecs_per_second else value;
+            const days = @divFloor(local, usecs_per_day);
+            const civil = civilOf(days);
+            writeDate(&out, civil);
+            out.byte('T');
+            writeTime(&out, local - days * usecs_per_day);
+            if (kind == 4) xsdZone(&out, tz_west);
+            if (civil.year <= 0) out.text(" BC");
+            return out.slice();
+        },
+    }
+    if (kind == 2) xsdZone(&out, tz_west);
+    return out.slice();
+}
+
+fn xsdZone(out: *Out, tz_west: i32) void {
+    out.byte(if (tz_west <= 0) '+' else '-');
+    const magnitude: u64 = @abs(tz_west);
+    out.number(magnitude / 3600, 2);
+    out.byte(':');
+    out.number((magnitude / 60) % 60, 2);
+    if (magnitude % 60 != 0) {
+        out.byte(':');
+        out.number(magnitude % 60, 2);
+    }
+}
+
 /// IntervalStyle postgres (EncodeInterval).
 pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
     var out: Out = .{ .bytes = buffer };

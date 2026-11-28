@@ -14,8 +14,11 @@
 //! type(), size(), double(), ceiling(), floor(), abs(), number(),
 //! string(), boolean(), integer(), bigint() and decimal(p, s); arithmetic
 //! + - * / % and unary +/-; predicates == != <> < <= > >=, && || !,
-//! exists(), (...) is unknown and starts with. keyvalue(), the datetime
-//! methods and like_regex parse and print but evaluate to 0A000.
+//! exists(), (...) is unknown and starts with, keyvalue(), like_regex and
+//! the datetime methods datetime([template]), date(), time([p]),
+//! time_tz([p]), timestamp([p]) and timestamp_tz([p]) (wave 5: typed
+//! datetime items compared as PostgreSQL's compareDatetime does, shown as
+//! XSD strings; conversions needing the session zone only in *_tz).
 //!
 //! Evaluation streams items depth-first into a sink, as jsonpath_exec.c
 //! does with its found lists: lax mode unwraps arrays for member
@@ -34,6 +37,9 @@ const value_module = @import("value.sig");
 const float_text = @import("float_text.sig");
 const expr_module = @import("expr.sig");
 const regex = @import("regex.sig");
+const temporal = @import("temporal.sig");
+const time_of_day = @import("time_of_day.sig");
+const formats = @import("functions_format.sig");
 const Error = types.Error;
 
 pub const none: u16 = 0xffff;
@@ -1158,7 +1164,7 @@ pub fn suppressible(err: Error) bool {
     return switch (err) {
         error.SqlJsonArrayNotFound, error.SqlJsonMemberNotFound, error.SqlJsonObjectNotFound, error.InvalidSqlJsonSubscript,
         error.SingletonSqlJsonItemRequired, error.NonNumericSqlJsonItem, error.SqlJsonNumberNotFound, error.SqlJsonScalarRequired,
-        error.SqlJsonItemCannotBeCast, error.DivisionByZero, error.NumericValueOutOfRange => true,
+        error.SqlJsonItemCannotBeCast, error.DivisionByZero, error.NumericValueOutOfRange, error.InvalidArgumentForSqlJsonDatetimeFunction => true,
         else => false,
     };
 }
@@ -1173,8 +1179,12 @@ pub fn Engine(comptime config: types.Config) type {
         pub const Documents = J;
 
         /// One SQL/JSON item: an encoded JSONB value at `at` of `bytes`
-        /// (the document, the vars object or the scratch buffer).
-        pub const Item = struct { bytes: []const u8, at: usize };
+        /// (the document, the vars object or the scratch buffer). A
+        /// datetime item (the datetime methods) is its XSD text as a JSONB
+        /// string plus its typed value in `dt`, so outputs see a string.
+        pub const Item = struct { bytes: []const u8, at: usize, dt: Datetime = .{} };
+
+        pub const Datetime = struct { kind: ?formats.DatetimeKind = null, value: i64 = 0, tz: i32 = 0 };
 
         pub const Sink = struct {
             context: ?*anyopaque = null,
@@ -1211,6 +1221,9 @@ pub fn Engine(comptime config: types.Config) type {
             base_at: usize = 0,
             base_id: i64 = 0,
             next_object_id: i64 = 1,
+            /// The *_tz functions: datetime conversions may use the session
+            /// time zone.
+            use_tz: bool = false,
         };
 
         /// Parses and prints `text` (jsonpath_in + jsonpath_out).
@@ -1583,7 +1596,7 @@ pub fn Engine(comptime config: types.Config) type {
             if (item.bytes.ptr == &ctx.scratch.bytes) {
                 const start = ctx.kept.len;
                 try ctx.kept.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
-                item = .{ .bytes = ctx.kept.bytes[0..], .at = start };
+                item = .{ .bytes = ctx.kept.bytes[0..], .at = start, .dt = emitted.dt };
             }
             if (collector.unwrap and tagOf(item) == .array) {
                 var members = jsonb.Members.init(item.bytes, item.at);
@@ -1673,6 +1686,13 @@ pub fn Engine(comptime config: types.Config) type {
                 .type => {
                     const at = ctx.scratch.len;
                     defer ctx.scratch.len = at;
+                    if (item.dt.kind) |kind| return next(ctx, node, try stringItem(ctx, switch (kind) {
+                        .date => "date",
+                        .time => "time without time zone",
+                        .timetz => "time with time zone",
+                        .timestamp => "timestamp without time zone",
+                        .timestamptz => "timestamp with time zone",
+                    }), sink);
                     const name: []const u8 = switch (tag) {
                         .null_value => "null",
                         .false_value, .true_value => "boolean",
@@ -1696,7 +1716,7 @@ pub fn Engine(comptime config: types.Config) type {
                     const value = N.fromInt(size);
                     return next(ctx, node, try numberItem(ctx, &value), sink);
                 },
-                .datetime, .date, .time, .time_tz, .timestamp, .timestamp_tz => return error.UnsupportedStatement,
+                .datetime, .date, .time, .time_tz, .timestamp, .timestamp_tz => if (!(unwrap and tag == .array)) return datetimeMethod(ctx, node, item, sink),
                 .keyvalue => if (!(unwrap and tag == .array)) return keyValue(ctx, node, item, sink),
                 else => {},
             }
@@ -1806,6 +1826,203 @@ pub fn Engine(comptime config: types.Config) type {
                 else => return error.UnsupportedStatement,
             }
             return next(ctx, node, result, sink);
+        }
+
+        /// The ISO formats .datetime() and the typed methods try in order
+        /// (jsonpath_exec.c executeDateTimeMethod).
+        const iso_formats = [_][]const u8{
+            "yyyy-mm-dd",                     "HH24:MI:SS.USTZ",                  "HH24:MI:SSTZ",
+            "HH24:MI:SS.US",                  "HH24:MI:SS",                       "yyyy-mm-dd HH24:MI:SS.USTZ",
+            "yyyy-mm-dd HH24:MI:SSTZ",        "yyyy-mm-dd\"T\"HH24:MI:SS.USTZ", "yyyy-mm-dd\"T\"HH24:MI:SSTZ",
+            "yyyy-mm-dd HH24:MI:SS.US",       "yyyy-mm-dd HH24:MI:SS",            "yyyy-mm-dd\"T\"HH24:MI:SS.US",
+            "yyyy-mm-dd\"T\"HH24:MI:SS",
+        };
+
+        /// checkTimezoneIsUsedForCast: a conversion that needs the session
+        /// time zone is 0A000 outside the *_tz functions.
+        fn needsZone(ctx: *const Context) Error!void {
+            if (!ctx.use_tz) return error.UnsupportedStatement;
+        }
+
+        /// Seconds west of UTC the session zone has at local time `local`.
+        fn sessionWest(ctx: *const Context, local: i64) Error!i32 {
+            const utc = try temporal.toUtc(&ctx.session.zone, local);
+            return @intCast(@divFloor(utc - local, temporal.usecs_per_second));
+        }
+
+        /// .datetime([template]), .date(), .time([p]), .time_tz([p]),
+        /// .timestamp([p]) and .timestamp_tz([p]) of a string: the value
+        /// in its best fitting type, converted to the method's type.
+        fn datetimeMethod(ctx: *Context, node: *const Node, item: Item, sink: *const Sink) Error!bool {
+            if (tagOf(item) != .string or item.dt.kind != null) return error.InvalidArgumentForSqlJsonDatetimeFunction;
+            const text = stringOf(item);
+            var precision: i32 = -1;
+            var parsed: formats.Datetime = undefined;
+            if (node.method == .datetime and node.a != none) {
+                parsed = try formats.parseDatetime(text, ctx.path.bytes(&ctx.path.nodes[node.a]), ctx.control);
+            } else {
+                if (node.method != .datetime and node.method != .date and node.a != none) {
+                    const value = N.parse(ctx.path.bytes(&ctx.path.nodes[node.a])) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;
+                    const whole = N.toInt(&value, -2147483648, 2147483647) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;
+                    if (whole < 0) return error.InvalidParameterValue;
+                    // Above 6 is reduced to 6 (PostgreSQL warns).
+                    precision = @intCast(@min(whole, 6));
+                }
+                var found = false;
+                for (iso_formats) |format| {
+                    parsed = formats.parseDatetime(text, format, ctx.control) catch |err| {
+                        if (err == error.QueryCanceled) return err;
+                        continue;
+                    };
+                    found = true;
+                    break;
+                }
+                if (!found) return error.InvalidArgumentForSqlJsonDatetimeFunction;
+            }
+            var result: Datetime = .{ .kind = parsed.kind, .value = parsed.value, .tz = parsed.tz };
+            switch (node.method) {
+                .date => switch (parsed.kind) {
+                    .date => {},
+                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .timestamp => result.value = @divFloor(parsed.value, temporal.usecs_per_day),
+                    .timestamptz => {
+                        try needsZone(ctx);
+                        result.value = @divFloor(temporal.toLocal(&ctx.session.zone, parsed.value), temporal.usecs_per_day);
+                    },
+                },
+                .time => switch (parsed.kind) {
+                    .date => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .time => {},
+                    .timetz => try needsZone(ctx),
+                    .timestamp => result.value = @mod(parsed.value, temporal.usecs_per_day),
+                    .timestamptz => {
+                        try needsZone(ctx);
+                        result.value = @mod(temporal.toLocal(&ctx.session.zone, parsed.value), temporal.usecs_per_day);
+                    },
+                },
+                .time_tz => switch (parsed.kind) {
+                    .date, .timestamp => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .time => {
+                        try needsZone(ctx);
+                        const now = ctx.session.transaction_us orelse ctx.session.statement_us orelse 0;
+                        const today = @divFloor(temporal.toLocal(&ctx.session.zone, now), temporal.usecs_per_day);
+                        result.tz = try sessionWest(ctx, today * temporal.usecs_per_day + parsed.value);
+                    },
+                    .timetz => {},
+                    .timestamptz => {
+                        // timestamptz_timetz: the session zone's local time.
+                        const local = temporal.toLocal(&ctx.session.zone, parsed.value);
+                        result.value = @mod(local, temporal.usecs_per_day);
+                        result.tz = @intCast(@divFloor(parsed.value - local, temporal.usecs_per_second));
+                    },
+                },
+                .timestamp => switch (parsed.kind) {
+                    .date => result.value = try temporal.dateToTimestamp(@intCast(parsed.value)),
+                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .timestamp => {},
+                    .timestamptz => {
+                        try needsZone(ctx);
+                        result.value = temporal.toLocal(&ctx.session.zone, parsed.value);
+                    },
+                },
+                .timestamp_tz => switch (parsed.kind) {
+                    .date => {
+                        try needsZone(ctx);
+                        const local = try temporal.dateToTimestamp(@intCast(parsed.value));
+                        result.tz = try sessionWest(ctx, local);
+                        result.value = local + @as(i64, result.tz) * temporal.usecs_per_second;
+                    },
+                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .timestamp => {
+                        try needsZone(ctx);
+                        result.tz = try sessionWest(ctx, parsed.value);
+                        result.value = parsed.value + @as(i64, result.tz) * temporal.usecs_per_second;
+                    },
+                    .timestamptz => {},
+                },
+                else => {},
+            }
+            if (node.method != .datetime) result.kind = switch (node.method) {
+                .date => .date,
+                .time => .time,
+                .time_tz => .timetz,
+                .timestamp => .timestamp,
+                else => .timestamptz,
+            };
+            if (precision >= 0) switch (result.kind.?) {
+                .time, .timetz => result.value = formats.roundTime(result.value, precision),
+                .timestamp, .timestamptz => result.value = temporal.roundTimestamp(result.value, precision),
+                .date => {},
+            };
+            if (result.kind.? == .timestamp or result.kind.? == .timestamptz) {
+                if (!temporal.validTimestamp(result.value)) return error.DatetimeFieldOverflow;
+            }
+            var buffer: [64]u8 = undefined;
+            const shown = temporal.formatXsd(@intFromEnum(result.kind.?), result.value, result.tz, &buffer);
+            const at = ctx.scratch.len;
+            defer ctx.scratch.len = at;
+            var out = try stringItem(ctx, shown);
+            out.dt = result;
+            return next(ctx, node, out, sink);
+        }
+
+        /// compareDatetime: date / timestamp / timestamptz compare with each
+        /// other and time / timetz with each other (conversions that need
+        /// the session zone are 0A000 outside the *_tz functions); a
+        /// datetime against anything else is unknown (NULL is false).
+        fn compareDatetimes(ctx: *const Context, op: Kind, a: Item, b: Item) Error!Tri {
+            const x = a.dt.kind orelse return if (classOf(a) == .null_value) (if (op == .ne) .true_value else .false_value) else .unknown;
+            const y = b.dt.kind orelse return if (classOf(b) == .null_value) (if (op == .ne) .true_value else .false_value) else .unknown;
+            const dated_x = x == .date or x == .timestamp or x == .timestamptz;
+            const dated_y = y == .date or y == .timestamp or y == .timestamptz;
+            if (dated_x != dated_y) return .unknown;
+            var order: i8 = 0;
+            if (dated_x) {
+                // Each side as UTC-comparable microseconds.
+                const left = try instant(ctx, x, a.dt, y);
+                const right = try instant(ctx, y, b.dt, x);
+                order = if (left < right) -1 else if (left > right) 1 else 0;
+            } else {
+                var p: time_of_day.TimeTz = .{ .us = a.dt.value, .zone = a.dt.tz };
+                var q: time_of_day.TimeTz = .{ .us = b.dt.value, .zone = b.dt.tz };
+                if (x == .time and y == .time) {
+                    order = if (p.us < q.us) -1 else if (p.us > q.us) 1 else 0;
+                } else {
+                    if (x == .time) p.zone = try timeZoneOf(ctx, p.us);
+                    if (y == .time) q.zone = try timeZoneOf(ctx, q.us);
+                    order = time_of_day.compareTimeTz(p, q);
+                }
+            }
+            const result = switch (op) {
+                .eq => order == 0,
+                .ne => order != 0,
+                .lt => order < 0,
+                .gt => order > 0,
+                .le => order <= 0,
+                else => order >= 0,
+            };
+            return if (result) .true_value else .false_value;
+        }
+
+        /// time -> timetz in the session zone (castTimeToTimeTz).
+        fn timeZoneOf(ctx: *const Context, us: i64) Error!i32 {
+            try needsZone(ctx);
+            const now = ctx.session.transaction_us orelse ctx.session.statement_us orelse 0;
+            const today = @divFloor(temporal.toLocal(&ctx.session.zone, now), temporal.usecs_per_day);
+            return sessionWest(ctx, today * temporal.usecs_per_day + us);
+        }
+
+        /// A dated value for comparison with `other`: dates and timestamps
+        /// stay local unless the other side is a timestamptz.
+        fn instant(ctx: *const Context, kind: formats.DatetimeKind, value: Datetime, other: formats.DatetimeKind) Error!i64 {
+            const local: i64 = switch (kind) {
+                .date => (try temporal.dateToTimestamp(@intCast(value.value))),
+                .timestamp => value.value,
+                else => return value.value,
+            };
+            if (other != .timestamptz) return local;
+            try needsZone(ctx);
+            return temporal.toUtc(&ctx.session.zone, local);
         }
 
         /// executeKeyValueMethod: one {"id", "key", "value"} object per
@@ -1994,7 +2211,10 @@ pub fn Engine(comptime config: types.Config) type {
             for (left.start..left.end) |l| {
                 for (right.start..right.end) |r| {
                     if (ctx.control) |control| try control.checkpoint();
-                    const result = if (node.kind == .starts_with) startsWith(ctx.items[l], ctx.items[r]) else compareItems(node.kind, ctx.items[l], ctx.items[r]);
+                    const result = if (node.kind == .starts_with) startsWith(ctx.items[l], ctx.items[r]) else if (ctx.items[l].dt.kind != null or ctx.items[r].dt.kind != null)
+                        try compareDatetimes(ctx, node.kind, ctx.items[l], ctx.items[r])
+                    else
+                        compareItems(node.kind, ctx.items[l], ctx.items[r]);
                     switch (result) {
                         .unknown => {
                             if (!ctx.lax) return .unknown;
@@ -2039,7 +2259,7 @@ pub fn Engine(comptime config: types.Config) type {
             for (left.start..left.end) |l| {
                 if (ctx.control) |control| try control.checkpoint();
                 const candidate = ctx.items[l];
-                if (tagOf(candidate) != .string) {
+                if (tagOf(candidate) != .string or candidate.dt.kind != null) {
                     if (!ctx.lax) return .unknown;
                     failed = true;
                     continue;
@@ -2055,7 +2275,7 @@ pub fn Engine(comptime config: types.Config) type {
         }
 
         fn startsWith(whole: Item, initial: Item) Tri {
-            if (tagOf(whole) != .string or tagOf(initial) != .string) return .unknown;
+            if (tagOf(whole) != .string or tagOf(initial) != .string or whole.dt.kind != null or initial.dt.kind != null) return .unknown;
             const text = stringOf(whole);
             const prefix = stringOf(initial);
             return if (text.len >= prefix.len and types.same(text[0..prefix.len], prefix)) .true_value else .false_value;
