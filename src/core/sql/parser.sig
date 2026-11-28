@@ -4696,6 +4696,12 @@ pub fn Parser(comptime config: types.Config) type {
                     .at_question => .path_exists,
                     .at_at => .path_match,
                     .tilde, .regex_icase, .not_regex, .not_regex_icase => .regex_match,
+                    .star_eq => .image_eq,
+                    .star_ne => .image_ne,
+                    .star_lt => .image_lt,
+                    .star_le => .image_le,
+                    .star_gt => .image_gt,
+                    .star_ge => .image_ge,
                     else => if (qualified) switch (symbol) {
                         .plus => .add,
                         .minus => .sub,

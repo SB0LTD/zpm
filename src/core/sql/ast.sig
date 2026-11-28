@@ -58,7 +58,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     // SIMILAR TO (its pattern converted by similar_to_escape).
     regex_match,
     // Full text search @@ (tsvector @@ tsquery, either order).
-    text_match };
+    text_match,
+    // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
+    // 6, records lane).
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 

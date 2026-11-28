@@ -19,6 +19,7 @@
 //! Ordering is record_cmp: field by field (two NULLs are equal and NULL sorts
 //! after every value), then fewer fields first. Equality (record_eq) is
 //! ordering equality, and hashing is consistent with it.
+const std = @import("std");
 const types = @import("types.sig");
 const Error = types.Error;
 const DataType = types.DataType;
@@ -286,6 +287,8 @@ pub fn Records(comptime V: type) type {
             at: usize = header_bytes,
             index: usize = 0,
             total: usize = 0,
+            /// Where the field `next` returned last starts its payload.
+            last: usize = header_bytes,
 
             pub fn init(bytes: []const u8) Reader {
                 return .{ .bytes = bytes, .total = fieldCount(bytes) };
@@ -298,6 +301,7 @@ pub fn Records(comptime V: type) type {
                 out.typmod = @bitCast(readU32(raw, self.at + 1));
                 const present = raw[self.at + 5] != 0;
                 self.at += 6;
+                self.last = self.at;
                 self.index += 1;
                 if (!present) {
                     out.cell = .null_value;
@@ -363,6 +367,259 @@ pub fn Records(comptime V: type) type {
             }
             if (x.total != y.total) return if (x.total < y.total) -1 else 1;
             return 0;
+        }
+
+        // ---- record_image_cmp (B11 wave 6, records lane) --------------------
+
+        /// record_image_eq / record_image_ne: the same field count and
+        /// field types (42804 otherwise), the same NULLs, and every other
+        /// field with the same stored bytes (PostgreSQL compares the values'
+        /// binary images: 1.0 and 1.00, or -0 and 0, differ).
+        pub fn imageEqual(a: []const u8, b: []const u8) Error!bool {
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            if (x.total != y.total) return error.TypeMismatch;
+            var p: Field = .{};
+            var q: Field = .{};
+            var same = true;
+            while (x.next(&p)) {
+                _ = y.next(&q);
+                const start_x = x.last;
+                const start_y = y.last;
+                if (p.data_type != q.data_type) return error.TypeMismatch;
+                if ((p.cell == .null_value) != (q.cell == .null_value)) {
+                    same = false;
+                    continue;
+                }
+                if (p.cell == .null_value) continue;
+                if (!std.mem.eql(u8, a[start_x..x.at], b[start_y..y.at])) same = false;
+            }
+            return same;
+        }
+
+        /// record_eq / record_cmp's column checks (rowtypes.c): the same
+        /// field count and field types, else 42804.
+        pub fn comparable(a: []const u8, b: []const u8) Error!void {
+            if (fieldCount(a) != fieldCount(b)) return error.TypeMismatch;
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            var p: Field = .{};
+            var q: Field = .{};
+            while (x.next(&p)) {
+                _ = y.next(&q);
+                if (p.data_type != q.data_type) return error.TypeMismatch;
+            }
+        }
+
+        /// record_image_cmp: field by field over binary images (NULLs after
+        /// every value, two NULLs equal), as PostgreSQL lays them out:
+        /// by-value types compare as unsigned Datums (sign-extended
+        /// integers), fixed-length ones bytewise in memory order, varlena
+        /// ones bytewise then shorter first. Ordering a field whose image
+        /// this engine does not model (jsonb, arrays, ranges, records, ...)
+        /// is 0A000.
+        pub fn imageCompare(a: []const u8, b: []const u8) Error!i8 {
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            if (x.total != y.total) return error.TypeMismatch;
+            var p: Field = .{};
+            var q: Field = .{};
+            while (x.next(&p)) {
+                _ = y.next(&q);
+                if (p.data_type != q.data_type) return error.TypeMismatch;
+                const p_null = p.cell == .null_value;
+                const q_null = q.cell == .null_value;
+                if (p_null and q_null) continue;
+                if (p_null) return 1;
+                if (q_null) return -1;
+                const order = try imageOrder(&p, &q);
+                if (order != 0) return order;
+            }
+            return 0;
+        }
+
+        fn order64(a: u64, b: u64) i8 {
+            return if (a < b) -1 else if (a > b) 1 else 0;
+        }
+
+        fn orderBytes(a: []const u8, b: []const u8) i8 {
+            const common = @min(a.len, b.len);
+            switch (std.mem.order(u8, a[0..common], b[0..common])) {
+                .lt => return -1,
+                .gt => return 1,
+                .eq => return order64(a.len, b.len),
+            }
+        }
+
+        /// A by-value Datum: a signed value sign-extended to 64 bits.
+        fn datum(value: i64) u64 {
+            return @bitCast(value);
+        }
+
+        fn putLe(out: []u8, at: *usize, value: u64, bytes: usize) void {
+            for (0..bytes) |index| out[at.* + index] = @truncate(value >> @intCast(index * 8));
+            at.* += bytes;
+        }
+
+        /// The binary image of a non-NULL field whose layout is fixed or
+        /// varlena (null for by-value types and unmodeled ones).
+        fn image(item: *const Field, out: *[96]u8) ?[]const u8 {
+            var at: usize = 0;
+            switch (item.cell) {
+                .interval => |value| {
+                    putLe(out, &at, @bitCast(value.us), 8);
+                    putLe(out, &at, @as(u32, @bitCast(value.days)), 4);
+                    putLe(out, &at, @as(u32, @bitCast(value.months)), 4);
+                },
+                .timetz => |value| {
+                    putLe(out, &at, @bitCast(value.us), 8);
+                    putLe(out, &at, @as(u32, @bitCast(value.zone)), 4);
+                },
+                .uuid => |value| {
+                    @memcpy(out[0..16], &value);
+                    at = 16;
+                },
+                .macaddr => |value| {
+                    @memcpy(out[0..6], &value);
+                    at = 6;
+                },
+                .macaddr8 => |value| {
+                    @memcpy(out[0..8], &value);
+                    at = 8;
+                },
+                .point => |value| {
+                    putLe(out, &at, @bitCast(value.x), 8);
+                    putLe(out, &at, @bitCast(value.y), 8);
+                },
+                .box => |value| for ([_]f64{ value.high.x, value.high.y, value.low.x, value.low.y }) |coordinate| putLe(out, &at, @bitCast(coordinate), 8),
+                .inet => |value| {
+                    // inet_struct: family (PGSQL_AF_INET 2 / INET6 3),
+                    // bits, the address bytes.
+                    out[0] = if (value.family == 6) 3 else 2;
+                    out[1] = value.bits;
+                    const size: usize = if (value.family == 6) 16 else 4;
+                    @memcpy(out[2..][0..size], value.address[0..size]);
+                    at = 2 + size;
+                },
+                .numeric => |*value| return numericImage(value, out),
+                else => return null,
+            }
+            return out[0..at];
+        }
+
+        /// PostgreSQL's numeric varlena data: a short or long header and
+        /// base-10000 digits (int16, little-endian), leading and trailing
+        /// zero digits stripped; special values are a header alone.
+        fn numericImage(value: anytype, out: *[96]u8) []const u8 {
+            var at: usize = 0;
+            switch (value.special) {
+                .nan => {
+                    putLe(out, &at, 0xC000, 2);
+                    return out[0..at];
+                },
+                .pinf => {
+                    putLe(out, &at, 0xD000, 2);
+                    return out[0..at];
+                },
+                .ninf => {
+                    putLe(out, &at, 0xF000, 2);
+                    return out[0..at];
+                },
+                .finite => {},
+            }
+            // Decimal digits of the coefficient, most significant first.
+            var decimal: [80]u8 = undefined;
+            var length: usize = 0;
+            var rest: u256 = value.coef();
+            while (rest != 0) : (length += 1) {
+                decimal[decimal.len - 1 - length] = @intCast(rest % 10);
+                rest /= 10;
+            }
+            const digits = decimal[decimal.len - length ..];
+            const scale: usize = value.dscale;
+            // Integer digit count (may be <= 0) and the digit groups around
+            // the decimal point.
+            const integer: i64 = @as(i64, @intCast(length)) - @as(i64, @intCast(scale));
+            const integer_groups: i64 = if (integer > 0) @divFloor(integer + 3, 4) else 0;
+            const fraction_groups: i64 = @intCast((scale + 3) / 4);
+            var groups: [40]u16 = undefined;
+            const total: usize = @intCast(integer_groups + fraction_groups);
+            for (0..total) |group| {
+                var word: u16 = 0;
+                for (0..4) |position| {
+                    // Decimal place of this digit relative to the point:
+                    // place 0 is the first fraction digit.
+                    const place: i64 = (@as(i64, @intCast(group)) - integer_groups) * 4 + @as(i64, @intCast(position));
+                    const index: i64 = integer + place;
+                    const digit: u16 = if (index >= 0 and index < @as(i64, @intCast(length))) digits[@intCast(index)] else 0;
+                    word = word * 10 + digit;
+                }
+                groups[group] = word;
+            }
+            var first: usize = 0;
+            var last: usize = total;
+            while (first < last and groups[first] == 0) first += 1;
+            while (last > first and groups[last - 1] == 0) last -= 1;
+            const weight: i64 = if (first == last) 0 else integer_groups - 1 - @as(i64, @intCast(first));
+            const negative = value.negative and first != last;
+            if (scale <= 0x3F and weight >= -64 and weight <= 63) {
+                var header: u16 = 0x8000 | (@as(u16, @intCast(scale)) << 7);
+                if (negative) header |= 0x2000;
+                if (weight < 0) header |= 0x0040;
+                header |= @as(u16, @intCast(weight & 0x3F));
+                putLe(out, &at, header, 2);
+            } else {
+                putLe(out, &at, (if (negative) @as(u16, 0x4000) else 0) | @as(u16, @intCast(scale & 0x3FFF)), 2);
+                putLe(out, &at, @as(u16, @bitCast(@as(i16, @intCast(weight)))), 2);
+            }
+            for (groups[first..last]) |group| putLe(out, &at, group, 2);
+            return out[0..at];
+        }
+
+        fn imageOrder(p: *const Field, q: *const Field) Error!i8 {
+            switch (p.cell) {
+                .integer => |value| {
+                    const unsigned = p.data_type == .oid or p.data_type == .xid;
+                    const left: u64 = if (unsigned) @intCast(value) else datum(value);
+                    const right: u64 = if (unsigned) @intCast(q.cell.integer) else datum(q.cell.integer);
+                    return order64(left, right);
+                },
+                .boolean => |value| return order64(@intFromBool(value), @intFromBool(q.cell.boolean)),
+                .float4 => |value| return order64(datum(@as(i32, @bitCast(value))), datum(@as(i32, @bitCast(q.cell.float4)))),
+                .float8 => |value| return order64(@bitCast(value), @bitCast(q.cell.float8)),
+                .date => |value| return order64(datum(value), datum(q.cell.date)),
+                .timestamp => |value| return order64(datum(value), datum(q.cell.timestamp)),
+                .timestamptz => |value| return order64(datum(value), datum(q.cell.timestamptz)),
+                .time => |value| return order64(datum(value), datum(q.cell.time)),
+                .money => |value| return order64(datum(value), datum(q.cell.money)),
+                .pg_lsn => |value| return order64(value, q.cell.pg_lsn),
+                .xid8 => |value| return order64(value, q.cell.xid8),
+                .regtype => |value| return order64(value, q.cell.regtype),
+                .regproc => |value| return order64(value, q.cell.regproc),
+                .pg_internal_char => |value| return order64(datum(@as(i8, @bitCast(value))), datum(@as(i8, @bitCast(q.cell.pg_internal_char)))),
+                .text => |*value| return orderBytes(value.slice(), q.cell.text.slice()),
+                .bpchar => |*value| return orderBytes(value.slice(), q.cell.bpchar.slice()),
+                .bytea => |*value| return orderBytes(value.slice(), q.cell.bytea.slice()),
+                .xml => |*value| return orderBytes(value.slice(), q.cell.xml.slice()),
+                .bits => |*value| {
+                    // varbit: bit length int32, then the packed bytes.
+                    var left: [8]u8 = undefined;
+                    var right: [8]u8 = undefined;
+                    var at: usize = 0;
+                    putLe(&left, &at, value.len, 4);
+                    at = 0;
+                    putLe(&right, &at, q.cell.bits.len, 4);
+                    const order = orderBytes(left[0..4], right[0..4]);
+                    if (order != 0) return order;
+                    return orderBytes(value.slice(), q.cell.bits.slice());
+                },
+                else => {},
+            }
+            var left_buffer: [96]u8 = undefined;
+            var right_buffer: [96]u8 = undefined;
+            const left = image(p, &left_buffer) orelse return error.UnsupportedStatement;
+            const right = image(q, &right_buffer) orelse return error.UnsupportedStatement;
+            return orderBytes(left, right);
         }
 
         /// Consistent with compare: the type OID does not take part.

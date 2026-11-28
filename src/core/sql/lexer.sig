@@ -354,6 +354,13 @@ pub const Symbol = enum {
     regex_icase,
     not_regex,
     not_regex_icase,
+    // record_image operators *= *<> *< *<= *> *>= (B11 wave 6, records lane).
+    star_eq,
+    star_ne,
+    star_lt,
+    star_le,
+    star_gt,
+    star_ge,
 };
 
 pub const Token = struct {
@@ -715,7 +722,20 @@ pub const Tokenizer = struct {
             ')' => .rparen,
             ';' => .semicolon,
             '.' => .dot,
-            '*' => .star,
+            // *= *<> *< *<= *> *>= (records lane): PostgreSQL operators.
+            '*' => if (self.dialect == .postgres and (following == '=' or following == '<' or following == '>')) blk: {
+                width = 2;
+                if (following == '=') break :blk Symbol.star_eq;
+                if (following == '<' and third == '>') {
+                    width = 3;
+                    break :blk Symbol.star_ne;
+                }
+                if (third == '=') {
+                    width = 3;
+                    break :blk if (following == '<') Symbol.star_le else Symbol.star_ge;
+                }
+                break :blk if (following == '<') Symbol.star_lt else Symbol.star_gt;
+            } else .star,
             '+' => .plus,
             '/' => .slash,
             '%' => .percent,
