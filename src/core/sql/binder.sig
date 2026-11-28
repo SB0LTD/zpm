@@ -1645,6 +1645,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .ts_filter => try bindSignature(context, n, &[_]T{ .tsvector, types.arrayType(.pg_internal_char) orelse return error.UndefinedFunction }, .tsvector, true),
                 .ts_numnode => try bindSignature(context, n, &[_]T{.tsquery}, .int4, true),
+                .ts_querytree => try bindSignature(context, n, &[_]T{.tsquery}, .text, true),
                 else => return error.UndefinedFunction,
             }
         }
@@ -2039,6 +2040,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "tsvector_to_array", .func = .tsvector_to_array }, .{ .name = "array_to_tsvector", .func = .array_to_tsvector },
                 .{ .name = "ts_delete", .func = .ts_delete },       .{ .name = "ts_filter", .func = .ts_filter },
                 .{ .name = "numnode", .func = .ts_numnode },
+                .{ .name = "querytree", .func = .ts_querytree },
                 .{ .name = "similar_to_escape", .func = .similar_to_escape },
                 // Discovery functions (B11 text lane).
                 .{ .name = "pg_typeof", .func = .pg_typeof },
@@ -3349,7 +3351,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeRegexFunction(context, n, count);
                 },
                 .substring_regex, .substring_similar => try typeRegexFunction(context, n, count),
-                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => try typeTextSearchUtility(context, n, count),
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => try typeTextSearchUtility(context, n, count),
                 .json_query_function, .is_json, .json_constructor => return error.UnsupportedStatement, // bound before the arguments
                 .jsonb_path_query => {
                     const seen = scope.set_calls orelse return error.UnsupportedStatement;

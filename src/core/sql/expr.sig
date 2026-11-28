@@ -1308,6 +1308,10 @@ pub fn Eval(comptime config: types.Config) type {
             switch (n.func) {
                 .tsvector_length => return .{ .integer = @intCast(try TS.lexemeCount(args[0].tsvector.slice())) },
                 .ts_numnode => return .{ .integer = @intCast(try TS.queryItemCount(args[0].tsquery.slice())) },
+                .ts_querytree => {
+                    try TS.queryTree(args[0].tsquery.slice(), &out);
+                    return textCell(out.slice());
+                },
                 .ts_strip => try TS.editVector(args[0].tsvector.slice(), .strip, &out),
                 .ts_setweight => {
                     const weight = try TS.weightCode(args[1].pg_internal_char);
@@ -1822,7 +1826,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
-                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => return textSearchUtility(ctx, n),
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
                 .is_json => {
                     // ExecEvalJsonIsPredicate: invalid text is false; jsonb
                     // keys are always unique.

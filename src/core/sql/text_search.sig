@@ -1938,6 +1938,42 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
             }
         }
 
+        /// querytree (tsquery_cleanup.c clean_NOT): `!` subtrees always
+        /// match, so they drop out (an OR with one becomes all, shown `T`);
+        /// an empty query is the empty string.
+        pub fn queryTree(input: []const u8, out: *Out) Error!void {
+            var query: Query = .{};
+            try readQuery(input, &query, .as_is);
+            out.len = 0;
+            const root = query.root orelse return;
+            query.root = try cleanNot(&query, root, 0);
+            if (query.root == null) return out.put("T");
+            try writeQuery(&query, out);
+        }
+
+        fn cleanNot(query: *Query, id: u16, depth: usize) Error!?u16 {
+            if (depth > depth_limit + 2) return error.StatementTooComplex;
+            const n = &query.nodes[id];
+            switch (n.kind) {
+                .operand => return id,
+                .not, .void => return null,
+                .@"or" => {
+                    n.left = (try cleanNot(query, n.left, depth + 1)) orelse return null;
+                    n.right = (try cleanNot(query, n.right, depth + 1)) orelse return null;
+                    return id;
+                },
+                else => {
+                    const left = try cleanNot(query, n.left, depth + 1);
+                    const right = try cleanNot(query, n.right, depth + 1);
+                    if (left == null) return right;
+                    if (right == null) return left;
+                    n.left = left.?;
+                    n.right = right.?;
+                    return id;
+                },
+            }
+        }
+
         /// tsquery_in.
         pub fn queryIn(input: []const u8, out: *Out) Error!void {
             var query: Query = .{};

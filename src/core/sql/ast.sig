@@ -229,7 +229,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // JSON_TABLE NESTED [PATH] 'path' [AS name] COLUMNS (...) (T827): `c`
     // the path, `b` the member list, `name` the optional path name; and a
     // path name marker (the row path's AS name) for the uniqueness check.
-    json_table_nested, json_table_path_name };
+    json_table_nested, json_table_path_name,
+    // querytree(tsquery): the query without its ! parts (wave 5).
+    ts_querytree };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -353,7 +355,7 @@ pub fn immutableBuiltin(func: Func) bool {
         .to_json, .to_jsonb => false,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
-        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
         else => jsonFunction(func),
     };
@@ -391,7 +393,7 @@ pub fn strictFunction(func: Func) bool {
         .pg_function_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
-        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
         else => jsonFunction(func),
     };
