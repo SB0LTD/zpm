@@ -12263,11 +12263,8 @@ pub fn Database(comptime config: Config) type {
         /// digits and underscores not starting with a digit. `out` holds at
         /// least 2 * name.len + 2 bytes.
         fn quoteIdentifier(name: []const u8, out: []u8, quote_all: bool) usize {
-            var safe = !quote_all and name.len != 0 and !types.digit(name[0]) and !lexer.reserved(lexer.classify(name));
-            for (name) |byte| {
-                if (!((byte >= 'a' and byte <= 'z') or types.digit(byte) or byte == '_')) safe = false;
-            }
-            if (safe) {
+            // PostgreSQL's keyword categories decide (B11 wave 6).
+            if (!ruleutils_module.needsQuotes(name, quote_all)) {
                 @memcpy(out[0..name.len], name);
                 return name.len;
             }

@@ -150,6 +150,27 @@ pub fn implicitCast(source: u32, target: u32) Method {
     };
 }
 
+/// The node an explicit cast becomes: a function cast (FuncExpr), a
+/// binary-coercible relabel (RelabelType) or an I/O conversion
+/// (CoerceViaIO); deparse treats the last two alike.
+pub fn castMethod(source: u32, target: u32) Method {
+    const implicit = implicitCast(source, target);
+    if (implicit != .none) return implicit;
+    const function = switch (source) {
+        NUMERIC => target == INT2 or target == INT4 or target == INT8,
+        INT8 => target == INT2 or target == INT4,
+        INT4 => target == INT2 or target == BOOL or target == CHAR,
+        FLOAT4, FLOAT8 => target == INT2 or target == INT4 or target == INT8 or target == NUMERIC or target == FLOAT4,
+        BOOL => target == INT4,
+        TIMESTAMP => target == DATE or target == TIME,
+        TIMESTAMPTZ => target == DATE or target == TIME or target == TIMESTAMP or target == TIMETZ,
+        INTERVAL => target == TIME,
+        TIMETZ => target == TIME,
+        else => false,
+    };
+    return if (function) .function else .binary;
+}
+
 /// can_coerce_type for one argument: unknown literals coerce to anything,
 /// polymorphic parameters accept their family.
 pub fn canCoerce(source: u32, target: u32) bool {

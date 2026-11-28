@@ -434,6 +434,22 @@ pub fn Parser(comptime config: types.Config) type {
             return self.identifier();
         }
 
+        /// A ColId in a FROM item's column alias list: words this parser
+        /// reserves but PostgreSQL does not (KEY, SET, INSERT, ...) too
+        /// (B11 wave 6, catalog lane).
+        fn columnAlias(self: *Self) Error!ast.Ident {
+            const token = self.current;
+            if (token.kind == .word and lexer.reserved(token.keyword)) switch (token.keyword) {
+                .key, .insert, .update, .delete, .set, .by, .drop, .values, .between => {
+                    if (token.len > config.name_bytes) return error.NameCapacity;
+                    try self.advance();
+                    return .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len };
+                },
+                else => {},
+            };
+            return self.identifier();
+        }
+
         fn bareAlias(self: *Self) Error!?ast.Ident {
             if (try self.takeWord("AS")) return try self.label();
             if (self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))
@@ -4162,7 +4178,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 var last: u16 = none;
                 while (true) {
-                    const node = try self.pool.add(.{ .kind = .column, .name = try self.identifier() });
+                    const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias() });
                     if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
                     last = node;
                     if (!try self.takeSymbol(.comma)) break;

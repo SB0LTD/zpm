@@ -91,11 +91,7 @@ pub const Out = struct {
 
     /// quote_identifier.
     pub fn ident(self: *Out, name: []const u8, quote_all: bool) Error!void {
-        var safe = !quote_all and name.len != 0 and !types.digit(name[0]) and !lexer.reserved(lexer.classify(name));
-        for (name) |c| {
-            if (!((c >= 'a' and c <= 'z') or types.digit(c) or c == '_')) safe = false;
-        }
-        if (safe) return self.add(name);
+        if (!needsQuotes(name, quote_all)) return self.add(name);
         try self.byte('"');
         for (name) |c| {
             if (c == '"') try self.byte('"');
@@ -114,6 +110,40 @@ pub const Out = struct {
         try self.byte('\'');
     }
 };
+
+/// PostgreSQL 18's keywords other than UNRESERVED_KEYWORD (kwlist.h):
+/// quote_identifier quotes these.
+const quoted_keywords = [_][]const u8{
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast", "char", "character", "check",
+    "coalesce", "collate", "collation", "column", "concurrently", "constraint", "create", "cross",
+    "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+    "current_user", "dec", "decimal", "default", "deferrable", "desc", "distinct", "do", "else", "end",
+    "except", "exists", "extract", "false", "fetch", "float", "for", "foreign", "freeze", "from", "full",
+    "grant", "greatest", "group", "grouping", "having", "ilike", "in", "initially", "inner", "inout", "int",
+    "integer", "intersect", "interval", "into", "is", "isnull", "join", "json", "json_array",
+    "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
+    "json_serialize", "json_table", "json_value", "lateral", "leading", "least", "left", "like", "limit",
+    "localtime", "localtimestamp", "merge_action", "national", "natural", "nchar", "none", "normalize",
+    "not", "notnull", "null", "nullif", "numeric", "offset", "on", "only", "or", "order", "out", "outer",
+    "overlaps", "overlay", "placing", "position", "precision", "primary", "real", "references", "returning",
+    "right", "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
+    "symmetric", "system_user", "table", "tablesample", "then", "time", "timestamp", "to", "trailing",
+    "treat", "trim", "true", "union", "unique", "user", "using", "values", "varchar", "variadic", "verbose",
+    "when", "where", "window", "with", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest",
+    "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+};
+
+/// quote_identifier's test: anything but a lower-case identifier that is
+/// not a reserved, column-name or type/function-name keyword.
+pub fn needsQuotes(name: []const u8, quote_all: bool) bool {
+    if (quote_all or name.len == 0 or types.digit(name[0])) return true;
+    for (name) |c| {
+        if (!((c >= 'a' and c <= 'z') or types.digit(c) or c == '_')) return true;
+    }
+    for (quoted_keywords) |keyword| if (std.mem.eql(u8, keyword, name)) return true;
+    return false;
+}
 
 /// format_type_with_typemod for the built-in types.
 pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
@@ -531,7 +561,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try setType(n, target, -1);
                 if (typmod < 0) return;
             } else if (!assignment and !R.canCoerce(source, target)) return error.UnsupportedStatement;
-            const wrapped = try self.pool.add(.{ .kind = .cast, .a = id, .distinct = true, .next = n.next });
+            const relabel = R.castMethod(typeOf(n), target) != .function;
+            const wrapped = try self.pool.add(.{ .kind = .cast, .a = id, .distinct = true, .symmetric = relabel, .next = n.next });
             n.next = none;
             const cast = self.node(wrapped);
             try setType(cast, target, typmod);
@@ -817,6 +848,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // coerce_type turns an unknown literal into a constant.
                 try setType(inner, target, -1);
             }
+            // `symmetric` marks a cast that is not a FuncExpr.
+            n.symmetric = R.castMethod(typeOf(inner), target) != .function;
             try setType(n, target, castTypmod(n));
         }
 
@@ -1092,10 +1125,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
                     .cast => {
-                        // A literal constant cast is a Const; a cast is
-                        // simple when its argument is (RelabelType rule).
+                        // A literal constant cast is a Const; a FuncExpr
+                        // cast is simple; a RelabelType / CoerceViaIO is
+                        // when its argument is.
                         if (self.literalCast(n)) return true;
-                        if (n.distinct and n.a != none) return self.isSimple(n.a, id);
+                        if (n.symmetric and n.a != none) return self.isSimple(n.a, id);
                         return true;
                     },
                     .unary => if (n.boolean) return true,

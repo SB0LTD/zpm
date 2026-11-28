@@ -739,10 +739,12 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .format_type => {
                     const second = try eval(ctx, ctx.pool.nodes[n.b].next);
-                    // A user type or a table's row type: its regtype name
-                    // (B11 wave 6, records lane).
+                    // A user type, a table's row type (records lane) or a
+                    // catalog type by name (B11 wave 6, catalog lane).
                     if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
-                        if (try userTypeName(ctx, @intCast(first.integer))) |cell| return cell;
+                        const oid: u32 = @intCast(first.integer);
+                        if (try userTypeName(ctx, oid)) |cell| return cell;
+                        if (types.regtypeName(oid)) |name| if (oid != 0) return textCell(name);
                     }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },

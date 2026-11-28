@@ -1392,6 +1392,18 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_oid => return "record",
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
+        // Catalog-only types (B11 wave 6, catalog lane).
+        22 => return "int2vector",
+        27 => return "tid",
+        29 => return "cid",
+        30 => return "oidvector",
+        194 => return "pg_node_tree",
+        1006 => return "int2vector[]",
+        1010 => return "tid[]",
+        1012 => return "cid[]",
+        1013 => return "oidvector[]",
+        2210 => return "regclass[]",
+        4090 => return "regnamespace[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
