@@ -688,6 +688,16 @@ pub fn Store(comptime Raw: type) type {
         const Self = @This();
         pub const CommitFn = *const fn (?*anyopaque, []const u8) anyerror!void;
         pub const PrepareFn = *const fn (?*anyopaque, []const u8) anyerror!u64;
+        /// Group commit (server lane, B12 wave 7). StageFn appends a commit
+        /// record WITHOUT the stable flush and returns its log sequence;
+        /// FlushFn flushes everything appended so far and returns the durable
+        /// sequence. Both use the commit context and run under the caller's
+        /// writer serialization.
+        pub const StageFn = *const fn (?*anyopaque, []const u8) anyerror!u64;
+        pub const FlushFn = *const fn (?*anyopaque) anyerror!u64;
+        /// Staged commits: at most one per transaction slot.
+        pub const staged_capacity = if (@hasDecl(Raw, "transaction_capacity") and @hasDecl(Raw, "publishStagedCommit")) Raw.transaction_capacity else 0;
+        const Staged = struct { slot: u16, sequence: u64, connection: *Connection };
         pub const PreparedOperation = enum { prepare, resolve };
         pub const PreparedCheck = if (PreparedWal != void)
             *const fn (*const Self, *const PreparedWal.Gid, PreparedOperation) anyerror!void
@@ -715,6 +725,17 @@ pub fn Store(comptime Raw: type) type {
         /// Uses the commit context and encode buffer. Returns the stable WAL
         /// sequence assigned to this prepare or resolution frame.
         prepare_fn: ?PrepareFn = null,
+        /// Group commit hooks (null: every commit flushes inside commit_fn).
+        /// With stage_fn set, an eligible commit appends its record, keeps
+        /// its transaction invisible with its locks held, and returns; the
+        /// owner flushes OUTSIDE its writer gate (batching concurrent commits
+        /// into one flush), then calls publishStagedThrough under the gate
+        /// before acknowledging (flush-before-publication is kept).
+        stage_fn: ?StageFn = null,
+        flush_fn: ?FlushFn = null,
+        staged: [staged_capacity]Staged = undefined,
+        staged_head: usize = 0,
+        staged_len: usize = 0,
         /// A cluster owner may enforce a shared prepared namespace and grant.
         /// Calls run under the same serialization as WAL preparation.
         prepared_check: if (PreparedWal != void) ?PreparedCheck else void = if (PreparedWal != void) null else {},
@@ -792,6 +813,13 @@ pub fn Store(comptime Raw: type) type {
         /// Deferred constraint triggers fire first (B11 wave 5); without
         /// statement storage (`result`) pending ones are 0A000.
         fn commit(self: *Self, slot: u16, result: ?*Raw.Result) !void {
+            return self.commitAs(slot, result, null);
+        }
+
+        /// `stager`: the connection whose statement or COMMIT ends here, when
+        /// that is the last work of its protocol frame (implicit statement,
+        /// COMMIT, Sync, COPY end); it may then be staged (group commit).
+        fn commitAs(self: *Self, slot: u16, result: ?*Raw.Result, stager: ?*Connection) !void {
             const db = &self.database;
             if (@hasDecl(@TypeOf(db.*), "fireDeferredTriggers")) {
                 if (result) |storage| {
@@ -833,6 +861,25 @@ pub fn Store(comptime Raw: type) type {
                     db.abort(slot);
                     return err;
                 };
+                if (comptime staged_capacity != 0) if (stager) |connection| if (self.stage_fn) |stage| {
+                    if (self.staged_len < staged_capacity and connection.staged_sequence == 0 and db.stageableCommit(slot)) {
+                        const sequence = stage(self.commit_ctx, payload) catch |err| {
+                            db.abort(slot);
+                            self.storage_failed = true;
+                            return err;
+                        };
+                        db.markCommitStaged(slot);
+                        self.staged[(self.staged_head + self.staged_len) % staged_capacity] = .{ .slot = slot, .sequence = sequence, .connection = connection };
+                        self.staged_len += 1;
+                        connection.staged_sequence = sequence;
+                        return;
+                    }
+                };
+                // Synchronous path. Its flush also covers earlier staged
+                // records, which publish when their owners next hold the gate:
+                // they are concurrent with this commit (they hold their own
+                // row and table locks), so either visibility order is a valid
+                // serialization and replay in log order reaches the same state.
                 persist(self.commit_ctx, payload) catch |err| {
                     db.abort(slot);
                     self.storage_failed = true;
@@ -840,6 +887,67 @@ pub fn Store(comptime Raw: type) type {
                 };
             }
             db.publishCommit(slot);
+        }
+
+        /// Staged commits waiting for their flush (group commit).
+        pub fn stagedCount(self: *const Self) usize {
+            return self.staged_len;
+        }
+
+        /// Publish, in log order, every staged commit whose record is durable
+        /// (sequence <= durable). Caller holds the writer serialization and
+        /// has flushed the log through `durable`. Each publication runs under
+        /// its own connection's session. After a storage failure nothing
+        /// staged may publish: every staged commit is aborted instead.
+        pub fn publishStagedThrough(self: *Self, durable: u64) void {
+            if (comptime staged_capacity == 0) return;
+            if (self.storage_failed) return self.failStaged();
+            while (self.staged_len != 0) {
+                const entry = self.staged[self.staged_head];
+                if (entry.sequence > durable) break;
+                self.staged_head = (self.staged_head + 1) % staged_capacity;
+                self.staged_len -= 1;
+                _ = entry.connection.db();
+                self.database.publishStagedCommit(entry.slot);
+                entry.connection.staged_sequence = 0;
+            }
+        }
+
+        /// The flush of staged records failed (or storage failed before it
+        /// was proven): none may publish or be acknowledged. Their records
+        /// may still be durable; storage stays failed until recovery.
+        pub fn failStaged(self: *Self) void {
+            if (comptime staged_capacity == 0) return;
+            self.storage_failed = true;
+            while (self.staged_len != 0) {
+                const entry = self.staged[self.staged_head];
+                self.staged_head = (self.staged_head + 1) % staged_capacity;
+                self.staged_len -= 1;
+                _ = entry.connection.db();
+                self.database.abort(entry.slot);
+                entry.connection.staged_sequence = 0;
+                entry.connection.staged_failed = true;
+            }
+        }
+
+        /// Synchronous settlement under the writer serialization: flush
+        /// everything appended, then publish. Used before a checkpoint and
+        /// defensively when a connection with a staged commit continues.
+        pub fn settleStaged(self: *Self) !void {
+            if (self.staged_len == 0) return;
+            const flush = self.flush_fn orelse {
+                self.failStaged();
+                return error.StorageUnavailable;
+            };
+            const durable = flush(self.commit_ctx) catch |err| {
+                self.failStaged();
+                return err;
+            };
+            self.publishStagedThrough(durable);
+            if (self.staged_len != 0) {
+                self.failStaged();
+                return error.StorageUnavailable;
+            }
         }
 
         fn preparedIndex(self: *const Self, gid: *const PreparedWal.Gid) ?usize {
@@ -1039,8 +1147,35 @@ pub fn Store(comptime Raw: type) type {
             /// Why a COMMIT inside the running CALL / DO failed (the store's
             /// own error, persistence included), reported for the statement.
             statement_commit_error: ?anyerror = null,
+            /// Group commit: this connection's commit record awaits its flush
+            /// (0: none). The owner must not acknowledge it, nor run another
+            /// request on this connection, until it is published.
+            staged_sequence: u64 = 0,
+            /// The flush of this connection's staged commit failed: the
+            /// commit was aborted and must never be acknowledged.
+            staged_failed: bool = false,
+            /// A detached read failed this block (PERF-05); the engine scope
+            /// failure is applied on the next serialized request.
+            deferred_fail_scope: bool = false,
 
             pub const Notification = NotificationType;
+
+            /// Log sequence of this connection's staged commit (0: none).
+            pub fn stagedSequence(self: *const Connection) u64 {
+                return self.staged_sequence;
+            }
+
+            pub fn stagedCommitFailed(self: *const Connection) bool {
+                return self.staged_failed;
+            }
+
+            /// Read-your-writes: a later request of this connection waits for
+            /// its own staged commit (normally the owner has published it
+            /// between protocol frames already).
+            fn settleOwnStaged(self: *Connection) !void {
+                if (self.staged_sequence != 0) try self.store.settleStaged();
+                if (self.staged_failed) return error.StorageUnavailable;
+            }
 
             /// The open block's transaction slot (null outside a block).
             fn blockSlot(self: *const Connection) ?u16 {
@@ -1218,8 +1353,19 @@ pub fn Store(comptime Raw: type) type {
                     // listener cursor belongs to the serialized SQL path.
                     if (self.engine_session.listener != null) return false;
                 }
-                return self.detachedIdentity() and self.id!=0 and !self.failed and self.autocommit and !self.in_transaction and self.tx==null and
+                return self.detachedIdentity() and self.id!=0 and self.staged_sequence==0 and !self.staged_failed and !self.failed and self.detachedTransactionState() and
                     self.settings.transaction_timeout_ms == 0 and !self.pending.active and !self.running_statement and self.read_context==null;
+            }
+            /// Autocommit, or (PERF-05) an explicit READ COMMITTED block that
+            /// has written nothing: its reads take a fresh snapshot each, so
+            /// a detached context serves them; the block keeps their ACCESS
+            /// SHARE locks (Context.markTableReads).
+            fn detachedTransactionState(self:*const Connection) bool {
+                if (self.autocommit and !self.in_transaction and self.tx == null) return true;
+                if (comptime !@hasDecl(Raw, "detachedTransactionReadable")) return false;
+                const slot = self.tx orelse return false;
+                return self.in_transaction and self.dialect == .postgres and !self.postgres_extended_implicit and
+                    self.simple_query_batch == null and !self.deferred_fail_scope and self.store.database.detachedTransactionReadable(slot);
             }
             fn detachedIdentity(self: *const Connection) bool {
                 // A search_path over user schemas resolves names on the
@@ -1235,7 +1381,9 @@ pub fn Store(comptime Raw: type) type {
             /// A caller using named-zone operations must provide a read-safe
             /// resolver or keep those operations on the serialized path.
             pub fn detachedReadSession(self:*const Connection,execution_control:*ExecutionControl,statement_us:?i64) Raw.SessionValues {
-                var session: Raw.SessionValues = .{.zone=self.settings.zone,.xml_document=self.settings.xml_document,.xml_binary_hex=self.settings.xml_binary_hex,.transaction_us=statement_us,.statement_us=statement_us,
+                // Inside a block, now() is the block's start (PERF-05).
+                const transaction_us = if (self.in_transaction) self.transaction_us orelse statement_us else statement_us;
+                var session: Raw.SessionValues = .{.zone=self.settings.zone,.xml_document=self.settings.xml_document,.xml_binary_hex=self.settings.xml_binary_hex,.transaction_us=transaction_us,.statement_us=statement_us,
                     .clock=self.store.wall_clock,.database=if(self.database_len==0) "postgres" else self.database_name[0..self.database_len],.control=execution_control};
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime @hasField(Raw.SessionValues, "interval_style")) session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
@@ -1320,6 +1468,7 @@ pub fn Store(comptime Raw: type) type {
 
             pub fn beginTransaction(self: *Connection) !void {
                 if (self.id == 0) return error.InvalidConnection;
+                try self.settleOwnStaged();
                 if (self.failed) return error.TransactionFailed;
                 if (self.in_transaction) return;
                 if (self.pending.active) return error.TransactionFailed;
@@ -1334,6 +1483,7 @@ pub fn Store(comptime Raw: type) type {
             }
 
             fn endTransaction(self: *Connection, committed: bool) void {
+                self.deferred_fail_scope = false;
                 self.transaction_us = null;
                 self.transaction_deadline_ns = null;
                 self.settings = if (committed or !self.in_transaction) self.base else self.tx_start;
@@ -1368,7 +1518,7 @@ pub fn Store(comptime Raw: type) type {
                 try self.checkTransactionTimeout();
                 // Once durable commit begins, finish its atomic publication.
                 self.transaction_deadline_ns = null;
-                self.store.commit(slot, result) catch |err| {
+                self.store.commitAs(slot, result, self) catch |err| {
                     // The transaction is gone either way, as in PostgreSQL.
                     self.endTransaction(false);
                     return err;
@@ -1423,7 +1573,12 @@ pub fn Store(comptime Raw: type) type {
             /// A codec-level error inside a block fails it like a statement error.
             pub fn failTransaction(self: *Connection) void {
                 if (self.id == 0 or !self.in_transaction or self.failed) return;
-                if (self.tx) |slot| self.db().failScope(slot);
+                // A detached read cannot touch the shared engine (PERF-05):
+                // its block's failed scope is applied on the serialized lane
+                // before the next request uses the block.
+                if (self.read_context != null) {
+                    self.deferred_fail_scope = true;
+                } else if (self.tx) |slot| self.db().failScope(slot);
                 self.failed = true;
                 self.pending = .{};
                 self.revertSettings();
@@ -1622,6 +1777,8 @@ pub fn Store(comptime Raw: type) type {
             /// Aborts any parked statement and open transaction, releasing locks.
             pub fn disconnect(self: *Connection) void {
                 if (self.id == 0) return;
+                // A staged commit is never abandoned: publish it or abort it.
+                self.settleOwnStaged() catch {};
                 self.rollbackTransaction() catch {};
                 self.simple_query_batch = null;
                 self.pending = .{};
@@ -2235,7 +2392,7 @@ pub fn Store(comptime Raw: type) type {
                 if (implicit) {
                     self.tx = null;
                     self.transaction_deadline_ns = null;
-                    try self.store.commit(slot, result);
+                    try self.store.commitAs(slot, result, self);
                     self.store.database.lastOutcomeInto(result);
                 }
                 if (comptime @hasField(Result, "mysql_generated_id")) {
@@ -2392,6 +2549,7 @@ pub fn Store(comptime Raw: type) type {
             /// (never executes). COPY TO writes its SELECT into `select`.
             pub fn copyDescribe(self: *Connection, source: []const u8, select: []u8) !Raw.CopyInfo {
                 if (self.id == 0) return error.InvalidConnection;
+                try self.settleOwnStaged();
                 if (!self.pending.active) try self.checkTransactionTimeout();
                 if (self.failed) return error.TransactionFailed;
                 if (self.pending.active and self.pending.copy) return error.QueryCanceled;
@@ -2538,7 +2696,7 @@ pub fn Store(comptime Raw: type) type {
                 if (self.copy_implicit) {
                     self.tx = null;
                     self.transaction_deadline_ns = null;
-                    try self.store.commit(slot, storage);
+                    try self.store.commitAs(slot, storage, self);
                 }
                 return rows;
             }
@@ -2611,6 +2769,7 @@ pub fn Store(comptime Raw: type) type {
             /// as SQL and owns a slot only for the duration of an implicit call.
             pub fn largeObject(self: *Connection, request: Raw.LargeObjectRequest, output: []u8, extended: bool) !Raw.LargeObjectResponse {
                 if (self.id == 0) return error.InvalidConnection;
+                if (self.read_context == null) try self.settleOwnStaged();
                 if (self.failed or self.pending.active) return error.TransactionFailed;
                 if (self.dialect != .postgres or self.read_context != null) return error.UnsupportedStatement;
                 if (extended) try self.beginExtendedGroup();
@@ -2634,14 +2793,22 @@ pub fn Store(comptime Raw: type) type {
                 self.notices.clear();
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
                 if (self.id == 0) return error.InvalidConnection;
+                if (self.read_context == null) {
+                    try self.settleOwnStaged();
+                    if (self.deferred_fail_scope) {
+                        self.deferred_fail_scope = false;
+                        if (self.in_transaction) if (self.tx) |slot| self.db().failScope(slot);
+                    }
+                }
                 if (source.len == 0 or source.len > max_statement_bytes) return error.Syntax;
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
-                    if(!self.detachedIdentity() or self.failed or self.in_transaction or self.tx!=null or !self.autocommit or self.pending.active or self.settings.transaction_timeout_ms != 0 or
+                    if(!self.detachedIdentity() or self.failed or !self.detachedTransactionState() or self.pending.active or self.settings.transaction_timeout_ms != 0 or
                         context.database==null or context.database.?!=&self.store.database or !same(source,context.source)) return error.InvalidParameterValue;
                     // Metadata-only Describe invalidates executable preparation.
                     // Rebind under the same caller-held read snapshot before run.
                     if(context.prepared==null and context.preparation_error==null)
                         try context.prepare(&self.store.database,source,context.snapshot);
+                    if(comptime @hasDecl(Raw.ReadContext,"markTableReads")) if(self.in_transaction) if(self.tx) |slot| context.markTableReads(&self.store.database,slot);
                     if (comptime has_read_cache) if (self.store.read_result_cache) |cache| {
                         if (self.detachedCacheProfile()) return context.runCached(result, cache);
                     };

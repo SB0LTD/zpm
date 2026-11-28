@@ -113,6 +113,21 @@ notify_payload_bytes 256, advisory_locks 32, serializable_transactions 0
 (= 2 x transactions). The lock list now holds tables x 8 + row_locks x 4 +
 advisory_locks x 2 entries (LockCapacity 53200 as before).
 
+Row locks (server lane, B12 wave 7, LIM-05):
+
+- A row can be share-locked by every transaction slot at once:
+  max(share_holders, transactions, capped at 255) holders. Concurrent
+  foreign-key checks take `FOR KEY SHARE` on the parent row. They no longer fail
+  at the 9th holder.
+- The row_locks table is hashed by (table, row), so a lookup no longer scans
+  it.
+- When the table is full, a new row lock waits for another transaction that
+  holds entries, as a lock wait would (with lock_timeout, the deadlock check
+  and cancel). Only a transaction that holds every entry itself fails with
+  LockCapacity (53200).
+- Size row_locks for the bulk loads you expect. One child statement locks one
+  entry per distinct parent row.
+
 ## Durability
 
 No change-record op or value tag was added (ops 50-59 stay unused) and

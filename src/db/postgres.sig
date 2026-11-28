@@ -886,6 +886,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return 0;
         }
 
+        /// After ReadyForQuery with no live portal, COPY or queued statement,
+        /// nothing reads the result storage before the next statement
+        /// rewrites it: an owner may return its pages to the OS (PERF-16).
+        pub fn resultStorageIdle(self: *const Self) bool {
+            if (!self.startup or !self.waiting_for_command or self.copy.mode != .none or self.continuingSimpleQuery() or
+                self.active_portal != null or self.oversize_remaining != 0) return false;
+            for (&self.portals) |*portal_value| if (portal_value.live) return false;
+            return true;
+        }
+
         pub fn waitingForCopyInput(self: *const Self) bool {
             return self.copy.mode == .in;
         }

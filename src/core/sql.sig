@@ -1782,6 +1782,12 @@ pub fn Database(comptime config: Config) type {
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
                         .pg_advisory_unlock,.pg_advisory_unlock_shared,
                         .routine,.routine_param=>return error.UnsupportedStatement,
+                        // The void session functions (B11 wave 4) mutate the
+                        // session through the serialized engine hook (RB-11).
+                        .pg_notify,.pg_advisory_lock,.pg_advisory_lock_shared,
+                        .pg_advisory_xact_lock,.pg_advisory_xact_lock_shared,.pg_advisory_unlock_all=>return error.UnsupportedStatement,
+                        // Also served by that hook (random source, collation names).
+                        .array_sample,.array_shuffle,.pg_collation_for=>return error.UnsupportedStatement,
                         else=>{},
                     }
                 };
@@ -2181,6 +2187,22 @@ pub fn Database(comptime config: Config) type {
                     return value_module.characterType(element) and inputNeedsZoneResolver(target_element);
                 }
                 return (from == .unknown or value_module.characterType(from)) and inputNeedsZoneResolver(to);
+            }
+
+            /// PERF-05: before a prepared read runs for a transaction block,
+            /// record its ACCESS SHARE lock on every base table it reads (the
+            /// transaction keeps them until it ends). Safe under the caller's
+            /// shared gate: only atomic bit sets on the lock table.
+            pub fn markTableReads(self:*const Context,db:*const Self,slot:u16) void {
+                const locks=&@constCast(db).locks;
+                if(self.prepared) |plan| switch(plan) {
+                    .simple=>|select| if(select.table) |table| locks.markShadowShare(table,slot),
+                    .primary_key=>|key| if(key.select.table) |table| locks.markShadowShare(table,slot),
+                    .general=>{},
+                };
+                for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
+                    for(block.sources[0..block.source_count]) |*item| if(item.table) |table| locks.markShadowShare(table,slot);
+                }
             }
 
             /// Typed datetime conversions use the frozen zone. Named-zone
@@ -3600,6 +3622,50 @@ pub fn Database(comptime config: Config) type {
             // The record (if any) carried every pending log-ahead value.
             tx.seq_dirty = .{};
             self.seq_carried = .{};
+        }
+
+        /// PERF-05: a READ COMMITTED transaction block that has written
+        /// nothing reads through a detached context exactly as an autocommit
+        /// statement does (a fresh snapshot per statement; no own versions).
+        pub fn detachedTransactionReadable(self: *const Self, slot: u16) bool {
+            if (!self.active(slot)) return false;
+            const tx = &self.txs[slot];
+            return tx.isolation == .read_committed and tx.write_len == 0 and !tx.seq_dirty.any() and
+                tx.copy_table == null and !tx.prepared and tx.ssi == null and tx.pin == null and tx.running_snap == null;
+        }
+
+        /// Group commit (server lane, B12 wave 7): whether `slot` may publish
+        /// after its record is flushed outside the writer gate. Commits whose
+        /// publication has effects the committing session reports in the same
+        /// response (its own NOTIFY, LISTEN changes, WITH HOLD cursors) or that
+        /// carry SERIALIZABLE bookkeeping keep the synchronous path.
+        pub fn stageableCommit(self: *Self, slot: u16) bool {
+            if (!self.active(slot)) return false;
+            const tx = &self.txs[slot];
+            if (tx.ssi != null or tx.prepared or tx.copy_table != null or tx.pin != null) return false;
+            if (self.ownSession(slot)) |state| {
+                if (state.listen_action_count != 0) return false;
+            } else return false;
+            for (self.notify.pending) |entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return false;
+            for (self.cursors.slots) |cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return false;
+            return true;
+        }
+
+        /// The staged record (prepareCommit's, now in the log but not yet
+        /// durable) carried every pending sequence log-ahead value. Clear them
+        /// now so an abort before publication carries its own values into the
+        /// next record instead of losing them at publication.
+        pub fn markCommitStaged(self: *Self, slot: u16) void {
+            self.txs[slot].seq_dirty = .{};
+            self.seq_carried = .{};
+        }
+
+        /// publishCommit for a record staged with markCommitStaged: the same
+        /// infallible publication, keeping log-ahead values carried since.
+        pub fn publishStagedCommit(self: *Self, slot: u16) void {
+            const carried = self.seq_carried;
+            self.publishCommit(slot);
+            self.seq_carried = carried;
         }
 
         /// Undoes every write and releases every lock of the transaction.
@@ -17045,6 +17111,17 @@ pub fn Database(comptime config: Config) type {
             return out[index..];
         }
 
+        /// A full row-lock table (Config.row_locks) waits for another
+        /// transaction holding entries to end, as a lock wait (LIM-05);
+        /// only a transaction that holds every entry itself fails (53200).
+        fn rowLockRoom(self: *Self, slot: u16, table_index: usize, rowid: u64) Error!void {
+            if (self.locks.rowEntryAvailable(table_index, rowid, slot)) return;
+            var waits: L.Set = .{};
+            self.locks.rowEntryOwners(slot, &waits);
+            if (!waits.any()) return error.LockCapacity;
+            return self.park(slot, waits);
+        }
+
         fn park(self: *Self, slot: u16, waits: L.Set) Error {
             // A CALL / DO whose COMMIT or ROLLBACK already ended a
             // transaction cannot park: the re-delivered statement would run
@@ -17221,6 +17298,7 @@ pub fn Database(comptime config: Config) type {
                     .ready => |newest| {
                         const table = &db.tables[table_index];
                         const rowid = table.rows[table.versions[newest].rowSlot()].rowid;
+                        try db.rowLockRoom(self.slot, table_index, rowid);
                         if (try db.locks.grantRow(table_index, rowid, self.slot, self.mode)) |granted| try M.recordLock(db, self.slot, granted);
                         return newest;
                     },
@@ -17552,7 +17630,10 @@ pub fn Database(comptime config: Config) type {
         fn alterTable(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             // ALTER acquires a new bank live and replays in place. Even a
             // dense bank move can change later heterogeneous CREATE choices.
-            if (S.anyIntegralBank(&self.tables)) return error.UnsupportedStatement;
+            // U-40: the refusal stays database-wide (narrowing it needs a
+            // bank-aware copy and a record of the destination slot) and says so.
+            if (S.anyIntegralBank(&self.tables)) return self.raiseWith(error.UnsupportedStatement)
+                .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
             if (alter.command != .create_view) try self.checkNotInUse(alter.table);
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
@@ -18160,6 +18241,7 @@ pub fn Database(comptime config: Config) type {
             const old = S.borrowVersionRow(table, goal, &row_scratch);
             ctx.tuple[1] = proposed;
             if (!try X.keep(ctx, update.where, old)) {
+                try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
                 if (try self.locks.grantRow(table_index, table.rows[row].rowid, slot, .update)) |granted| try M.recordLock(self, slot, granted);
                 return 0;
             }
@@ -18709,6 +18791,7 @@ pub fn Database(comptime config: Config) type {
                     // FOR KEY SHARE, as PostgreSQL's RI check (ddl-dml).
                     self.locks.rowHolders(parent_index, rowid, slot, .key_share, &waits);
                     if (waits.any()) return self.park(slot, waits);
+                    try self.rowLockRoom(slot, parent_index, rowid);
                     if (try self.locks.grantRow(parent_index, rowid, slot, .key_share)) |granted| try M.recordLock(self, slot, granted);
                 },
             }
