@@ -1076,16 +1076,7 @@ pub fn Io(comptime config: types.Config) type {
             return .{ .numeric = value };
         }
 
-        /// A type's input function; a rejected input is described for the
-        /// client (messages lane) as PostgreSQL's input functions do.
-        pub inline fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
-            return parseInput(ty, typmod, input, session) catch |err| {
-                if (session.report) |report| messages.describeInput(report, err, ty, input);
-                return err;
-            };
-        }
-
-        fn parseInput(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+        pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
             const cell: V.Cell = switch (ty) {
                 .int2, .int4, .int8 => .{ .integer = blk: {
                     const value = try expr.parseInteger(input, if (ty == .int2) .int4 else ty);
@@ -1357,33 +1348,22 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
-        /// Explicit, assignment or implicit cast of a value of type `from`.
-        /// A cast; an integer result out of its range is described for the
-        /// client (messages lane: int84, int42 ...).
-        pub inline fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
-            return castValue(cell, from, to, typmod, session) catch |err| {
-                if (session.report) |report| castFailure(report, err, from, to);
-                return err;
-            };
-        }
-
-        noinline fn castFailure(report: *messages.Report, err: Error, from: Type, to: Type) void {
-            if (err != error.NumericValueOutOfRange and err != error.IntegerOverflow) return;
-            // Text input reports the value (the input function's message).
-            switch (from) {
-                .text, .unknown, .varchar, .bpchar, .name => return,
-                else => {},
-            }
+        /// int84 / int42 ...: `smallint out of range` and its kin for the
+        /// client (messages lane; off the cast's own frame).
+        noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
+            const report = session.report orelse return err;
             const text = switch (to) {
                 .int2 => "smallint out of range",
                 .int4 => "integer out of range",
                 .int8 => "bigint out of range",
-                else => return,
+                else => return err,
             };
             _ = report.begin(err).message("{s}", .{text});
+            return err;
         }
 
-        fn castValue(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
+        /// Explicit, assignment or implicit cast of a value of type `from`.
+        pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
             if (cell == .pg_internal_char) {
@@ -1456,20 +1436,20 @@ pub fn Io(comptime config: types.Config) type {
                 .int2, .int4, .int8 => switch (cell) {
                     .integer => |value| blk: {
                         if (from == .oid and to == .int4) break :blk V.Cell{ .integer = if (value > 2147483647) value - 4294967296 else value };
-                        break :blk V.Cell{ .integer = try checkedInteger(value, to) };
+                        break :blk V.Cell{ .integer = checkedInteger(value, to) catch |err| return integerRangeFailure(session, err, to) };
                     },
                     .boolean => |value| V.Cell{ .integer = @intFromBool(value) },
                     .numeric => |*value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err };
+                        break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return integerRangeFailure(session, if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err, to) };
                     },
                     .float4 => |value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow };
+                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
                     .float8 => |value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow };
+                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     // bittoint4 / bittoint8.

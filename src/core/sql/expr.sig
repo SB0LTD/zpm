@@ -12,6 +12,7 @@ const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
 const ast = @import("ast.sig");
+const messages = @import("messages.sig");
 const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
@@ -2077,6 +2078,14 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .record = out };
         }
 
+        /// A typed literal its type's input function rejects at run time
+        /// (messages lane).
+        noinline fn literalInputFailure(ctx: *const Context, err: Error, ty: ast.Type, text: *const V.Text) Error {
+            const report = ctx.session.report orelse return err;
+            messages.describeInput(report, err, ty, text.slice());
+            return err;
+        }
+
         /// dsqrt / numeric_sqrt of a negative number (messages lane).
         noinline fn negativeRoot(ctx: *const Context, err: Error) Error {
             if (err != error.InvalidArgumentForPowerFunction) return err;
@@ -2093,7 +2102,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const text = literalText(ctx.source, n.text);
                     return switch (n.ty) {
                         .unknown, .text => .{ .text = text },
-                        else => Io.parse(n.ty, n.typmod, text.slice(), ctx.session),
+                        else => Io.parse(n.ty, n.typmod, text.slice(), ctx.session) catch |err| return literalInputFailure(ctx, err, n.ty, &text),
                     };
                 },
                 .decimal_literal => {
