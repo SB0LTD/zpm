@@ -3842,8 +3842,21 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .create_schema => |*create| blk: {
-                    try self.createSchema(slot, create.name, try self.createSchemaOwner(create, snap), snap);
-                    if (create.elements.len != 0) try self.schemaElements(slot, create.name, create.elements, result);
+                    const owner = try self.createSchemaOwner(create, snap);
+                    // CreateSchemaCommand: CREATE on the database, then the
+                    // right to become the owner (no giveaway).
+                    if (!self.privilegedRole(snap)) {
+                        if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return error.InsufficientPrivilege;
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
+                    }
+                    try self.createSchema(slot, create.name, owner, snap);
+                    // The elements are created by the schema's owner.
+                    if (create.elements.len != 0) {
+                        const role = self.session.role;
+                        defer self.session.role = role;
+                        self.session.role = owner;
+                        try self.schemaElements(slot, create.name, create.elements, result);
+                    }
                     break :blk 0;
                 },
                 .drop_schema => |*drop| blk: {
@@ -4718,6 +4731,13 @@ pub fn Database(comptime config: Config) type {
             const entry = &self.catalog_objects.items[index];
             if (entry.flags & CO.role_login == 0 or @as(i32, @bitCast(entry.grant_flags)) >= 0) return null;
             return role;
+        }
+
+        /// CheckMyDatabase: a role may connect when it holds CONNECT on the
+        /// database (committed state; superusers always may).
+        pub fn connectAllowed(self: *const Self, role: u32) bool {
+            const snapshot: Snapshot = .{ .csn = self.csn };
+            return self.databasePrivileges(role, snapshot) & CO.priv_connect != 0;
         }
 
         /// The current role holds every privilege (bootstrap or superuser).
@@ -7016,7 +7036,7 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*o| {
                     const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
                         (o.kind == .schema_acl or o.kind == .large_object_acl or CO.defaultAcl(o.kind) or o.kind == .builtin_routine_acl or
-                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl) and
+                            o.kind == .column_acl or o.kind == .type_acl or o.kind == .sequence_acl or o.kind == .database_acl or o.kind == .default_acl) and
                             (o.owner == oid or o.grantee == oid) or
                         o.kind == .role_settings and o.target == oid;
                     if (affected and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
@@ -7032,7 +7052,7 @@ pub fn Database(comptime config: Config) type {
                         },
                         .role_settings => if (o.target == oid) { writes += 1; },
                         .acl, .schema_acl, .large_object_acl, .large_object_default_acl, .routine_default_acl, .builtin_routine_acl,
-                        .column_acl, .type_acl, .sequence_acl => if (o.grantee == oid or o.owner == oid) return error.DependentObjects,
+                        .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return error.DependentObjects,
                         .policy => {
                             for (o.roleList()) |listed| {
                                 if (listed == oid) return error.DependentObjects;
@@ -7398,6 +7418,7 @@ pub fn Database(comptime config: Config) type {
         /// initdb ACL, and the owner's default position.
         fn aclDefaults(kind: CO.Kind, object_oid: u32) struct { public: u32, public_position: u32, owner_position: u32 } {
             if (kind == .type_acl) return .{ .public = CO.priv_usage, .public_position = 1, .owner_position = 2 };
+            if (kind == .database_acl) return .{ .public = CO.priv_temporary | CO.priv_connect, .public_position = 1, .owner_position = 2 };
             if (kind == .schema_acl and object_oid == CO.public_namespace) return .{ .public = CO.priv_usage, .public_position = 2, .owner_position = 1 };
             return .{ .public = 0, .public_position = 0, .owner_position = 1 };
         }
@@ -7558,7 +7579,7 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize };
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database };
 
         /// GRANT / REVOKE privileges on tables, columns, sequences, schemas
         /// and types (PostgreSQL's ExecuteGrantStmt): GRANTED BY must be the
@@ -7581,6 +7602,10 @@ pub fn Database(comptime config: Config) type {
                     targets[index] = try self.grantSchemaTarget(slot, source, name.name, snap);
                 },
                 .domain, .type_name => targets[index] = .{ .user_type = try self.grantTypeTarget(source, name, grant.object == .domain, latest) },
+                .database => {
+                    try self.grantDatabaseTarget(source, name);
+                    targets[index] = .database;
+                },
                 .all_tables, .all_sequences => {
                     if (name.has_schema) return error.Syntax;
                     namespaces[index] = namespaceFor(&self.catalog, objectName(source, name.name).slice(), latest) orelse return error.UndefinedSchema;
@@ -7596,6 +7621,7 @@ pub fn Database(comptime config: Config) type {
                 .sequence, .all_sequences => _ = try grantSet(grant, CO.sequence_privileges),
                 .schema => _ = try grantSet(grant, CO.schema_privileges),
                 .domain, .type_name => _ = try grantSet(grant, CO.type_privileges),
+                .database => _ = try grantSet(grant, CO.database_privileges),
             }
             for (grant.columns[0..grant.column_count]) |column| {
                 if (column.privileges & ~CO.column_privileges != 0) return error.InvalidGrantOperation;
@@ -7633,6 +7659,7 @@ pub fn Database(comptime config: Config) type {
                     .schema => |schema_slot| try self.grantSchema(slot, grant, self.schemas[schema_slot].oid, self.schemaOwner(&self.schemas[schema_slot], latest), self.schemas[schema_slot].name.slice(), grantees, revoke, snap),
                     .public_schema => try self.grantSchema(slot, grant, CO.public_namespace, CO.role_pg_database_owner, "public", grantees, revoke, snap),
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
+                    .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
                     }
                 },
             }
@@ -7904,6 +7931,44 @@ pub fn Database(comptime config: Config) type {
             try self.storeAcl(slot, &acl, .schema_acl, namespace, owner, snap, latest);
         }
 
+        /// A database named by GRANT ON DATABASE: the one this store holds
+        /// (the session's database); another database of the cluster lives
+        /// in another store (0A000), an unknown name is 3D000.
+        fn grantDatabaseTarget(self: *Self, source: []const u8, name: CO.Qualified) Error!void {
+            if (name.has_schema) return error.Syntax;
+            const wanted = objectName(source, name.name);
+            if (types.same(wanted.slice(), self.session.database)) return;
+            if (self.catalog.databases) |provider| {
+                for (0..provider.capacity) |index| {
+                    const entry = provider.row(provider.context, index) orelse continue;
+                    if (!provider.use_session_database_name and types.same(entry.name, wanted.slice())) return error.UnsupportedStatement;
+                }
+            }
+            return error.DatabaseNotFound;
+        }
+
+        /// ExecGrant_Database: CREATE, TEMPORARY and CONNECT on the current
+        /// database (pg_database.datacl; acldefault =Tc/owner,
+        /// owner=CTc/owner).
+        fn grantDatabase(self: *Self, slot: u16, grant: *const CO.Grant, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.aclWait(slot, &.{.database_acl}, CO.database_target, snap);
+            const privileges: u32 = if (grant.all_privileges) CO.database_privileges else grant.privileges;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            try self.loadAcl(&acl, .database_acl, CO.database_target, CO.database_owner, latest);
+            var before: AclRules.Acl = .{ .items = &scratch.relation };
+            try before.copyFrom(&acl);
+            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, self.session.database, null, latest);
+            try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
+        }
+
+        /// The privileges `role` holds on the current database.
+        fn databasePrivileges(self: *const Self, role: u32, snap: Snapshot) u32 {
+            return self.catalog_objects.objectPrivilegeMask(.database_acl, CO.database_target, CO.database_owner, role, CO.priv_temporary | CO.priv_connect, snap);
+        }
+
         /// ExecGrant_Type: USAGE on a domain, enum or composite type.
         fn grantType(self: *Self, slot: u16, grant: *const CO.Grant, index: usize, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
             var latest = snap;
@@ -7934,12 +7999,17 @@ pub fn Database(comptime config: Config) type {
             if (current.oid != visible.oid) return error.SerializationFailure;
             const old_owner = self.schemaOwner(schema, latest);
             if (self.schemaOwner(schema, snap) != old_owner) return error.SerializationFailure;
-            if (!self.ownsNamespace(schema.oid, latest)) return error.InsufficientPrivilege;
             const new_owner = try self.objectRole(source, grantee, latest);
             if (self.catalog_objects.pendingReference(new_owner, snap)) |other| return self.objectPark(slot, other);
+            // AlterSchemaOwner_internal: an unchanged owner checks nothing;
+            // else the owner, able to become the new owner, with CREATE on
+            // the database.
             if (new_owner == old_owner) return;
-            // The database layer exposes no database-level CREATE grants yet.
-            if (!self.privilegedRole(latest)) return error.InsufficientPrivilege;
+            if (!self.ownsNamespace(schema.oid, latest)) return error.InsufficientPrivilege;
+            if (!self.privilegedRole(latest)) {
+                if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest)) return error.InsufficientPrivilege;
+                if (self.databasePrivileges(self.session.role, latest) & CO.priv_create == 0) return error.InsufficientPrivilege;
+            }
 
             var owner_entry: O.Object = .{ .kind = .schema_owner, .target = schema.oid, .owner = new_owner };
             const previous = self.catalog_objects.findKey(&owner_entry, latest);
@@ -8691,7 +8761,7 @@ pub fn Database(comptime config: Config) type {
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
                 },
-                .create_sequence, .drop_sequence, .alter_sequence, .create_schema => return error.InsufficientPrivilege,
+                .create_sequence, .drop_sequence, .alter_sequence => return error.InsufficientPrivilege,
                 else => {},
             }
         }
@@ -9113,6 +9183,51 @@ pub fn Database(comptime config: Config) type {
         const sequence_privilege_bits = [_]u32{ CO.priv_usage, CO.priv_select, CO.priv_update };
         const role_privilege_names = [_][]const u8{ "MEMBER", "USAGE", "SET" };
         const role_privilege_bits = [_]u32{ 1, 2, 4 };
+        const database_privilege_names = [_][]const u8{ "CREATE", "TEMPORARY", "TEMP", "CONNECT" };
+        const database_privilege_bits = [_]u32{ CO.priv_create, CO.priv_temporary, CO.priv_temporary, CO.priv_connect };
+
+        const InquiryDatabase = struct { current: bool, owner: u32 };
+
+        /// The database a has_database_privilege argument names: the
+        /// session's (whose ACL this store holds) or another one pg_database
+        /// lists; 3D000 for an unknown name, NULL for an unknown OID.
+        fn inquiryDatabase(self: *Self, subject: value_module.PrivilegeSubject) Error!?InquiryDatabase {
+            const current_name = self.session.database;
+            switch (subject) {
+                .none => return null,
+                .name => |name| {
+                    if (types.same(name, current_name)) return .{ .current = true, .owner = CO.database_owner };
+                    const provider = self.catalog.databases orelse return error.DatabaseNotFound;
+                    if (provider.use_session_database_name) return error.DatabaseNotFound;
+                    for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (types.same(entry.name, name)) return .{ .current = false, .owner = entry.owner };
+                    }
+                    return error.DatabaseNotFound;
+                },
+                .oid => |value| {
+                    const provider = self.catalog.databases orelse return null;
+                    for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (entry.oid != value) continue;
+                        const current = provider.use_session_database_name or types.same(entry.name, current_name);
+                        return .{ .current = current, .owner = if (current) CO.database_owner else entry.owner };
+                    }
+                    return null;
+                },
+            }
+        }
+
+        /// has_function_privilege, has_language_privilege, ... (filled in
+        /// per object kind below).
+        fn otherPrivilegeInquiry(self: *Self, request: *const value_module.PrivilegeRequest, role: u32, superuser: bool, snap: Snapshot) Error!?bool {
+            _ = self;
+            _ = request;
+            _ = role;
+            _ = superuser;
+            _ = snap;
+            return error.UnsupportedStatement;
+        }
 
         /// Grant options `role` holds on an object (owners hold them all).
         fn objectOptions(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, role: u32, snap: Snapshot) u32 {
@@ -9262,6 +9377,17 @@ pub fn Database(comptime config: Config) type {
                     return privilegeGranted(mode, self.catalog_objects.objectPrivilegeMask(.type_acl, object.oid, object.owner, role, CO.priv_usage, snap),
                         self.objectOptions(.type_acl, object.oid, object.owner, role, snap));
                 },
+                .database => {
+                    const mode = try privilegeText(request.privileges, &database_privilege_names, &database_privilege_bits, false);
+                    const found = (try self.inquiryDatabase(request.object)) orelse return null;
+                    if (found.current) return privilegeGranted(mode, self.databasePrivileges(role, snap),
+                        self.objectOptions(.database_acl, CO.database_target, CO.database_owner, role, snap));
+                    // Another store's database: its acldefault (its ACL
+                    // lives with it).
+                    const owner_rights = superuser or self.catalog_objects.memberOf(role, found.owner, true, snap);
+                    return privilegeGranted(mode, if (owner_rights) CO.database_privileges else CO.priv_temporary | CO.priv_connect, if (owner_rights) CO.database_privileges else 0);
+                },
+                .function, .language, .foreign_data_wrapper, .server, .tablespace, .parameter, .large_object => return self.otherPrivilegeInquiry(request, role, superuser, snap),
                 .role => {
                     const mode = try privilegeText(request.privileges, &role_privilege_names, &role_privilege_bits, true);
                     const group: u32 = switch (request.object) {
@@ -10913,6 +11039,10 @@ pub fn Database(comptime config: Config) type {
                 for (0..provider.capacity) |index| {
                     const entry = provider.row(provider.context, index) orelse continue;
                     const name = if (provider.use_session_database_name) session_values.database else entry.name;
+                    // The current database's ACL lives in this store
+                    // (privileges lane); another store's is not visible here.
+                    const current = provider.use_session_database_name or types.same(entry.name, session_values.database);
+                    const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
                     // The engine uses UTF-8, bytewise ordering and the default tablespace.
                     // Rows do not have PostgreSQL physical transaction freeze horizons.
                     try sink.add(&.{
@@ -10920,7 +11050,7 @@ pub fn Database(comptime config: Config) type {
                         .{ .pg_internal_char = 'c' }, boolCell(entry.is_template), boolCell(entry.allow_connections),
                         intCell(-1), intCell(0), intCell(0), intCell(catalog_module.default_tablespace),
                         nameCell("C"), nameCell("C"), .null_value, .null_value,
-                        .null_value, .null_value, .null_value,
+                        .null_value, .null_value, acl,
                     });
                 }
                 return true;

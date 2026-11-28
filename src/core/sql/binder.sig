@@ -2001,6 +2001,14 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "has_sequence_privilege", .func = .has_sequence_privilege },
                 .{ .name = "has_type_privilege", .func = .has_type_privilege },
                 .{ .name = "pg_has_role", .func = .pg_has_role },
+                .{ .name = "has_database_privilege", .func = .has_database_privilege },
+                .{ .name = "has_function_privilege", .func = .has_function_privilege },
+                .{ .name = "has_language_privilege", .func = .has_language_privilege },
+                .{ .name = "has_foreign_data_wrapper_privilege", .func = .has_foreign_data_wrapper_privilege },
+                .{ .name = "has_server_privilege", .func = .has_server_privilege },
+                .{ .name = "has_tablespace_privilege", .func = .has_tablespace_privilege },
+                .{ .name = "has_parameter_privilege", .func = .has_parameter_privilege },
+                .{ .name = "has_largeobject_privilege", .func = .has_largeobject_privilege },
                 .{ .name = "pg_is_in_recovery", .func = .pg_is_in_recovery },
                 // void-returning session functions (B11 wave-4 types-ext).
                 .{ .name = "pg_notify", .func = .pg_notify },
@@ -3313,7 +3321,9 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
-                .has_sequence_privilege, .has_type_privilege, .pg_has_role => try bindPrivilegeInquiry(context, n, count),
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => try bindPrivilegeInquiry(context, n, count),
                 .pg_tablespace_location => {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .text, true);
                     n.constant = false;

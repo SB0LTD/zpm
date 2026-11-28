@@ -838,6 +838,14 @@ pub fn Eval(comptime config: types.Config) type {
                     .has_schema_privilege => .schema,
                     .has_sequence_privilege => .sequence,
                     .has_type_privilege => .type_usage,
+                    .has_database_privilege => .database,
+                    .has_function_privilege => .function,
+                    .has_language_privilege => .language,
+                    .has_foreign_data_wrapper_privilege => .foreign_data_wrapper,
+                    .has_server_privilege => .server,
+                    .has_tablespace_privilege => .tablespace,
+                    .has_parameter_privilege => .parameter,
+                    .has_largeobject_privilege => .large_object,
                     else => .role,
                 },
                 .object = subject.of(&cells[first], numbers & (@as(u64, 1) << @intCast(first)) != 0),
@@ -1730,7 +1738,9 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
-                .has_sequence_privilege, .has_type_privilege, .pg_has_role => return privilegeInquiry(ctx, n),
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => return privilegeInquiry(ctx, n),
                 .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
                     const TS = Io.TextSearch;
                     // One argument: default_text_search_config.

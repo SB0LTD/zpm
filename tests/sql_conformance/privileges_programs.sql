@@ -753,3 +753,103 @@ DROP TYPE mine;
 DROP TYPE comp;
 REVOKE CREATE ON SCHEMA public FROM w5p_a, w5p_b;
 DROP ROLE w5p_a, w5p_b;
+
+-- # ---- Privileges lane, B11 wave 6: roles are named w6p_*. ----
+
+-- program database_privileges
+-- # CREATE, TEMPORARY and CONNECT on the current database (datacl,
+-- # acldefault =Tc/owner, owner=CTc/owner), grant options and grantors.
+CREATE ROLE w6p_a;
+CREATE ROLE w6p_b;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+SELECT has_database_privilege('w6p_a', current_database(), 'CONNECT'), has_database_privilege('w6p_a', current_database(), 'CREATE'), has_database_privilege('w6p_a', current_database(), 'TEMP'), has_database_privilege('w6p_a', current_database(), 'TEMPORARY');
+GRANT CREATE ON DATABASE w6_privileges_probe TO w6p_a;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+GRANT ALL ON DATABASE w6_privileges_probe TO w6p_b WITH GRANT OPTION;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+REVOKE TEMPORARY ON DATABASE w6_privileges_probe FROM PUBLIC;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+REVOKE CONNECT ON DATABASE w6_privileges_probe FROM w6p_a;
+GRANT SELECT ON DATABASE w6_privileges_probe TO w6p_a;
+GRANT USAGE ON DATABASE w6_privileges_probe TO w6p_a;
+GRANT CONNECT ON DATABASE nosuchdb TO w6p_a;
+GRANT CONNECT ON DATABASE w6_privileges_probe TO nosuch;
+GRANT CONNECT (a) ON DATABASE w6_privileges_probe TO w6p_a;
+GRANT TEMP ON DATABASE w6_privileges_probe TO w6p_a;
+GRANT CONNECT ON DATABASE w6_privileges_probe, w6_privileges_probe TO w6p_a;
+SET ROLE w6p_b;
+GRANT CREATE ON DATABASE w6_privileges_probe TO w6p_a;
+GRANT CONNECT ON DATABASE w6_privileges_probe TO PUBLIC WITH GRANT OPTION;
+RESET ROLE;
+SET ROLE w6p_a;
+GRANT CONNECT ON DATABASE w6_privileges_probe TO w6p_b;
+REVOKE CREATE ON DATABASE w6_privileges_probe FROM w6p_b;
+RESET ROLE;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+SELECT has_database_privilege('w6p_b', current_database(), 'TEMP WITH GRANT OPTION'), has_database_privilege(current_database(), 'connect'), has_database_privilege('w6p_a', current_database(), 'create, connect');
+SELECT has_database_privilege('w6p_a', current_database(), 'CREATE WITH GRANT OPTION'), has_database_privilege('w6p_a', current_database(), ' temporary ');
+SELECT has_database_privilege('w6p_b', 'nosuch', 'connect');
+SELECT has_database_privilege('w6p_b', current_database(), 'select');
+SELECT has_database_privilege('nosuch', current_database(), 'connect');
+SELECT has_database_privilege('w6p_b', current_database(), NULL);
+REVOKE CREATE ON DATABASE w6_privileges_probe FROM w6p_b;
+REVOKE GRANT OPTION FOR CREATE ON DATABASE w6_privileges_probe FROM w6p_b CASCADE;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+DROP ROLE w6p_a;
+REVOKE ALL ON DATABASE w6_privileges_probe FROM w6p_a;
+DROP ROLE w6p_a;
+GRANT ALL PRIVILEGES ON DATABASE w6_privileges_probe TO PUBLIC;
+REVOKE ALL ON DATABASE w6_privileges_probe FROM CURRENT_USER;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+REVOKE ALL ON DATABASE w6_privileges_probe FROM w6p_b, PUBLIC;
+GRANT ALL ON DATABASE w6_privileges_probe TO CURRENT_USER;
+SELECT datacl FROM pg_database WHERE datname = current_database();
+DROP ROLE w6p_b;
+
+-- program schema_creation
+-- # CREATE SCHEMA by a non-superuser needs CREATE on the database and the
+-- # right to become the owner; the elements are the owner's. ALTER SCHEMA
+-- # OWNER TO: the owner, able to become the new owner, with CREATE on the
+-- # database (none of it when the owner does not change).
+CREATE ROLE w6p_a;
+CREATE ROLE w6p_b;
+CREATE ROLE w6p_c;
+SET ROLE w6p_a;
+CREATE SCHEMA s1;
+RESET ROLE;
+GRANT CREATE ON DATABASE w6_privileges_probe TO w6p_a;
+SET ROLE w6p_a;
+CREATE SCHEMA s1;
+SELECT nspname, (SELECT rolname FROM pg_roles WHERE oid = nspowner), nspacl FROM pg_namespace WHERE nspname = 's1';
+CREATE SCHEMA s2 AUTHORIZATION w6p_b;
+CREATE TABLE s1.t(a INT);
+CREATE SCHEMA s3 CREATE TABLE t3(a INT);
+CREATE SCHEMA AUTHORIZATION w6p_a;
+SELECT nspname FROM pg_namespace WHERE nspname LIKE 'w6p%';
+RESET ROLE;
+GRANT w6p_b TO w6p_a;
+SET ROLE w6p_a;
+CREATE SCHEMA s2 AUTHORIZATION w6p_b CREATE TABLE t2(a INT);
+SELECT c.relname, (SELECT rolname FROM pg_roles WHERE oid = c.relowner), n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname IN ('t', 't2', 't3') ORDER BY 1;
+ALTER SCHEMA s1 OWNER TO w6p_b;
+ALTER SCHEMA s1 OWNER TO w6p_c;
+ALTER SCHEMA s3 OWNER TO w6p_a;
+RESET ROLE;
+REVOKE CREATE ON DATABASE w6_privileges_probe FROM w6p_a;
+SET ROLE w6p_a;
+ALTER SCHEMA s3 OWNER TO w6p_b;
+ALTER SCHEMA s3 OWNER TO w6p_a;
+CREATE SCHEMA s4;
+SET ROLE w6p_c;
+ALTER SCHEMA s1 OWNER TO w6p_c;
+ALTER SCHEMA s3 OWNER TO w6p_c;
+RESET ROLE;
+SELECT nspname, (SELECT rolname FROM pg_roles WHERE oid = nspowner) FROM pg_namespace WHERE nspname IN ('s1', 's2', 's3', 'w6p_a') ORDER BY 1;
+DROP TABLE s1.t;
+DROP TABLE s2.t2;
+DROP TABLE s3.t3;
+DROP SCHEMA s1;
+DROP SCHEMA s2;
+DROP SCHEMA s3;
+DROP SCHEMA w6p_a;
+DROP ROLE w6p_a, w6p_b, w6p_c;

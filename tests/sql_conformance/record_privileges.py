@@ -3,10 +3,11 @@
 
 Programs live in `privileges_programs.sql` (`-- program <name>` headers, one
 statement per `;`-terminated line group, `-- #` comments). Each program runs
-on a fresh database (`w5_privileges_probe`, created from template0 by an admin
-connection to `w5_privileges`) through one simple-query session as the
-bootstrap superuser, continuing after errors. Roles named `w5p_*` are dropped
-after each program.
+on a fresh database (`w6_privileges_probe`, created from template0 by an admin
+connection to `w6_privileges`) through one simple-query session as the
+bootstrap superuser, continuing after errors. Roles named `w5p_*` and `w6p_*`
+are dropped (with what they own and the privileges granted to them) after
+each program.
 
 Each statement is reduced to feature_probes.py's canonical head and rows,
 plus every NoticeResponse as `N:<SQLSTATE>:<message>` in message order (the
@@ -26,8 +27,8 @@ import verify_feature_oracle as vfo
 ROOT = Path(__file__).resolve().parent
 PROGRAMS = ROOT / 'privileges_programs.sql'
 OUTPUT = ROOT.parent / 'sql_privileges_oracle.sig'
-PROBE_DB = 'w5_privileges_probe'
-ADMIN_DB = 'w5_privileges'
+PROBE_DB = 'w6_privileges_probe'
+ADMIN_DB = 'w6_privileges'
 BOOTSTRAP = re.compile(rb'\bpostgres\b')
 
 
@@ -141,7 +142,8 @@ def cleanup(admin):
     segments = admin.raw(f'DROP DATABASE IF EXISTS {PROBE_DB} WITH (FORCE)')
     if segments[0][0] == 'E':
         raise RuntimeError('Cannot drop the probe database')
-    for (name,) in admin.rows("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'w5p\\_%'"):
+    for (name,) in admin.rows("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'w5p\\_%' OR rolname LIKE 'w6p\\_%'"):
+        admin.raw('DROP OWNED BY ' + name.decode())
         admin.raw('DROP ROLE ' + name.decode())
 
 

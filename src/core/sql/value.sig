@@ -264,7 +264,9 @@ pub const RoutineHook = struct {
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
-pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role };
+pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
+    // B11 wave 6.
+    database, function, language, foreign_data_wrapper, server, tablespace, parameter, large_object };
 
 /// A name or OID argument of a privilege inquiry (none: the current user).
 pub const PrivilegeSubject = union(enum) { none, oid: i64, name: []const u8 };

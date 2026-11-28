@@ -239,7 +239,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     pg_collation_for,
     // casefold(text) (PostgreSQL 18; B11 wave 6): lower() under the
     // libc provider, so it follows the input collation's ctype.
-    casefold };
+    casefold,
+    // The rest of the family (privileges lane, B11 wave 6).
+    has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
+    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.

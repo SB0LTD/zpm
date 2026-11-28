@@ -1732,6 +1732,32 @@ fn roleAuthenticationContracts() !void {
         try tags(try storeQuery(&session, &conn, "SELECT current_user"), "TDCZ");
         try check(equal(session.result.rows[0].cells[0].text.slice(), username));
     }
+    // CONNECT on the database (privileges lane, wave 6): without it the
+    // authenticated login ends with AuthenticationOk and FATAL 42501, as
+    // PostgreSQL's CheckMyDatabase; a grant to the role admits it again.
+    try admin.execute("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC", &result);
+    for (0..2) |attempt| {
+        if (attempt == 1) try admin.execute("GRANT CONNECT ON DATABASE postgres TO wire_reader", &result);
+        var conn: Store.Connection = .{ .store = &store, .id = 3 };
+        defer conn.disconnect();
+        var session: StoreSession = .{};
+        try session.configureRoleAuthentication(&verifier, scram_nonce);
+        try authStartup(&session, &conn, username);
+        try authFirst(&session, &conn);
+        const reply = try storeSend(&session, &conn, &final);
+        const bytes = store_output[0..reply.written];
+        if (attempt == 1) {
+            try check(!reply.close and session.authentication.?.state == .complete);
+            try tags(bytes, "RRSSSSSSSSSKZ");
+            continue;
+        }
+        try check(reply.close and session.authentication.?.state == .failed);
+        try tags(bytes, "RRE");
+        var frames: Frames = .{ .bytes = bytes };
+        _ = try frames.next();
+        _ = try frames.next();
+        try state(bytes[frames.at..], "42501");
+    }
     admin.disconnect();
 }
 

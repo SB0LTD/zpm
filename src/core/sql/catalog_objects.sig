@@ -104,6 +104,13 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     type_acl = 101,
     /// USAGE / SELECT / UPDATE grants on a sequence.
     sequence_acl = 102,
+    // Privileges lane (B11 wave 6).
+    /// CREATE / TEMPORARY / CONNECT grants on the current database
+    /// (target `database_target`; pg_database.datacl).
+    database_acl = 103,
+    /// ALTER DEFAULT PRIVILEGES on tables, sequences, types and schemas
+    /// (pg_default_acl): see `default_objtypes`.
+    default_acl = 104,
     // Collations lane (B11 wave 6): kind 111 matches the lane's op range.
     /// A user collation (pg_collation row): oid, namespace (`target`),
     /// owner, name, flags and locale segments (collation.sig).
@@ -112,13 +119,19 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
 
 /// Lowest and highest kind numbers of the privileges lane.
 pub const first_lane_kind: u8 = @intFromEnum(Kind.column_acl);
-pub const last_lane_kind: u8 = @intFromEnum(Kind.sequence_acl);
+pub const last_lane_kind: u8 = @intFromEnum(Kind.default_acl);
+
+/// The target of database grant rows: the database this store holds (the
+/// SQL layer has no OID of its own for it; pg_database's provider does).
+pub const database_target: u32 = 1;
+/// Every database belongs to the bootstrap superuser (pg_database.datdba).
+pub const database_owner: u32 = bootstrap_role;
 
 /// Grant rows (acl, schema_acl, column_acl, type_acl, sequence_acl): `sub`
 /// is 0 for a grant issued by the object owner (`owner` holds the owner) and
 /// the grantor's OID for a delegated grant (`owner` holds the grantor too).
 pub fn grantRow(kind: Kind) bool {
-    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl;
+    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl or kind == .database_acl;
 }
 
 /// Marks the owner's own row (grantee = grantor = owner, sub 0) of a grant
@@ -193,6 +206,29 @@ pub fn defaultAcl(kind: Kind) bool {
 
 pub fn defaultAclFlags(kind: Kind, namespace: u32) u32 {
     return if (kind == .routine_default_acl) (if (namespace == 0) priv_execute | routine_default_public else 0) else large_object_privileges;
+}
+
+/// pg_default_acl.defaclobjtype values of the default_acl kind (ALTER
+/// DEFAULT PRIVILEGES ... ON TABLES / SEQUENCES / TYPES / SCHEMAS). A parent
+/// row (oid: the pg_default_acl OID, grantee: the owner) keeps its objtype
+/// in its one text byte; a grantee row keeps it in its oid.
+pub const default_objtypes = "rSTn";
+
+pub fn defaultObjtype(code: u32) bool {
+    for (default_objtypes) |known| if (code == known) return true;
+    return false;
+}
+
+/// The privileges ALTER DEFAULT PRIVILEGES may name per objtype.
+pub fn objtypePrivileges(objtype: u8) u32 {
+    return switch (objtype) {
+        'r' => table_privileges,
+        'S' => sequence_privileges,
+        'T' => type_privileges,
+        'n' => schema_privileges,
+        'f' => priv_execute,
+        else => 0,
+    };
 }
 
 pub fn publicationMembership(kind: Kind) bool {
@@ -356,6 +392,10 @@ pub const priv_schema_create: u32 = 1 << 9;
 pub const priv_maintain: u32 = 1 << 14;
 pub const priv_temporary: u32 = 1 << 10;
 pub const priv_connect: u32 = 1 << 11;
+/// ACL_SET and ACL_ALTER_SYSTEM (parameters, PostgreSQL 15+).
+pub const priv_set: u32 = 1 << 12;
+pub const priv_alter_system: u32 = 1 << 13;
+pub const database_privileges: u32 = priv_create | priv_temporary | priv_connect;
 pub const table_privileges: u32 = priv_insert | priv_select | priv_update | priv_delete | priv_truncate | priv_references | priv_trigger | priv_maintain;
 /// ACL_USAGE (sequences, schemas, types) and the per-kind privilege sets.
 pub const priv_usage: u32 = priv_schema_usage;
@@ -373,14 +413,15 @@ pub fn kindPrivileges(kind: Kind) u32 {
         .sequence_acl => sequence_privileges,
         .schema_acl => schema_privileges,
         .type_acl => type_privileges,
+        .database_acl => database_privileges,
         else => 0,
     };
 }
 
 /// aclitem letters in PostgreSQL's ACL_ALL_RIGHTS_STR order (acl.h):
 /// a r w d D x t X U C T c s A m.
-pub const acl_letter_bits = [_]u32{ priv_insert, priv_select, priv_update, priv_delete, priv_truncate, priv_references, priv_trigger, priv_execute, priv_usage, priv_create, priv_maintain };
-pub const acl_letters = "arwdDxtXUCm";
+pub const acl_letter_bits = [_]u32{ priv_insert, priv_select, priv_update, priv_delete, priv_truncate, priv_references, priv_trigger, priv_execute, priv_usage, priv_create, priv_temporary, priv_connect, priv_set, priv_alter_system, priv_maintain };
+pub const acl_letters = "arwdDxtXUCTcsAm";
 
 /// Writes the aclitem privilege letters of `flags` with `*` after each
 /// privilege whose grant option `options` holds.
@@ -469,7 +510,7 @@ pub const GranteeKind = enum(u8) { name, public, current_user, session_user, cur
 pub const Grantee = struct { kind: GranteeKind = .name, name: Ident = .{} };
 
 /// What a privilege GRANT / REVOKE names after ON (privileges lane).
-pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences };
+pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences, database };
 
 /// `GRANT SELECT (a, b), UPDATE (c)`: one entry per (privilege, column).
 pub const ColumnGrant = struct { privileges: u32 = 0, column: Ident = .{} };
@@ -1509,6 +1550,8 @@ const Parser = struct {
                     out.object = .domain;
                 } else if (postgres and try self.take("type")) {
                     out.object = .type_name;
+                } else if (postgres and try self.take("database")) {
+                    out.object = .database;
                 } else if (postgres and self.word("all")) {
                     try self.advance();
                     if (try self.take("tables")) {
@@ -1917,6 +1960,7 @@ pub fn Objects(comptime config: types.Config) type {
                 if (self.kind == .composite_type) return 3;
                 if (userType(self.kind)) return 2 + @as(u32, self.enum_label_count);
                 if (defaultAcl(self.kind)) return @intFromBool(self.oid != 0);
+                if (self.kind == .default_acl) return @intFromBool(self.oid >= first_oid);
                 return @intFromBool(ownsOid(self.kind));
             }
 
@@ -1994,8 +2038,11 @@ pub fn Objects(comptime config: types.Config) type {
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
-                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl,
+                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl, .database_acl,
                 .large_object_acl, .builtin_routine_acl, .routine_default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub,
+                // Parents by their OID, grantee rows by (owner, grantee,
+                // namespace, objtype in the oid).
+                .default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub and a.oid == b.oid,
                 .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => a.target == b.target,
                 .comment => a.grantee == b.grantee and a.target == b.target and a.sub == b.sub,
                 _ => false,
@@ -2515,6 +2562,11 @@ pub fn Objects(comptime config: types.Config) type {
                 // their ACL position in `oid` (0 on legacy rows).
                 .member => o.oid != 0 and o.target != 0 and o.grantee != 0,
                 .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl => o.target != 0,
+                .database_acl => o.target == database_target,
+                // A parent (its pg_default_acl OID, grantee = owner) or a
+                // grantee row (objtype in its oid, grantee another role).
+                .default_acl => o.target != 0 and ((o.oid >= first_oid and o.grantee == o.target) or
+                    (defaultObjtype(o.oid) and o.grantee != o.target)),
                 // Legacy owner-issued grants keep sub = 0. Delegated grants
                 // put their grantor OID in that key field, including in drops.
                 .large_object_acl => o.oid == 0 and o.target != 0,
@@ -2575,6 +2627,10 @@ pub fn Objects(comptime config: types.Config) type {
                     grantRowValid(&o, table_privileges)),
                 .sequence_acl, .type_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
                     grantRowValid(&o, kindPrivileges(o.kind)),
+                // Owner-issued rows name the database owner.
+                .database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
+                    (o.sub != 0 or o.owner == database_owner) and grantRowValid(&o, database_privileges),
+                .default_acl => !has_name and o.owner == o.target and o.role_count == 0 and o.split == 0 and defaultAclRowValid(&o),
                 .column_acl => !has_name and o.role_count == 0 and o.owner != 0 and o.split == 0 and
                     (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and columnRowValid(&o),
                 .large_object => !has_name and o.owner != 0 and o.role_count == 0 and
@@ -2668,6 +2724,21 @@ pub fn Objects(comptime config: types.Config) type {
             return o.oid != 0 and o.flags != 0 and o.flags & ~all == 0 and o.grant_flags & ~o.flags == 0 and
                 (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and !(o.sub == 0 and o.grantee == o.owner) and
                 (o.grantee != public_role or o.grant_flags == 0);
+        }
+
+        /// A default_acl row: the parent holds the owner's own privileges
+        /// (possibly none) and its objtype byte; a grantee row holds some
+        /// privileges of its objtype (PUBLIC without options). Schemas
+        /// have global entries only.
+        fn defaultAclRowValid(o: *const Object) bool {
+            const parent = o.oid >= first_oid;
+            if (parent and o.text_len != 1) return false;
+            if (!parent and (o.text_len != 0 or o.flags == 0)) return false;
+            const objtype: u8 = if (parent) o.text[0] else @intCast(o.oid);
+            if (!defaultObjtype(objtype)) return false;
+            if (objtype == 'n' and o.sub != 0) return false;
+            const all = objtypePrivileges(objtype);
+            return o.flags & ~all == 0 and o.grant_flags & ~o.flags == 0 and (o.grantee != public_role or o.grant_flags == 0);
         }
 
         /// Column grant bytes: per column a privilege / option byte and its
@@ -2770,6 +2841,8 @@ pub fn Objects(comptime config: types.Config) type {
             last_statistics_column: u8 = 0,
             /// Columns a column_acl row covers (privileges lane).
             acl_columns: u16 = 0,
+            /// A default_acl row's objtype (privileges lane, wave 6).
+            default_objtype: u8 = 0,
         };
 
         pub const Overlay = struct {
@@ -2787,6 +2860,7 @@ pub fn Objects(comptime config: types.Config) type {
                 }
                 if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
+                if (o.kind == .default_acl) out.default_objtype = if (o.oid >= first_oid) o.text[0] else @intCast(o.oid);
                 if (userType(o.kind)) {
                     const name = o.arrayName();
                     out.array_name.len = name.len;
@@ -2877,6 +2951,9 @@ pub fn Objects(comptime config: types.Config) type {
                     const existing = asObject(v);
                     if (sameKey(&existing, o)) return error.ChangeRecordConflict;
                     if (publicationMembership(o.kind) and v.kind == o.kind and v.target == o.target and v.grantee == o.grantee) return error.ChangeRecordConflict;
+                    // One default ACL per (role, namespace, objtype).
+                    if (o.kind == .default_acl and o.oid >= first_oid and v.kind == .default_acl and v.oid >= first_oid and
+                        v.target == o.target and v.sub == o.sub and v.default_objtype == o.text[0]) return error.ChangeRecordConflict;
                     if (!userType(o.kind) and named(o.kind) and v.kind == o.kind and (!scoped(o.kind) or v.target == o.target) and
                         types.same(v.name.slice(), o.name.slice())) return error.ChangeRecordConflict;
                 }
@@ -2990,6 +3067,19 @@ pub fn Objects(comptime config: types.Config) type {
                     .sequence_acl => {
                         if (!ctx.objectSequenceLive(target)) return error.ChangeRecordConflict;
                         if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
+                    },
+                    .database_acl => {
+                        if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
+                    },
+                    .default_acl => {
+                        if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
+                        if (v.sub != 0 and !ctx.objectSchemaLive(@as(u32, @bitCast(v.sub)))) return error.ChangeRecordConflict;
+                        if (v.oid < first_oid) {
+                            for (&self.items) |*entry| {
+                                if (entry.live and entry.kind == .default_acl and entry.oid >= first_oid and entry.target == target and
+                                    entry.sub == v.sub and entry.default_objtype == v.default_objtype) break;
+                            } else return error.ChangeRecordConflict;
+                        }
                     },
                     .schema_owner => if (ctx.objectPrivateSchemaOwner(target) == null) return error.ChangeRecordConflict,
                     .role_settings => if (!self.roleExists(target)) return error.ChangeRecordConflict,

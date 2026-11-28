@@ -637,6 +637,9 @@ pub const Error = error{
     /// SQLSTATE 42P22: conflicting implicit collations reach a comparison
     /// or a ctype function (B11 wave 6, collations).
     IndeterminateCollation,
+    /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
+    /// DATABASE, has_database_privilege; privileges lane, wave 6).
+    DatabaseNotFound,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
