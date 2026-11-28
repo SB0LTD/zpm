@@ -82,7 +82,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const DropRelation = struct { slot: usize, cascade: bool, command: types.CommandTag };
 
         /// REFRESH MATERIALIZED VIEW: the view slot and its bound query.
-        pub const Refresh = struct { slot: usize, plan: u16, with_data: bool };
+        pub const Refresh = struct { slot: usize, plan: u16, with_data: bool, concurrently: bool = false };
 
         /// SET CONSTRAINTS: ALL, or constraint names (by table OID and
         /// constraint name), and the mode.
@@ -2418,6 +2418,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "pg_advisory_unlock", .func = .pg_advisory_unlock },
                 .{ .name = "pg_advisory_unlock_shared", .func = .pg_advisory_unlock_shared },
                 .{ .name = "pg_backend_pid", .func = .pg_backend_pid },
+                .{ .name = "pg_cancel_backend", .func = .pg_cancel_backend },
+                .{ .name = "pg_terminate_backend", .func = .pg_terminate_backend },
                 // Access privilege inquiry (privileges lane, B11 wave 5).
                 .{ .name = "has_table_privilege", .func = .has_table_privilege },
                 .{ .name = "has_column_privilege", .func = .has_column_privilege },
@@ -3756,6 +3758,13 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_backend_pid => {
                     try bindSignature(context, n, &[_]ast.Type{}, .int4, true);
+                    n.constant = false;
+                },
+                // pg_cancel_backend(int4), pg_terminate_backend(int4
+                // [, timeout int8 DEFAULT 0]): VOLATILE, STRICT (B12 wave 7).
+                .pg_cancel_backend, .pg_terminate_backend => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    if (count == 2 and n.func == .pg_terminate_backend) try bindSignature(context, n, &.{ .int4, .int8 }, .boolean, true) else try bindSignature(context, n, &.{.int4}, .boolean, true);
                     n.constant = false;
                 },
                 // obj_description(oid [, name]), col_description(oid, int4),
@@ -10303,19 +10312,25 @@ pub fn Binder(comptime config: types.Config) type {
             const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
             n.integer = plan_id;
             const plan = &plans.items[plan_id];
-            if (n.kind != .exists_subquery and plan.count != 1) return error.Syntax;
+            // `(a, b) = (SELECT ...)`: field n.column of an n.relation-wide row.
+            const row_field = n.kind == .scalar_subquery and n.boolean;
+            if (row_field and plan.count != n.relation) return fail(context, error.Syntax).message("number of columns does not match number of values", .{}).raise();
+            if (n.kind != .exists_subquery and plan.count != 1 and !row_field) return error.Syntax;
             switch (n.kind) {
                 .scalar_subquery => {
                     if (n.func == .array_subquery) {
                         if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
                         n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
                     } else {
-                        n.ty = plan.tys[0];
-                        n.typmod = plan.typmods[0];
+                        const field: usize = if (n.boolean) n.column else 0;
+                        if (plan.tys[field] == .unknown and n.boolean) try castColumn(context, plan_id, field, .text);
+                        n.ty = plan.tys[field];
+                        n.typmod = plan.typmods[field];
                     }
                     // The subquery's output column collation, implicit.
                     if (!n.collate_clause) {
-                        n.collation = planColumnCollation(context, plan, 0, plan.tys[0]);
+                        const field: usize = if (n.boolean and n.func != .array_subquery) n.column else 0;
+                        n.collation = planColumnCollation(context, plan, field, plan.tys[field]);
                         n.collation_state = .implicit;
                         if (n.collation == collation.none_oid) {
                             n.collation_state = .none;
@@ -14393,7 +14408,7 @@ pub fn Binder(comptime config: types.Config) type {
             // changed in child tables too" (42P16).
             if (context.family_target == null and hasChildren(context, entry.oid)) {
                 if (alter.only) return error.InvalidTableDefinition;
-                for (alter.actions[0..alter.count]) |*action| if (action.* != .alter_type) return error.UnsupportedStatement;
+                for (alter.actions[0..alter.count]) |*action| if (action.* != .alter_type and action.* != .add_column and action.* != .rename_column) return error.UnsupportedStatement;
                 out.family_type = true;
             }
             out.rewrites[position] = converted;
@@ -14649,7 +14664,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
             // its partitions); other changes keep their relkind check.
             var type_only = alter.count != 0;
-            for (alter.actions[0..alter.count]) |*action| type_only = type_only and action.* == .alter_type;
+            for (alter.actions[0..alter.count]) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column);
             var only_legacy_options = true;
             var sets_defaults = alter.count != 0;
             var has_legacy_options = false;
@@ -14691,9 +14706,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return error.UnsupportedStatement;
             var out = alterOf(context, index, .alter_table);
             out.sets_defaults = sets_defaults;
-            // Inheritance and partition definitions keep their column lists.
-            if (entry.parent != 0 or hasChildren(context, entry.oid)) for (alter.actions[0..alter.count]) |*action| switch (action.*) {
-                .add_column, .drop_column, .rename_column => return error.UnsupportedStatement,
+            // Inheritance and partition definitions keep their column lists:
+            // ADD COLUMN and RENAME COLUMN on a family root recurse into
+            // every member (B12 wave 7, ddl-compat; PostgreSQL ATSimpleRecursion),
+            // ONLY is 42P16, and a member alone keeps its parent's list.
+            if (context.family_target == null and (entry.parent != 0 or hasChildren(context, entry.oid))) for (alter.actions[0..alter.count]) |*action| switch (action.*) {
+                .drop_column => return error.UnsupportedStatement,
+                .add_column, .rename_column => {
+                    // PostgreSQL: "cannot add column to a partition" (42809),
+                    // "cannot rename inherited column" (42P16).
+                    if (entry.parent != 0) {
+                        const partition = entry.partition.bound != .none;
+                        if (action.* == .add_column and partition) return fail(context, error.WrongObjectType).message("cannot add column to a partition", .{}).raise();
+                        if (action.* == .rename_column and partition) return fail(context, error.InvalidTableDefinition).message("cannot rename inherited column \"{s}\"", .{toName(context, action.rename_column.from).slice()}).raise();
+                        return error.UnsupportedStatement;
+                    }
+                    if (alter.only and action.* == .add_column) return fail(context, error.InvalidTableDefinition).message("column must be added to child tables too", .{}).raise();
+                    if (alter.only) return error.InvalidTableDefinition;
+                    out.family_type = true;
+                },
                 else => {},
             };
             // Views keep their stored text: their tables keep column names.
@@ -15855,7 +15886,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..plan.count) |column| {
                 if (dataType(plan.tys[column]) != entry.columns[column].data_type) return error.InvalidObjectDefinition;
             }
-            return .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data } };
+            return .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data, .concurrently = refresh.concurrently } };
         }
 
         /// CREATE TABLE ... AS query [WITH [NO] DATA]: the columns are the

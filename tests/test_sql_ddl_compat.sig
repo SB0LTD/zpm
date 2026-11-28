@@ -11,7 +11,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .sequences = 8, .schemas = 8, .expr_nodes = 1024, .row_locks = 64, .share_holders = 4 });
+const DB = sql.Database(.{ .tables = 48, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .sequences = 8, .schemas = 8, .expr_nodes = 1024, .row_locks = 64, .share_holders = 4 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -329,6 +329,139 @@ fn maintenanceCommands() !void {
     try empty();
 }
 
+// ---- U-14 / U-29: monitoring views --------------------------------------
+
+/// A server's session registry: two sessions of this database (the second
+/// a superuser's backend running a statement inside a transaction).
+const FakeServer = struct {
+    signalled: ?i32 = null,
+    signal_kind: ?DB.ActivitySignal = null,
+    own_slot: ?u16 = null,
+
+    fn sessions(ptr: *anyopaque, visit: DB.ActivityVisit) sql.Error!void {
+        const server: *FakeServer = @ptrCast(@alignCast(ptr));
+        const own: DB.ActivitySession = .{ .pid = 4242, .engine_session = 1, .database_oid = 5, .database = "postgres", .role = app_role, .application_name = "psql",
+            .client_addr = "10.1.2.3", .client_port = 51000, .backend_start_us = 1000, .xact_start_us = 2000, .query_start_us = 3000, .state_change_us = 3000,
+            .state = .active, .query = "SELECT * FROM pg_stat_activity", .slot = server.own_slot };
+        try visit.each(visit.context, &own);
+        const other: DB.ActivitySession = .{ .pid = 4343, .engine_session = 2, .database_oid = 5, .database = "postgres", .role = 10, .application_name = "worker",
+            .client_addr = "10.1.2.4", .client_port = 51001, .state = .idle_in_transaction, .query = "UPDATE jobs SET pri = 1" };
+        try visit.each(visit.context, &other);
+    }
+
+    fn signal(ptr: *anyopaque, pid: i32, kind: DB.ActivitySignal) bool {
+        const server: *FakeServer = @ptrCast(@alignCast(ptr));
+        if (pid != 4242 and pid != 4343) return false;
+        server.signalled = pid;
+        server.signal_kind = kind;
+        return true;
+    }
+};
+var app_role: u32 = 10;
+
+fn monitoring() !void {
+    // Without a server registry: the running session alone.
+    try expect("SELECT state, query, backend_type, datname, leader_pid IS NULL FROM pg_stat_activity", "active|SELECT state, query, backend_type, datname, leader_pid IS NULL FROM pg_stat_activity|client backend|postgres|t");
+    try exec("CREATE TABLE st1 (a INT PRIMARY KEY, b TEXT)");
+    try exec("INSERT INTO st1 VALUES (1, 'x'), (2, 'x'), (3, 'x'), (4, 'x'), (5, 'x')");
+    try exec("UPDATE st1 SET b = 'y' WHERE a = 1");
+    try exec("DELETE FROM st1 WHERE a = 2");
+    try expect("SELECT b FROM st1 WHERE a = 3", "x");
+    try expect("SELECT count(*) FROM st1", "4");
+    try expect("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup FROM pg_stat_user_tables WHERE relname = 'st1'", "st1|5|1|1|4");
+    try expect("SELECT vacuum_count, analyze_count, n_mod_since_analyze, n_ins_since_vacuum FROM pg_stat_user_tables WHERE relname = 'st1'", "0|0|7|5");
+    try expect("SELECT seq_scan > 0, idx_scan > 0 FROM pg_stat_all_tables WHERE relname = 'st1'", "t|t");
+    try exec("VACUUM ANALYZE st1");
+    try expect("SELECT vacuum_count, analyze_count, n_mod_since_analyze, n_ins_since_vacuum FROM pg_stat_user_tables WHERE relname = 'st1'", "1|1|0|0");
+    try expect("SELECT relname, indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'st1'", "st1|st1_pkey|0");
+    try expect("SELECT relname, heap_blks_read, toast_blks_read, tidx_blks_hit FROM pg_statio_user_tables WHERE relname = 'st1'", "st1|0|NULL|NULL");
+    try expect("SELECT indexrelname, idx_blks_hit FROM pg_statio_user_indexes WHERE relname = 'st1'", "st1_pkey|0");
+    try expect("SELECT datname, numbackends, xact_commit > 0 FROM pg_stat_database ORDER BY datid", "NULL|0|f;postgres|1|t");
+    // pg_locks: the transaction's virtualxid, its table locks and advisory locks.
+    const l = try db.begin();
+    _ = try run(l, "LOCK TABLE st1 IN SHARE MODE");
+    _ = try run(l, "SELECT pg_advisory_xact_lock(5), pg_advisory_xact_lock(1, 2)");
+    try expectOn(l, "SELECT locktype, relation = 'st1'::regclass, mode, granted FROM pg_locks WHERE locktype <> 'advisory' ORDER BY 1, 3", "relation|t|ShareLock|t;virtualxid|NULL|ExclusiveLock|t");
+    try expectOn(l, "SELECT locktype, classid, objid, objsubid, mode, granted FROM pg_locks WHERE locktype = 'advisory' ORDER BY objid", "advisory|1|2|2|ExclusiveLock|t;advisory|0|5|1|ExclusiveLock|t");
+    db.abort(l);
+    // Backend signals without a server: an unknown pid warns.
+    try expect("SELECT pg_cancel_backend(99999), pg_terminate_backend(99999), pg_cancel_backend(NULL)", "f|f|NULL");
+    try fails("SELECT pg_terminate_backend(1, -1)", error.NumericValueOutOfRange, "\"timeout\" must not be negative");
+    // A server registry: every session, privileges per row, signals.
+    var server: FakeServer = .{};
+    db.activity_registry = .{ .ptr = &server, .sessions = &FakeServer.sessions, .signal = &FakeServer.signal };
+    defer db.activity_registry = null;
+    try expect("SELECT pid, usename, application_name, client_addr, client_port, state, query FROM pg_stat_activity ORDER BY pid",
+        "4242|ramsql|psql|10.1.2.3|51000|active|SELECT * FROM pg_stat_activity;4343|ramsql|worker|10.1.2.4|51001|idle in transaction|UPDATE jobs SET pri = 1");
+    try expect("SELECT pg_cancel_backend(4343), pg_terminate_backend(4242), pg_cancel_backend(7)", "t|t|f");
+    try check(server.signalled.? == 4242 and server.signal_kind.? == .terminate);
+    try expect("SELECT numbackends FROM pg_stat_database WHERE datname = 'postgres'", "2");
+    // Another role sees its own session and not the superuser's details;
+    // signalling a superuser's backend is refused.
+    try exec("CREATE ROLE mon_user");
+    try exec("SET ROLE mon_user");
+    try expect("SELECT pid, state, query, client_addr FROM pg_stat_activity ORDER BY pid", "4242|NULL|<insufficient privilege>|NULL;4343|NULL|<insufficient privilege>|NULL");
+    try fails("SELECT pg_cancel_backend(4343)", error.InsufficientPrivilege, "permission denied to cancel query");
+    try fails("SELECT pg_terminate_backend(4343)", error.InsufficientPrivilege, "permission denied to terminate process");
+    try exec("RESET ROLE");
+    try empty();
+}
+
+// ---- U-15: partitioned and inheritance families -------------------------
+
+fn familyColumns() !void {
+    try exec("CREATE TABLE ev (id INT, region TEXT, ts INT) PARTITION BY RANGE (ts)");
+    try exec("CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM (0) TO (100)");
+    try exec("CREATE TABLE ev2 PARTITION OF ev FOR VALUES FROM (100) TO (200)");
+    try exec("INSERT INTO ev VALUES (1, 'eu', 5), (2, 'us', 150)");
+    // ADD COLUMN on the parent reaches every partition (the most common
+    // migration of a partitioned schema); RENAME COLUMN too.
+    try exec("ALTER TABLE ev ADD COLUMN payload TEXT DEFAULT 'none'");
+    try expect("SELECT id, payload FROM ev ORDER BY id", "1|none;2|none");
+    try exec("INSERT INTO ev VALUES (3, 'eu', 10, 'x')");
+    try expect("SELECT id, payload FROM ev1 ORDER BY id", "1|none;3|x");
+    try exec("ALTER TABLE ev RENAME COLUMN payload TO body");
+    try expect("SELECT id, body FROM ev2", "2|none");
+    try expect("SELECT id, region, ts, body FROM ONLY ev2", "2|us|150|none");
+    try fails("ALTER TABLE ONLY ev ADD COLUMN z INT", error.InvalidTableDefinition, "column must be added to child tables too");
+    try fails("ALTER TABLE ev1 ADD COLUMN q INT", error.WrongObjectType, "cannot add column to a partition");
+    try fails("ALTER TABLE ev1 RENAME COLUMN region TO r2", error.InvalidTableDefinition, "cannot rename inherited column \"region\"");
+    try exec("CREATE TABLE ev3 PARTITION OF ev FOR VALUES FROM (200) TO (300)");
+    try exec("INSERT INTO ev VALUES (4, 'us', 250, 'y')");
+    try expect("SELECT id, body FROM ev3", "4|y");
+    // Inheritance: a child's own columns stay; the new one follows them.
+    try exec("CREATE TABLE base (a INT)");
+    try exec("CREATE TABLE kid (b INT) INHERITS (base)");
+    try exec("INSERT INTO kid VALUES (1, 2)");
+    try exec("ALTER TABLE base ADD COLUMN c INT DEFAULT 7");
+    try expect("SELECT a, b, c FROM kid", "1|2|7");
+    try expect("SELECT a, c FROM base", "1|7");
+    try empty();
+}
+
+// ---- U-24 / U-34: refresh concurrently, row assignment from a sub-SELECT --
+
+fn smallForms() !void {
+    try exec("CREATE TABLE t1 (a INT, b INT)");
+    try exec("INSERT INTO t1 VALUES (1, 2), (3, 4)");
+    try exec("CREATE MATERIALIZED VIEW mv1 AS SELECT a, b FROM t1");
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv1", error.ObjectNotInPrerequisiteState, "cannot refresh materialized view \"public.mv1\" concurrently");
+    try exec("CREATE UNIQUE INDEX mv1_a ON mv1 (a)");
+    try exec("INSERT INTO t1 VALUES (5, 6)");
+    try exec("REFRESH MATERIALIZED VIEW CONCURRENTLY mv1");
+    try expect("SELECT a FROM mv1 ORDER BY a", "1;3;5");
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv1 WITH NO DATA", error.Syntax, null);
+    try exec("CREATE MATERIALIZED VIEW mv2 AS SELECT a FROM t1 WITH NO DATA");
+    try exec("CREATE UNIQUE INDEX mv2_a ON mv2 (a)");
+    try fails("REFRESH MATERIALIZED VIEW CONCURRENTLY mv2", error.UnsupportedStatement, "CONCURRENTLY cannot be used when the materialized view is not populated");
+    // UPDATE ... SET (a, b) = (SELECT ...): uncorrelated and correlated.
+    try exec("UPDATE t1 SET (a, b) = (SELECT 10, 20) WHERE a = 1");
+    try exec("UPDATE t1 SET (a, b) = (SELECT x.a + 1, x.b + 1 FROM t1 x WHERE x.a = t1.a) WHERE a = 3");
+    try expect("SELECT a, b FROM t1 ORDER BY a", "4|5;5|6;10|20");
+    try fails("UPDATE t1 SET (a, b) = (SELECT 1, 2 UNION ALL SELECT 3, 4)", error.CardinalityViolation, null);
+    try fails("UPDATE t1 SET (a, b) = (SELECT 1)", error.Syntax, "number of columns does not match number of values");
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "row locking", .run = &rowLocking },
@@ -336,6 +469,9 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "locked views", .run = &lockedViews },
         .{ .name = "locking errors", .run = &lockingErrors },
         .{ .name = "maintenance", .run = &maintenanceCommands },
+        .{ .name = "monitoring", .run = &monitoring },
+        .{ .name = "family columns", .run = &familyColumns },
+        .{ .name = "small forms", .run = &smallForms },
     };
     for (sections) |section| {
         section.run() catch |err| {

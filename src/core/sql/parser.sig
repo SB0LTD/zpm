@@ -768,11 +768,14 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("refresh")) {
                 try self.advance();
                 if (!try self.takeRaw("materialized") or !try self.takeRaw("view")) return error.Syntax;
-                if (try self.takeRaw("concurrently")) return error.UnsupportedStatement;
+                const concurrently = try self.takeRaw("concurrently");
                 const name = try self.qualifiedName();
                 const with_data = try self.withData();
                 try self.finish();
-                return .{ .refresh_view = .{ .name = name, .with_data = with_data } };
+                // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
+                // be used together" (42601).
+                if (concurrently and !with_data) return error.Syntax;
+                return .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
             }
             if (self.mode == .standard and self.rawWord("merge")) {
                 try self.advance();
@@ -4764,7 +4767,34 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);
             try self.expectSymbol(.eq);
             const row = try self.takeWord("ROW");
-            if (self.isSymbol(.lparen) and ((try self.peek()).isWord("SELECT") or (try self.peek()).isWord("WITH"))) return error.UnsupportedStatement;
+            if (!row and self.isSymbol(.lparen) and ((try self.peek()).isWord("SELECT") or (try self.peek()).isWord("WITH"))) {
+                // `(a, b) = (SELECT x, y ...)` (B12 wave 7): one field of the
+                // sub-SELECT's row per column (the subquery is parsed once
+                // per column; an uncorrelated one runs once per statement).
+                const saved_tokens = self.tokens;
+                const saved_current = self.current;
+                const saved_peeked = self.peeked;
+                const saved_after = self.after_peek;
+                const saved_has = self.has_peek;
+                for (columns[0..width], 0..) |column, index| {
+                    if (index != 0) {
+                        self.tokens = saved_tokens;
+                        self.current = saved_current;
+                        self.peeked = saved_peeked;
+                        self.after_peek = saved_after;
+                        self.has_peek = saved_has;
+                    }
+                    try self.expectSymbol(.lparen);
+                    const query_index = try self.query();
+                    try self.expectSymbol(.rparen);
+                    self.pool.complex = true;
+                    if (count.* == config.columns) return error.DuplicateColumn;
+                    const node = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .boolean = true, .column = @intCast(index), .relation = @intCast(width) });
+                    items[count.*] = .{ .column = column, .value = node };
+                    count.* += 1;
+                }
+                return;
+            }
             // `(a) = (v)` is a parenthesized scalar, not a row: 42601.
             if (!row and width == 1) return error.Syntax;
             try self.expectSymbol(.lparen);

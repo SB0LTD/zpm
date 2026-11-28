@@ -104,6 +104,8 @@ const exec_module = @import("sql/exec.sig");
 const dml_module = @import("sql/dml.sig");
 const mvcc_module = @import("sql/mvcc.sig");
 const locks_module = @import("sql/locks.sig");
+const activity = @import("sql/activity.sig");
+const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
@@ -304,6 +306,12 @@ pub fn Database(comptime config: Config) type {
         pub const Cell = V.Cell;
         pub const CellTag = V.CellTag;
         pub const SqlError = types.Error;
+        /// Monitoring hook types for the server (B12 wave 7, activity.sig).
+        pub const ActivitySession = activity.Session;
+        pub const ActivityRegistry = activity.Registry;
+        pub const ActivityVisit = activity.Visit;
+        pub const ActivitySignal = activity.Signal;
+        pub const ActivityState = activity.State;
         pub const Zone = temporal_module.Zone;
         pub const SessionValues = value_module.Session;
         pub const ExecutionControl = types.ExecutionControl;
@@ -1760,6 +1768,7 @@ pub fn Database(comptime config: Config) type {
                 if (!describe_only) for (self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| {
                         if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
+                        if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
                     }
                 };
                 // Metadata-only Describe does not call evaluation hooks.
@@ -1776,7 +1785,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
-                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,
+                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
                         .pg_advisory_unlock,.pg_advisory_unlock_shared,
@@ -2442,6 +2451,14 @@ pub fn Database(comptime config: Config) type {
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
+        /// Monitoring (B12 wave 7, ddl-compat; activity.sig): the server's
+        /// session registry (installed by the server, kept across
+        /// statements), per-table and database counters, and the running
+        /// top-level statement's text.
+        activity_registry: ?activity.Registry = null,
+        table_stats: [config.tables]activity.TableStats = @splat(.{}),
+        database_stats: activity.DatabaseStats = .{},
+        activity_query: []const u8 = "",
         /// Client messages (B11 wave 6, sql/messages.sig): the description
         /// of the running statement's error (fail / errorReport) and the
         /// record a notice is built in (notice), each with its storage.
@@ -3023,6 +3040,7 @@ pub fn Database(comptime config: Config) type {
 
         fn copyState(self: *Self, source: *const Self) void {
             if (self == source) return;
+            self.activity_query = "";
             self.oid_counter = source.oid_counter;
             self.row_layout_oids = @splat(0);
             self.row_layout_next = 0;
@@ -3580,6 +3598,7 @@ pub fn Database(comptime config: Config) type {
         pub fn publishCommit(self: *Self, slot: u16) void {
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
+            self.database_stats.xact_commit +%= 1;
             if (wrote) {
                 const csn = self.csn + 1;
                 M.stamp(self, slot, csn);
@@ -3600,6 +3619,7 @@ pub fn Database(comptime config: Config) type {
         /// Sequence log-ahead values are not rolled back: they are carried.
         pub fn abort(self: *Self, slot: u16) void {
             if (!self.active(slot)) return;
+            self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
             M.abortSlice(self, slot, 0, 0);
             self.write_pool.release(tx);
@@ -3806,6 +3826,8 @@ pub fn Database(comptime config: Config) type {
         /// open with its versions and locks (re-deliver with .resume).
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             if (!options.@"resume") self.clearMessages();
+            self.activity_query = source;
+            defer self.activity_query = "";
             if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_storage) if (self.workspace.query.refs.len == 0) return error.InvalidParameterValue;
@@ -4273,6 +4295,12 @@ pub fn Database(comptime config: Config) type {
             };
             self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
                 .noop = bound.* == .noop or bound.* == .legacy_attribute_options };
+            switch (bound.*) {
+                .insert => |*insert| self.countTuples(insert.table, affected, 0, 0),
+                .update => |*update| self.countTuples(update.table, 0, affected, 0),
+                .delete => |*delete| self.countTuples(delete.table, 0, 0, affected),
+                else => {},
+            }
             if (bound.* == .insert) {
                 const tx = &self.txs[slot];
                 self.outcome.mysql_generated_id = tx.mysql_first_generated;
@@ -14630,7 +14658,17 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (view == .pg_settings) return settingRows(self.sessionState(), sink);
             if (view == .pg_cursors) return self.cursorRows(sink);
+            if (monitorView(view)) return self.monitorRows(view, sink);
             return self.fillViewRows(&self.session,self.seq_snap,&self.workspace.nodes,view,sink);
+        }
+
+        /// Views computed from live server state (never on a detached read).
+        fn monitorView(view: catalog_module.View) bool {
+            return switch (view) {
+                .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
+                .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
+                else => false,
+            };
         }
 
         const ClassProperties = struct {
@@ -15034,6 +15072,7 @@ pub fn Database(comptime config: Config) type {
         /// Bootstrap and fixed catalog views; true when the view was one of them.
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
             if (view == .pg_settings or view == .pg_cursors) return error.UnsupportedStatement;
+            if (monitorView(view)) return error.UnsupportedStatement;
             if (view == .sequence_state) return error.UnsupportedStatement;
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
@@ -17331,7 +17370,24 @@ pub fn Database(comptime config: Config) type {
         /// the statement snapshot. A change of populated state rewrites the
         /// definition first (ALTER TABLE copy, durable op 12).
         fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
-            try self.lockTable(slot, refresh.slot, .access_exclusive);
+            if (refresh.concurrently) {
+                // CONCURRENTLY (B12 wave 7): a populated view with a unique
+                // index over plain columns and no WHERE clause, refreshed
+                // under EXCLUSIVE, so readers keep the old rows (MVCC) until
+                // the refresh commits.
+                const view = &self.tables[refresh.slot];
+                if (!view.populated) return self.raiseWith(error.UnsupportedStatement).message("CONCURRENTLY cannot be used when the materialized view is not populated", .{}).raise();
+                var unique = false;
+                for (view.indexes[0..view.index_count]) |*index| {
+                    if (!index.unique or index.predicate.len != 0) continue;
+                    var plain = true;
+                    for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
+                    unique = unique or plain;
+                }
+                if (!unique) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot refresh materialized view \"{s}.{s}\" concurrently", .{ self.namespaceName(view.namespace), view.name.slice() })
+                    .hint("Create a unique index with no WHERE clause on one or more columns of the materialized view.", .{}).raise();
+            }
+            try self.lockTable(slot, refresh.slot, if (refresh.concurrently) .exclusive else .access_exclusive);
             if (refresh.with_data) try self.lockSources(slot);
             var index = refresh.slot;
             if (self.tables[index].populated != refresh.with_data) {
@@ -22019,8 +22075,20 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             try self.lockTable(slot, index, if (spec.full) .access_exclusive else .share_update_exclusive);
-            if (spec.operation == .vacuum) try self.compactTable(table);
-            if ((spec.operation == .analyze or spec.analyze) and table.summary.valid) try self.analyzeTable(table);
+            const stats = self.tableStats(index);
+            const now = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+            if (spec.operation == .vacuum) {
+                try self.compactTable(table);
+                stats.vacuum_count +%= 1;
+                stats.last_vacuum_us = now;
+                stats.ins_since_vacuum = 0;
+            }
+            if (spec.operation == .analyze or spec.analyze) {
+                if (table.summary.valid) try self.analyzeTable(table);
+                stats.analyze_count +%= 1;
+                stats.last_analyze_us = now;
+                stats.mod_since_analyze = 0;
+            }
         }
 
         /// Whether table `member` is a partition or inheritance child,
@@ -22481,6 +22549,7 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
+                .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },
                 .my_temp_schema => return .{ .integer = self.ownTempNamespace() },
                 .other_temp_schema => return .{ .integer = @intFromBool(x >= 0 and x <= 0xffffffff and self.otherTempNamespace(@intCast(x))) },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
@@ -27956,6 +28025,414 @@ pub fn Database(comptime config: Config) type {
             if (scanned) |index| self.markScan(index);
             if (bound.* == .insert) markTable(&self.use_tables, bound.insert.table);
             self.noteUses();
+            self.countScans(bound);
+        }
+
+        // ---- monitoring (B12 wave 7, ddl-compat) --------------------------
+
+        /// The counters of table slot `index`, reset when the slot now
+        /// holds another table.
+        fn tableStats(self: *Self, index: usize) *activity.TableStats {
+            const stats = &self.table_stats[index];
+            const oid = self.tables[index].oid;
+            if (stats.oid != oid) stats.* = .{ .oid = oid };
+            return stats;
+        }
+
+        fn countTuples(self: *Self, index: usize, inserted: usize, updated: usize, deleted: usize) void {
+            if (index >= config.tables) return;
+            const stats = self.tableStats(index);
+            stats.n_tup_ins +%= @intCast(inserted);
+            stats.n_tup_upd +%= @intCast(updated);
+            stats.n_tup_del +%= @intCast(deleted);
+            stats.mod_since_analyze +%= @intCast(inserted + updated + deleted);
+            stats.ins_since_vacuum +%= @intCast(inserted);
+        }
+
+        /// One sequential or index scan per table a bound statement reads
+        /// (PostgreSQL counts scans initiated); a sequential scan reads the
+        /// table's live rows.
+        fn countScans(self: *Self, bound: *const B.Bound) void {
+            const now = self.session.statement_us;
+            switch (bound.*) {
+                .select => |*select| if (select.table) |index| self.countScan(index, select.key != ast.none or X.plannedOperation(select) != null, now),
+                .update => |*update| self.countScan(update.table, update.key != ast.none or update.index.which != B.no_index, now),
+                .delete => |*delete| self.countScan(delete.table, delete.key != ast.none or delete.index.which != B.no_index, now),
+                else => {},
+            }
+            const plans = &self.workspace.plans;
+            for (plans.items[0..plans.len]) |*plan| {
+                for (plan.sources[0..plan.source_count]) |*item| if (item.table) |index| {
+                    self.countScan(index, item.index.which != B.no_index or item.probe != ast.none or item.index_probe != ast.none, now);
+                };
+            }
+        }
+
+        fn countScan(self: *Self, index: usize, indexed: bool, now: ?i64) void {
+            if (index >= config.tables) return;
+            const stats = self.tableStats(index);
+            if (indexed) {
+                stats.idx_scan +%= 1;
+                stats.last_idx_scan_us = now;
+            } else {
+                stats.seq_scan +%= 1;
+                stats.last_seq_scan_us = now;
+                stats.seq_tup_read +%= @intCast(liveRows(&self.tables[index]));
+            }
+        }
+
+        fn liveRows(table: *const S.Table) usize {
+            return if (table.summary.valid) @intCast(@max(table.summary.rows, 0)) else table.row_used;
+        }
+
+        /// The current database's OID: the cluster catalog's entry for the
+        /// session's database, else PostgreSQL's `postgres` (5).
+        fn currentDatabaseOid(self: *const Self) u32 {
+            const provider = self.catalog.databases orelse return 5;
+            for (0..provider.capacity) |index| {
+                const entry = provider.row(provider.context, index) orelse continue;
+                if (provider.use_session_database_name or types.same(entry.name, self.session.database)) return entry.oid;
+            }
+            return 5;
+        }
+
+        /// The running session as the registry would report it (no registry).
+        fn ownActivity(self: *Self, out: *activity.Session) void {
+            const state = self.sessionState();
+            out.* = .{
+                .pid = @bitCast(state.pid),
+                .engine_session = state.id,
+                .database_oid = self.currentDatabaseOid(),
+                .database = self.session.database,
+                .role = state.sessionUser(),
+                .backend_start_us = null,
+                .xact_start_us = self.session.transaction_us,
+                .query_start_us = self.session.statement_us,
+                .state_change_us = self.session.statement_us,
+                .state = .active,
+                .query = activity.clipQuery(self.activity_query),
+                .slot = self.seq_slot,
+            };
+        }
+
+        /// Visits every session: the registry's, else the running one.
+        fn eachSession(self: *Self, visit: activity.Visit) Error!void {
+            if (self.activity_registry) |registry| return registry.sessions(registry.ptr, visit);
+            var own: activity.Session = undefined;
+            self.ownActivity(&own);
+            try visit.each(visit.context, &own);
+        }
+
+        /// pg_stat_activity, pg_locks, pg_stat_* and pg_statio_* rows.
+        noinline fn monitorRows(self: *Self, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            switch (view) {
+                .pg_stat_activity => {
+                    const Visitor = struct {
+                        db: *Self,
+                        sink: *X.RowSink,
+                        fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                            const visitor: *@This() = @ptrCast(@alignCast(context));
+                            try visitor.db.activityRow(session, visitor.sink);
+                        }
+                    };
+                    var visitor: Visitor = .{ .db = self, .sink = sink };
+                    try self.eachSession(.{ .context = &visitor, .each = &Visitor.each });
+                },
+                .pg_locks => try self.lockRows(sink),
+                .pg_stat_database => {
+                    const Counter = struct {
+                        oid: u32,
+                        count: i64 = 0,
+                        fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                            const counter: *@This() = @ptrCast(@alignCast(context));
+                            if (session.database_oid == counter.oid) counter.count += 1;
+                        }
+                    };
+                    const oid = self.currentDatabaseOid();
+                    var counter: Counter = .{ .oid = oid };
+                    try self.eachSession(.{ .context = &counter, .each = &Counter.each });
+                    var inserted: i64 = 0;
+                    var updated: i64 = 0;
+                    var deleted: i64 = 0;
+                    var returned: i64 = 0;
+                    for (0..config.tables) |index| {
+                        const stats = &self.table_stats[index];
+                        if (stats.oid == 0 or stats.oid != self.tables[index].oid) continue;
+                        inserted +%= stats.n_tup_ins;
+                        updated +%= stats.n_tup_upd;
+                        deleted +%= stats.n_tup_del;
+                        returned +%= stats.seq_tup_read;
+                    }
+                    const db_stats = self.database_stats;
+                    // The shared-objects row (datid 0) and the current database.
+                    try self.databaseStatsRow(0, null, 0, .{}, 0, 0, 0, 0, sink);
+                    try self.databaseStatsRow(oid, self.session.database, counter.count, db_stats, returned, inserted, updated, deleted, sink);
+                },
+                .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables => {
+                    const io = view == .pg_statio_all_tables or view == .pg_statio_user_tables;
+                    for (0..config.tables) |index| {
+                        const table = &self.tables[index];
+                        if (!self.monitoredTable(table)) continue;
+                        if (io) {
+                            try self.tableIoRow(table, sink);
+                        } else try self.tableStatsRow(index, sink);
+                    }
+                },
+                .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => {
+                    const io = view == .pg_statio_all_indexes or view == .pg_statio_user_indexes;
+                    for (0..config.tables) |index| {
+                        const table = &self.tables[index];
+                        if (!self.monitoredTable(table)) continue;
+                        if (table.primary_column != null and S.primaryConstraint(table) == null) {
+                            const name = try indexName(table);
+                            try self.indexStatsRow(table, name.slice(), table.primary_constraint_oid, io, sink);
+                        }
+                        for (table.constraints[0..table.constraint_count]) |*constraint| {
+                            if (constraint.kind != .primary and constraint.kind != .unique) continue;
+                            try self.indexStatsRow(table, constraint.name.slice(), if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid, io, sink);
+                        }
+                        for (table.indexes[0..table.index_count]) |*entry| try self.indexStatsRow(table, entry.name.slice(), entry.oid, io, sink);
+                    }
+                },
+                else => return error.UnsupportedStatement,
+            }
+        }
+
+        /// A table the statement's snapshot can see (and an ordinary,
+        /// materialized, partitioned or TOAST-free table: PostgreSQL's
+        /// relkind r / m / p rows).
+        fn monitoredTable(self: *const Self, table: *const S.Table) bool {
+            if (!table.live or (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p')) return false;
+            return self.catalog.findIn(table.namespace, table.name.slice(), self.seq_snap) != null;
+        }
+
+        /// Whether the viewer may see another session's details
+        /// (PostgreSQL HAS_PGSTAT_PERMISSIONS: a superuser, pg_read_all_stats
+        /// or a member of the session's role).
+        fn statsVisible(self: *const Self, role: u32) bool {
+            const viewer = self.session.role;
+            const snap = self.seq_snap;
+            return self.catalog_objects.superuser(viewer, snap) or self.catalog_objects.memberOf(viewer, 3375, true, snap) or
+                self.catalog_objects.memberOf(viewer, role, true, snap);
+        }
+
+        noinline fn activityRow(self: *Self, session: *const activity.Session, sink: *X.RowSink) Error!void {
+            const snap = self.seq_snap;
+            const role_name = self.catalog_objects.roleName(session.role, snap);
+            const visible = self.statsVisible(session.role);
+            const stamp = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |us| .{ .timestamptz = us } else .null_value;
+                }
+            }.of;
+            var wait_type: Cell = .null_value;
+            var wait_event: Cell = .null_value;
+            if (visible) if (session.slot) |slot| if (slot < config.transactions and session.database_oid == self.currentDatabaseOid() and self.txs[slot].active) {
+                const tx = &self.txs[slot];
+                if (tx.table_wait != null) {
+                    wait_type = try objectTextCell("Lock");
+                    wait_event = try objectTextCell("relation");
+                } else if (tx.waiting_for.any()) {
+                    wait_type = try objectTextCell("Lock");
+                    wait_event = try objectTextCell("transactionid");
+                }
+            };
+            var address: Cell = .null_value;
+            if (visible and session.client_addr.len != 0) {
+                if (network.parse(session.client_addr, false)) |parsed| address = .{ .inet = parsed } else |_| {}
+            }
+            try sink.add(&.{
+                intCell(session.database_oid), nameCell(session.database), intCell(session.pid), .null_value,
+                intCell(session.role), if (role_name) |name| nameCell(name) else .null_value,
+                try objectTextCell(session.application_name), address,
+                if (visible and session.client_hostname.len != 0) try objectTextCell(session.client_hostname) else .null_value,
+                if (visible) (if (session.client_port) |port| intCell(port) else .null_value) else .null_value,
+                if (visible) stamp(session.backend_start_us) else .null_value,
+                if (visible) stamp(session.xact_start_us) else .null_value,
+                if (visible) stamp(session.query_start_us) else .null_value,
+                if (visible) stamp(session.state_change_us) else .null_value,
+                wait_type, wait_event,
+                if (visible) try objectTextCell(activity.stateText(session.state)) else .null_value,
+                .null_value, .null_value, .null_value,
+                try objectTextCell(if (visible) session.query else "<insufficient privilege>"),
+                try objectTextCell(session.backend_type),
+            });
+        }
+
+        /// pg_locks: every transaction's virtualxid lock, the table locks
+        /// held and awaited, and advisory locks (row locks live on rows, as
+        /// in PostgreSQL). The registry maps transactions and sessions to
+        /// backend pids.
+        noinline fn lockRows(self: *Self, sink: *X.RowSink) Error!void {
+            const database = self.currentDatabaseOid();
+            var pids: [config.transactions]?i32 = @splat(null);
+            const Mapper = struct {
+                pids: *[config.transactions]?i32,
+                database: u32,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const mapper: *@This() = @ptrCast(@alignCast(context));
+                    const slot = session.slot orelse return;
+                    if (session.database_oid == mapper.database and slot < config.transactions) mapper.pids[slot] = session.pid;
+                }
+            };
+            var mapper: Mapper = .{ .pids = &pids, .database = database };
+            try self.eachSession(.{ .context = &mapper, .each = &Mapper.each });
+            for (0..config.transactions) |slot| {
+                const tx = &self.txs[slot];
+                if (!tx.active) continue;
+                var vxid_buffer: [32]u8 = undefined;
+                const vxid = std.fmt.bufPrint(&vxid_buffer, "{d}/{d}", .{ slot + 1, tx.epoch }) catch unreachable;
+                const pid: Cell = if (pids[slot]) |pid| intCell(pid) else .null_value;
+                try sink.add(&.{ try objectTextCell("virtualxid"), .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid),
+                    .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
+                    boolCell(true), boolCell(true), .null_value });
+                for (0..config.tables) |table| {
+                    const modes = self.locks.modes[table][slot];
+                    if (modes == 0) continue;
+                    var bit: u16 = 1;
+                    while (bit <= 128) : (bit <<= 1) {
+                        if (modes & bit == 0) continue;
+                        try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[table].oid), .null_value, .null_value, .null_value,
+                            .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
+                            boolCell(true), boolCell(false), .null_value });
+                    }
+                }
+                if (tx.table_wait) |waiting| {
+                    try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[waiting.table].oid), .null_value, .null_value, .null_value,
+                        .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(waiting.mode))),
+                        boolCell(false), boolCell(false), .null_value });
+                }
+            }
+            for (&self.locks.advisory) |*entry| {
+                if (!entry.used) continue;
+                const key: u64 = @bitCast(entry.key.key);
+                for (entry.holders[0..entry.count]) |holder| {
+                    var pid: Cell = .null_value;
+                    if (holder.xact) {
+                        if (holder.slot < config.transactions) if (pids[holder.slot]) |value| {
+                            pid = intCell(value);
+                        };
+                    } else pid = try self.sessionPid(holder.session);
+                    try sink.add(&.{ try objectTextCell("advisory"), intCell(database), .null_value, .null_value, .null_value, .null_value,
+                        .null_value, intCell(@intCast(key >> 32)), intCell(@intCast(key & 0xffffffff)), intCell(if (entry.key.pair) 2 else 1),
+                        .null_value, pid, try objectTextCell(if (holder.exclusive) "ExclusiveLock" else "ShareLock"),
+                        boolCell(true), boolCell(false), .null_value });
+                }
+            }
+        }
+
+        /// The pid of engine session `id` (null when unknown).
+        fn sessionPid(self: *Self, id: u64) Error!Cell {
+            const Finder = struct {
+                id: u64,
+                pid: ?i32 = null,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const finder: *@This() = @ptrCast(@alignCast(context));
+                    if (session.engine_session == finder.id) finder.pid = session.pid;
+                }
+            };
+            var finder: Finder = .{ .id = id };
+            try self.eachSession(.{ .context = &finder, .each = &Finder.each });
+            return if (finder.pid) |pid| intCell(pid) else .null_value;
+        }
+
+        noinline fn databaseStatsRow(self: *Self, oid: u32, name: ?[]const u8, backends: i64, stats: activity.DatabaseStats, returned: i64, inserted: i64, updated: i64, deleted: i64, sink: *X.RowSink) Error!void {
+            _ = self;
+            const zero = intCell(0);
+            const nothing: Cell = .{ .float8 = 0 };
+            try sink.add(&.{
+                intCell(oid), if (name) |text| nameCell(text) else .null_value, if (name != null) intCell(backends) else zero,
+                intCell(stats.xact_commit), intCell(stats.xact_rollback), zero, zero, intCell(returned), zero,
+                intCell(inserted), intCell(updated), intCell(deleted), zero, zero, zero, intCell(stats.deadlocks),
+                if (name != null) zero else .null_value, .null_value, nothing, nothing,
+                if (name != null) nothing else .null_value, if (name != null) nothing else .null_value, if (name != null) nothing else .null_value,
+                if (name != null) zero else .null_value, if (name != null) zero else .null_value, if (name != null) zero else .null_value, if (name != null) zero else .null_value,
+                zero, zero, .null_value,
+            });
+        }
+
+        noinline fn tableStatsRow(self: *Self, index: usize, sink: *X.RowSink) Error!void {
+            const table = &self.tables[index];
+            const stats = self.tableStats(index);
+            const live: i64 = @intCast(liveRows(table));
+            const versions: i64 = @intCast(table.version_used);
+            const stamp = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |us| .{ .timestamptz = us } else .null_value;
+                }
+            }.of;
+            const zero = intCell(0);
+            const nothing: Cell = .{ .float8 = 0 };
+            try sink.add(&.{
+                intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
+                intCell(stats.seq_scan), stamp(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
+                if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                stamp(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                intCell(stats.n_tup_ins), intCell(stats.n_tup_upd), intCell(stats.n_tup_del), zero, zero,
+                intCell(live), intCell(@max(versions - live, 0)), intCell(stats.mod_since_analyze), intCell(stats.ins_since_vacuum),
+                stamp(stats.last_vacuum_us), .null_value, stamp(stats.last_analyze_us), .null_value,
+                intCell(stats.vacuum_count), zero, intCell(stats.analyze_count), zero,
+                nothing, nothing, nothing, nothing,
+            });
+        }
+
+        /// pg_statio_*_tables: the engine keeps rows in memory and reads no
+        /// blocks (0), and has no TOAST tables (NULL).
+        noinline fn tableIoRow(self: *Self, table: *const S.Table, sink: *X.RowSink) Error!void {
+            const zero = intCell(0);
+            const indexed = table.index_count != 0 or table.primary_column != null or table.constraint_count != 0;
+            try sink.add(&.{
+                intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
+                zero, zero, if (indexed) zero else .null_value, if (indexed) zero else .null_value,
+                .null_value, .null_value, .null_value, .null_value,
+            });
+        }
+
+        /// pg_stat_*_indexes / pg_statio_*_indexes: the engine counts scans
+        /// per table, not per index (0).
+        noinline fn indexStatsRow(self: *Self, table: *const S.Table, name: []const u8, oid: u32, io: bool, sink: *X.RowSink) Error!void {
+            const zero = intCell(0);
+            if (io) {
+                try sink.add(&.{ intCell(table.oid), intCell(oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(name), zero, zero });
+            } else {
+                try sink.add(&.{ intCell(table.oid), intCell(oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(name), zero, .null_value, zero, zero });
+            }
+        }
+
+        /// pg_cancel_backend / pg_terminate_backend (PostgreSQL
+        /// pg_signal_backend): a superuser's backend only for superusers;
+        /// otherwise members of the backend's role or of pg_signal_backend.
+        /// An unknown pid is a WARNING and false.
+        noinline fn signalBackend(self: *Self, pid: i64, signal: activity.Signal) Error!bool {
+            const Finder = struct {
+                pid: i64,
+                role: ?u32 = null,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const finder: *@This() = @ptrCast(@alignCast(context));
+                    if (session.pid == finder.pid) finder.role = session.role;
+                }
+            };
+            var finder: Finder = .{ .pid = pid };
+            try self.eachSession(.{ .context = &finder, .each = &Finder.each });
+            const role = finder.role orelse {
+                self.notice(.warning).message("PID {d} is not a PostgreSQL backend process", .{pid}).send();
+                return false;
+            };
+            const caller = self.session.role;
+            const snap = self.seq_snap;
+            const cancel = signal == .cancel;
+            if (self.catalog_objects.superuser(role, snap) and !self.catalog_objects.superuser(caller, snap)) {
+                const builder = self.raiseWith(error.InsufficientPrivilege).message("{s}", .{if (cancel) "permission denied to cancel query" else "permission denied to terminate process"});
+                return if (cancel) builder.detail("Only roles with the {s} attribute may cancel queries of roles with the {s} attribute.", .{ "SUPERUSER", "SUPERUSER" }).raise() else builder.detail("Only roles with the {s} attribute may terminate processes of roles with the {s} attribute.", .{ "SUPERUSER", "SUPERUSER" }).raise();
+            }
+            if (!self.catalog_objects.superuser(caller, snap) and !self.catalog_objects.memberOf(caller, role, true, snap) and !self.catalog_objects.memberOf(caller, 4200, true, snap)) {
+                const builder = self.raiseWith(error.InsufficientPrivilege).message("{s}", .{if (cancel) "permission denied to cancel query" else "permission denied to terminate process"});
+                return if (cancel) builder.detail("Only roles with privileges of the role whose query is being canceled or with privileges of the \"{s}\" role may cancel this query.", .{"pg_signal_backend"}).raise() else builder.detail("Only roles with privileges of the role whose process is being terminated or with privileges of the \"{s}\" role may terminate this process.", .{"pg_signal_backend"}).raise();
+            }
+            if (self.activity_registry) |registry| return registry.signal(registry.ptr, @intCast(pid), signal);
+            // Without a server, the only backend is this one: its own
+            // statement is canceled (57014), as PostgreSQL's would be.
+            return error.QueryCanceled;
         }
 
         /// The query sources of the bound plans, scanned while they run.

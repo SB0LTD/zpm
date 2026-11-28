@@ -255,7 +255,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
     // regprocedure input and output, to_regprocedure (B11 wave 6).
-    to_regprocedure, regprocedure_in, regprocedure_out };
+    to_regprocedure, regprocedure_in, regprocedure_out,
+    // Backend signals (B12 wave 7, ddl-compat; activity.sig).
+    pg_cancel_backend, pg_terminate_backend };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -1031,7 +1033,7 @@ pub fn Ast(comptime config: types.Config) type {
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the
         /// stored definition parsed into the statement pool by the facade.
-        pub const Refresh = struct { name: TableRef = .{}, with_data: bool = true, query: u16 = none };
+        pub const Refresh = struct { name: TableRef = .{}, with_data: bool = true, query: u16 = none, concurrently: bool = false };
 
         /// SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
         pub const SetConstraints = struct {
