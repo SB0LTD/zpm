@@ -36,3 +36,6 @@ SELECT indexrelid::regclass::text, indnatts, indkey, indcollation, indclass, ind
 SELECT c.relname, a.attnum, a.attname, a.atttypid::regtype, a.attcollation FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname LIKE 'coll_idx_%' ORDER BY c.relname, a.attnum;
 SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'coll_idx' ORDER BY indexname;
 SELECT pg_get_indexdef('coll_idx_ab'::regclass, 1, true), pg_get_indexdef('coll_idx_b'::regclass, 1, true), pg_get_indexdef('coll_idx_b'::regclass, 2, true);
+
+-- Row types of tables and views (records lane, wave 6) as clients read them.
+SELECT c.relname, c.relkind, c.reltype::regtype, t.typtype, t.typrelid = c.oid, t.typarray::regtype, format_type(c.reltype, NULL) FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relnamespace IN ('public'::regnamespace, 'app'::regnamespace) ORDER BY c.relname;

@@ -20950,8 +20950,14 @@ pub fn Database(comptime config: Config) type {
         /// constraint's OID apart from every relation's, and clients join
         /// pg_description to pg_constraint on the OID alone. Definitions
         /// logged with the former separate counter keep their OIDs.
+        /// Constraint OIDs come from the database OID counter, as in
+        /// PostgreSQL (B11 wave 6). next_constraint_oid follows them, as a
+        /// replay's resolveConstraintOids does, so primary and replica keep
+        /// the same counters.
         fn takeConstraintOid(self: *Self) Error!u32 {
-            return self.takeOid();
+            const oid = try self.takeOid();
+            self.next_constraint_oid = @max(self.next_constraint_oid, oid + 1);
+            return oid;
         }
 
         fn assignConstraintOids(self: *Self, table: *S.Table, previous: ?*const S.Table) Error!void {

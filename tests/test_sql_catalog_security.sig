@@ -824,8 +824,10 @@ fn roles() !void {
     try expect(listing, "ramsql|t|t|t|t|t|t|-1|t;r_plain|f|t|f|f|f|f|-1|f;r_user|f|t|f|t|t|f|3|f;r_admin|f|f|t|f|t|f|-1|t");
     try expect("SELECT COUNT(*) FROM pg_authid WHERE rolname LIKE 'r\\_%'", "3");
     try metadata("SELECT rolname, rolconnlimit, oid FROM pg_roles", &.{ "rolname", "rolconnlimit", "oid" }, &.{ 19, 23, 26 });
-    // OIDs come from the database counter (tables took 16384..16387).
-    try check(try roleOid("r_plain") == 16388 and try roleOid("r_user") == 16389 and try roleOid("r_admin") == 16390);
+    // OIDs come from the database counter: each table took three (the
+    // table, its primary index and, since the catalog lane of wave 6, its
+    // primary key constraint), 16384..16389.
+    try check(try roleOid("r_plain") == 16390 and try roleOid("r_user") == 16391 and try roleOid("r_admin") == 16392);
     try sameState();
     // 42710, 42939, 42601 (conflicting options), 0A000 (passwords).
     const count = "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'";
@@ -1113,7 +1115,7 @@ fn rowSecurity() !void {
     try run("CREATE POLICY alice_inserts ON tdd_a FOR INSERT TO alice WITH CHECK (v < 100)");
     const policies = "SELECT schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check FROM pg_policies ORDER BY policyname";
     try expect(policies, "public|tdd_a|alice_inserts|PERMISSIVE|{alice}|INSERT|NULL|(v < 100);public|tdd_a|bob_reads|PERMISSIVE|{bob}|SELECT|(g = 1)|NULL;public|tdd_a|no_nulls|RESTRICTIVE|{alice}|ALL|(v IS NOT NULL)|NULL;public|tdd_a|tdd_policy|PERMISSIVE|{public}|ALL|(id > 1)|NULL");
-    try expect("SELECT polname, polcmd, polpermissive, polroles FROM pg_policy WHERE polname IN ('tdd_policy', 'bob_reads') ORDER BY polname", "bob_reads|r|t|{16389};tdd_policy|*|t|{0}");
+    try expect("SELECT polname, polcmd, polpermissive, polroles FROM pg_policy WHERE polname IN ('tdd_policy', 'bob_reads') ORDER BY polname", "bob_reads|r|t|{16391};tdd_policy|*|t|{0}");
     try metadata("SELECT policyname, roles, qual FROM pg_policies", &.{ "policyname", "roles", "qual" }, &.{ 19, 1003, 25 });
     try sameState();
     // SELECT: permissive OR-ed, restrictive AND-ed.
