@@ -297,6 +297,13 @@ pub const Config = struct {
     message_bytes: usize = 2048,
     notices: usize = 16,
     notice_bytes: usize = 4096,
+    /// Temporary relations (B11 wave 5, F531): tables, views and sequences
+    /// one session's pg_temp_N schema holds at once (more are
+    /// SessionCapacity, 54000), and the sessions holding such a schema at
+    /// once (one more is SessionCapacity). They share the table and
+    /// sequence slots with permanent relations.
+    temp_relations: usize = 8,
+    temp_sessions: usize = 8,
 };
 
 pub fn workRows(comptime config: Config) usize {

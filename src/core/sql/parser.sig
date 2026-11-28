@@ -730,16 +730,19 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// CREATE [OR REPLACE] [UNIQUE] INDEX | [TEMP] [MATERIALIZED] VIEW |
-        /// TEMP TABLE; null for the other CREATE forms (nothing consumed
-        /// except a TEMP/TEMPORARY/UNLOGGED prefix, recorded for TABLE).
+        /// TEMP TABLE | TEMP SEQUENCE; null for the other CREATE forms
+        /// (nothing consumed except an UNLOGGED prefix). TEMP is
+        /// [LOCAL | GLOBAL] TEMP | TEMPORARY (B11 wave 5, F531).
         fn schemaObject(self: *Self) Error!?Ast.Statement {
             if (try self.takeWord("OR")) {
                 if (!try self.takeRaw("replace")) return error.Syntax;
                 // Routine CREATE OR REPLACE is handled by catalog_objects.
                 // Do not accept OR REPLACE for unrelated schema objects.
-                if (!try self.takeRaw("view")) return error.UnsupportedStatement;
+                const temporary = try self.temporaryPrefix();
+                if (!try self.takeRaw("view")) return if (temporary != .none) error.Syntax else error.UnsupportedStatement;
                 var view = try self.createView(false);
                 view.replace = true;
+                view.temporary = temporary != .none;
                 return .{ .create_view = view };
             }
             if (try self.takeRaw("unique")) {
@@ -747,19 +750,62 @@ pub fn Parser(comptime config: types.Config) type {
                 return .{ .create_index = try self.createIndex(true) };
             }
             if (try self.takeRaw("index")) return .{ .create_index = try self.createIndex(false) };
-            var temporary = false;
-            if (try self.takeRaw("temp") or try self.takeRaw("temporary")) temporary = true else _ = try self.takeRaw("unlogged");
+            const prefix = try self.temporaryPrefix();
+            const temporary = prefix != .none;
+            if (!temporary) _ = try self.takeRaw("unlogged");
             if (try self.takeRaw("materialized")) {
                 if (temporary or !try self.takeRaw("view")) return error.Syntax;
                 return .{ .create_view = try self.createView(true) };
             }
-            if (try self.takeRaw("view")) return .{ .create_view = try self.createView(false) };
+            if (try self.takeRaw("view")) {
+                var view = try self.createView(false);
+                view.temporary = temporary;
+                return .{ .create_view = view };
+            }
+            if (temporary and try self.takeWord("SEQUENCE")) {
+                var sequence_definition = try self.createSequence();
+                sequence_definition.temporary = true;
+                return .{ .create_sequence = sequence_definition };
+            }
             if (temporary) {
                 var out = try self.create();
                 out.temporary = true;
+                out.global_temp = prefix == .global;
                 return .{ .create_table = out };
             }
             return null;
+        }
+
+        const TemporaryPrefix = enum { none, local, global };
+
+        /// [LOCAL | GLOBAL] {TEMP | TEMPORARY} (PostgreSQL's OptTemp).
+        fn temporaryPrefix(self: *Self) Error!TemporaryPrefix {
+            var prefix: TemporaryPrefix = .local;
+            if (try self.takeRaw("global")) prefix = .global else if (!try self.takeRaw("local")) {
+                if (try self.takeRaw("temp") or try self.takeRaw("temporary")) return .local;
+                return .none;
+            }
+            if (!try self.takeRaw("temp") and !try self.takeRaw("temporary")) return error.Syntax;
+            return prefix;
+        }
+
+        /// ON COMMIT {PRESERVE ROWS | DELETE ROWS | DROP} (F531); null
+        /// without the clause.
+        fn onCommit(self: *Self) Error!?Ast.OnCommit {
+            if (!self.rawWord("on")) return null;
+            if (!wordIs(self.source, try self.peek(), "commit")) return null;
+            try self.advance();
+            try self.advance();
+            if (try self.takeRaw("preserve")) {
+                if (!try self.takeRaw("rows")) return error.Syntax;
+                return .preserve_rows;
+            }
+            if (try self.takeRaw("delete")) {
+                if (!try self.takeRaw("rows")) return error.Syntax;
+                return .delete_rows;
+            }
+            if (try self.takeRaw("drop")) return .drop;
+            return error.Syntax;
         }
 
         fn createIndex(self: *Self, unique: bool) Error!Ast.CreateIndex {
@@ -2996,12 +3042,15 @@ pub fn Parser(comptime config: types.Config) type {
             const reference = try self.qualifiedName();
             var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional };
             if (self.mode == .standard) {
+                out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);
+                if (out.on_commit != null) return error.Syntax;
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
                     try self.partitionBound(&out.bound);
                     if (self.rawWord("partition")) return error.UnsupportedStatement;
+                    out.on_commit = try self.onCommit();
                     try self.finish();
                     return out;
                 }
@@ -3021,6 +3070,7 @@ pub fn Parser(comptime config: types.Config) type {
                                 if (!try self.takeSymbol(.comma)) break;
                             }
                             try self.expectSymbol(.rparen);
+                            out.on_commit = try self.onCommit();
                             try self.expectWord("AS");
                             return self.createAs(out);
                         }
@@ -3094,6 +3144,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!self.isSymbol(.rparen)) return error.UnsupportedStatement;
                 try self.expectSymbol(.rparen);
             }
+            if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
             return out;
         }
@@ -6354,21 +6405,27 @@ pub fn Parser(comptime config: types.Config) type {
                     return call;
                 }
                 // `schema.table.column` and `catalog.schema.table.column`
-                // (F651, B11 wave 5): the column's qualifier is the table.
+                // (F651, B11 wave 5): the column's qualifier is the table,
+                // the binder checks the schema.
+                var schema: ?ast.Ident = null;
                 if (self.mode == .standard and self.isSymbol(.dot)) {
                     try self.advance();
                     const third = try self.identifier();
                     if (self.isSymbol(.dot)) {
                         try self.advance();
                         try self.pool.addCatalog(name);
+                        schema = column;
                         qualifier = third;
                         column = try self.identifier();
                     } else {
+                        schema = name;
                         qualifier = column;
                         column = third;
                     }
                 }
-                return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier }));
+                const node = try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier });
+                if (schema) |named| ast.setColumnSchema(&self.pool.nodes[node], named);
+                return self.subscriptTail(node);
             }
             return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = name }));
         }

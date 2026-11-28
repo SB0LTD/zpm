@@ -284,6 +284,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // B11 wave 5 temp lane: temporary relations (F531) and DML gaps
+    // (docs/SQL_TEMP.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-temp", "tests/test_sql_temp.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_db, "contract-pg-domain", "tests/test_pg_domain.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),

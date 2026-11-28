@@ -200,6 +200,9 @@ pub fn Sessions(comptime config: types.Config) type {
             listen_action_count: usize = 0,
             /// Index in Notify.listeners once a LISTEN committed.
             listener: ?u16 = null,
+            /// The session's temporary schema (pg_temp_N, B11 wave 5): its
+            /// OID once the session claimed one, 0 before.
+            temp_namespace: u32 = 0,
 
             pub fn sessionUser(self: *const State) u32 {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;

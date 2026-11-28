@@ -90,7 +90,16 @@ pub fn Rows(comptime config: types.Config) type {
     return struct {
         pub fn fill(db: anytype, session: *const value.Session, snap: Snapshot, pool: *A.Pool, view: View, sink: *Sink) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
-            const count = db.catalog.visibleRelations(snap, &relations);
+            const visible = db.catalog.visibleRelations(snap, &relations);
+            // Other sessions' temporary schemas are hidden everywhere
+            // (PostgreSQL's NOT pg_is_other_temp_schema, B11 wave 5 F531).
+            var count: usize = 0;
+            for (relations[0..visible]) |found| {
+                const namespace = if (found.kind == 'S') db.seqs[found.slot].namespace else db.tables[found.slot].namespace;
+                if (db.otherTempNamespace(namespace)) continue;
+                relations[count] = found;
+                count += 1;
+            }
             var context: Context(@TypeOf(db)) = .{
                 .db = db,
                 .session = session,
@@ -384,6 +393,7 @@ pub fn Rows(comptime config: types.Config) type {
                 fn namespaceName(self: *const Self, oid: u32) []const u8 {
                     for (catalog.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
                     for (&self.db.schemas) |*schema| if (schema.live and schema.oid == oid) return schema.name.slice();
+                    if (self.db.temporarySchemaName(oid)) |name| return name;
                     return "";
                 }
 
@@ -647,6 +657,12 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.hasRole(owner) and !self.schemaPrivilege(found.oid, owner)) continue;
                         try self.schemaRow(schema.name.slice(), owner);
                     }
+                    // Temporary schemas (F531): the bootstrap superuser's;
+                    // a session may always use its own.
+                    for (&self.db.temp_spaces) |*space| {
+                        if (space.oid == 0 or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
+                        try self.schemaRow(space.slice(), CO.bootstrap_role);
+                    }
                 }
 
                 fn schemaRow(self: *Self, name: []const u8, owner: u32) Error!void {
@@ -660,7 +676,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const view = self.systemView(index) orelse continue;
                         if (!self.seesSystemRelation(view)) continue;
                         const kind = systemRelkind(view);
-                        try self.tableRow(systemNamespace(view), @tagName(view), kind, kind == 'r');
+                        try self.tableRow(systemNamespace(view), @tagName(view), kind, kind == 'r', false);
                     }
                     for (self.relations) |found| {
                         if (found.kind == 'S') continue;
@@ -671,12 +687,15 @@ pub fn Rows(comptime config: types.Config) type {
                         }
                         if (!self.seesRelation(table)) continue;
                         const insertable = table.relkind != 'v' or self.updatableEvents(table) & event_insert != 0;
-                        try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable);
+                        const own_temporary = table.namespace != 0 and table.namespace == self.db.ownTempNamespace();
+                        try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable, own_temporary);
                     }
                 }
 
-                fn tableRow(self: *Self, schema: []const u8, name: []const u8, relkind: u8, insertable: bool) Error!void {
-                    const table_type: []const u8 = switch (relkind) {
+                /// table_type: LOCAL TEMPORARY for the session's own
+                /// temporary relations (F531), else by relation kind.
+                fn tableRow(self: *Self, schema: []const u8, name: []const u8, relkind: u8, insertable: bool, own_temporary: bool) Error!void {
+                    const table_type: []const u8 = if (own_temporary) "LOCAL TEMPORARY" else switch (relkind) {
                         'v' => "VIEW",
                         'f' => "FOREIGN",
                         else => "BASE TABLE",

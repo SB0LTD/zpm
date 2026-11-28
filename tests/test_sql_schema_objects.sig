@@ -914,6 +914,10 @@ fn createVariants() !void {
     try expect("SELECT COUNT(*) FROM empty_copy", "0");
     try run("CREATE TEMPORARY TABLE tmp AS SELECT id FROM a WHERE id > 2");
     try expect("SELECT * FROM tmp ORDER BY id", "3;4");
+    // A temporary table is never durable (B11 wave 5, F531): the replica
+    // has none, and it goes before the replay comparison below.
+    try same(try query(&replica, "SELECT COUNT(*) FROM pg_class WHERE relname = 'tmp'"), "0");
+    try run("DROP TABLE tmp");
     try rejects("CREATE TABLE ctas AS SELECT 1 AS one", error.TableExists, "SELECT COUNT(*) FROM ctas", "3");
     try rejects("CREATE TABLE bad AS SELECT id, v AS id FROM a", error.DuplicateColumn, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("CREATE TABLE bad (x, y, z) AS SELECT id FROM a", error.Syntax, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
@@ -935,7 +939,6 @@ fn createVariants() !void {
     try rejects("CREATE TABLE bad (id INT, LIKE a)", error.DuplicateColumn, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try sameState(&[_][]const u8{
         "SELECT k, doubled FROM ctas ORDER BY k",
-        "SELECT * FROM tmp ORDER BY id",
         "SELECT extra, id, g, v, label, tail FROM full_copy",
         "SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname",
         "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY constraint_name",

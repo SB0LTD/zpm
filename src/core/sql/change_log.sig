@@ -858,6 +858,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// Catalog counters and every live table's next rowid.
         pub fn encodeCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: *const [config.tables]S.Table) Error!void {
+            const none: [config.tables]bool = @splat(false);
+            return encodeDurableCounters(writer, next_oid, next_constraint_oid, next_default_oid, tables, &none);
+        }
+
+        /// encodeCounters without the table slots `skip` marks (temporary
+        /// tables, B11 wave 5: nothing durable names them).
+        pub fn encodeDurableCounters(writer: *Writer, next_oid: u32, next_constraint_oid: u32, next_default_oid: u32, tables: *const [config.tables]S.Table, skip: *const [config.tables]bool) Error!void {
             const tag: Op = if (next_default_oid != first_oid) .catalog_counters_with_defaults else
                 if (next_constraint_oid != first_oid) .catalog_counters_with_constraints else .catalog_counters;
             try writer.op(tag);
@@ -865,11 +872,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             // Committed tables only: a dropped or ALTERed slot awaiting
             // reclamation, or an uncommitted one, has no replayed OID.
             var count: u8 = 0;
-            for (tables) |*table| if (S.committedTable(table)) {
+            for (tables, skip) |*table, skipped| if (S.committedTable(table) and !skipped) {
                 count += 1;
             };
             try writer.int(u8, count);
-            for (tables) |*table| if (S.committedTable(table)) {
+            for (tables, skip) |*table, skipped| if (S.committedTable(table) and !skipped) {
                 try writer.int(u32, table.oid);
                 try writer.int(u64, table.next_rowid);
             };
