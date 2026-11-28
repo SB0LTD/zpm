@@ -3748,7 +3748,7 @@ pub fn Database(comptime config: Config) type {
             // CREATE TEMP / pg_temp: the session's temporary schema (F531).
             if (self.createsTemporary(original, parsed, snap)) {
                 if (parsed.* == .create_table and parsed.create_table.global_temp)
-                    self.raiseNotice("01000", &.{"GLOBAL is deprecated in temporary table creation"});
+                    self.notice(.warning).parseTime().message("GLOBAL is deprecated in temporary table creation", .{}).send();
                 _ = try self.claimTempNamespace(snap);
             }
             self.workspace.security_check = ast.none;
@@ -18379,6 +18379,14 @@ pub fn Database(comptime config: Config) type {
             tx.subs[tx.sub_len] = .{ .statement = true, .write_start = @intCast(tx.write_len), .lock_start = @intCast(tx.lock_len) };
             tx.sub_len += 1;
             tx.running_snap = snap;
+            // ON COMMIT DROP is quiet (PERFORM_DELETION_QUIETLY): no
+            // `drop cascades to` lines.
+            const cascade_count = self.cascade_count;
+            const cascade_used = self.cascade_used;
+            defer {
+                self.cascade_count = cascade_count;
+                self.cascade_used = cascade_used;
+            }
             self.commitActions(slot, namespace, snap) catch |err| {
                 self.dropStatement(slot);
                 // A commit never waits: a lock another transaction holds
@@ -18452,6 +18460,14 @@ pub fn Database(comptime config: Config) type {
             tx.sub_len = 1;
             const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = 1 };
             tx.running_snap = snap;
+            // Quiet, as PostgreSQL's RemoveTempRelations: the cleanup adds
+            // no `drop cascades to` lines to the running statement's.
+            const cascade_count = self.cascade_count;
+            const cascade_used = self.cascade_used;
+            defer {
+                self.cascade_count = cascade_count;
+                self.cascade_used = cascade_used;
+            }
             self.dropTemporaryRelations(slot, space.oid, snap) catch {
                 tx.running_snap = null;
                 tx.pin = null;
@@ -18569,21 +18585,6 @@ pub fn Database(comptime config: Config) type {
             return self.tempLeadsPath(snap);
         }
 
-        /// Hands a NOTICE (state 00000, the provider's notice hook) or a
-        /// WARNING (any other state, its warn hook) to the client; the
-        /// text lives in notice_text until the next statement.
-        fn raiseNotice(self: *Self, state: []const u8, parts: []const []const u8) void {
-            const provider = self.settings_provider orelse return;
-            const warn = (if (std.mem.eql(u8, state, "00000")) provider.notice else provider.warn) orelse return;
-            var length: usize = 0;
-            for (parts) |part| {
-                const n = @min(part.len, self.notice_text.len - length);
-                @memcpy(self.notice_text[length..][0..n], part[0..n]);
-                length += n;
-            }
-            warn(provider.context, state, self.notice_text[0..length]);
-        }
-
         /// Temporary and permanent relations do not mix (F531): foreign
         /// keys reference tables of the same persistence (42P16), a
         /// permanent table's INHERITS / PARTITION OF parent is never
@@ -18619,7 +18620,7 @@ pub fn Database(comptime config: Config) type {
             for (definition.extras.depends[0..definition.extras.depend_count]) |oid| reads = reads or self.temporaryOid(oid);
             if (!reads) return;
             if (definition.extras.relkind == 'm') return error.UnsupportedStatement;
-            self.raiseNotice("00000", &.{ "view \"", definition.name.slice(), "\" will be a temporary view" });
+            self.notice(.notice).message("view \"{s}\" will be a temporary view", .{definition.name.slice()}).send();
             if (definition.qualified) return error.InvalidTableDefinition;
             const namespace = self.ownTempNamespace();
             if (namespace == 0) return error.UnsupportedStatement;

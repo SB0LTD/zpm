@@ -80,9 +80,12 @@ Used: 42P16 InvalidTableDefinition, 42809 WrongObjectType, 0A000
 UnsupportedStatement, 42P01 TableNotFound, 3F000 UndefinedSchema, 25006
 ReadOnlyTransaction, 54000 SessionCapacity, 55000 (PREPARE without
 prepared transactions), 42601 Syntax, 21000, 22P02, 42703, 42501
-InsufficientPrivilege (no TEMPORARY), 42704 and 2BP01 (collations). NOTICE 00000
-and WARNING 01000 reach the client through the store's notice hook (a
-class-00 state is a NOTICE, class 01 a WARNING).
+InsufficientPrivilege (no TEMPORARY), 42704 and 2BP01 (collations). The
+NOTICE (00000, `view "v" will be a temporary view`) and the parse-time
+WARNING (01000, `GLOBAL is deprecated in temporary table creation`) go
+through the messages lane's notice queue (`notice(...).send()`) with
+PostgreSQL's text. The session-end cleanup and ON COMMIT DROP are quiet
+(no `drop cascades to` lines), as PostgreSQL's PERFORM_DELETION_QUIETLY.
 
 ## Capacities (Config)
 

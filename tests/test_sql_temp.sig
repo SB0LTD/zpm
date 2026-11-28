@@ -1030,9 +1030,8 @@ const alter_scenario = [_]Step{
         .{ 0, "ALTER TABLE alt_t ALTER COLUMN n TYPE bigint", "C:ALTER TABLE" },
         .{ 0, "ALTER TABLE alt_t ALTER COLUMN s TYPE varchar(5)", "C:ALTER TABLE" },
         .{ 0, "CREATE TEMP VIEW alt_v AS SELECT id, s FROM alt_t", "C:CREATE VIEW" },
-        // PostgreSQL also sends NOTICE 00000 "drop cascades to view alt_v";
-        // the engine sends no cascade notices (any table, not this lane).
-        .{ 0, "ALTER TABLE alt_t DROP COLUMN s CASCADE", "C:ALTER TABLE" },
+        // NOTICE 00000 "drop cascades to view alt_v" (messages lane)
+        .{ 0, "ALTER TABLE alt_t DROP COLUMN s CASCADE", "C:ALTER TABLE N:NOTICE:00000" },
         .{ 0, "SELECT id, n, pg_typeof(n) FROM alt_t ORDER BY id", "T:id,n,pg_typeof;1|10|bigint;2|20|bigint C:SELECT 2" },
         .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'alt_v'", "T:count;0 C:SELECT 1" },
         .{ 0, "SELECT contype, count(*) FROM pg_constraint WHERE conrelid = 'alt_t'::regclass GROUP BY 1 ORDER BY 1", "T:contype,count;n|2;p|1 C:SELECT 2" },
@@ -1153,7 +1152,8 @@ const collation_scenario = [_]Step{
         .{ 0, "DROP COLLATION ucoll", "E:2BP01" },
         .{ 0, "DROP COLLATION pg_temp.tcoll", "E:2BP01" },
         // PostgreSQL adds NOTICE "drop cascades to column t of table
-        // tcoll_tab"; the engine raises no cascade notices (any DROP).
+        // tcoll_tab"; DROP COLLATION ... CASCADE raises none yet (any
+        // collation, not this lane).
         .{ 0, "DROP COLLATION pg_temp.tcoll CASCADE", "C:DROP COLLATION" },
         .{ 0, "SELECT attname FROM pg_attribute WHERE attrelid = 'tcoll_tab'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "T:attname;s C:SELECT 1" },
         .{ 0, "CREATE COLLATION pg_temp.tcoll (provider = libc, locale = 'C')", "C:CREATE COLLATION" },
