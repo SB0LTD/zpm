@@ -927,6 +927,38 @@ fn procedureCommits() !void {
     try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
 }
 
+const composite_scenario = [_]Step{
+        // A composite type is durable; its use in a temporary table is not
+        .{ 0, "CREATE TYPE pair AS (x int, y text)", "C:CREATE TYPE" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE TEMP TABLE tcomp (id int PRIMARY KEY, p pair)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO tcomp VALUES (1, ROW(2, 'two')), (2, NULL)", "C:INSERT 0 2" },
+        .{ 0, "UPDATE tcomp SET p = ROW(3, 'three') WHERE id = 2", "C:UPDATE 1" },
+        .{ 0, "SELECT id, p, (p).x FROM tcomp ORDER BY id", "T:id,p,x;1|(2,two)|2;2|(3,three)|3 C:SELECT 2" },
+        .{ 0, "CREATE TEMP TABLE tcomp_copy AS SELECT p FROM tcomp", "C:SELECT 2" },
+        .{ 0, "SELECT (p).y FROM tcomp_copy ORDER BY 1", "T:y;three;two C:SELECT 2" },
+        .{ 0, "DELETE FROM tcomp WHERE (p).x = 2", "C:DELETE 1" },
+        .{ 0, "\\unchanged", "" },
+        .{ 1, "CREATE TABLE pcomp (id int, p pair)", "C:CREATE TABLE" },
+        .{ 1, "INSERT INTO pcomp VALUES (1, ROW(9, 'nine'))", "C:INSERT 0 1" },
+        .{ 1, "\\disconnect", "" },
+        .{ 0, "\\disconnect", "" },
+        .{ 0, "\\connect", "" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname LIKE 'tcomp%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "SELECT id, p FROM pcomp", "T:id,p;1|(9,nine) C:SELECT 1" },
+};
+
+/// A composite type is a durable object; a temporary table using it (rows
+/// carrying record values included) writes no record, and the permanent
+/// table using it replicates.
+fn compositeTemporary() !void {
+    try reset();
+    try steps(&composite_scenario);
+    try sameOnReplica("SELECT id, p FROM pcomp");
+    try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
+    try journalLacks(&.{ "tcomp", "three", "two" });
+}
+
 // ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
 
 const dml_scenario = [_]Step{
@@ -999,6 +1031,7 @@ pub fn main() !void {
     try checkpointAndCopy();
     try temporaryRoutines();
     try procedureCommits();
+    try compositeTemporary();
     try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

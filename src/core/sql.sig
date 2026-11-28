@@ -18205,6 +18205,8 @@ pub fn Database(comptime config: Config) type {
                 .routine => false,
                 .trigger => self.temporaryOid(self.objects.triggers[index].table_oid),
                 .rule => self.temporaryOid(self.objects.rules[index].table_oid),
+                // A cast is durable even when a temporary table uses it.
+                .cast => false,
             };
         }
 
