@@ -5019,6 +5019,7 @@ pub fn Database(comptime config: Config) type {
         fn namespaceName(self: *const Self, oid: u32) []const u8 {
             for (catalog_module.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
             if (self.tempSpaceOf(oid)) |index| return self.temp_spaces[index].slice();
+            if (self.tempToastOf(oid)) |index| return self.temp_spaces[index].toastSlice();
             for (&self.schemas) |*schema| if (schema.live and schema.oid == oid) return schema.name.slice();
             return "";
         }
@@ -13640,7 +13641,10 @@ pub fn Database(comptime config: Config) type {
             if (std.mem.eql(u8, name.slice(), "pg_temp")) {
                 const own = self.ownTempNamespace();
                 if (own != 0) return own;
-            } else for (&self.temp_spaces) |*space| if (self.temporarySchemaListed(space) and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
+            } else for (&self.temp_spaces) |*space| if (self.temporarySchemaListed(space)) {
+                if (std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
+                if (std.mem.eql(u8, space.toastSlice(), name.slice())) return space.toast_oid;
+            };
             if (strict) return error.UndefinedSchema;
             return null;
         }
@@ -13651,6 +13655,7 @@ pub fn Database(comptime config: Config) type {
                 if (oid == known.oid) return try self.writeNamespaceName(known.name, out);
             }
             if (self.tempSpaceOf(oid)) |index| return try self.writeNamespaceName(self.temp_spaces[index].slice(), out);
+            if (self.tempToastOf(oid)) |index| return try self.writeNamespaceName(self.temp_spaces[index].toastSlice(), out);
             var schemas: [K.relation_rows]K.SchemaFound = undefined;
             const count = self.catalog.visibleSchemas(self.seq_snap, &schemas);
             for (schemas[0..count]) |found| {
@@ -14706,6 +14711,7 @@ pub fn Database(comptime config: Config) type {
                     for (&self.temp_spaces) |*space| {
                         if (!self.temporarySchemaListed(space)) continue;
                         try sink.add(&.{ intCell(space.oid), nameCell(space.slice()), intCell(CO.bootstrap_role), .null_value });
+                        try sink.add(&.{ intCell(space.toast_oid), nameCell(space.toastSlice()), intCell(CO.bootstrap_role), .null_value });
                     }
                 },
                 else => try self.relationSchemaViewRows(session_values, snapshot, pool, view, sink, relations[0..count]),
@@ -20888,9 +20894,18 @@ pub fn Database(comptime config: Config) type {
             claim_depth: usize = 0,
             name: [32]u8 = @splat(0),
             name_len: u8 = 0,
+            /// pg_toast_temp_N, made with pg_temp_N (InitTempTableNamespace),
+            /// at the next OID; no relation lives in it here (no TOAST).
+            toast_oid: u32 = 0,
+            toast_name: [40]u8 = @splat(0),
+            toast_len: u8 = 0,
 
             pub fn slice(self: *const TempSpace) []const u8 {
                 return self.name[0..self.name_len];
+            }
+
+            pub fn toastSlice(self: *const TempSpace) []const u8 {
+                return self.toast_name[0..self.toast_len];
             }
         };
 
@@ -20906,7 +20921,14 @@ pub fn Database(comptime config: Config) type {
 
         /// `oid` names a temporary schema (any session's).
         pub fn temporaryNamespace(self: *const Self, oid: u32) bool {
-            return self.tempSpaceOf(oid) != null;
+            return self.tempSpaceOf(oid) != null or self.tempToastOf(oid) != null;
+        }
+
+        /// The temporary space whose pg_toast_temp_N has `oid`.
+        fn tempToastOf(self: *const Self, oid: u32) ?usize {
+            if (oid < change_log.first_oid) return null;
+            for (&self.temp_spaces, 0..) |*space, index| if (space.toast_oid == oid) return index;
+            return null;
         }
 
         /// The installed session's temporary schema (0: none yet).
@@ -20955,7 +20977,12 @@ pub fn Database(comptime config: Config) type {
 
         /// A temporary schema of another session (pg_is_other_temp_schema).
         pub fn otherTempNamespace(self: *const Self, oid: u32) bool {
-            return self.temporaryNamespace(oid) and oid != self.ownTempNamespace();
+            // The session's own pg_toast_temp_N is not another's either.
+            const own = self.ownTempNamespace();
+            if (own != 0) if (self.tempSpaceOf(own)) |index| {
+                if (oid == self.temp_spaces[index].toast_oid) return false;
+            };
+            return self.temporaryNamespace(oid) and oid != own;
         }
 
         /// The session's temporary schema, claimed on first use (PostgreSQL's
@@ -20979,9 +21006,10 @@ pub fn Database(comptime config: Config) type {
             const index = chosen orelse return error.SessionCapacity;
             const space = &self.temp_spaces[index];
             if (space.oid == 0) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter + 1 >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
                 space.oid = change_log.first_oid + self.oid_counter;
-                self.oid_counter += 1;
+                space.toast_oid = space.oid + 1;
+                self.oid_counter += 2;
                 var number: [20]u8 = undefined;
                 var digits: usize = 0;
                 var value = index + 1;
@@ -20995,6 +21023,10 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(space.name[0..prefix.len], prefix);
                 @memcpy(space.name[prefix.len..][0..digits], number[number.len - digits ..]);
                 space.name_len = @intCast(prefix.len + digits);
+                const toast_prefix = "pg_toast_temp_";
+                @memcpy(space.toast_name[0..toast_prefix.len], toast_prefix);
+                @memcpy(space.toast_name[toast_prefix.len..][0..digits], number[number.len - digits ..]);
+                space.toast_len = @intCast(toast_prefix.len + digits);
             }
             space.session = state.id;
             state.temp_namespace = space.oid;

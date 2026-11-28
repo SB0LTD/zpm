@@ -735,6 +735,7 @@ pub fn Rows(comptime config: types.Config) type {
                     for (&self.db.temp_spaces) |*space| {
                         if (!self.db.temporarySchemaListed(space) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
                         try self.schemaRow(space.slice(), CO.bootstrap_role);
+                        try self.schemaRow(space.toastSlice(), CO.bootstrap_role);
                     }
                 }
 
