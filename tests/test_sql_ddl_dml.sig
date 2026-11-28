@@ -12,7 +12,10 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+// work_rows 64: pg_constraint has PostgreSQL 18's columns since the catalog
+// lane (wave 6), and an unprojected scan of it outgrew 32 work rows x 2 x 8
+// cells.
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 64, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -616,8 +619,9 @@ fn constraintCommands() !void {
     const valid = record[0..used];
     const version_at = (std.mem.indexOf(u8, valid, &[_]u8{ 3, 'n', 'v', 't', 7, 0 }) orelse return error.DefinitionVersionNotFound) + 4;
     @memcpy(crafted[0..used], valid);
-    // Version 8 is the ddl-alter lane's column-extension format (wave 5).
-    crafted[version_at] = 9;
+    // Version 8 is the ddl-alter lane's column-extension format (wave 5)
+    // and 9 the domains lane's enum columns (wave 6).
+    crafted[version_at] = 10;
     try check(replica.applyChangeRecord(crafted[0..used], &scratch) == error.UnsupportedLogVersion);
     const unique_at = (std.mem.indexOf(u8, valid, &[_]u8{ 2, 9, 'n', 'v', 't', '_', 'b', '_', 'k', 'e', 'y' }) orelse return error.ConstraintNotFound) + 11;
     @memcpy(crafted[0..used], valid);
@@ -949,10 +953,12 @@ fn searchPath() !void {
     try expect("SELECT nextval('sq'), nextval('s1.sq')", "1|2");
     try run("CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 42'");
     try expect("SELECT f()", "42");
-    // A view stores its text: an unqualified name outside public is stored
-    // with its schema (ddl-alter, wave 5; 0A000 before).
+    // A view resolves an unqualified name outside public in its schema
+    // (ddl-alter, wave 5; 0A000 before); pg_views shows PostgreSQL 18.7's
+    // deparsed text, unqualified while s1 is on the search path (catalog
+    // lane, wave 6).
     try run("CREATE VIEW v AS SELECT a FROM t");
-    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", "SELECT a FROM s1.t");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", " SELECT a\n   FROM t;");
     try run("DROP VIEW v");
     try run("CREATE VIEW v2 AS SELECT a FROM s1.t");
     try expect("SELECT * FROM v2", "1");

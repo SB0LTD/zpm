@@ -510,12 +510,14 @@ fn compositeKeys() !void {
     try rejects("INSERT INTO tdd_pk VALUES (2, NULL)", error.NotNullViolation, composite_probes[0], "1|1;1|2");
     try rejects("UPDATE tdd_pk SET b = 1", error.PrimaryKeyViolation, composite_probes[0], "1|1;1|2");
     try run("UPDATE tdd_pk SET b = b + 10 WHERE b = 2");
-    // Engine OID scheme: the key index owns the OID after its table.
+    // Engine OID scheme: the key index owns the OID after its table and
+    // the key constraint the next (constraints share the counter since
+    // the catalog lane, wave 6, as in PostgreSQL).
     const before = db.oid_counter;
     try run("CREATE TABLE after_pk (x INT, y INT, PRIMARY KEY (x, y))");
-    try check(db.oid_counter == before + 2);
-    try run("CREATE TABLE after_plain (x INT)");
     try check(db.oid_counter == before + 3);
+    try run("CREATE TABLE after_plain (x INT)");
+    try check(db.oid_counter == before + 4);
     try sameState(&composite_probes);
     var result: DB.Result = .{};
     try check(replica.execute("INSERT INTO tdd_pk VALUES (1, 1)", &result) == error.PrimaryKeyViolation);

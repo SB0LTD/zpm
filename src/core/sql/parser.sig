@@ -434,6 +434,22 @@ pub fn Parser(comptime config: types.Config) type {
             return self.identifier();
         }
 
+        /// A ColId in a FROM item's column alias list: words this parser
+        /// reserves but PostgreSQL does not (KEY, SET, INSERT, ...) too
+        /// (B11 wave 6, catalog lane).
+        fn columnAlias(self: *Self) Error!ast.Ident {
+            const token = self.current;
+            if (token.kind == .word and lexer.reserved(token.keyword)) switch (token.keyword) {
+                .key, .insert, .update, .delete, .set, .by, .drop, .values, .between => {
+                    if (token.len > config.name_bytes) return error.NameCapacity;
+                    try self.advance();
+                    return .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len };
+                },
+                else => {},
+            };
+            return self.identifier();
+        }
+
         fn bareAlias(self: *Self) Error!?ast.Ident {
             if (try self.takeWord("AS")) return try self.label();
             if (self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))
@@ -3082,8 +3098,9 @@ pub fn Parser(comptime config: types.Config) type {
             return action;
         }
 
-        /// REFERENCES table [(columns)] [MATCH SIMPLE] [ON DELETE action]
-        /// [ON UPDATE action] [deferrability]; MATCH FULL/PARTIAL are 0A000.
+        /// REFERENCES table [(columns)] [MATCH SIMPLE | FULL] [ON DELETE
+        /// action] [ON UPDATE action] [deferrability]; MATCH PARTIAL is
+        /// 0A000 as in PostgreSQL.
         fn references(self: *Self, out: *Ast.ConstraintDef) Error!void {
             out.ref_table = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
@@ -3096,7 +3113,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             if (try self.takeRaw("match")) {
-                if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
+                if (try self.takeRaw("full")) out.match_full = true else if (!try self.takeRaw("simple")) return error.UnsupportedStatement;
             }
             while (self.isWord("ON")) {
                 try self.advance();
@@ -4388,7 +4405,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 var last: u16 = none;
                 while (true) {
-                    const node = try self.pool.add(.{ .kind = .column, .name = try self.identifier() });
+                    const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias() });
                     if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
                     last = node;
                     if (!try self.takeSymbol(.comma)) break;
@@ -6606,12 +6623,15 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.complex = true;
                 return self.pool.add(.{ .kind = .exists_subquery, .integer = query_index });
             }
-            const name = try self.identifier();
+            // KEY is an unreserved word in PostgreSQL: a column name here
+            // (B11 wave 6, catalog lane; Django reads `idx.key`).
+            const name = if (self.mode == .standard and self.current.kind == .word and self.current.keyword == .key) try self.label() else try self.identifier();
             if (self.isSymbol(.lparen)) return self.functionCall(name);
             if (try self.takeSymbol(.dot)) {
                 if (self.mode == .standard and try self.takeSymbol(.star)) return self.pool.add(.{ .kind = .column, .star = true, .qualifier = name });
                 var qualifier = name;
-                var column = try self.identifier();
+                // After a dot any word is a column label (ColLabel).
+                var column = if (self.mode == .standard and self.current.kind == .word) try self.label() else try self.identifier();
                 if (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.lparen)) {
                     const call = try self.functionCall(column);
                     self.pool.nodes[call].qualifier = name;

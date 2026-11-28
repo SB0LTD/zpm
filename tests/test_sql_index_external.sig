@@ -97,9 +97,14 @@ fn same(got: []const u8, wanted: []const u8) !void {
     try check(std.mem.eql(u8, got, wanted));
 }
 
+/// Wide values (pg_indexes.indexdef past this profile's 64-byte text cell,
+/// since the catalog lane of wave 6) need result value memory.
+var query_values: [4096]u8 = undefined;
+
 fn query(target: anytype, source: []const u8) ![]const u8 {
     const T = @TypeOf(target.*);
     var result: T.Result = .{};
+    if (comptime !T.Result.external_rows) result.bindValueMemory(&query_values);
     target.execute(source, &result) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;

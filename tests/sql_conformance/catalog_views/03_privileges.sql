@@ -41,7 +41,7 @@ SELECT grantor, grantee, table_name, column_name, privilege_type FROM informatio
 SELECT grantor, grantee, routine_name, is_grantable FROM information_schema.routine_privileges WHERE routine_schema = 'public' ORDER BY routine_name, grantee;
 SELECT grantor, grantee, routine_name, is_grantable FROM information_schema.role_routine_grants WHERE routine_schema = 'public' ORDER BY routine_name, grantee;
 SELECT routine_name, routine_definition FROM information_schema.routines WHERE routine_schema = 'public' ORDER BY 1;
-SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_name <> 'public' ORDER BY 1;
+SELECT schema_name, schema_owner FROM information_schema.schemata ORDER BY 1;
 SELECT schema_name FROM information_schema.schemata ORDER BY 1;
 SELECT sequence_name FROM information_schema.sequences;
 SELECT count(*) FROM information_schema.tables WHERE table_name IN ('pg_authid', 'pg_class', 'sql_parts', 'sql_features', 'transforms', 'columns', 'pg_tables');

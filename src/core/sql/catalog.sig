@@ -148,6 +148,20 @@ pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: 
     .{ .oid = 2278, .name = "void", .bytes = 4, .input = "void_in" },
 };
 
+/// Base types the catalogs themselves use (system columns, pg_index,
+/// node trees, regclass casts) without a value type of their own: their
+/// pg_type rows and array types, with PostgreSQL 18's identities (B11
+/// wave 6, catalog lane).
+pub const catalog_types = [_]struct { oid: u32, name: []const u8, len: i16, category: u8, array: u32, element: u32 = 0, input: []const u8, storage: u8 = 'p', array_name: []const u8 = "" }{
+    .{ .oid = 22, .name = "int2vector", .len = -1, .category = 'A', .array = 1006, .element = 21, .input = "int2vectorin", .array_name = "_int2vector" },
+    .{ .oid = 27, .name = "tid", .len = 6, .category = 'U', .array = 1010, .input = "tidin", .array_name = "_tid" },
+    .{ .oid = 29, .name = "cid", .len = 4, .category = 'U', .array = 1012, .input = "cidin", .array_name = "_cid" },
+    .{ .oid = 30, .name = "oidvector", .len = -1, .category = 'A', .array = 1013, .element = 26, .input = "oidvectorin", .array_name = "_oidvector" },
+    .{ .oid = 194, .name = "pg_node_tree", .len = -1, .category = 'Z', .array = 0, .input = "pg_node_tree_in", .storage = 'x' },
+    .{ .oid = 2205, .name = "regclass", .len = 4, .category = 'N', .array = 2210, .input = "regclassin", .array_name = "_regclass" },
+    .{ .oid = 4089, .name = "regnamespace", .len = 4, .category = 'N', .array = 4090, .input = "regnamespacein", .array_name = "_regnamespace" },
+};
+
 pub fn builtinRoutineName(oid: u32) ?[]const u8 {
     for (access_methods) |am| if (am.handler == oid) return am.handler_name;
     for (builtin_callbacks) |callback| if (callback.oid == oid) return callback.name;
@@ -347,20 +361,42 @@ const pg_attribute_columns = [_]ViewColumn{
     col("attacl", types.arrayType(.aclitem).?),
 };
 pub const pg_attribute_acl_column = pg_attribute_columns.len - 1;
+/// int2vector / oidvector / pg_node_tree columns: int2[] / oid[] arrays
+/// with lower bound 0 and text, with the wire identity their typmod marks
+/// (B11 wave 6, catalog lane).
+fn int2vector(name: []const u8) ViewColumn {
+    return .{ .name = name, .ty = types.arrayType(.int2).?, .typmod = ast.int2vector_typmod };
+}
+
+fn oidvector(name: []const u8) ViewColumn {
+    return .{ .name = name, .ty = types.arrayType(.oid).?, .typmod = ast.oidvector_typmod };
+}
+
+fn nodeTree(name: []const u8) ViewColumn {
+    return .{ .name = name, .ty = .text, .typmod = ast.pg_node_tree_typmod };
+}
+
+const ast = @import("ast.sig");
+
 const pg_index_columns = [_]ViewColumn{
-    col("indexrelid", .oid), col("indrelid", .oid), col("indisprimary", .boolean), col("indisunique", .boolean), col("indkey", .text),
-    col("indisvalid", .boolean), col("indisclustered", .boolean), col("indisreplident", .boolean),
-    col("indisready", .boolean), col("indnkeyatts", .int2), col("indnatts", .int2),
-    col("indnullsnotdistinct", .boolean), col("indexprs", .text),
+    col("indexrelid", .oid), col("indrelid", .oid), col("indnatts", .int2), col("indnkeyatts", .int2),
+    col("indisunique", .boolean), col("indnullsnotdistinct", .boolean), col("indisprimary", .boolean), col("indisexclusion", .boolean),
+    col("indimmediate", .boolean), col("indisclustered", .boolean), col("indisvalid", .boolean), col("indcheckxmin", .boolean),
+    col("indisready", .boolean), col("indislive", .boolean), col("indisreplident", .boolean),
+    int2vector("indkey"), oidvector("indcollation"), oidvector("indclass"), int2vector("indoption"),
+    nodeTree("indexprs"), nodeTree("indpred"),
 };
 const pg_constraint_columns = [_]ViewColumn{
     col("oid", .oid), col("conname", .name), col("connamespace", .oid), col("contype", .pg_internal_char),
     col("condeferrable", .boolean), col("condeferred", .boolean), col("conenforced", .boolean), col("convalidated", .boolean),
     col("conrelid", .oid), col("contypid", .oid), col("conindid", .oid), col("conparentid", .oid),
     col("confrelid", .oid), col("confupdtype", .pg_internal_char), col("confdeltype", .pg_internal_char), col("confmatchtype", .pg_internal_char),
-    col("conperiod", .boolean), col("conislocal", .boolean),
+    // PostgreSQL 18's order and the rest of its columns (B11 wave 6).
+    col("conislocal", .boolean), col("coninhcount", .int2), col("connoinherit", .boolean), col("conperiod", .boolean),
     // B11 wave 5: the constrained and referenced columns (attnums).
     col("conkey", types.arrayType(.int2).?), col("confkey", types.arrayType(.int2).?),
+    col("conpfeqop", types.arrayType(.oid).?), col("conppeqop", types.arrayType(.oid).?), col("conffeqop", types.arrayType(.oid).?),
+    col("confdelsetcols", types.arrayType(.int2).?), col("conexclop", types.arrayType(.oid).?), nodeTree("conbin"),
 };
 const pg_depend_columns = [_]ViewColumn{
     col("classid", .oid), col("objid", .oid), col("objsubid", .int4),
@@ -370,7 +406,7 @@ const pg_statistic_ext_columns = [_]ViewColumn{
     col("oid", .oid), col("stxrelid", .oid), col("stxname", .name), col("stxnamespace", .oid),
     col("stxowner", .oid), col("stxstattarget", .int2), col("stxkeys", .text), col("stxkind", text_array), col("stxexprs", .text),
 };
-const pg_attrdef_columns = [_]ViewColumn{ col("adrelid", .oid), col("adnum", .int2), col("adbin", .text), col("oid", .oid) };
+const pg_attrdef_columns = [_]ViewColumn{ col("oid", .oid), col("adrelid", .oid), col("adnum", .int2), nodeTree("adbin") };
 const pg_sequence_columns = [_]ViewColumn{ col("seqrelid", .oid), col("seqtypid", .oid), col("seqstart", .int8), col("seqincrement", .int8), col("seqmax", .int8), col("seqmin", .int8), col("seqcache", .int8), col("seqcycle", .boolean) };
 const sequence_state_columns = [_]ViewColumn{ col("last_value", .int8), col("log_cnt", .int8), col("is_called", .boolean) };
 const pg_indexes_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("indexname", .name), col("tablespace", .name), col("indexdef", .text) };
@@ -378,10 +414,15 @@ const pg_views_columns = [_]ViewColumn{ col("schemaname", .name), col("viewname"
 const pg_matviews_columns = [_]ViewColumn{ col("schemaname", .name), col("matviewname", .name), col("matviewowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("ispopulated", .boolean), col("definition", .text) };
 const pg_inherits_columns = [_]ViewColumn{ col("inhrelid", .oid), col("inhparent", .oid), col("inhseqno", .int4), col("inhdetachpending", .boolean) };
 const pg_proc_columns = [_]ViewColumn{
-    col("oid", .oid), col("proname", .name), col("pronamespace", .oid), col("prokind", .pg_internal_char), col("prolang", .oid), col("provolatile", .pg_internal_char), col("proisstrict", .boolean), col("pronargs", .int2), col("prorettype", .oid), col("proargtypes", .text), col("prosrc", .text), col("proowner", .oid), col("proacl", types.arrayType(.aclitem).?),
+    col("oid", .oid), col("proname", .name), col("pronamespace", .oid), col("prokind", .pg_internal_char), col("prolang", .oid), col("provolatile", .pg_internal_char), col("proisstrict", .boolean), col("pronargs", .int2), col("prorettype", .oid), oidvector("proargtypes"), col("prosrc", .text), col("proowner", .oid), col("proacl", types.arrayType(.aclitem).?),
     col("proretset", .boolean), col("probin", .text), col("prosecdef", .boolean), col("proconfig", types.arrayType(.text).?),
     col("procost", .float4), col("prorows", .float4), col("proleakproof", .boolean), col("protrftypes", types.arrayType(.oid).?),
     col("proparallel", .pg_internal_char), col("prosupport", .regproc),
+    // The parameter list in full (B11 wave 6, catalog lane): proargtypes
+    // above is an oidvector.
+    col("provariadic", .oid), col("pronargdefaults", .int2), col("proallargtypes", types.arrayType(.oid).?),
+    col("proargmodes", types.arrayType(.pg_internal_char).?), col("proargnames", types.arrayType(.text).?),
+    nodeTree("proargdefaults"), nodeTree("prosqlbody"),
 };
 const pg_init_privs_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid", .oid), col("objsubid", .int4), col("privtype", .pg_internal_char), col("initprivs", types.arrayType(.aclitem).?) };
 const pg_default_acl_columns = [_]ViewColumn{

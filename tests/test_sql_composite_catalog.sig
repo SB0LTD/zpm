@@ -177,7 +177,12 @@ fn contract() !void {
     try primary.execute("SELECT ROW(1, 2, NULL, NULL, NULL, NULL)::coords.\"Point\"", &result);
     try result.textify(DB.Result.default_session);
     try check(equal(result.rows[0].cells[0].text.slice(), "(1,2,,,,)"));
-    try rejects("ALTER TYPE coords.\"Point\" ADD ATTRIBUTE note2 TEXT", error.UnsupportedStatement);
+    // ADD ATTRIBUTE works since B11 wave 6 (records lane; checked against
+    // native PostgreSQL 18.7). A scratch type keeps Point's shape for the
+    // catalog() checks below.
+    try durable("CREATE TYPE coords.widened AS (x INT)");
+    try durable("ALTER TYPE coords.widened ADD ATTRIBUTE note2 TEXT");
+    try durable("DROP TYPE coords.widened");
     try rejects("DROP DOMAIN coords.\"Point\"", error.WrongObjectType);
     try rejects("DROP ROLE coordinates_owner", error.DependentObjects);
     try rejects("DROP SCHEMA coords RESTRICT", error.DependentObjects);

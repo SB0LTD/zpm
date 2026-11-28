@@ -194,7 +194,9 @@ pub const default_identity_format_version: u16 = 6;
 /// ddl-dml (wave 4): version 6 plus constraint flag bits 3, NOT VALID (a
 /// CHECK or FOREIGN KEY whose existing rows were not checked), and 4, NOT
 /// ENFORCED (one never checked). Written only when a constraint has either:
-/// older definitions stay byte-identical.
+/// older definitions stay byte-identical. The catalog lane (wave 6) adds
+/// flag bit 5, MATCH FULL (foreign keys only), under the same version and
+/// rule: a log without MATCH FULL keys is unchanged.
 pub const not_valid_format_version: u16 = 7;
 /// ddl-alter (wave 5): version 7 plus, after the version-5 fields, one
 /// entry per column: flags u8 (1 collation, 2 NOT NULL constraint name, 4
@@ -614,7 +616,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var v8 = v9;
             for (table.columns[0..table.column_count]) |*column| v8 = v8 or columnExtended(column);
             var v7 = v8;
-            for (table.constraints[0..table.constraint_count]) |*constraint| v7 = v7 or constraint.not_valid or constraint.not_enforced;
+            for (table.constraints[0..table.constraint_count]) |*constraint| v7 = v7 or constraint.not_valid or constraint.not_enforced or constraint.match_full;
             var v6 = v7;
             for (table.columns[0..table.column_count]) |*column| v6 = v6 or column.default_oid != 0;
             const v5 = v6 or table.primary_index_oid != 0;
@@ -640,7 +642,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 try writer.int(u8, @intFromEnum(constraint.kind));
                 try writer.name(constraint.name.slice());
-                try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4));
+                try writer.int(u8, @as(u8, @intFromBool(constraint.nulls_not_distinct)) | (@as(u8, @intFromBool(constraint.deferrable)) << 1) | (@as(u8, @intFromBool(constraint.initially_deferred)) << 2) | (@as(u8, @intFromBool(constraint.not_valid)) << 3) | (@as(u8, @intFromBool(constraint.not_enforced)) << 4) | (@as(u8, @intFromBool(constraint.match_full)) << 5));
                 try writer.int(u8, constraint.column_count);
                 try writer.bytes(constraint.keyColumns());
                 const text = constraint.expression.slice();
@@ -1887,12 +1889,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 @memcpy(constraint.name.bytes[0..constraint_name.len], constraint_name);
                 for (out.constraints[0..index]) |*previous| if (types.same(previous.name.slice(), constraint.name.slice())) return error.InvalidChangeRecord;
                 const flags = try reader.int(u8);
-                if (flags > @as(u8, if (version >= not_valid_format_version) 31 else if (v3) 7 else 1)) return error.InvalidChangeRecord;
+                // Bit 5 (MATCH FULL, foreign keys only) rides the NOT VALID
+                // format: older logs never set it.
+                if (flags > @as(u8, if (version >= not_valid_format_version) 63 else if (v3) 7 else 1)) return error.InvalidChangeRecord;
                 constraint.nulls_not_distinct = flags & 1 != 0;
                 constraint.deferrable = flags & 2 != 0;
                 constraint.initially_deferred = flags & 4 != 0;
                 constraint.not_valid = flags & 8 != 0;
                 constraint.not_enforced = flags & 16 != 0;
+                constraint.match_full = flags & 32 != 0;
+                if (constraint.match_full and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if ((constraint.not_valid or constraint.not_enforced) and constraint.kind != .check and constraint.kind != .foreign) return error.InvalidChangeRecord;
                 if (constraint.initially_deferred and !constraint.deferrable) return error.InvalidChangeRecord;
                 constraint.column_count = try reader.int(u8);
@@ -2987,6 +2993,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return if (definition.primary_index_oid == 0) 0 else definition.primary_index_oid + 1 - first_oid;
         }
 
+        /// Constraint OIDs share the database OID counter (B11 wave 6): a
+        /// replayed definition advances it past them. OIDs of the former
+        /// separate constraint counter are below the table's own.
+        fn constraintHighWater(definition: *const Definition) u32 {
+            var high: u32 = if (definition.primary_constraint_oid >= first_oid) definition.primary_constraint_oid + 1 - first_oid else 0;
+            for (definition.constraints[0..definition.constraint_count]) |*constraint| {
+                if (constraint.oid >= first_oid) high = @max(high, constraint.oid + 1 - first_oid);
+            }
+            return high;
+        }
+
         fn indexOidWidth(extras: *const S.Extras) u32 {
             var high: u32 = 0;
             for (extras.indexes[0..extras.index_count]) |*index| high = @max(high, index.oid + 1 - first_oid);
@@ -3095,7 +3112,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             S.initSummary(table, csn);
                             try db.replayCreate(index, csn);
                             // Creates arrive in any OID order: keep the maximum.
-                            db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition));
+                            db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
                             break;
                         };
                     },
@@ -3154,7 +3171,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         table.primary_index_oid = definition.primary_index_oid;
                         // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
                         if (table.relkind == 'v') table.namespace = definition.namespace;
-                        db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition));
+                        db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
                         S.rebuildCommitted(table, csn);
                         try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);
                     },

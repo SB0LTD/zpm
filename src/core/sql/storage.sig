@@ -479,6 +479,10 @@ pub fn Storage(comptime config: types.Config) type {
             /// NOT ENFORCED CHECK / FOREIGN KEY: never checked
             /// (pg_constraint.conenforced and convalidated false).
             not_enforced: bool = false,
+            /// FOREIGN KEY ... MATCH FULL (B11 wave 6, catalog lane): a key
+            /// with some but not all columns NULL is a violation. Change-log
+            /// constraint flag bit 5 (foreign keys only).
+            match_full: bool = false,
 
             pub fn keyColumns(self: *const Constraint) []const u8 {
                 return self.columns[0..self.column_count];
@@ -2450,6 +2454,20 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn comparableKey(constraint: *const Constraint, cells: *const [config.columns]V.Cell) bool {
             if (constraint.nulls_not_distinct or constraint.kind == .primary) return true;
             for (constraint.keyColumns()) |column| if (cells[column] == .null_value) return false;
+            return true;
+        }
+
+        /// The NULL rule of a referencing row's FOREIGN KEY: MATCH SIMPLE
+        /// skips the check when any key column is NULL; MATCH FULL skips it
+        /// only when every key column is NULL and rejects a mix (23503, as
+        /// PostgreSQL's RI_FKey_check).
+        pub fn foreignKeySkipped(constraint: *const Constraint, cells: *const [config.columns]V.Cell) error{ForeignKeyViolation}!bool {
+            var nulls: usize = 0;
+            for (constraint.keyColumns()) |column| {
+                if (cells[column] == .null_value) nulls += 1;
+            }
+            if (nulls == 0) return false;
+            if (constraint.match_full and nulls != constraint.column_count) return error.ForeignKeyViolation;
             return true;
         }
 

@@ -28,6 +28,18 @@ const DataType = types.DataType;
 pub const max_dims: usize = 6;
 const header_bytes: usize = 4;
 
+/// Header byte 3 of an int2vector / oidvector (B11 wave 6, catalog lane):
+/// a one-dimensional array with lower bound 0 that prints as its elements
+/// separated by spaces (int2vectorout / oidvectorout). Every other array
+/// leaves the byte 0; casting a vector to an array clears it.
+pub fn isVector(bytes: []const u8) bool {
+    return bytes.len >= header_bytes and bytes[3] & 1 != 0;
+}
+
+pub fn markVector(bytes: []u8, vector: bool) void {
+    if (bytes.len >= header_bytes) bytes[3] = @intFromBool(vector);
+}
+
 pub const Shape = struct {
     element: DataType = .integer,
     ndim: usize = 0,

@@ -5689,7 +5689,7 @@ pub fn Exec(comptime config: types.Config) type {
                         row_cells[definition.ord_key_column] = .{ .text = key };
                         if (!with_ord) {} else if (definition.breadth) {
                             row_cells[definition.ord_column] = try self.breadthRecord(definition, row_cells, depth);
-                        } else try self.recordPath(definition, row_cells, parent, definition.ord_column, definition.search_columns[0..definition.search_count]);
+                        } else try self.depthPath(definition, row_cells, parent);
                     }
                     if (seed) row_cells[link] = .null_value;
                 }
@@ -5707,6 +5707,37 @@ pub fn Exec(comptime config: types.Config) type {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
                 return .{ .record = out };
+            }
+
+            /// DEPTH FIRST's sequence value (B11 wave 6): a real record[] of
+            /// anonymous records of the search columns, the parent's elements
+            /// then this row's, so `o > ARRAY[ROW(1)]` and the other record[]
+            /// operators behave as PostgreSQL's.
+            noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
+                const tys = &self.plans.items[definition.plan].tys;
+                var element: V.Text = .{};
+                var builder = try V.Records.Builder.begin(&element, types.record_oid);
+                for (definition.search_columns[0..definition.search_count]) |column| {
+                    try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
+                }
+                const above: ?*const V.Cell = if (parent) |up| &self.work.cells[up + definition.ord_column] else null;
+                var count: usize = 1;
+                if (above) |cell| {
+                    if (cell.* != .array) return error.InvalidParameterValue;
+                    count += V.Arrays.shape(cell.array.slice()).count();
+                }
+                var layout: array_module.Shape = .{ .element = .record, .ndim = 1 };
+                if (count > 0xffff_ffff) return error.TextCapacity;
+                layout.dims[0] = @intCast(count);
+                var path: V.Text = .{};
+                var writer = try V.Arrays.Writer.begin(&path, &layout);
+                if (above) |cell| {
+                    var reader = V.Arrays.Reader.init(cell.array.slice());
+                    var item: V.Cell = .null_value;
+                    while (reader.next(&item)) try writer.append(&item);
+                }
+                try writer.append(&.{ .record = element });
+                row_cells[definition.ord_column] = .{ .array = path };
             }
 
             /// A record[] path value: the parent's elements, then this row's

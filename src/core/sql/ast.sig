@@ -247,7 +247,13 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
     has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
     // Temporary schemas (B11 wave 5, F531; Database session hook).
-    pg_my_temp_schema, pg_is_other_temp_schema };
+    pg_my_temp_schema, pg_is_other_temp_schema,
+    // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
+    // catalog lane).
+    pg_type_is_visible, pg_get_functiondef,
+    // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
+    // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
+    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -385,7 +391,7 @@ pub fn strictFunction(func: Func) bool {
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
         .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
-        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
@@ -406,7 +412,7 @@ pub fn strictFunction(func: Func) bool {
         // jsonb_set_lax reads NULL arguments itself.
         .jsonb_set_lax => false,
         .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
-        .pg_function_is_visible => true,
+        .pg_function_is_visible, .pg_type_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
         .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
@@ -438,6 +444,13 @@ pub const regnamespace_typmod: i32 = -5;
 pub const mysql_unsigned_sum_typmod: i32 = -7;
 /// Contextual MySQL CAST(... AS SIGNED/UNSIGNED), distinct from assignment.
 pub const mysql_integer_cast_typmod: i32 = -6;
+/// Catalog columns whose wire identity differs from their value storage
+/// (B11 wave 6, catalog lane): int2vector / oidvector are int2[] / oid[]
+/// arrays with lower bound 0 that print space-separated; pg_node_tree is
+/// text.
+pub const int2vector_typmod: i32 = -8;
+pub const oidvector_typmod: i32 = -9;
+pub const pg_node_tree_typmod: i32 = -10;
 
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
 pub const Reg = enum(u8) { none, regclass, regtype, regnamespace };
@@ -870,6 +883,9 @@ pub fn Ast(comptime config: types.Config) type {
             ref_count: usize = 0,
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// MATCH FULL: a foreign key whose columns are all NULL or all
+            /// non-NULL (MATCH SIMPLE is the default).
+            match_full: bool = false,
             /// EXCLUDE: operator per element (1 `=`, 2 `&&`).
             operators: [config.columns]u8 = undefined,
             /// NOT VALID (ddl-dml, wave 4): ALTER TABLE ADD skips the

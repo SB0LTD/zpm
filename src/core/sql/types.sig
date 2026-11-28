@@ -825,10 +825,11 @@ pub fn pseudoRecord(ty: Type) bool {
     return ty == record_array_type;
 }
 
-/// A column type no table may have: record[], or an anonymous record
-/// (42P16, "column has pseudo-type record").
+/// A column type no table may have: record[] (the pseudo-type, or an array
+/// of anonymous records), or an anonymous record (42P16, "column has
+/// pseudo-type record" / "record[]").
 pub fn pseudoColumn(ty: Type, typmod: i32) bool {
-    return ty == record_array_type or (ty == .record and typmod <= 0);
+    return ty == record_array_type or ((ty == .record or recordArray(ty)) and typmod <= 0);
 }
 
 /// The array type of a named element type (null for an array).
@@ -1065,7 +1066,10 @@ pub const TypeInfo = struct { oid: u32, name: []const u8, len: i16, category: u8
 pub const NominalColumnType = struct {
     oid: u32 = 0,
     len: i16 = 0,
-    representation: enum(u8) { scalar, flat_record } = .scalar,
+    /// regclass / regtype / regnamespace: an OID value that prints as the
+    /// object's name; vector: an int2vector / oidvector array (catalog
+    /// lane, B11 wave 6).
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1441,6 +1445,18 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_oid => return "record",
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
+        // Catalog-only types (B11 wave 6, catalog lane).
+        22 => return "int2vector",
+        27 => return "tid",
+        29 => return "cid",
+        30 => return "oidvector",
+        194 => return "pg_node_tree",
+        1006 => return "int2vector[]",
+        1010 => return "tid[]",
+        1012 => return "cid[]",
+        1013 => return "oidvector[]",
+        2210 => return "regclass[]",
+        4090 => return "regnamespace[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;

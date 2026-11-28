@@ -210,7 +210,9 @@ fn character() !void {
     try rows("SELECT * FROM ch", "1|abc|ab |x  |free text|z|ok");
     try meta(1, 1043, 12);
     try meta(2, 1042, 7);
-    try rows("SELECT atttypmod FROM pg_attribute WHERE attrelid = 'ch'::regclass ORDER BY attnum", "-1;12;7;-1;-1;5;6");
+    // pg_attribute lists the six system columns first (catalog lane, wave 6;
+    // checked against native PostgreSQL 18.7).
+    try rows("SELECT atttypmod FROM pg_attribute WHERE attrelid = 'ch'::regclass ORDER BY attnum", "-1;-1;-1;-1;-1;-1;-1;12;7;-1;-1;5;6");
     try rows("SELECT data_type, character_maximum_length FROM information_schema.columns WHERE table_name = 'ch' ORDER BY ordinal_position",
         "integer|NULL;character varying|8;character|3;character|NULL;character varying|NULL;character|1;character varying|2");
     try rows("SELECT format_type(1043, 12), format_type(1042, 7), format_type(1043, -1), 'varchar'::regtype::text, 'char'::regtype::text, 'bpchar'::regtype::text",

@@ -671,6 +671,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const visible = hook.function_visible orelse return error.UnsupportedStatement;
                     return if (visible(hook.ptr, @intCast(first.integer))) |found| boolCell(found) else .null_value;
                 },
+                .pg_type_is_visible => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.type_visible orelse return error.UnsupportedStatement;
+                    return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
+                },
                 .to_regtype, .regtype_in => {
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
@@ -734,14 +739,16 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .format_type => {
                     const second = try eval(ctx, ctx.pool.nodes[n.b].next);
-                    // A user type or a table's row type: its regtype name
-                    // (B11 wave 6, records lane).
+                    // A user type, a table's row type (records lane) or a
+                    // catalog type by name (B11 wave 6, catalog lane).
                     if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
-                        if (try userTypeName(ctx, @intCast(first.integer))) |cell| return cell;
+                        const oid: u32 = @intCast(first.integer);
+                        if (try userTypeName(ctx, oid)) |cell| return cell;
+                        if (types.regtypeName(oid)) |name| if (oid != 0) return textCell(name);
                     }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },
-                .pg_get_expr => return first,
+                .pg_get_expr => return nodeTreeExpression(ctx, n, first),
                 .pg_get_indexdef => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const definition = hook.index_definition orelse return error.UnsupportedStatement;
@@ -756,7 +763,18 @@ pub fn Eval(comptime config: types.Config) type {
                         pretty = pretty_value.boolean;
                     }
                     var buffer: [config.text_bytes]u8 = undefined;
-                    const length = try definition(hook.ptr, @intCast(first.integer), column, pretty, &buffer) orelse return .null_value;
+                    const oid: u32 = @intCast(first.integer);
+                    const length = (definition(hook.ptr, oid, column, pretty, &buffer) catch |err| {
+                        // Wider than a text cell: the statement's value
+                        // region, 54000 only beyond it.
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (definition(hook.ptr, oid, column, pretty, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
                 .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef => {
@@ -1629,6 +1647,64 @@ pub fn Eval(comptime config: types.Config) type {
             }
         }
 
+        /// pg_get_expr: pg_node_tree values reference their definition; the
+        /// engine deparses it (B11 wave 6, catalog lane). Plain text is
+        /// returned, or deparsed again when pretty. noinline keeps its text
+        /// buffer out of catalogValue's frame.
+        noinline fn nodeTreeExpression(ctx: *const Context, n: *const ast.Node, first: V.Cell) Error!V.Cell {
+            const second = node(ctx, n.b).next;
+            const third = if (second == none) none else node(ctx, second).next;
+            var pretty = false;
+            if (third != none) {
+                const flag = try eval(ctx, third);
+                if (flag == .null_value) return .null_value;
+                pretty = flag.boolean;
+            }
+            const relation = try eval(ctx, second);
+            if (relation == .null_value) return .null_value;
+            const hook = ctx.session.sequences orelse return first;
+            const render = hook.expression_text orelse return first;
+            const target: u32 = @intCast(relation.integer & 0xffff_ffff);
+            const text = first.text.slice();
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
+                region.used += used;
+                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+            }) orelse return first;
+            return textCell(buffer[0..length]);
+        }
+
+        /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
+        /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
+        /// a NULL key is 22004.
+        noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const object = n.func == .json_build_object or n.func == .jsonb_build_object;
+            const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
+            var buffer: [JB.buffer_bytes]u8 = undefined;
+            var out: @import("json_build.sig").Out = .{ .bytes = &buffer };
+            try out.byte(if (object) '{' else '[');
+            var item = n.b;
+            var position: usize = 0;
+            while (item != none) : ({
+                item = node(ctx, item).next;
+                position += 1;
+            }) {
+                const cell = try eval(ctx, item);
+                const key = object and position % 2 == 0;
+                if (position != 0) try out.append(if (object and !key) " : " else ", ");
+                if (key and cell == .null_value) return error.NullValueNotAllowed;
+                try JB.append(&out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+            }
+            try out.byte(if (object) '}' else ']');
+            return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
+        }
+
         fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             const first = try eval(ctx, n.b);
             if (first == .null_value) return .null_value;
@@ -1638,11 +1714,21 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_get_function_arguments => .function_arguments,
                 .pg_get_function_identity_arguments => .function_identity_arguments,
                 .pg_get_function_result => .function_result,
+                .pg_get_functiondef => .function_definition,
                 else => .function_sqlbody,
             };
             const oid = @import("std").math.cast(u32, first.integer) orelse return error.NumericValueOutOfRange;
             var buffer: [config.text_bytes]u8 = undefined;
-            const used = try get_text(hook.ptr, kind, oid, 0, 0, &buffer) orelse return .null_value;
+            const used = (get_text(hook.ptr, kind, oid, 0, 0, &buffer) catch |err| {
+                // A definition wider than a cell goes to the value region.
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const wide = (get_text(hook.ptr, kind, oid, 0, 0, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                region.used += wide;
+                return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
+            }) orelse return .null_value;
             return textCell(buffer[0..used]);
         }
 
@@ -1793,8 +1879,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody => return functionCatalogValue(ctx, n),
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
@@ -1916,6 +2002,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .xml_call => return xml_eval.XmlEval(config, @This()).call(ctx, n),
                 .xmltable, .xmltable_namespace, .xmltable_column => return error.UnsupportedStatement,
                 .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => return json_eval.JsonEval(config, @This()).call(ctx, n),
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => return jsonBuild(ctx, n),
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
@@ -2225,7 +2312,11 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     const value = try eval(ctx, n.a);
                     if (n.typmod == ast.mysql_integer_cast_typmod) return Io.mysqlIntegerCast(value, n.cast_type);
-                    const converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
+                    var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
+                    // int2vector / oidvector to an array (B11 wave 6).
+                    const source_typmod = node(ctx, n.a).typmod;
+                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                        @import("array.sig").markVector(&converted.array.bytes, false);
                     if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },

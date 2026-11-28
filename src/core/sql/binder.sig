@@ -2136,6 +2136,18 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = .json;
                     n.constant = listConstant(context, n.b);
                 },
+                // VARIADIC "any": an untyped literal is text; an object
+                // takes key / value pairs (22023 for an odd count).
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
+                    const object = n.func == .json_build_object or n.func == .jsonb_build_object;
+                    if (object and count % 2 != 0) return error.InvalidParameterValue;
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) {
+                        if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
+                    }
+                    n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
+                    n.constant = listConstant(context, n.b);
+                },
                 .to_json, .to_jsonb => {
                     if (count != 1) return error.UndefinedFunction;
                     // anyelement: an untyped literal is 42804.
@@ -2388,6 +2400,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "jsonb_strip_nulls", .func = .jsonb_strip_nulls }, .{ .name = "jsonb_pretty", .func = .jsonb_pretty },
                 .{ .name = "to_json", .func = .to_json },           .{ .name = "to_jsonb", .func = .to_jsonb },
                 .{ .name = "row_to_json", .func = .row_to_json },
+                .{ .name = "json_build_object", .func = .json_build_object },
+                .{ .name = "jsonb_build_object", .func = .jsonb_build_object },
+                .{ .name = "json_build_array", .func = .json_build_array },
+                .{ .name = "jsonb_build_array", .func = .jsonb_build_array },
                 .{ .name = "jsonb_path_exists", .func = .jsonb_path_exists }, .{ .name = "jsonb_path_match", .func = .jsonb_path_match },
                 .{ .name = "jsonb_path_query_array", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first", .func = .jsonb_path_query_first },
                 // The *_tz variants differ only in datetime comparisons (wave 4).
@@ -2401,6 +2417,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "shobj_description", .func = .shobj_description },
                 .{ .name = "pg_get_userbyid", .func = .pg_get_userbyid },
                 .{ .name = "pg_get_function_arguments", .func = .pg_get_function_arguments },
+                .{ .name = "pg_get_functiondef", .func = .pg_get_functiondef },
                 .{ .name = "pg_get_function_identity_arguments", .func = .pg_get_function_identity_arguments },
                 .{ .name = "pg_get_function_result", .func = .pg_get_function_result },
                 .{ .name = "pg_get_function_sqlbody", .func = .pg_get_function_sqlbody },
@@ -2433,6 +2450,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "pg_get_serial_sequence", .func = .pg_get_serial_sequence },
                 .{ .name = "pg_table_is_visible", .func = .pg_table_is_visible },
                 .{ .name = "pg_function_is_visible", .func = .pg_function_is_visible },
+                .{ .name = "pg_type_is_visible", .func = .pg_type_is_visible },
                 .{ .name = "acldefault", .func = .acldefault },
             };
             for (table) |entry| if (types.same(name.slice(), entry.name)) return entry.func;
@@ -3374,7 +3392,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
                 .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
-                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => try typeJsonFunction(context, n, count),
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op,
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => try typeJsonFunction(context, n, count),
                 .greatest, .least => {
                     if (count == 0) return error.Syntax;
                     var target: ast.Type = .unknown;
@@ -3556,6 +3575,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
+                    // pg_get_viewdef(text [, bool]) names the view (B11 wave 6).
+                    if (n.func == .pg_get_viewdef and n.b != none and context.node(n.b).kind == .text_literal) try regclassArgument(context, n);
                     const signature: []const ast.Type = if (count == 1) &.{.oid} else &.{ .oid, .boolean };
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
@@ -3713,7 +3734,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .text, true);
                     n.constant = false;
                 },
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody => {
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, .text, true);
                     n.constant = false;
@@ -3736,7 +3757,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
                             @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
-                        else types.typeOid(types.dataTypeOf(argument.ty)),
+                        else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain value's type is the domain (S071; columns
                     // too, domains lane).
@@ -3761,7 +3782,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &[_]ast.Type{ .pg_internal_char, .oid }, types.arrayType(.aclitem).?, true);
                     n.constant = false;
                 },
-                .pg_table_is_visible, .pg_function_is_visible => {
+                .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible => {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .boolean, true);
                     n.constant = false;
                 },
@@ -8053,6 +8074,34 @@ pub fn Binder(comptime config: types.Config) type {
             // a record[]'s its element's (records lane); an enum's (or its
             // array's) is its enum type (domains lane).
             if (n.ty == .record or types.recordArray(n.ty) or types.enumType(n.ty)) return n.typmod;
+            // regclass / regtype / regnamespace values keep their wire
+            // identity and print as names (B11 wave 6, catalog lane).
+            if (n.ty == .oid) switch (n.reg) {
+                .regclass => return ast.regclass_typmod,
+                .regtype => return ast.regtype_typmod,
+                .regnamespace => return ast.regnamespace_typmod,
+                .none => {
+                    if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
+                    if (n.kind == .case_expr) {
+                        // Every result of the CASE is the same reg type.
+                        var common: i32 = 0;
+                        var arm = n.b;
+                        while (arm != none) : (arm = context.node(arm).next) {
+                            const result = context.node(arm).b;
+                            if (context.node(result).kind == .null_literal) continue;
+                            const typmod = outputTypmod(context, result);
+                            if (ast.regKind(typmod) == .none or (common != 0 and common != typmod)) return -1;
+                            common = typmod;
+                        }
+                        if (n.c != none and context.node(n.c).kind != .null_literal) {
+                            const typmod = outputTypmod(context, n.c);
+                            if (ast.regKind(typmod) == .none or (common != 0 and common != typmod)) return -1;
+                            common = typmod;
+                        }
+                        if (common != 0) return common;
+                    }
+                },
+            };
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
@@ -10610,7 +10659,9 @@ pub fn Binder(comptime config: types.Config) type {
             var at: usize = 0;
             if (def.search) {
                 def.ord_column = @intCast(user + count);
-                extras[count] = .{ .name = names[at], .ty = if (def.breadth) types.record_type else types.record_array_type };
+                // DEPTH FIRST's sequence is a real record[] of anonymous records
+                // (B11 wave 6), so it compares, sorts and converts as PostgreSQL's.
+                extras[count] = .{ .name = names[at], .ty = if (def.breadth) types.record_type else types.arrayType(.record).? };
                 count += 1;
                 at += 1;
             }
@@ -10860,7 +10911,9 @@ pub fn Binder(comptime config: types.Config) type {
                     p.collations[column] = switch (merged.state) {
                         .conflict => collation.none_oid,
                         .implicit, .explicit => merged.oid,
-                        else => collation.typeCollation(target),
+                        // Untyped literals in both branches resolve as text, with the
+                        // default collation (select_common_type; B11 wave 6).
+                        else => if (target == .unknown) collation.default_oid else collation.typeCollation(target),
                     };
                 }
             }
@@ -11326,7 +11379,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!collation.collatable(n.ty)) return .{};
                 return switch (n.collation_state) {
                     .implicit, .explicit, .conflict => .{ .oid = n.collation, .state = n.collation_state },
-                    else => if (n.collation == collation.no_collation) .{} else .{ .oid = collation.typeCollation(n.ty), .state = .implicit },
+                    // An untyped literal has no collation of its own (unknown's
+                    // typcollation is 0): it reports none, not an implicit none.
+                    else => if (n.collation == collation.no_collation or collation.typeCollation(n.ty) == collation.none_oid) .{} else .{ .oid = collation.typeCollation(n.ty), .state = .implicit },
                 };
             }
             const oid = planColumnCollation(context, p, column, p.tys[column]);
@@ -15152,6 +15207,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             entry.on_delete = @enumFromInt(@intFromEnum(definition.on_delete));
             entry.on_update = @enumFromInt(@intFromEnum(definition.on_update));
+            entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
                 context.catalog.findIn(out.namespace, referenced_name.slice(), context.snapshot) == null) out.namespace else try relationPathNamespace(context, definition.ref_table.schema, definition.ref_table.name);
