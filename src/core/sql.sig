@@ -19571,6 +19571,7 @@ pub fn Database(comptime config: Config) type {
             self.seq_slot = slot;
             self.seq_snap = snap;
             self.workspace.query.views = .{ .ptr = self, .rows = &viewRows, .sequence_rows = &sequenceRows };
+            self.workspace.query.row_locker = .{ .ptr = self, .lock = &generalRowLock };
             self.session_hook = .{ .ptr = self, .call = &sessionCall };
             self.session.engine = &self.session_hook;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
@@ -19741,6 +19742,36 @@ pub fn Database(comptime config: Config) type {
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
             }
+            // Tables whose rows a locking clause locks take ROW SHARE, as
+            // PostgreSQL's FOR UPDATE / SHARE does (B12 wave 7).
+            for (plans.items[0..plans.len]) |*plan| {
+                if (!plan.locking and !plan.carry) continue;
+                for (plan.sources[0..plan.source_count], 0..) |*item, index| {
+                    const table = item.table orelse continue;
+                    if (plan.lock_strength[index] != .none or (plan.carry and plan.carry_sources.isSet(index))) try self.lockTable(slot, table, .row_share);
+                }
+            }
+        }
+
+        /// Whether a bound statement's plans lock rows (B12 wave 7).
+        fn plansLock(plans: *const B.Plans) bool {
+            for (plans.items[0..plans.len]) |*plan| if (plan.locking) return true;
+            return false;
+        }
+
+        /// The general engine's row locks (SELECT ... FOR UPDATE / SHARE
+        /// over joins, subqueries, CTEs and views; B12 wave 7, ddl-compat):
+        /// the single-table path's RowLocker for one base row.
+        fn generalRowLock(ptr: *anyopaque, table_index: usize, version: u32, snap: Snapshot, strength: ast.LockStrength, wait: ast.LockWait) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const mode: locks_module.RowMode = switch (strength) {
+                .update, .none => .update,
+                .no_key_update => .no_key_update,
+                .share => .share,
+                .key_share => .key_share,
+            };
+            const locker: RowLocker = .{ .db = self, .slot = snap.slot, .snap = snap, .mode = mode, .wait = wait };
+            return locker.lock(table_index, version);
         }
 
         /// MERGE (PostgreSQL ExecMerge under READ COMMITTED): the source rows
@@ -20454,7 +20485,7 @@ pub fn Database(comptime config: Config) type {
         fn readOnlyCheck(bound: *const B.Bound, plans: *const B.Plans) Error!void {
             switch (bound.*) {
                 .select => |*select| if (select.lock.strength != .none) return error.ReadOnlyTransaction,
-                .query => if (plans.dml_len != 0) return error.ReadOnlyTransaction,
+                .query => if (plans.dml_len != 0 or plansLock(plans)) return error.ReadOnlyTransaction,
                 .set_constraints, .control => {},
                 else => return error.ReadOnlyTransaction,
             }

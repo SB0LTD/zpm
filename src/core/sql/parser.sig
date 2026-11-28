@@ -59,6 +59,9 @@ pub fn Parser(comptime config: types.Config) type {
         /// Last consumed dialect-only token in source order.
         last_native_syntax: ?usize = null,
         recursion: usize = 0,
+        /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
+        /// holding the WITH list the top-level query parsed, for topQuery.
+        with_dml: u16 = none,
         /// Inside a data-modifying WITH entry: the statement ends at `)`.
         nested: usize = 0,
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
@@ -3599,11 +3602,52 @@ pub fn Parser(comptime config: types.Config) type {
         /// query engine (`.query`).
         fn topQuery(self: *Self) Error!Ast.Statement {
             const top = try self.query();
+            if (self.with_dml != none) {
+                const with = self.with_dml;
+                self.with_dml = none;
+                return self.withStatement(with);
+            }
             try self.finish();
             const block = &self.pool.queries[top];
             if (!self.pool.complex and block.set_op == .none) return .{ .select = top };
-            if (block.lock.strength != .none) return error.UnsupportedStatement;
             return .{ .query = top };
+        }
+
+        /// The data-modifying statement after a top-level WITH list (B12
+        /// wave 7): its CTEs are visible to the statement's FROM / USING
+        /// items and subqueries; an INSERT ... SELECT's query takes them.
+        fn withStatement(self: *Self, with: u16) Error!Ast.Statement {
+            if (try self.takeWord("INSERT")) {
+                var out = try self.insert();
+                const block = &self.pool.queries[with];
+                for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
+                if (out.query != none) {
+                    const target = &self.pool.queries[out.query];
+                    if (target.cte_count + block.cte_count > config.ctes) return error.StatementTooComplex;
+                    // The statement's WITH list comes first: the query's own
+                    // entries may read it.
+                    var index = target.cte_count;
+                    while (index != 0) {
+                        index -= 1;
+                        target.ctes[index + block.cte_count] = target.ctes[index];
+                    }
+                    for (block.ctes[0..block.cte_count], 0..) |cte, position| target.ctes[position] = cte;
+                    target.cte_count += block.cte_count;
+                    target.recursive = target.recursive or block.recursive;
+                } else out.with = with;
+                return .{ .insert = out };
+            }
+            if (try self.takeWord("UPDATE")) {
+                var out = try self.update();
+                out.with = with;
+                return .{ .update = out };
+            }
+            if (try self.takeWord("DELETE")) {
+                var out = try self.delete();
+                out.with = with;
+                return .{ .delete = out };
+            }
+            return error.Syntax;
         }
 
         /// [WITH [RECURSIVE] name [(columns)] AS (query), ...] set-expression
@@ -3667,6 +3711,17 @@ pub fn Parser(comptime config: types.Config) type {
                     cte_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
+                // WITH ... INSERT / UPDATE / DELETE at the top level (B12
+                // wave 7): topQuery parses the statement.
+                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                    const with = try self.pool.newQuery();
+                    const block = &self.pool.queries[with];
+                    block.ctes = ctes;
+                    block.cte_count = cte_count;
+                    block.recursive = recursive;
+                    self.with_dml = with;
+                    return with;
+                }
             }
             const top = try self.setExpression();
             const block = &self.pool.queries[top];
@@ -3701,14 +3756,33 @@ pub fn Parser(comptime config: types.Config) type {
             const inner_limit = self.mode == .standard and !has_core_limit and block.limit_present;
             const inner_offset = self.mode == .standard and block.offset_present;
             if ((inner_limit and (self.isWord("LIMIT") or self.isWord("FETCH"))) or (inner_offset and self.isWord("OFFSET"))) return error.Syntax;
+            try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
+            // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
+            if (block.with_ties and block.order_count == 0) return error.Syntax;
+            if (self.mode == .standard and self.isWord("FOR")) {
+                // Every locking clause (B12 wave 7, ddl-compat):
+                // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
+                // LIMIT / OFFSET / FETCH may follow them (PostgreSQL's
+                // for_locking_clause opt_select_limit).
+                if (block.set_op != .none) return error.Syntax;
+                while (try self.takeWord("FOR")) try self.lockingClause(block);
+                if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
+                if (block.with_ties and block.order_count == 0) return error.Syntax;
+            }
+            return top;
+        }
+
+        /// LIMIT / OFFSET / FETCH of a query block (either order, each once).
+        fn limitClauses(self: *Self, block: *Ast.Select, limited: *bool, offset_seen: *bool, has_core_limit: bool) Error!void {
             while (true) {
-                if (!limited and try self.takeWord("LIMIT")) {
-                    limited = true;block.limit_present=true;
+                if (!limited.* and try self.takeWord("LIMIT")) {
+                    limited.* = true;
+                    block.limit_present = true;
                     if (self.tokens.dialect == .mysql and self.current.kind == .integer and (try self.peek()).symbol == .comma) {
-                        if (offset_seen) return error.Syntax;
+                        if (offset_seen.*) return error.Syntax;
                         block.offset = self.current.integer;
                         block.offset_present = true;
-                        offset_seen = true;
+                        offset_seen.* = true;
                         self.pool.complex = true;
                         try self.advance();
                         self.last_native_syntax = self.current.start;
@@ -3719,14 +3793,16 @@ pub fn Parser(comptime config: types.Config) type {
                     } else if (!(try self.takeWord("ALL")) and !(self.mode != .standard and try self.takeWord("NULL"))) {
                         try self.countClause(&block.limit, &block.negative_limit, &block.limit_expr);
                     }
-                } else if (!offset_seen and self.mode == .standard and try self.takeWord("OFFSET")) {
+                } else if (!offset_seen.* and self.mode == .standard and try self.takeWord("OFFSET")) {
                     if (has_core_limit) return error.Syntax;
-                    offset_seen = true;block.offset_present=true;
+                    offset_seen.* = true;
+                    block.offset_present = true;
                     self.pool.complex = true;
                     try self.countClause(&block.offset, &block.negative_offset, &block.offset_expr);
                     _ = (try self.takeWord("ROW")) or (try self.takeWord("ROWS"));
-                } else if (!limited and self.mode == .standard and try self.takeWord("FETCH")) {
-                    limited = true;block.limit_present=true;
+                } else if (!limited.* and self.mode == .standard and try self.takeWord("FETCH")) {
+                    limited.* = true;
+                    block.limit_present = true;
                     if (!(try self.takeWord("FIRST"))) try self.expectWord("NEXT");
                     block.limit = 1;
                     if (self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.lparen) or self.current.kind == .decimal or
@@ -3739,39 +3815,70 @@ pub fn Parser(comptime config: types.Config) type {
                     } else try self.expectWord("ONLY");
                 } else break;
             }
-            // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
-            if (block.with_ties and block.order_count == 0) return error.Syntax;
-            if (self.mode == .standard and try self.takeWord("FOR")) {
-                if (block.set_op != .none or block.item_count == 0) return error.Syntax;
-                if (try self.takeWord("UPDATE")) block.lock.strength = .update else if (try self.takeWord("NO")) {
-                    if (!try self.takeRaw("key")) return error.Syntax;
-                    try self.expectWord("UPDATE");
-                    block.lock.strength = .no_key_update;
-                } else if (try self.takeRaw("key")) {
-                    try self.expectWord("SHARE");
-                    block.lock.strength = .key_share;
-                } else {
-                    try self.expectWord("SHARE");
-                    block.lock.strength = .share;
-                }
-                if (try self.takeRaw("of")) while (true) {
-                    const name = (try self.qualifiedName()).name;
-                    if (!block.lock.of_set) {
-                        block.lock.of = name;
-                        block.lock.of_set = true;
-                    } else if (!block.lock.of_other_set and !self.sameIdent(block.lock.of, name)) {
-                        block.lock.of_other = name;
-                        block.lock.of_other_set = true;
-                    }
-                    if (!try self.takeSymbol(.comma)) break;
-                };
-                if (try self.takeWord("NOWAIT")) block.lock.wait = .nowait else if (try self.takeWord("SKIP")) {
-                    try self.expectWord("LOCKED");
-                    block.lock.wait = .skip_locked;
-                }
-                if (!limited and try self.takeWord("LIMIT")) try self.countValue(&block.limit, &block.negative_limit);
+        }
+
+        /// One locking clause after FOR (B12 wave 7, ddl-compat). The first
+        /// clause also fills the single-table fields the simple SELECT path
+        /// reads; a second clause or a third OF name sends the block to the
+        /// general query engine, which locks per FROM item.
+        fn lockingClause(self: *Self, block: *Ast.Select) Error!void {
+            var strength: ast.LockStrength = undefined;
+            if (try self.takeWord("UPDATE")) strength = .update else if (try self.takeWord("NO")) {
+                if (!try self.takeRaw("key")) return error.Syntax;
+                try self.expectWord("UPDATE");
+                strength = .no_key_update;
+            } else if (try self.takeRaw("key")) {
+                try self.expectWord("SHARE");
+                strength = .key_share;
+            } else {
+                try self.expectWord("SHARE");
+                strength = .share;
             }
-            return top;
+            const lock = &block.lock;
+            const first = lock.clauses == 0;
+            if (lock.clauses != 0xff) lock.clauses += 1;
+            if (!first) self.pool.complex = true;
+            lock.strength = if (first) strength else ast.strongerLock(lock.strength, strength);
+            const names_from = lock.name_count;
+            var named = false;
+            if (try self.takeRaw("of")) while (true) {
+                const ref = try self.qualifiedName();
+                // PostgreSQL: "FOR UPDATE must specify unqualified relation
+                // names" (42601).
+                if (ref.schema != null) return error.Syntax;
+                const name = ref.name;
+                named = true;
+                if (lock.name_count == ast.lock_names) return error.StatementTooComplex;
+                lock.names[lock.name_count] = name;
+                lock.name_strength[lock.name_count] = strength;
+                lock.name_wait[lock.name_count] = .block;
+                lock.name_count += 1;
+                if (first) {
+                    if (!lock.of_set) {
+                        lock.of = name;
+                        lock.of_set = true;
+                    } else if (!lock.of_other_set and !self.sameIdent(lock.of, name)) {
+                        lock.of_other = name;
+                        lock.of_other_set = true;
+                    } else if (!self.sameIdent(lock.of, name) and !self.sameIdent(lock.of_other, name)) {
+                        self.pool.complex = true;
+                    }
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            };
+            var wait: ast.LockWait = .block;
+            if (try self.takeWord("NOWAIT")) wait = .nowait else if (try self.takeWord("SKIP")) {
+                try self.expectWord("LOCKED");
+                wait = .skip_locked;
+            }
+            if (first) lock.wait = wait;
+            for (lock.name_wait[names_from..lock.name_count]) |*entry| entry.* = wait;
+            if (!named) {
+                lock.all_strength = ast.strongerLock(lock.all_strength, strength);
+                lock.all_wait = ast.strongerWait(lock.all_wait, wait);
+            }
+            // A query without FROM locks nothing (PostgreSQL accepts it).
+            if (block.item_count == 0) self.pool.complex = true;
         }
 
         /// [SEARCH {DEPTH|BREADTH} FIRST BY c, ... SET seq]

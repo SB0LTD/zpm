@@ -1117,6 +1117,9 @@ pub fn Ast(comptime config: types.Config) type {
             replace: bool = false,
             conflict: ?OnConflict = null,
             returning: Returning = .{},
+            /// `WITH ... INSERT` (B12 wave 7): the query block holding the
+            /// WITH list, or none. An INSERT ... SELECT's query takes them.
+            with: u16 = none,
         };
 
         pub const OrderKey = struct {
@@ -1308,6 +1311,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// Row-security quals AND-ed into WHERE (privileges lane, wave
             /// 6): their columns need no SELECT.
             security: u16 = none,
+            /// `WITH ... UPDATE` (B12 wave 7): the query block holding the
+            /// WITH list (CTEs visible to FROM and subqueries), or none.
+            with: u16 = none,
         };
 
         pub const Delete = struct {
@@ -1323,6 +1329,8 @@ pub fn Ast(comptime config: types.Config) type {
             current_of: ?Ident = null,
             /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
             security: u16 = none,
+            /// `WITH ... DELETE` (B12 wave 7), as Update.with.
+            with: u16 = none,
         };
 
         /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO
@@ -1523,7 +1531,62 @@ pub const Locking = struct {
     of_set: bool = false,
     of_other: Ident = .{},
     of_other_set: bool = false,
+    /// Every locking clause (B12 wave 7, ddl-compat): a clause without OF
+    /// sets `all_strength` / `all_wait`; each OF name keeps its clause's
+    /// strength and wait. PostgreSQL applies the strongest strength and
+    /// the strongest wait policy (NOWAIT > SKIP LOCKED > block) a relation
+    /// is named with. The general query engine reads these.
+    all_strength: LockStrength = .none,
+    all_wait: LockWait = .block,
+    name_count: u8 = 0,
+    names: [lock_names]Ident = undefined,
+    name_strength: [lock_names]LockStrength = undefined,
+    name_wait: [lock_names]LockWait = undefined,
+    clauses: u8 = 0,
 };
+
+/// OF names across a block's locking clauses (54001 beyond).
+pub const lock_names = 8;
+
+/// PostgreSQL's LCS_asString: the clause's words in messages.
+pub fn lockWords(strength: LockStrength) []const u8 {
+    return switch (strength) {
+        .none, .update => "FOR UPDATE",
+        .no_key_update => "FOR NO KEY UPDATE",
+        .share => "FOR SHARE",
+        .key_share => "FOR KEY SHARE",
+    };
+}
+
+/// The stronger of two row-lock strengths (PostgreSQL LockClauseStrength order).
+pub fn strongerLock(a: LockStrength, b: LockStrength) LockStrength {
+    const rank = struct {
+        fn of(s: LockStrength) u8 {
+            return switch (s) {
+                .none => 0,
+                .key_share => 1,
+                .share => 2,
+                .no_key_update => 3,
+                .update => 4,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
+
+/// The stronger wait policy (PostgreSQL: LockWaitBlock < LockWaitSkip < LockWaitError).
+pub fn strongerWait(a: LockWait, b: LockWait) LockWait {
+    const rank = struct {
+        fn of(w: LockWait) u8 {
+            return switch (w) {
+                .block => 0,
+                .skip_locked => 1,
+                .nowait => 2,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
 
 pub const Isolation = enum { default, read_uncommitted, read_committed, repeatable_read, serializable };
 
