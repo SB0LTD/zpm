@@ -19549,7 +19549,9 @@ pub fn Database(comptime config: Config) type {
                 break :blk path[0];
             };
             if (namespace == catalog_module.catalog_namespace or namespace == catalog_module.information_namespace or namespace == catalog_module.toast_namespace) return error.UnsupportedStatement;
-            if (namespace >= change_log.first_oid) try bindNamespaceCreate(self, self.session.role, namespace, latest, true);
+            // CREATE on the schema, public included (B11 wave 6: PostgreSQL 15+
+            // grants no CREATE on public to PUBLIC).
+            try bindNamespaceCreate(self, self.session.role, namespace, latest, true);
             return namespace;
         }
 
@@ -22235,8 +22237,17 @@ pub fn Database(comptime config: Config) type {
         pub fn fireDeferredTriggers(self: *Self, slot: u16, result: *Result) Error!void {
             if (!self.deferredTriggersPending(slot)) return;
             // An autocommit statement's RETURNING rows wait in the workspace
-            // the trigger statements reuse: that case is 0A000.
-            if (self.statement_implicit and self.outcome.returning.count != 0) return error.UnsupportedStatement;
+            // until the commit writes them out: the trigger statements run
+            // above them (B11 wave 6; they were 0A000).
+            const work = &self.workspace.query;
+            const bounds = viewBounds(work);
+            defer restoreBounds(work, bounds);
+            const returned = &self.outcome.returning;
+            if (returned.count != 0) {
+                work.floor_cells = @max(work.floor_cells, @max(work.cell_low, returned.base + returned.rows * returned.count));
+                work.floor_refs = @max(work.floor_refs, work.ref_low);
+                work.floor_values = nested_module.valueFloor(work);
+            }
             const saved = self.outcome;
             defer self.outcome = saved;
             try self.statement(slot, "SET CONSTRAINTS ALL IMMEDIATE", result, .{ .hold_result = true });
