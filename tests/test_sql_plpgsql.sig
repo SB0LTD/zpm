@@ -791,6 +791,25 @@ fn section_var_star() !void {
     });
 }
 
+fn section_view_temp_schema() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE t (id int primary key, v text)", "C:CREATE TABLE" },
+        .{ "CREATE SCHEMA s1", "C:CREATE SCHEMA" },
+        .{ "CREATE VIEW pv AS SELECT * FROM t", "C:CREATE VIEW" },
+        .{ "ALTER VIEW pv SET SCHEMA pg_temp", "E:0A000" },
+        .{ "CREATE TEMP VIEW tv AS SELECT * FROM t", "C:CREATE VIEW" },
+        .{ "ALTER VIEW tv SET SCHEMA s1", "E:0A000" },
+        .{ "ALTER VIEW tv SET SCHEMA pg_temp", "E:0A000" },
+        .{ "ALTER VIEW pv SET SCHEMA pg_temp", "E:0A000" },
+        .{ "ALTER VIEW pv SET SCHEMA s1", "C:ALTER VIEW" },
+        .{ "SELECT n.nspname = 's1' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE relname = 'pv'", "T:?column?/16;t C:SELECT 1" },
+        .{ "ALTER VIEW tv RENAME TO tv2", "C:ALTER VIEW" },
+        .{ "ALTER VIEW tv2 SET (security_barrier)", "C:ALTER VIEW" },
+        .{ "SELECT relname, reloptions FROM pg_class WHERE relname = 'tv2'", "T:relname/19,reloptions/1009;tv2|{security_barrier=true} C:SELECT 1" },
+    });
+}
+
 // GENERATED-END
 
 pub fn main() !void {
@@ -807,6 +826,7 @@ pub fn main() !void {
     try section_alter_view();
     try section_rules();
     try section_var_star();
+    try section_view_temp_schema();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

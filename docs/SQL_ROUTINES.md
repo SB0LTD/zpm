@@ -833,8 +833,9 @@ committed change record, answers the section's probe like the primary.
   (OWNER TO is the privileges lane's, wave 6);
   `CREATE VIEW ... WITH (...)` takes the same options and ALTER TABLE
   accepts RENAME, column defaults and SET SCHEMA on a view. A table is
-  42809, an unknown option or a bad value 22023, a taken name 42P07. View
-  column defaults fill columns an INSERT through the view leaves out and
+  42809, an unknown option or a bad value 22023, a taken name 42P07; SET
+  SCHEMA into or out of a temporary schema is 0A000 (even pg_temp to
+  itself, as PostgreSQL's CheckSetNamespace). View column defaults fill columns an INSERT through the view leaves out and
   its DEFAULT items (PostgreSQL's rewriteTargetListIU; INSERT ... SELECT
   keeps the base defaults here). pg_class.reloptions shows the options
   (`{check_option=local,security_barrier=true}`), pg_views.viewowner the

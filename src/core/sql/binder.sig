@@ -13775,6 +13775,11 @@ pub fn Binder(comptime config: types.Config) type {
                     out.columns[position].expression = .{};
                 },
                 .set_schema => |ident| {
+                    // CheckSetNamespace: no move into or out of a temporary
+                    // schema, even to the same one (0A000, F531).
+                    const schema_name = toName(context, ident);
+                    if (std.mem.startsWith(u8, schema_name.slice(), "pg_temp") or (context.temp_namespace != 0 and entry.namespace == context.temp_namespace))
+                        return fail(context, error.UnsupportedStatement).message("cannot move objects into or out of temporary schemas", .{}).raise();
                     const target = try qualifierNamespace(context, ident);
                     if (target == entry.namespace) continue;
                     if (dependents) return error.UnsupportedStatement;
