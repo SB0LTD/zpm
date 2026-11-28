@@ -1132,9 +1132,9 @@ pub fn Database(comptime config: Config) type {
 
         fn bindNamespaceCreate(pointer: *const anyopaque, role: u32, namespace: u32, snap: Snapshot, plain: bool) Error!void {
             const self: *const Self = @ptrCast(@alignCast(pointer));
-            // Every role may create in its own temporary schema (TEMP on
-            // the database is PUBLIC's by default).
-            if (namespace != 0 and namespace == self.ownTempNamespace()) return;
+            // The session's own temporary schema needs TEMPORARY on the
+            // database (PUBLIC's by default), no CREATE on a schema.
+            if (namespace != 0 and namespace == self.ownTempNamespace()) return self.checkTemporaryPrivilege(role, snap);
             var authority = snap;
             authority.csn = self.csn;
             if (self.catalog_objects.superuser(role, authority)) return;
@@ -3749,7 +3749,7 @@ pub fn Database(comptime config: Config) type {
             if (self.createsTemporary(original, parsed, snap)) {
                 if (parsed.* == .create_table and parsed.create_table.global_temp)
                     self.raiseNotice("01000", &.{"GLOBAL is deprecated in temporary table creation"});
-                _ = try self.claimTempNamespace();
+                _ = try self.claimTempNamespace(snap);
             }
             self.workspace.security_check = ast.none;
             // View check options belong to this statement only: a later
@@ -18106,14 +18106,14 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The session's temporary schema, claimed on first use (PostgreSQL's
-        /// InitTempTableNamespace): SessionCapacity (54000) when every
-        /// Config.temp_sessions slot is held. Every CREATE into pg_temp
-        /// (and a described one) claims here before binding: the place for
-        /// PostgreSQL's TEMPORARY privilege check on the database (42501),
-        /// which InitTempTableNamespace makes at the same point.
-        fn claimTempNamespace(self: *Self) Error!u32 {
+        /// InitTempTableNamespace): 42501 without TEMPORARY on the database,
+        /// SessionCapacity (54000) when every Config.temp_sessions slot is
+        /// held. Every CREATE into pg_temp (and a described one) claims
+        /// here before binding.
+        fn claimTempNamespace(self: *Self, snap: Snapshot) Error!u32 {
             const owned = self.ownTempNamespace();
             if (owned != 0) return owned;
+            try self.checkTemporaryPrivilege(self.session.role, snap);
             const state = self.sessionState();
             // Schemas a session left behind are emptied first (PostgreSQL
             // cleans a leftover pg_temp_N when a backend claims it).
@@ -18146,6 +18146,18 @@ pub fn Database(comptime config: Config) type {
             space.session = state.id;
             state.temp_namespace = space.oid;
             return space.oid;
+        }
+
+        /// TEMPORARY on the database (wave-6 database ACL): PostgreSQL's
+        /// check when it makes the session's temporary schema and, through
+        /// pg_namespace_aclmask, on every later CREATE there. Superusers
+        /// pass; 42501 otherwise.
+        fn checkTemporaryPrivilege(self: *const Self, role: u32, snap: Snapshot) Error!void {
+            if (role == CO.bootstrap_role) return;
+            var authority = snap;
+            authority.csn = self.csn;
+            if (self.catalog_objects.superuser(role, authority)) return;
+            if (self.databasePrivileges(role, authority) & CO.priv_temporary == 0) return error.InsufficientPrivilege;
         }
 
         /// `pg_temp` (the session's own schema) or `pg_temp_N` names a
@@ -24502,7 +24514,7 @@ pub fn Database(comptime config: Config) type {
             }
             // A described CREATE TEMP binds in the session's temporary
             // schema too (claimed as the execution would, F531).
-            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace();
+            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace(snap);
             var statement_copy = parsed;
             // Describing checks no privileges (execution does), as parse analysis.
             const expanded = try expandRelations(self, &self.workspace, source, snap, &statement_copy, CO.bootstrap_role, &self.session);

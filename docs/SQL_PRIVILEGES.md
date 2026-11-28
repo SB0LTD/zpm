@@ -318,9 +318,9 @@ replay unchanged. ACL text gained PostgreSQL's letters T, c, s and A.
 - DROP ROLE / DROP OWNED report 2BP01 without PostgreSQL's DETAIL lines
   (`owner of table t`, `privileges for database x`): the messages lane's
   diagnostics API is not merged yet.
-- TEMPORARY on the database: non-superusers cannot create temporary tables
-  in ZPM yet (the TEMP tables lane); `databasePrivileges` carries the bit
-  for that check.
+- TEMPORARY on the database is checked by the TEMP tables lane: the claim
+  of the session's pg_temp_N and every CREATE there need it (42501;
+  docs/SQL_TEMP.md).
 - CONNECT for RAMSQL logins: RAMSQL authenticates its single SCRAM user (a
   superuser) and its cluster admission has its own ACL; checking CONNECT
   for mapped roles there needs RAMSQL to bind roles through

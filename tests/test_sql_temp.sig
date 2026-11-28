@@ -979,10 +979,39 @@ const privilege_scenario = [_]Step{
         .{ 0, "DROP TABLE mine_too", "C:DROP TABLE" },
         .{ 0, "RESET ROLE", "C:RESET" },
         .{ 0, "SELECT count(*) FROM mine", "T:count;2 C:SELECT 1" },
+        // TEMPORARY revoked from PUBLIC: 42501 when the schema would be
+        // made, and on every later CREATE there (pg_namespace_aclmask);
+        // reads and writes of existing temporary tables go on
+        .{ 1, "CREATE ROLE w5t_r", "C:CREATE ROLE" },
+        .{ 1, "REVOKE TEMPORARY ON DATABASE w5_temp FROM PUBLIC", "C:REVOKE" },
+        .{ 1, "SET ROLE w5t_r", "C:SET" },
+        .{ 1, "CREATE TEMP TABLE t_denied (a int)", "E:42501" },
+        .{ 1, "CREATE TABLE pg_temp.t_denied (a int)", "E:42501" },
+        .{ 1, "CREATE TEMP VIEW v_denied AS SELECT 1", "E:42501" },
+        .{ 1, "CREATE TEMP SEQUENCE s_denied", "E:42501" },
+        .{ 1, "CREATE COLLATION pg_temp.c_denied (provider = libc, locale = 'C')", "E:42501" },
+        .{ 1, "SELECT pg_my_temp_schema()", "T:pg_my_temp_schema;0 C:SELECT 1" },
+        .{ 1, "RESET ROLE", "C:RESET" },
+        .{ 1, "GRANT TEMP ON DATABASE w5_temp TO w5t_r", "C:GRANT" },
+        .{ 1, "SET ROLE w5t_r", "C:SET" },
+        .{ 1, "CREATE TEMP TABLE t_ok (a int)", "C:CREATE TABLE" },
+        .{ 1, "RESET ROLE", "C:RESET" },
+        .{ 1, "REVOKE TEMP ON DATABASE w5_temp FROM w5t_r", "C:REVOKE" },
+        .{ 1, "SET ROLE w5t_r", "C:SET" },
+        .{ 1, "CREATE TEMP TABLE t_after (a int)", "E:42501" },
+        .{ 1, "CREATE TEMP VIEW v_after AS SELECT 1", "E:42501" },
+        .{ 1, "INSERT INTO t_ok VALUES (1)", "C:INSERT 0 1" },
+        .{ 1, "SELECT count(*) FROM t_ok", "T:count;1 C:SELECT 1" },
+        .{ 1, "RESET ROLE", "C:RESET" },
+        .{ 1, "CREATE TEMP TABLE t_super (a int)", "C:CREATE TABLE" },
+        .{ 1, "GRANT TEMPORARY ON DATABASE w5_temp TO PUBLIC", "C:GRANT" },
+        .{ 1, "DROP TABLE t_ok", "C:DROP TABLE" },
+        .{ 1, "DROP TABLE t_super", "C:DROP TABLE" },
 };
 
 /// A role without CREATE on public creates temporary relations: TEMP on
 /// the database (PUBLIC's) is what pg_temp needs, with no schema check.
+/// Checked against native PostgreSQL 18.7 (database w5_temp).
 fn temporaryPrivileges() !void {
     try reset();
     try steps(&privilege_scenario);
