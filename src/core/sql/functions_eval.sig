@@ -24,6 +24,7 @@ const none = ast.none;
 
 pub fn Builtins(comptime config: types.Config, comptime E: type) type {
     const V = types.Values(config);
+    const Io = @import("value.sig").Io(config);
     return struct {
         const max_args = 6;
 
@@ -64,6 +65,49 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             return .{ .text = text };
         }
 
+        /// A text result of `bytes`: out of line in the statement value
+        /// region when longer than a cell (value-heap lane).
+        fn textValue(ctx: *const E.Context, bytes: []const u8) Error!V.Cell {
+            if (bytes.len <= config.text_bytes) return textCell(bytes);
+            return .{ .text = try Io.textIn(bytes, ctx.session) };
+        }
+
+        /// The functions that write their text into `out`; a result that
+        /// outgrows a cell is written again into the statement value region
+        /// (produceOutOfLine; the arguments are not evaluated again).
+        fn produce(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize, out: *strings.Out) Error!void {
+            const control = ctx.session.control;
+            const ascii = n.input_ctype == .c;
+            switch (n.func) {
+                .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, out, control),
+                .lower, .casefold => try strings.mapCaseCtype(textOf(&cells[0]), .lower, ascii, out, control),
+                .upper => try strings.mapCaseCtype(textOf(&cells[0]), .upper, ascii, out, control),
+                .initcap => try strings.mapCaseCtype(textOf(&cells[0]), .initcap, ascii, out, control),
+                .replace => try strings.replace(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
+                .translate => try strings.translate(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
+                .repeat => try strings.repeat(textOf(&cells[0]), int32Of(&cells[1]), out, control),
+                .reverse => try strings.reverse(textOf(&cells[0]), out, control),
+                .lpad, .rpad => try strings.pad(textOf(&cells[0]), int32Of(&cells[1]), if (count == 3) textOf(&cells[2]) else " ", n.func == .lpad, out, control),
+                .overlay => {
+                    const placing = textOf(&cells[1]);
+                    const length: i32 = if (count == 4) int32Of(&cells[3]) else @intCast(try strings.charLength(placing, control));
+                    try strings.overlay(textOf(&cells[0]), placing, int32Of(&cells[2]), length, out, control);
+                },
+                else => return error.UnsupportedStatement,
+            }
+        }
+
+        noinline fn produceOutOfLine(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize) Error!V.Cell {
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = ctx.session.value_bytes orelse return error.TextCapacity;
+            var out: strings.Out = .{ .bytes = region.available() };
+            produce(ctx, n, cells, count, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (out.len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (out.len <= config.text_bytes) return textCell(out.bytes[0..out.len]);
+            region.used += out.len;
+            return .{ .text = V.Text.fromValueBytes(out.bytes[0..out.len]) };
+        }
+
         pub fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             if (n.planned_null) return .null_value;
             const control = ctx.session.control;
@@ -83,37 +127,26 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .lower, .upper, .initcap, .casefold, .strpos, .starts_with, .replace, .split_part => if (n.input_ctype == .indeterminate) return error.IndeterminateCollation,
                 else => {},
             }
-            const ascii = n.input_ctype == .c;
             switch (n.func) {
-                .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, &out, control),
-                .lower, .casefold => try strings.mapCaseCtype(textOf(&cells[0]), .lower, ascii, &out, control),
-                .upper => try strings.mapCaseCtype(textOf(&cells[0]), .upper, ascii, &out, control),
-                .initcap => try strings.mapCaseCtype(textOf(&cells[0]), .initcap, ascii, &out, control),
+                .quote_ident, .quote_literal, .lower, .casefold, .upper, .initcap, .replace, .translate, .repeat, .reverse, .lpad, .rpad, .overlay => produce(ctx, n, &cells, count, &out) catch |err| {
+                    if (err != error.TextCapacity or ctx.session.value_bytes == null) return err;
+                    return produceOutOfLine(ctx, n, &cells, count);
+                },
                 .char_length => return .{ .integer = @intCast(try strings.charLength(textOf(&cells[0]), control)) },
                 .octet_length => return .{ .integer = @intCast(textOf(&cells[0]).len) },
                 .bit_length => return .{ .integer = @as(i64, @intCast(textOf(&cells[0]).len)) * 8 },
                 .ascii => return .{ .integer = strings.ascii(textOf(&cells[0])) },
-                .substring => return textCell(try strings.substring(textOf(&cells[0]), cells[1].integer, if (count == 3) cells[2].integer else null, control)),
+                .substring => return textValue(ctx, try strings.substring(textOf(&cells[0]), cells[1].integer, if (count == 3) cells[2].integer else null, control)),
                 .btrim, .ltrim, .rtrim => {
                     const set = if (count == 2) textOf(&cells[1]) else " ";
-                    return textCell(try strings.trim(textOf(&cells[0]), set, n.func != .rtrim, n.func != .ltrim, control));
+                    return textValue(ctx, try strings.trim(textOf(&cells[0]), set, n.func != .rtrim, n.func != .ltrim, control));
                 },
                 .strpos => return .{ .integer = try strings.position(textOf(&cells[0]), textOf(&cells[1]), control) },
                 .starts_with => return .{ .boolean = strings.startsWith(textOf(&cells[0]), textOf(&cells[1])) },
-                .replace => try strings.replace(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), &out, control),
-                .translate => try strings.translate(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), &out, control),
-                .left => return textCell(try strings.left(textOf(&cells[0]), int32Of(&cells[1]), control)),
-                .right => return textCell(try strings.right(textOf(&cells[0]), int32Of(&cells[1]), control)),
-                .repeat => try strings.repeat(textOf(&cells[0]), int32Of(&cells[1]), &out, control),
-                .reverse => try strings.reverse(textOf(&cells[0]), &out, control),
-                .lpad, .rpad => try strings.pad(textOf(&cells[0]), int32Of(&cells[1]), if (count == 3) textOf(&cells[2]) else " ", n.func == .lpad, &out, control),
-                .split_part => return textCell(try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control)),
+                .left => return textValue(ctx, try strings.left(textOf(&cells[0]), int32Of(&cells[1]), control)),
+                .right => return textValue(ctx, try strings.right(textOf(&cells[0]), int32Of(&cells[1]), control)),
+                .split_part => return textValue(ctx, try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control)),
                 .chr => try strings.chr(cells[0].integer, &out),
-                .overlay => {
-                    const placing = textOf(&cells[1]);
-                    const length: i32 = if (count == 4) int32Of(&cells[3]) else @intCast(try strings.charLength(placing, control));
-                    try strings.overlay(textOf(&cells[0]), placing, int32Of(&cells[2]), length, &out, control);
-                },
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control) catch |err| return mathFailure(ctx, n, &cells, count, err),
