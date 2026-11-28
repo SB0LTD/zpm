@@ -126,6 +126,19 @@ pub const last_lane_kind: u8 = @intFromEnum(Kind.default_acl);
 pub const database_target: u32 = 1;
 /// Every database belongs to the bootstrap superuser (pg_database.datdba).
 pub const database_owner: u32 = bootstrap_role;
+/// pg_language OIDs: the trusted languages carry USAGE grants in
+/// database_acl rows keyed by their OID (lanacl); internal is untrusted.
+pub const language_internal: u32 = 12;
+pub const language_sql: u32 = 14;
+pub const language_plpgsql: u32 = 13002;
+
+/// The privileges a database_acl row's target accepts: CREATE, TEMPORARY
+/// and CONNECT on the database, USAGE on a trusted language.
+pub fn sharedAclPrivileges(target: u32) u32 {
+    if (target == database_target) return database_privileges;
+    if (target == language_sql or target == language_plpgsql) return priv_usage;
+    return 0;
+}
 
 /// Grant rows (acl, schema_acl, column_acl, type_acl, sequence_acl): `sub`
 /// is 0 for a grant issued by the object owner (`owner` holds the owner) and
@@ -510,7 +523,7 @@ pub const GranteeKind = enum(u8) { name, public, current_user, session_user, cur
 pub const Grantee = struct { kind: GranteeKind = .name, name: Ident = .{} };
 
 /// What a privilege GRANT / REVOKE names after ON (privileges lane).
-pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences, database };
+pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences, database, language };
 
 /// `GRANT SELECT (a, b), UPDATE (c)`: one entry per (privilege, column).
 pub const ColumnGrant = struct { privileges: u32 = 0, column: Ident = .{} };
@@ -1592,6 +1605,8 @@ const Parser = struct {
                     out.object = .type_name;
                 } else if (postgres and try self.take("database")) {
                     out.object = .database;
+                } else if (postgres and try self.take("language")) {
+                    out.object = .language;
                 } else if (postgres and self.word("all")) {
                     try self.advance();
                     if (try self.take("tables")) {
@@ -2393,7 +2408,7 @@ pub fn Objects(comptime config: types.Config) type {
                 if (o.grant_flags & acl_explicit_owner != 0) return o.flags;
                 if (kind == .schema_acl and o.oid == 0 and o.flags == 0) return priv_schema_create;
             }
-            return kindPrivileges(kind);
+            return if (kind == .database_acl) sharedAclPrivileges(target) else kindPrivileges(kind);
         }
 
         /// Whether a grant row is an ordinary grant (not the owner's marker
@@ -2604,7 +2619,7 @@ pub fn Objects(comptime config: types.Config) type {
                 // their ACL position in `oid` (0 on legacy rows).
                 .member => o.oid != 0 and o.target != 0 and o.grantee != 0,
                 .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl => o.target != 0,
-                .database_acl => o.target == database_target,
+                .database_acl => sharedAclPrivileges(o.target) != 0,
                 // A parent (its pg_default_acl OID, grantee = owner) or a
                 // grantee row (objtype in its oid, grantee another role).
                 .default_acl => o.target != 0 and ((o.oid >= first_oid and o.grantee == o.target) or
@@ -2671,7 +2686,7 @@ pub fn Objects(comptime config: types.Config) type {
                     grantRowValid(&o, kindPrivileges(o.kind)),
                 // Owner-issued rows name the database owner.
                 .database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
-                    (o.sub != 0 or o.owner == database_owner) and grantRowValid(&o, database_privileges),
+                    (o.sub != 0 or o.owner == database_owner) and grantRowValid(&o, sharedAclPrivileges(o.target)),
                 .default_acl => !has_name and o.owner == o.target and o.role_count == 0 and o.split == 0 and defaultAclRowValid(&o),
                 .column_acl => !has_name and o.role_count == 0 and o.owner != 0 and o.split == 0 and
                     (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and columnRowValid(&o),

@@ -7714,7 +7714,7 @@ pub fn Database(comptime config: Config) type {
         /// initdb ACL, and the owner's default position.
         fn aclDefaults(kind: CO.Kind, object_oid: u32) struct { public: u32, public_position: u32, owner_position: u32 } {
             if (kind == .type_acl) return .{ .public = CO.priv_usage, .public_position = 1, .owner_position = 2 };
-            if (kind == .database_acl) return .{ .public = CO.priv_temporary | CO.priv_connect, .public_position = 1, .owner_position = 2 };
+            if (kind == .database_acl) return .{ .public = if (object_oid == CO.database_target) CO.priv_temporary | CO.priv_connect else CO.priv_usage, .public_position = 1, .owner_position = 2 };
             if (kind == .schema_acl and object_oid == CO.public_namespace) return .{ .public = CO.priv_usage, .public_position = 2, .owner_position = 1 };
             return .{ .public = 0, .public_position = 0, .owner_position = 1 };
         }
@@ -7875,7 +7875,7 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database };
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database, language: u32 };
 
         /// GRANT / REVOKE privileges on tables, columns, sequences, schemas
         /// and types (PostgreSQL's ExecuteGrantStmt): GRANTED BY must be the
@@ -7902,6 +7902,10 @@ pub fn Database(comptime config: Config) type {
                     try self.grantDatabaseTarget(source, name);
                     targets[index] = .database;
                 },
+                .language => {
+                    if (name.has_schema) return error.Syntax;
+                    targets[index] = .{ .language = try languageOid(objectName(source, name.name).slice(), true) };
+                },
                 .all_tables, .all_sequences => {
                     if (name.has_schema) return error.Syntax;
                     namespaces[index] = namespaceFor(&self.catalog, objectName(source, name.name).slice(), latest) orelse return error.UndefinedSchema;
@@ -7918,6 +7922,7 @@ pub fn Database(comptime config: Config) type {
                 .schema => _ = try grantSet(grant, CO.schema_privileges),
                 .domain, .type_name => _ = try grantSet(grant, CO.type_privileges),
                 .database => _ = try grantSet(grant, CO.database_privileges),
+                .language => _ = try grantSet(grant, CO.priv_usage),
             }
             for (grant.columns[0..grant.column_count]) |column| {
                 if (column.privileges & ~CO.column_privileges != 0) return error.InvalidGrantOperation;
@@ -7956,6 +7961,7 @@ pub fn Database(comptime config: Config) type {
                     .public_schema => try self.grantSchema(slot, grant, CO.public_namespace, CO.role_pg_database_owner, "public", grantees, revoke, snap),
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
                     .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
+                    .language => |oid| try self.grantLanguage(slot, grant, oid, grantees, revoke, snap),
                     }
                 },
             }
@@ -8260,6 +8266,42 @@ pub fn Database(comptime config: Config) type {
             try before.copyFrom(&acl);
             try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, self.session.database, null, latest);
             try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
+        }
+
+        /// A language name: sql and plpgsql (trusted; GRANT and REVOKE take
+        /// them), internal (untrusted: 42809 for GRANT), else 42704.
+        fn languageOid(name: []const u8, grant: bool) Error!u32 {
+            if (types.same(name, "sql")) return CO.language_sql;
+            if (types.same(name, "plpgsql")) return CO.language_plpgsql;
+            if (types.same(name, "internal")) return if (grant) error.WrongObjectType else CO.language_internal;
+            return error.UndefinedObject;
+        }
+
+        fn languageName(oid: u32) []const u8 {
+            return if (oid == CO.language_sql) "sql" else if (oid == CO.language_plpgsql) "plpgsql" else "internal";
+        }
+
+        /// ExecGrant_Language: USAGE on a trusted language (lanacl;
+        /// acldefault =U/owner, owner=U/owner).
+        fn grantLanguage(self: *Self, slot: u16, grant: *const CO.Grant, oid: u32, grantees: []const u32, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            try self.aclWait(slot, &.{.database_acl}, oid, snap);
+            const privileges: u32 = if (grant.all_privileges) CO.priv_usage else grant.privileges;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            try self.loadAcl(&acl, .database_acl, oid, CO.bootstrap_role, latest);
+            var before: AclRules.Acl = .{ .items = &scratch.relation };
+            try before.copyFrom(&acl);
+            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, languageName(oid), null, latest);
+            try self.storeAcl(slot, &acl, .database_acl, oid, CO.bootstrap_role, snap, latest);
+        }
+
+        /// USAGE on a routine's language (internal: only superusers).
+        fn languageUsage(self: *const Self, role: u32, oid: u32, snap: Snapshot) bool {
+            if (role == CO.bootstrap_role or self.catalog_objects.superuser(role, snap)) return true;
+            if (oid == CO.language_internal) return false;
+            return self.catalog_objects.objectPrivilegeMask(.database_acl, oid, CO.bootstrap_role, role, CO.priv_usage, snap) & CO.priv_usage != 0;
         }
 
         /// The privileges `role` holds on the current database.
@@ -9589,15 +9631,214 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// has_function_privilege, has_language_privilege, ... (filled in
-        /// per object kind below).
+        /// has_function_privilege, has_language_privilege,
+        /// has_tablespace_privilege, has_foreign_data_wrapper_privilege,
+        /// has_server_privilege, has_parameter_privilege and
+        /// has_largeobject_privilege (privileges lane, wave 6).
         fn otherPrivilegeInquiry(self: *Self, request: *const value_module.PrivilegeRequest, role: u32, superuser: bool, snap: Snapshot) Error!?bool {
-            _ = self;
-            _ = request;
-            _ = role;
-            _ = superuser;
-            _ = snap;
-            return error.UnsupportedStatement;
+            const all: u32 = ~@as(u32, 0);
+            switch (request.inquiry) {
+                .function => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
+                    const found_function = (try self.inquiryFunction(request.object, snap)) orelse return null;
+                    return switch (found_function) {
+                        .routine => |index| blk: {
+                            const routine = &self.objects.routines[index];
+                            const owner = superuser or self.catalog_objects.memberOf(role, routine.owner, true, snap);
+                            var held = superuser or routine.acl.public or (routine.acl.owner and owner);
+                            var options = owner;
+                            for (routine.acl.roles(), 0..) |grantee, position| {
+                                if (grantee != CO.public_role and !self.catalog_objects.memberOf(role, grantee, true, snap)) continue;
+                                held = true;
+                                options = options or routine.acl.options[position];
+                            }
+                            break :blk privilegeGranted(mode, if (held) CO.priv_execute else 0, if (options) CO.priv_execute else 0);
+                        },
+                        .builtin => |oid| blk: {
+                            const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                            const held = owner or !CO.restrictedRoutine(oid) or self.builtinExecute(oid, role, snap);
+                            break :blk privilegeGranted(mode, if (held) CO.priv_execute else 0, if (owner) CO.priv_execute else 0);
+                        },
+                    };
+                },
+                .language => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const oid: u32 = switch (request.object) {
+                        .none => return null,
+                        .name => |name| try languageOid(name, false),
+                        .oid => |value| if (value == CO.language_sql or value == CO.language_plpgsql or value == CO.language_internal) @intCast(value) else return null,
+                    };
+                    const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                    if (oid == CO.language_internal) return privilegeGranted(mode, CO.priv_usage, if (owner) all else 0);
+                    return privilegeGranted(mode, self.catalog_objects.objectPrivilegeMask(.database_acl, oid, CO.bootstrap_role, role, CO.priv_usage, snap),
+                        self.objectOptions(.database_acl, oid, CO.bootstrap_role, role, snap));
+                },
+                .tablespace => {
+                    // pg_default and pg_global: acldefault grants the owner
+                    // (the bootstrap superuser) CREATE only.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
+                    switch (request.object) {
+                        .none => return null,
+                        .name => |name| if (!types.same(name, "pg_default") and !types.same(name, "pg_global")) return error.UndefinedObject,
+                        .oid => |value| if (value != catalog_module.default_tablespace and value != catalog_module.global_tablespace) return null,
+                    }
+                    const owner = superuser or self.catalog_objects.memberOf(role, CO.bootstrap_role, true, snap);
+                    return privilegeGranted(mode, if (owner) all else 0, if (owner) all else 0);
+                },
+                .foreign_data_wrapper, .server => {
+                    // No USAGE grants exist on wrappers and servers here:
+                    // their owners (and superusers) hold USAGE.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const kind: CO.Kind = if (request.inquiry == .server) .server else .fdw;
+                    const index: usize = switch (request.object) {
+                        .none => return null,
+                        .name => |name| self.catalog_objects.byName(kind, 0, name, snap) orelse return error.UndefinedObject,
+                        .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else self.catalog_objects.byOid(kind, @intCast(value), snap) orelse return null,
+                    };
+                    const owner = superuser or self.catalog_objects.memberOf(role, self.catalog_objects.items[index].owner, true, snap);
+                    return privilegeGranted(mode, if (owner) all else 0, if (owner) all else 0);
+                },
+                .parameter => {
+                    // pg_parameter_acl holds no grants here (GRANT ... ON
+                    // PARAMETER is not supported): superusers only.
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
+                    if (request.object == .none) return null;
+                    return privilegeGranted(mode, if (superuser) all else 0, if (superuser) all else 0);
+                },
+                .large_object => {
+                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
+                    const oid: u32 = switch (request.object) {
+                        .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
+                        else => return null,
+                    };
+                    const key: O.Object = .{ .kind = .large_object, .target = oid };
+                    const index = self.catalog_objects.findKey(&key, snap) orelse return null;
+                    const object = &self.catalog_objects.items[index];
+                    const privileges = self.largeObjectPrivileges(object, role, snap);
+                    const owner = superuser or self.catalog_objects.memberOf(role, object.owner, true, snap);
+                    return privilegeGranted(mode, privileges, if (owner) all else 0);
+                },
+                else => unreachable,
+            }
+        }
+
+        /// EXECUTE on a restricted built-in routine through its ACL rows.
+        fn builtinExecute(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
+            for (&self.catalog_objects.items) |*entry| {
+                if (entry.kind != .builtin_routine_acl or entry.target != oid or entry.flags & CO.priv_execute == 0 or !O.visible(entry, snap)) continue;
+                if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(role, entry.grantee, true, snap)) return true;
+            }
+            return false;
+        }
+
+        const InquiryFunction = union(enum) { routine: usize, builtin: u32 };
+
+        /// The routine a has_function_privilege argument names: an OID
+        /// (a user routine or a built-in pg_proc row; NULL otherwise), or a
+        /// regprocedure text `[schema.]name(type, ...)` (22P02 without the
+        /// parentheses, 42883 when nothing matches).
+        fn inquiryFunction(self: *Self, subject: value_module.PrivilegeSubject, snap: Snapshot) Error!?InquiryFunction {
+            switch (subject) {
+                .none => return null,
+                .oid => |value| {
+                    if (value < 0 or value > 0xffff_ffff) return null;
+                    const oid: u32 = @intCast(value);
+                    for (&self.objects.routines, 0..) |*routine, index| {
+                        if (routine.live and routine.oid == oid and routine.stamp.visible(snap)) return .{ .routine = index };
+                    }
+                    for (catalog_module.builtin_callbacks) |callback| if (callback.oid == oid) return .{ .builtin = oid };
+                    for (operator_catalog.functions) |op| if (op.function_oid == oid) return .{ .builtin = oid };
+                    for (catalog_module.access_methods) |am| if (am.handler == oid) return .{ .builtin = oid };
+                    return null;
+                },
+                .name => |text| {
+                    const open = std.mem.indexOfScalar(u8, text, '(') orelse return error.InvalidTextRepresentation;
+                    const trimmed = std.mem.trimEnd(u8, text, " \t\n\r");
+                    if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')') return error.InvalidTextRepresentation;
+                    var qualified = std.mem.trim(u8, text[0..open], " \t\n\r");
+                    var schema: ?[]const u8 = null;
+                    var name_buffer: [64]u8 = undefined;
+                    var schema_buffer: [64]u8 = undefined;
+                    if (std.mem.lastIndexOfScalar(u8, qualified, '.')) |dot| {
+                        schema = try identifierText(qualified[0..dot], &schema_buffer);
+                        qualified = qualified[dot + 1 ..];
+                    }
+                    const name = try identifierText(qualified, &name_buffer);
+                    var args: [config.routine_args]u32 = undefined;
+                    var count: usize = 0;
+                    const inside = std.mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " \t\n\r");
+                    var depth: usize = 0;
+                    var start: usize = 0;
+                    if (inside.len != 0) for (inside, 0..) |byte, at| {
+                        if (byte == '(') depth += 1;
+                        if (byte == ')' and depth != 0) depth -= 1;
+                        if ((byte == ',' and depth == 0) or at + 1 == inside.len) {
+                            const end = if (byte == ',' and depth == 0) at else at + 1;
+                            if (count == args.len) return error.UndefinedFunction;
+                            var spelled = std.mem.trim(u8, inside[start..end], " \t\n\r");
+                            // Type modifiers do not identify a routine.
+                            if (std.mem.indexOfScalar(u8, spelled, '(')) |paren| spelled = std.mem.trimEnd(u8, spelled[0..paren], " ");
+                            args[count] = self.signatureTypeOid(spelled) orelse return error.UndefinedObject;
+                            count += 1;
+                            start = at + 1;
+                        }
+                    };
+                    var path: [routine_path_capacity]u32 = undefined;
+                    var path_len: usize = 0;
+                    if (schema) |given| {
+                        path[0] = namespaceFor(&self.catalog, given, snap) orelse return error.UndefinedSchema;
+                        path_len = 1;
+                    } else path_len = self.routinePath(snap, &path);
+                    for (path[0..path_len]) |namespace| {
+                        if (self.objects.findRoutine(namespace, name, args[0..count], snap)) |index| return .{ .routine = index };
+                    }
+                    const catalog_visible = if (schema) |given| types.same(given, "pg_catalog") else true;
+                    if (catalog_visible) {
+                        for (catalog_module.builtin_callbacks) |callback| {
+                            if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
+                        }
+                        for (operator_catalog.functions) |op| {
+                            if (!types.same(op.function_name, name)) continue;
+                            const wanted = [_]u32{ op.left, op.right };
+                            const given = if (op.left == 0) wanted[1..] else wanted[0..];
+                            if (std.mem.eql(u32, given, args[0..count])) return .{ .builtin = op.function_oid };
+                        }
+                    }
+                    return error.UndefinedFunction;
+                },
+            }
+        }
+
+        /// An identifier of a signature text: quoted keeps its case.
+        fn identifierText(raw: []const u8, out: *[64]u8) Error![]const u8 {
+            const text = std.mem.trim(u8, raw, " \t\n\r");
+            if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+                var used: usize = 0;
+                var at: usize = 1;
+                while (at + 1 < text.len) : (at += 1) {
+                    if (used == out.len) return error.NameCapacity;
+                    out[used] = text[at];
+                    used += 1;
+                    if (text[at] == '"') at += 1;
+                }
+                return out[0..used];
+            }
+            if (text.len == 0 or text.len > out.len) return error.InvalidTextRepresentation;
+            for (text, 0..) |byte, index| out[index] = types.lower(byte);
+            return out[0..text.len];
+        }
+
+        /// A built-in or user type name of a signature text.
+        fn signatureTypeOid(self: *Self, spelled: []const u8) ?u32 {
+            if (types.typeByName(spelled)) |data_type| return types.typeOid(data_type);
+            var buffer: [64]u8 = undefined;
+            const name = identifierText(spelled, &buffer) catch return null;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(self.seq_snap, &path);
+            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                if (self.catalog_objects.byName(kind, namespace, name, self.seq_snap)) |index| return self.catalog_objects.items[index].oid;
+            };
+            return null;
         }
 
         /// Grant options `role` holds on an object (owners hold them all).
@@ -11396,8 +11637,8 @@ pub fn Database(comptime config: Config) type {
             }
             if (view == .pg_language) {
                 try sink.add(&.{ intCell(operator_catalog.internal_language_oid), nameCell("internal"), intCell(CO.bootstrap_role), boolCell(false), boolCell(false), intCell(0), intCell(0), intCell(0), .null_value });
-                try sink.add(&.{ intCell(catalog_module.sql_language_oid), nameCell("sql"), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), intCell(0), intCell(0), intCell(0), .null_value });
-                try sink.add(&.{ intCell(catalog_module.plpgsql_language_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), boolCell(true), boolCell(true), intCell(0), intCell(0), intCell(0), .null_value });
+                try sink.add(&.{ intCell(catalog_module.sql_language_oid), nameCell("sql"), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, CO.language_sql, CO.bootstrap_role, snapshot) });
+                try sink.add(&.{ intCell(catalog_module.plpgsql_language_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), boolCell(true), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, CO.language_plpgsql, CO.bootstrap_role, snapshot) });
                 return true;
             }
             if (view == .pg_tablespace) {
@@ -17751,6 +17992,10 @@ pub fn Database(comptime config: Config) type {
 
         fn createRoutineFrom(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, snap: Snapshot) Error!void {
             const namespace = try self.routineCreateNamespace(definition.has_schema, definition.schema, snap);
+            // CreateFunction: USAGE on a trusted language (privileges lane).
+            var language_view = snap;
+            language_view.csn = self.csn;
+            if (!self.languageUsage(self.session.role, if (definition.language == 1) CO.language_plpgsql else CO.language_sql, language_view)) return error.InsufficientPrivilege;
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
@@ -18435,6 +18680,13 @@ pub fn Database(comptime config: Config) type {
                 if (specified.kind == .public) return error.UndefinedObject;
                 if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
             }
+            // ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA: every
+            // routine of the kind in each schema (3F000 first).
+            var namespaces: [CO.list_capacity]u32 = undefined;
+            for (grant.schemas[0..grant.schema_count], 0..) |schema_name, position| {
+                namespaces[position] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return error.UndefinedSchema;
+                if (namespaces[position] == catalog_module.catalog_namespace) return error.UnsupportedStatement;
+            }
             var targets: [CO.list_capacity]ExecuteTarget = undefined;
             var target_count: usize = 0;
             for (grant.targets[0..grant.target_count]) |*item| {
@@ -18470,22 +18722,38 @@ pub fn Database(comptime config: Config) type {
             // boundary rolls every execute_target back if any later edit fails.
             for (targets[0..target_count]) |execute_target| switch (execute_target) {
                 .builtin => |oid| try self.grantBuiltinRoutine(slot, oid, grant, roles[0..role_count], allow, snap),
-                .routine => |index| {
-                    const old = &self.objects.routines[index];
-                    var edges: [@as(usize, config.routine_acl_entries) + CO.list_capacity + 2]LoAcl.Edge = undefined;
-                    var support: [edges.len]LoAcl.Graph.State = undefined;
-                    var graph = old.acl.graph(old.owner, &edges);
-                    if (!try self.applyExecuteGrants(&graph, &support, grant, roles[0..role_count], allow, snap)) continue;
-                    var acl = old.acl;
-                    try acl.assignGraph(graph);
-                    try self.reserveWrites(slot, 2);
-                    const next = try self.objectSlot(.routine);
-                    try self.dropObject(slot, .routine, index, snap);
-                    self.objects.routines[next] = old.*;
-                    self.objects.routines[next].acl = acl;
-                    self.createdObject(slot, .routine, next, snap);
-                },
+                .routine => |index| try self.grantOneRoutine(slot, index, grant, roles[0..role_count], allow, snap),
             };
+            for (namespaces[0..grant.schema_count], 0..) |namespace, position| {
+                if (std.mem.indexOfScalar(u32, namespaces[0..position], namespace) != null) continue;
+                // A version this statement writes is not visible to `snap`:
+                // each routine is changed once.
+                for (&self.objects.routines, 0..) |*routine, index| {
+                    if (!routine.live or routine.namespace != namespace) continue;
+                    if (grant.all_kind == 'f' and routine.kind == 'p') continue;
+                    if (grant.all_kind == 'p' and routine.kind != 'p') continue;
+                    if (routine.stamp.creatorOther(snap) orelse routine.stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
+                    if (!routine.stamp.visible(snap)) continue;
+                    try self.grantOneRoutine(slot, index, grant, roles[0..role_count], allow, snap);
+                }
+            }
+        }
+
+        /// One routine's new ACL version (ExecGrant_Function).
+        fn grantOneRoutine(self: *Self, slot: u16, index: usize, grant: *const R.ExecuteGrant, roles: []const u32, allow: bool, snap: Snapshot) Error!void {
+            const old = &self.objects.routines[index];
+            var edges: [@as(usize, config.routine_acl_entries) + CO.list_capacity + 2]LoAcl.Edge = undefined;
+            var support: [edges.len]LoAcl.Graph.State = undefined;
+            var graph = old.acl.graph(old.owner, &edges);
+            if (!try self.applyExecuteGrants(&graph, &support, grant, roles, allow, snap)) return;
+            var acl = old.acl;
+            try acl.assignGraph(graph);
+            try self.reserveWrites(slot, 2);
+            const next = try self.objectSlot(.routine);
+            try self.dropObject(slot, .routine, index, snap);
+            self.objects.routines[next] = old.*;
+            self.objects.routines[next].acl = acl;
+            self.createdObject(slot, .routine, next, snap);
         }
 
         fn alterRoutineOwner(self: *Self, slot: u16, source: []const u8, change: *const R.AlterOwner, snap: Snapshot) Error!void {
