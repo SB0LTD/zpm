@@ -484,7 +484,7 @@ pub fn Database(comptime config: Config) type {
                         for (self.rows[0..self.row_count]) |*row| {
                             if (row.cells[column] == .null_value) continue;
                             var text: Text = .{};
-                            text.len = (try self.formatNominalText(column, &row.cells[column], session, &text.bytes)).?;
+                            text.len = (try self.formatNominalTextIn(column, &row.cells[column], session, &text.bytes)).?;
                             row.cells[column] = .{ .text = text };
                         }
                     } else {
@@ -596,7 +596,12 @@ pub fn Database(comptime config: Config) type {
                 return digits.len;
             }
 
-            pub fn formatNominalText(self: *const Result, column: usize, cell: *const Cell, session: *const value_module.Session, out: []u8) Error!?usize {
+            /// The core driver's form: record output under the default session.
+            pub fn formatNominalText(self: *const Result, column: usize, cell: *const Cell, out: []u8) Error!?usize {
+                return self.formatNominalTextIn(column, cell, default_session, out);
+            }
+
+            pub fn formatNominalTextIn(self: *const Result, column: usize, cell: *const Cell, session: *const value_module.Session, out: []u8) Error!?usize {
                 const identity = self.nominalColumnType(column) orelse return null;
                 switch (identity.representation) {
                     .scalar, .vector => return null,
@@ -12889,152 +12894,262 @@ pub fn Database(comptime config: Config) type {
         fn catalogObjectRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = session_values;
             switch (view) {
-                .pg_default_acl => {
-                    const include_acl = sink.referencesColumn(4);
-                    for (&self.catalog_objects.items, 0..) |*entry, index| {
-                        // Tables, sequences, types and schemas (wave 6).
-                        if (entry.kind == .default_acl and entry.oid >= change_log.first_oid and O.visible(entry, snapshot)) {
-                            try self.defaultAclRow(index, include_acl, snapshot, sink);
-                            continue;
-                        }
-                        if (!CO.defaultAcl(entry.kind) or entry.oid == 0 or !O.visible(entry, snapshot)) continue;
-                        const routine = entry.kind == .routine_default_acl;
-                        const acl = if (!include_acl) .null_value else if (routine)
-                            try self.routineDefaultAcl(entry, snapshot, sink.valueBytes()) else
-                            try self.largeObjectAcl(entry, snapshot, sink.valueBytes());
-                        try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(if (routine) @as(u32, @bitCast(entry.sub)) else 0), .{ .pg_internal_char = if (routine) 'f' else 'L' }, acl });
-                    }
-                },
-                .pg_largeobject_metadata => {
-                    const include_acl = sink.referencesColumn(2);
-                    for (&self.catalog_objects.items) |*entry| {
-                        if (entry.kind != .large_object or !O.visible(entry, snapshot)) continue;
-                        const acl = if (include_acl) try self.largeObjectAcl(entry, snapshot, sink.valueBytes()) else .null_value;
-                        try sink.add(&.{ intCell(entry.target), intCell(entry.owner), acl });
-                    }
-                },
-                .pg_roles, .pg_authid => {
-                    // The bootstrap superuser first, then roles in catalog order.
-                    var bootstrap: O.Object = .{ .kind = .role, .oid = CO.bootstrap_role, .flags = CO.role_attributes, .grant_flags = @bitCast(@as(i32, -1)) };
-                    bootstrap.setName(CO.bootstrap_name) catch {};
-                    try self.roleRow(view, &bootstrap, sink);
-                    // PostgreSQL's predefined roles (privileges lane).
-                    for (CO.predefined_oids, CO.predefined_names) |oid, name| {
-                        var predefined: O.Object = .{ .kind = .role, .oid = oid, .flags = CO.role_inherit, .grant_flags = @bitCast(@as(i32, -1)) };
-                        predefined.setName(name) catch {};
-                        try self.roleRow(view, &predefined, sink);
-                    }
-                    for (&self.catalog_objects.items) |*o| if (o.kind == .role and O.visible(o, snapshot)) try self.roleRow(view, o, sink);
-                },
-                .pg_auth_members => {
-                    // pg_monitor's initdb memberships.
-                    for (CO.monitor_member_oids, CO.monitor_members) |oid, group| {
-                        try sink.add(&.{ intCell(oid), intCell(group), intCell(CO.role_pg_monitor), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), boolCell(true) });
-                    }
-                    for (&self.catalog_objects.items) |*o| if (o.kind == .member and O.visible(o, snapshot)) {
-                        try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(o.owner),
-                            boolCell(o.grant_flags & CO.member_admin != 0), boolCell(self.catalog_objects.membershipInherits(o, snapshot)), boolCell(O.membershipCanSet(o)) });
-                    };
-                },
-                .pg_db_role_setting => for (&self.catalog_objects.items) |*o| if (o.kind == .role_settings and O.visible(o, snapshot)) {
-                    var array: Text = .{};
-                    var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
-                    shape.dims[0] = @popCount(o.flags);
-                    var writer = try V.Arrays.Writer.begin(&array, &shape);
-                    inline for (@typeInfo(CO.RoleBoolean).@"enum".field_names) |name| {
-                        const bit = @field(CO.RoleBoolean, name).bit();
-                        if (o.flags & bit != 0) {
-                            const cell = nameCell(if (o.grant_flags & bit != 0) name ++ "=on" else name ++ "=off");
-                            try writer.append(&cell);
-                        }
-                    }
-                    try sink.add(&.{ intCell(0), intCell(o.target), .{ .array = array } });
-                },
-                .pg_policy, .pg_policies => for (&self.catalog_objects.items) |*o| if (o.kind == .policy and O.visible(o, snapshot)) {
-                    const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
-                    const qual: Cell = if (o.flags & CO.policy_using != 0) try objectTextCell(o.usingText()) else .null_value;
-                    const check: Cell = if (o.flags & CO.policy_check != 0) try objectTextCell(o.checkText()) else .null_value;
-                    if (view == .pg_policy) {
-                        const code: []const u8 = switch (command) {
-                            .all => "*",
-                            .select => "r",
-                            .insert => "a",
-                            .update => "w",
-                            .delete => "d",
-                        };
-                        try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.target), .{ .pg_internal_char = code[0] }, boolCell(o.flags & CO.policy_permissive != 0), try self.roleArray(o, false, snapshot), qual, check });
-                        continue;
-                    }
-                    const table_slot = self.visibleTableSlot(o.target, snapshot) orelse continue;
-                    const table = &self.tables[table_slot];
-                    const cmd: []const u8 = switch (command) {
-                        .all => "ALL",
-                        .select => "SELECT",
-                        .insert => "INSERT",
-                        .update => "UPDATE",
-                        .delete => "DELETE",
-                    };
-                    try sink.add(&.{ nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(o.name.slice()), nameCell(if (o.flags & CO.policy_permissive != 0) "PERMISSIVE" else "RESTRICTIVE"), try self.roleArray(o, true, snapshot), nameCell(cmd), qual, check });
-                },
-                .pg_description, .pg_shdescription => for (&self.catalog_objects.items) |*o| if (o.kind == .comment and O.visible(o, snapshot)) {
-                    const shared = o.grantee == CO.class_authid;
-                    if (shared != (view == .pg_shdescription)) continue;
-                    const text = try objectTextCell(o.textSlice());
-                    if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
-                },
-                .pg_foreign_data_wrapper => for (&self.catalog_objects.items) |*o| if (o.kind == .fdw and O.visible(o, snapshot)) {
-                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(0), .null_value, .null_value });
-                },
-                .pg_foreign_server => for (&self.catalog_objects.items) |*o| if (o.kind == .server and O.visible(o, snapshot)) {
-                    const server_type: Cell = if (o.flags & CO.server_type != 0) nameCell(o.usingText()) else .null_value;
-                    const version: Cell = if (o.flags & CO.server_version != 0) nameCell(o.checkText()) else .null_value;
-                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, .null_value });
-                },
-                .pg_publication => for (&self.catalog_objects.items) |*o| if (o.kind == .publication and O.visible(o, snapshot)) {
-                    const flags = o.flags;
-                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), boolCell(flags & CO.pub_all_tables != 0), boolCell(flags & CO.pub_insert != 0), boolCell(flags & CO.pub_update != 0), boolCell(flags & CO.pub_delete != 0), boolCell(flags & CO.pub_truncate != 0), boolCell(flags & CO.pub_via_root != 0), nameCell("n") });
-                },
-                .pg_publication_rel => for (&self.catalog_objects.items) |*o| if (o.kind == .publication_table and O.visible(o, snapshot)) {
-                    try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .null_value, .null_value });
-                },
-                .pg_publication_namespace => for (&self.catalog_objects.items) |*o| if (o.kind == .publication_schema and O.visible(o, snapshot)) {
-                    try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee) });
-                },
-                .pg_statistic_ext => for (&self.catalog_objects.items) |*o| if (o.kind == .statistics and O.visible(o, snapshot)) {
-                    var buffer: [4 * CO.statistics_columns]u8 = undefined;
-                    var keys: CatalogTextWriter = .{ .out = &buffer };
-                    for (o.textSlice(), 0..) |column, index| {
-                        if (index != 0) keys.add(" ");
-                        var digits: [3]u8 = undefined;
-                        keys.add(std.fmt.bufPrint(&digits, "{d}", .{@as(usize, column) + 1}) catch unreachable);
-                    }
-                    var kinds: Text = .{};
-                    var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
-                    shape.dims[0] = @popCount(o.flags);
-                    var writer = try V.Arrays.Writer.begin(&kinds, &shape);
-                    for (CO.statistics_kinds, 0..) |kind, index| {
-                        if (o.flags & (@as(u32, 1) << @as(u5, @intCast(index))) != 0) try writer.append(&nameCell(kind));
-                    }
-                    try sink.add(&.{ intCell(o.oid), intCell(o.grantee), nameCell(o.name.slice()), intCell(o.target), intCell(o.owner),
-                        if (o.sub == -1) .null_value else intCell(o.sub), try objectTextCell(keys.slice()), .{ .array = kinds }, .null_value });
-                },
-                .pg_extension => try sink.add(&.{ intCell(CO.plpgsql_extension_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), intCell(catalog_module.catalog_namespace), boolCell(false), nameCell("1.0"), .null_value, .null_value }),
-                .pg_tables => {
-                    var relations: [K.relation_rows]K.Found = undefined;
-                    const count = self.catalog.visibleRelations(snapshot, &relations);
-                    for (relations[0..count]) |found| {
-                        if (found.kind == 'S') continue;
-                        const table = &self.tables[found.slot];
-                        if (table.relkind != 'r' and table.relkind != 'p') continue;
-                        const owner = self.catalog_objects.owner(table.oid, snapshot);
-                        const owner_name = self.catalog_objects.roleName(owner, snapshot) orelse "";
-                        const schema_name = self.namespaceName(table.namespace);
-                        try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(owner_name), .null_value, boolCell(S.keyed(table) or table.index_count != 0), boolCell(false), boolCell(false), boolCell(self.catalog_objects.securityFlags(table.oid, snapshot) & CO.rls_enabled != 0) });
-                    }
-                },
+                .pg_default_acl => try self.objectRowsPgDefaultAcl(snapshot, view, sink),
+                .pg_largeobject_metadata => try self.objectRowsPgLargeobjectMetadata(snapshot, view, sink),
+                .pg_roles, .pg_authid => try self.objectRowsPgRoles(snapshot, view, sink),
+                .pg_auth_members => try self.objectRowsPgAuthMembers(snapshot, view, sink),
+                .pg_db_role_setting => try self.objectRowsPgDbRoleSetting(snapshot, view, sink),
+                .pg_policy, .pg_policies => try self.objectRowsPgPolicy(snapshot, view, sink),
+                .pg_description, .pg_shdescription => try self.objectRowsPgDescription(snapshot, view, sink),
+                .pg_foreign_data_wrapper => try self.objectRowsPgForeignDataWrapper(snapshot, view, sink),
+                .pg_foreign_server => try self.objectRowsPgForeignServer(snapshot, view, sink),
+                .pg_publication => try self.objectRowsPgPublication(snapshot, view, sink),
+                .pg_publication_rel => try self.objectRowsPgPublicationRel(snapshot, view, sink),
+                .pg_publication_namespace => try self.objectRowsPgPublicationNamespace(snapshot, view, sink),
+                .pg_statistic_ext => try self.objectRowsPgStatisticExt(snapshot, view, sink),
+                .pg_extension => try self.objectRowsPgExtension(snapshot, view, sink),
+                .pg_tables => try self.objectRowsPgTables(snapshot, view, sink),
                 else => {},
             }
         }
+
+        /// .pg_default_acl rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgDefaultAcl(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+                        const include_acl = sink.referencesColumn(4);
+                        for (&self.catalog_objects.items, 0..) |*entry, index| {
+                            // Tables, sequences, types and schemas (wave 6).
+                            if (entry.kind == .default_acl and entry.oid >= change_log.first_oid and O.visible(entry, snapshot)) {
+                                try self.defaultAclRow(index, include_acl, snapshot, sink);
+                                continue;
+                            }
+                            if (!CO.defaultAcl(entry.kind) or entry.oid == 0 or !O.visible(entry, snapshot)) continue;
+                            const routine = entry.kind == .routine_default_acl;
+                            const acl = if (!include_acl) .null_value else if (routine)
+                                try self.routineDefaultAcl(entry, snapshot, sink.valueBytes()) else
+                                try self.largeObjectAcl(entry, snapshot, sink.valueBytes());
+                            try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(if (routine) @as(u32, @bitCast(entry.sub)) else 0), .{ .pg_internal_char = if (routine) 'f' else 'L' }, acl });
+                        }
+        }
+
+        /// .pg_largeobject_metadata rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgLargeobjectMetadata(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+                        const include_acl = sink.referencesColumn(2);
+                        for (&self.catalog_objects.items) |*entry| {
+                            if (entry.kind != .large_object or !O.visible(entry, snapshot)) continue;
+                            const acl = if (include_acl) try self.largeObjectAcl(entry, snapshot, sink.valueBytes()) else .null_value;
+                            try sink.add(&.{ intCell(entry.target), intCell(entry.owner), acl });
+                        }
+        }
+
+        /// .pg_roles, .pg_authid rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgRoles(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+                        // The bootstrap superuser first, then roles in catalog order.
+                        var bootstrap: O.Object = .{ .kind = .role, .oid = CO.bootstrap_role, .flags = CO.role_attributes, .grant_flags = @bitCast(@as(i32, -1)) };
+                        bootstrap.setName(CO.bootstrap_name) catch {};
+                        try self.roleRow(view, &bootstrap, sink);
+                        // PostgreSQL's predefined roles (privileges lane).
+                        for (CO.predefined_oids, CO.predefined_names) |oid, name| {
+                            var predefined: O.Object = .{ .kind = .role, .oid = oid, .flags = CO.role_inherit, .grant_flags = @bitCast(@as(i32, -1)) };
+                            predefined.setName(name) catch {};
+                            try self.roleRow(view, &predefined, sink);
+                        }
+                        for (&self.catalog_objects.items) |*o| if (o.kind == .role and O.visible(o, snapshot)) try self.roleRow(view, o, sink);
+        }
+
+        /// .pg_auth_members rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgAuthMembers(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+                        // pg_monitor's initdb memberships.
+                        for (CO.monitor_member_oids, CO.monitor_members) |oid, group| {
+                            try sink.add(&.{ intCell(oid), intCell(group), intCell(CO.role_pg_monitor), intCell(CO.bootstrap_role), boolCell(false), boolCell(true), boolCell(true) });
+                        }
+                        for (&self.catalog_objects.items) |*o| if (o.kind == .member and O.visible(o, snapshot)) {
+                            try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(o.owner),
+                                boolCell(o.grant_flags & CO.member_admin != 0), boolCell(self.catalog_objects.membershipInherits(o, snapshot)), boolCell(O.membershipCanSet(o)) });
+                        };
+        }
+
+        /// .pg_db_role_setting rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgDbRoleSetting(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .role_settings and O.visible(o, snapshot)) {
+                var array: Text = .{};
+                var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+                shape.dims[0] = @popCount(o.flags);
+                var writer = try V.Arrays.Writer.begin(&array, &shape);
+                inline for (@typeInfo(CO.RoleBoolean).@"enum".field_names) |name| {
+                    const bit = @field(CO.RoleBoolean, name).bit();
+                    if (o.flags & bit != 0) {
+                        const cell = nameCell(if (o.grant_flags & bit != 0) name ++ "=on" else name ++ "=off");
+                        try writer.append(&cell);
+                    }
+                }
+                try sink.add(&.{ intCell(0), intCell(o.target), .{ .array = array } });
+            };
+        }
+
+        /// .pg_policy, .pg_policies rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgPolicy(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| if (o.kind == .policy and O.visible(o, snapshot)) {
+                const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
+                const qual: Cell = if (o.flags & CO.policy_using != 0) try objectTextCell(o.usingText()) else .null_value;
+                const check: Cell = if (o.flags & CO.policy_check != 0) try objectTextCell(o.checkText()) else .null_value;
+                if (view == .pg_policy) {
+                    const code: []const u8 = switch (command) {
+                        .all => "*",
+                        .select => "r",
+                        .insert => "a",
+                        .update => "w",
+                        .delete => "d",
+                    };
+                    try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.target), .{ .pg_internal_char = code[0] }, boolCell(o.flags & CO.policy_permissive != 0), try self.roleArray(o, false, snapshot), qual, check });
+                    continue;
+                }
+                const table_slot = self.visibleTableSlot(o.target, snapshot) orelse continue;
+                const table = &self.tables[table_slot];
+                const cmd: []const u8 = switch (command) {
+                    .all => "ALL",
+                    .select => "SELECT",
+                    .insert => "INSERT",
+                    .update => "UPDATE",
+                    .delete => "DELETE",
+                };
+                try sink.add(&.{ nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(o.name.slice()), nameCell(if (o.flags & CO.policy_permissive != 0) "PERMISSIVE" else "RESTRICTIVE"), try self.roleArray(o, true, snapshot), nameCell(cmd), qual, check });
+            };
+        }
+
+        /// .pg_description, .pg_shdescription rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgDescription(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| if (o.kind == .comment and O.visible(o, snapshot)) {
+                const shared = o.grantee == CO.class_authid;
+                if (shared != (view == .pg_shdescription)) continue;
+                const text = try objectTextCell(o.textSlice());
+                if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
+            };
+        }
+
+        /// .pg_foreign_data_wrapper rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgForeignDataWrapper(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .fdw and O.visible(o, snapshot)) {
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(0), .null_value, .null_value });
+            };
+        }
+
+        /// .pg_foreign_server rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgForeignServer(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .server and O.visible(o, snapshot)) {
+                const server_type: Cell = if (o.flags & CO.server_type != 0) nameCell(o.usingText()) else .null_value;
+                const version: Cell = if (o.flags & CO.server_version != 0) nameCell(o.checkText()) else .null_value;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, .null_value });
+            };
+        }
+
+        /// .pg_publication rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgPublication(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .publication and O.visible(o, snapshot)) {
+                const flags = o.flags;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), boolCell(flags & CO.pub_all_tables != 0), boolCell(flags & CO.pub_insert != 0), boolCell(flags & CO.pub_update != 0), boolCell(flags & CO.pub_delete != 0), boolCell(flags & CO.pub_truncate != 0), boolCell(flags & CO.pub_via_root != 0), nameCell("n") });
+            };
+        }
+
+        /// .pg_publication_rel rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgPublicationRel(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .publication_table and O.visible(o, snapshot)) {
+                try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .null_value, .null_value });
+            };
+        }
+
+        /// .pg_publication_namespace rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgPublicationNamespace(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .publication_schema and O.visible(o, snapshot)) {
+                try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee) });
+            };
+        }
+
+        /// .pg_statistic_ext rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgStatisticExt(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+            for (&self.catalog_objects.items) |*o| if (o.kind == .statistics and O.visible(o, snapshot)) {
+                var buffer: [4 * CO.statistics_columns]u8 = undefined;
+                var keys: CatalogTextWriter = .{ .out = &buffer };
+                for (o.textSlice(), 0..) |column, index| {
+                    if (index != 0) keys.add(" ");
+                    var digits: [3]u8 = undefined;
+                    keys.add(std.fmt.bufPrint(&digits, "{d}", .{@as(usize, column) + 1}) catch unreachable);
+                }
+                var kinds: Text = .{};
+                var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+                shape.dims[0] = @popCount(o.flags);
+                var writer = try V.Arrays.Writer.begin(&kinds, &shape);
+                for (CO.statistics_kinds, 0..) |kind, index| {
+                    if (o.flags & (@as(u32, 1) << @as(u5, @intCast(index))) != 0) try writer.append(&nameCell(kind));
+                }
+                try sink.add(&.{ intCell(o.oid), intCell(o.grantee), nameCell(o.name.slice()), intCell(o.target), intCell(o.owner),
+                    if (o.sub == -1) .null_value else intCell(o.sub), try objectTextCell(keys.slice()), .{ .array = kinds }, .null_value });
+            };
+        }
+
+        /// .pg_extension rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgExtension(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = self;
+            _ = snapshot;
+            _ = view;
+            try sink.add(&.{ intCell(CO.plpgsql_extension_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), intCell(catalog_module.catalog_namespace), boolCell(false), nameCell("1.0"), .null_value, .null_value });
+        }
+
+        /// .pg_tables rows (split out of catalogObjectRows: in Debug every
+        /// row literal has its own wide slot, and the 4 MiB stack gate runs
+        /// catalog-row queries under deep expression frames).
+        noinline fn objectRowsPgTables(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
+                        var relations: [K.relation_rows]K.Found = undefined;
+                        const count = self.catalog.visibleRelations(snapshot, &relations);
+                        for (relations[0..count]) |found| {
+                            if (found.kind == 'S') continue;
+                            const table = &self.tables[found.slot];
+                            if (table.relkind != 'r' and table.relkind != 'p') continue;
+                            const owner = self.catalog_objects.owner(table.oid, snapshot);
+                            const owner_name = self.catalog_objects.roleName(owner, snapshot) orelse "";
+                            const schema_name = self.namespaceName(table.namespace);
+                            try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(owner_name), .null_value, boolCell(S.keyed(table) or table.index_count != 0), boolCell(false), boolCell(false), boolCell(self.catalog_objects.securityFlags(table.oid, snapshot) & CO.rls_enabled != 0) });
+                        }
+        }
+
 
         /// Object text as a cell (54000 TextCapacity past Config.text_bytes).
         fn objectTextCell(bytes: []const u8) Error!Cell {
@@ -14702,8 +14817,8 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.bytes), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage }, .null_value });
             }
             for (catalog_module.catalog_types) |info| {
-                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = info.category }, intCell(info.array), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(info.element), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage } });
-                if (info.array != 0) try sink.add(&.{ intCell(info.array), nameCell(info.array_name), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = info.category }, intCell(info.array), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(info.element), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage }, .null_value });
+                if (info.array != 0) try sink.add(&.{ intCell(info.array), nameCell(info.array_name), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             }
             // Reuse the wide row temporary across type entries.
             // record and _record (pseudo-types; composite lane).

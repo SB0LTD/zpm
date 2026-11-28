@@ -2547,7 +2547,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn nominalText(self: *const Self, column_index: usize, cell: anytype, session: *const T.Session, out: []u8) !?usize {
             if (comptime @hasDecl(DB.Result, "formatNominalText"))
-                return self.result.formatNominalText(column_index, cell, session, out) catch error.BufferTooSmall;
+                return self.result.formatNominalTextIn(column_index, cell, session, out) catch error.BufferTooSmall;
             return null;
         }
 
