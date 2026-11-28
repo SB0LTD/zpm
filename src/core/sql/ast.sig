@@ -225,7 +225,15 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial,
     // SQL niladic datetime functions (F051-07/08); the node typmod is the
     // optional precision, as for CURRENT_TIMESTAMP(p).
-    localtime, localtimestamp, current_time };
+    localtime, localtimestamp, current_time,
+    // JSON_TABLE NESTED [PATH] 'path' [AS name] COLUMNS (...) (T827): `c`
+    // the path, `b` the member list, `name` the optional path name; and a
+    // path name marker (the row path's AS name) for the uniqueness check.
+    json_table_nested, json_table_path_name };
+
+/// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
+/// its own path on the stack); deeper is 54001.
+pub const json_table_nesting: usize = 8;
 
 /// xml_call variants (xml_eval.sig).
 pub const XmlFn = enum(u8) {

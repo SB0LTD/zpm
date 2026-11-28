@@ -1938,7 +1938,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .routine, .routine_param => unreachable,
                 // Exec.collectAggregate / jsonTableRows read their members (B11).
-                .aggregate_input, .json_table, .json_table_passing, .json_table_column => return error.UnsupportedStatement,
+                .aggregate_input, .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.UnsupportedStatement,
                 .none, .mysql_ifnull => unreachable,
             }
         }

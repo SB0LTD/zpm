@@ -629,6 +629,8 @@ pub const Error = error{
     /// SQLSTATE 2201G: width_bucket count, bounds or NaN operands (wave 5
     /// text-json-time).
     InvalidArgumentForWidthBucket,
+    /// SQLSTATE 42712: a JSON_TABLE column or path name used twice.
+    DuplicateAlias,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent

@@ -5081,7 +5081,8 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// JSON_TABLE(context, 'path' [AS name] [PASSING value AS name, ...]
         /// COLUMNS (...) [ERROR | EMPTY [ARRAY] ON ERROR]) in FROM (B11
-        /// json-agg lane); see ast.JsonTableColumn. NESTED PATH is 0A000.
+        /// json-agg lane); see ast.JsonTableColumn. NESTED [PATH] members
+        /// nest their own COLUMNS (wave 5).
         fn jsonTable(self: *Self, name: ast.Ident) Error!u16 {
             try self.expectSymbol(.lparen);
             try self.enter();
@@ -5089,8 +5090,8 @@ pub fn Parser(comptime config: types.Config) type {
             const context_item = try self.expression();
             try self.expectSymbol(.comma);
             const path = try self.jsonPathLiteral();
-            if (try self.takeWord("AS")) _ = try self.identifier();
             var list: ArgList = .{};
+            if (try self.takeWord("AS")) list.push(self.pool, try self.pool.add(.{ .kind = .function, .func = .json_table_path_name, .name = try self.identifier() }));
             if (try self.takeRaw("passing")) {
                 while (true) {
                     const value_node = try self.expression();
@@ -5100,14 +5101,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!try self.takeSymbol(.comma)) break;
                 }
             }
-            if (!try self.takeRaw("columns")) return error.Syntax;
-            try self.expectSymbol(.lparen);
-            while (true) {
-                if (self.rawWord("nested")) return error.UnsupportedStatement;
-                list.push(self.pool, try self.jsonTableColumn());
-                if (!try self.takeSymbol(.comma)) break;
-            }
-            try self.expectSymbol(.rparen);
+            try self.jsonTableColumns(&list);
             var flags: i64 = 0;
             if (self.rawWord("error") or self.rawWord("empty")) {
                 if (try self.takeRaw("error")) {
@@ -5223,6 +5217,31 @@ pub fn Parser(comptime config: types.Config) type {
             if (column.a != none) try self.pool.raise(id, column.a);
             if (column.b != none) try self.pool.raise(id, column.b);
             return id;
+        }
+
+        /// COLUMNS (column | NESTED [PATH] 'path' [AS name] COLUMNS (...), ...).
+        fn jsonTableColumns(self: *Self, list: *ArgList) Error!void {
+            if (!try self.takeRaw("columns")) return error.Syntax;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (self.rawWord("nested") and (try self.peek()).kind != .symbol) {
+                    try self.advance();
+                    try self.enter();
+                    defer self.leave();
+                    _ = try self.takeRaw("path");
+                    const nested_path = try self.jsonPathLiteral();
+                    var path_name: ast.Ident = .{};
+                    if (try self.takeWord("AS")) path_name = try self.identifier();
+                    var members: ArgList = .{};
+                    try self.jsonTableColumns(&members);
+                    const nested = try self.pool.add(.{ .kind = .function, .func = .json_table_nested, .name = path_name, .c = nested_path, .b = members.head });
+                    var member = members.head;
+                    while (member != none) : (member = self.pool.nodes[member].next) try self.pool.raise(nested, member);
+                    list.push(self.pool, nested);
+                } else list.push(self.pool, try self.jsonTableColumn());
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         fn jsonPathLiteral(self: *Self) Error!u16 {

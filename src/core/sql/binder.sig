@@ -2973,7 +2973,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .none => return bindRoutineCall(context, n, count),
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
-                .json_table, .json_table_passing, .json_table_column => return error.Syntax,
+                .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
                 .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => try typeJsonFunction(context, n, count),
                 .greatest, .least => {
                     if (count == 0) return error.Syntax;
@@ -9852,18 +9852,50 @@ pub fn Binder(comptime config: types.Config) type {
             try coerce(context, table.c, .jsonpath);
             const p = &plans.items[id];
             var count: usize = 0;
-            var entry = table.b;
+            var path_names: [ast.json_table_nesting * 4]V.Name = undefined;
+            var path_name_count: usize = 0;
+            try bindJsonTableMembers(context, &inner, p, table.b, &count, &path_names, &path_name_count, 0);
+            if (count == 0) return error.Syntax;
+            p.function = item.function;
+            p.series = .json_table;
+            p.count = count;
+            p.width = count;
+            return id;
+        }
+
+        /// The members of one JSON_TABLE level: PASSING values, path names,
+        /// columns (flattened depth first into the plan's output) and NESTED
+        /// levels. Column and path names share one namespace (42712).
+        fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
+            var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
                 const n = context.node(entry);
                 if (n.func == .json_table_passing) {
-                    try typeExpr(context, &inner, n.b);
+                    try typeExpr(context, inner, n.b);
                     if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                     n.ty = context.node(n.b).ty;
                     continue;
                 }
-                if (count == config.columns) return error.ColumnCapacity;
+                if (n.func == .json_table_path_name or n.func == .json_table_nested) {
+                    if (n.name.len != 0) {
+                        const path_name = toName(context, n.name);
+                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        if (path_name_count.* == path_names.len) return error.StatementTooComplex;
+                        path_names[path_name_count.*] = path_name;
+                        path_name_count.* += 1;
+                    }
+                    if (n.func == .json_table_path_name) continue;
+                    if (depth + 1 >= ast.json_table_nesting) return error.StatementTooComplex;
+                    try typeExpr(context, inner, n.c);
+                    try coerce(context, n.c, .jsonpath);
+                    try bindJsonTableMembers(context, inner, p, n.b, count, path_names, path_name_count, depth + 1);
+                    continue;
+                }
+                if (count.* == config.columns) return error.ColumnCapacity;
                 const name = toName(context, n.name);
-                for (p.names[0..count]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateColumn;
+                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
+                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
                 switch (spec.kind) {
@@ -9886,27 +9918,21 @@ pub fn Binder(comptime config: types.Config) type {
                     },
                 }
                 if (spec.kind != .ordinality and n.a != none) {
-                    try typeExpr(context, &inner, n.a);
+                    try typeExpr(context, inner, n.a);
                     try coerce(context, n.a, .jsonpath);
                 }
                 const ty: ast.Type = if (spec.kind == .ordinality) .int4 else n.cast_type;
                 const typmod: i32 = if (spec.kind == .ordinality) -1 else n.typmod;
                 for ([_]*u16{ &n.b, &n.c }) |slot| if (slot.* != none) {
-                    try typeExpr(context, &inner, slot.*);
+                    try typeExpr(context, inner, slot.*);
                     slot.* = try convert(context, slot.*, ty, typmod, .assignment);
                 };
-                p.names[count] = name;
-                p.tys[count] = ty;
-                p.typmods[count] = typmod;
-                p.targets[count] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
-                count += 1;
+                p.names[count.*] = name;
+                p.tys[count.*] = ty;
+                p.typmods[count.*] = typmod;
+                p.targets[count.*] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
+                count.* += 1;
             }
-            if (count == 0) return error.Syntax;
-            p.function = item.function;
-            p.series = .json_table;
-            p.count = count;
-            p.width = count;
-            return id;
         }
 
         /// coerce_to_specific_type[_typmod] (B11 wave 5 xml lane): an

@@ -347,8 +347,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             vars: ?[]const u8,
             sink: RowSink,
             error_on_error: bool,
+            /// The row being built (JSON_TABLE only), one cell per column.
+            cells: []V.Cell = &.{},
             ordinal: i64 = 0,
             rows: usize = 0,
+            depth: usize = 0,
         };
 
         fn countEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {
@@ -357,20 +360,95 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return false;
         }
 
-        fn rowEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
-            const state: *TableState = @ptrCast(@alignCast(raw.?));
-            state.ordinal += 1;
-            var cells: [config.columns]V.Cell = undefined;
-            var column: usize = 0;
-            var member = state.table.b;
+        /// The output columns of a JSON_TABLE level, its NESTED levels
+        /// included (depth first, as the binder flattened them).
+        fn levelWidth(ctx: *const E.Context, first: u16) usize {
+            var width: usize = 0;
+            var member = first;
+            while (member != none) : (member = node(ctx, member).next) {
+                const n = node(ctx, member);
+                if (n.func == .json_table_column) width += 1 else if (n.func == .json_table_nested) width += levelWidth(ctx, n.b);
+            }
+            return width;
+        }
+
+        /// One level's row items: each item numbers its FOR ORDINALITY
+        /// columns within the parent row.
+        const Level = struct { state: *TableState, first: u16, base: usize, ordinal: i64 = 0 };
+
+        fn levelEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
+            const level: *Level = @ptrCast(@alignCast(raw.?));
+            level.ordinal += 1;
+            try levelRow(level.state, level.first, level.base, item, level.ordinal);
+            return false;
+        }
+
+        /// A row item of one level: its own columns, then each NESTED level
+        /// in turn (sibling rows are a UNION, the other siblings' columns
+        /// NULL); a row whose nested levels produce nothing is emitted once
+        /// with their columns NULL (the parent / child outer join).
+        fn levelRow(state: *TableState, first: u16, base: usize, item: JP.Item, ordinal: i64) Error!void {
+            var column = base;
+            var member = first;
+            var nested = false;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
-                if (n.func != .json_table_column) continue;
-                cells[column] = try columnValue(state, n, item, state.names[column].slice(), state.tys[column], state.typmods[column]);
-                column += 1;
+                if (n.func == .json_table_column) {
+                    state.cells[column] = try columnValue(state, n, item, ordinal, state.names[column].slice(), state.tys[column], state.typmods[column]);
+                    column += 1;
+                } else if (n.func == .json_table_nested) {
+                    const width = levelWidth(state.ctx, n.b);
+                    @memset(state.cells[column..][0..width], .null_value);
+                    column += width;
+                    nested = true;
+                }
             }
-            try state.sink.row(state.sink.context, cells[0..column]);
-            return false;
+            if (!nested) return state.sink.row(state.sink.context, state.cells);
+            var emitted = false;
+            column = base;
+            member = first;
+            while (member != none) : (member = node(state.ctx, member).next) {
+                const n = node(state.ctx, member);
+                if (n.func == .json_table_column) {
+                    column += 1;
+                } else if (n.func == .json_table_nested) {
+                    const width = levelWidth(state.ctx, n.b);
+                    if (try nestedRows(state, n, item, column)) emitted = true;
+                    @memset(state.cells[column..][0..width], .null_value);
+                    column += width;
+                }
+            }
+            if (!emitted) try state.sink.row(state.sink.context, state.cells);
+        }
+
+        /// A NESTED level over its parent's row item. Its path is evaluated
+        /// completely first: an error gives the level no rows (EMPTY ON
+        /// ERROR) or propagates (ERROR ON ERROR), never partial rows.
+        fn nestedRows(state: *TableState, nested: *const ast.Node, item: JP.Item, base: usize) Error!bool {
+            if (state.depth + 1 >= ast.json_table_nesting) return error.StatementTooComplex;
+            state.depth += 1;
+            defer state.depth -= 1;
+            const ctx = state.ctx;
+            const path_cell = try E.eval(ctx, nested.c);
+            if (path_cell == .null_value) return false;
+            const control = ctx.session.control;
+            var path: JP.P = undefined;
+            try path.parse(path_cell.text.slice(), control);
+            var evaluation: JP.Context = undefined;
+            var counting: TableState = state.*;
+            counting.rows = 0;
+            try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            const counter: JP.Sink = .{ .context = &counting, .emit = countEmit };
+            _ = JP.run(&evaluation, &counter) catch |err| {
+                if (!state.error_on_error and jsonpath.suppressible(err)) return false;
+                return err;
+            };
+            if (counting.rows == 0) return false;
+            var level: Level = .{ .state = state, .first = nested.b, .base = base };
+            try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
+            _ = try JP.run(&evaluation, &emitter);
+            return level.ordinal != 0;
         }
 
         /// An identifier as written: unquoted folds to lower case; quoted
@@ -407,7 +485,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
             var path: JP.P = undefined;
             try path.parse(path_cell.text.slice(), control);
-            var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0 };
+            var cells: [config.columns]V.Cell = undefined;
+            var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0, .cells = cells[0..names.len] };
             {
                 var counting: JP.Context = undefined;
                 try JP.init(&counting, &path, document.jsonb.slice(), vars, control, ctx.session);
@@ -420,7 +499,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (state.rows == 0) return;
             var rows: JP.Context = undefined;
             try JP.init(&rows, &path, document.jsonb.slice(), vars, control, ctx.session);
-            const emitter: JP.Sink = .{ .context = &state, .emit = rowEmit };
+            var level: Level = .{ .state = &state, .first = table.b, .base = 0 };
+            const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
             _ = try JP.run(&rows, &emitter);
         }
 
@@ -559,12 +639,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = vars, .sink = .{ .context = &unused, .row = Sinkless.row }, .error_on_error = false };
             var name_buffer: [64]u8 = undefined;
             const name = try identifier(ctx, column.name, &name_buffer);
-            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, name, n.ty, n.typmod);
+            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, 0, name, n.ty, n.typmod);
         }
 
-        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
+        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, ordinal: i64, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
             const spec = ast.JsonTableColumn.decode(n.integer);
-            if (spec.kind == .ordinality) return .{ .integer = state.ordinal };
+            if (spec.kind == .ordinality) return .{ .integer = ordinal };
             var on_error = spec.on_error;
             if (on_error == .unspecified) on_error = if (state.error_on_error) .error_value else if (spec.kind == .exists) .false_value else .null_value;
             const produced = columnResult(state, n, &spec, item, name, ty, typmod) catch |err| {

@@ -499,8 +499,10 @@ fn jsonTable() !void {
     try expect("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (e1 BOOLEAN EXISTS PATH 'strict $.a', e2 BOOLEAN EXISTS PATH 'strict $.a' TRUE ON ERROR, e3 BOOLEAN EXISTS PATH 'strict $.a' UNKNOWN ON ERROR, e4 INT EXISTS PATH '$', e5 TEXT EXISTS PATH '$.a')) AS t", "f|t|NULL|1|false");
     try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (e BOOLEAN EXISTS PATH 'strict $.a' ERROR ON ERROR)) AS t", error.SqlJsonMemberNotFound);
     // Errors at parse and bind time.
-    try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (NESTED PATH '$' COLUMNS (v INT))) AS t", error.UnsupportedStatement);
-    try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT, v TEXT)) AS t", error.DuplicateColumn);
+    // NESTED PATH (wave 5; the text-json-time contract covers plans).
+    try expect("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (NESTED PATH '$' COLUMNS (v INT))) AS t", "NULL");
+    // A repeated column or path name is 42712 (native PostgreSQL 18.7).
+    try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT, v TEXT)) AS t", error.DuplicateAlias);
     try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT EMPTY ARRAY ON EMPTY)) AS t", error.Syntax);
     try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT EXISTS NULL ON EMPTY)) AS t", error.Syntax);
     try rejects("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (v INT TRUE ON ERROR)) AS t", error.Syntax);
