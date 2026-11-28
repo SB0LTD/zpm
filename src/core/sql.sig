@@ -27481,6 +27481,7 @@ pub fn Database(comptime config: Config) type {
 
         /// .pg_rewrite rows (split out of objectViewRows for the 4 MiB stack gate).
         noinline fn viewRowsPgRewrite(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            _ = view;
             for (&self.objects.rules) |*rule| {
                 if (!rule.live or !rule.stamp.visible(snapshot)) continue;
                 try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = 'O' }, boolCell(rule.instead) });
