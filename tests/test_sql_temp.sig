@@ -1091,6 +1091,94 @@ fn dmlGaps() !void {
     try sameOnReplica("SELECT a, b FROM p ORDER BY a, b");
 }
 
+// ---- Collations in pg_temp (B11 wave 6 collations lane on F531)
+
+const collation_scenario = [_]Step{
+        // CREATE COLLATION pg_temp.x makes the session's temporary schema
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE COLLATION pg_temp.tcoll (provider = libc, locale = 'C')", "C:CREATE COLLATION" },
+        .{ 0, "CREATE COLLATION pg_temp.tcoll (provider = libc, locale = 'C')", "E:42710" },
+        .{ 0, "CREATE COLLATION IF NOT EXISTS pg_temp.tcoll (provider = libc, locale = 'C')", "C:CREATE COLLATION N:NOTICE:42710" },
+        .{ 0, "SELECT collname, collnamespace = pg_my_temp_schema() FROM pg_collation WHERE collname = 'tcoll'", "T:collname,?column?;tcoll|t C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+        .{ 0, "CREATE COLLATION ucoll (provider = libc, locale = 'C')", "C:CREATE COLLATION" },
+        // Temporary tables with user collations, permanent and temporary
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE TEMP TABLE tcoll_tab (s text COLLATE ucoll, t text COLLATE pg_temp.tcoll)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO tcoll_tab VALUES ('b', 'B'), ('a', 'a'), ('B', 'b')", "C:INSERT 0 3" },
+        .{ 0, "SELECT s, t FROM tcoll_tab ORDER BY t", "T:s,t;b|B;a|a;B|b C:SELECT 3" },
+        .{ 0, "SELECT s FROM tcoll_tab ORDER BY s COLLATE pg_temp.tcoll", "T:s;B;a;b C:SELECT 3" },
+        .{ 0, "SELECT s FROM tcoll_tab ORDER BY s COLLATE ucoll", "T:s;B;a;b C:SELECT 3" },
+        .{ 0, "SELECT attname, collname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation WHERE attrelid = 'tcoll_tab'::regclass AND attnum > 0 ORDER BY attnum", "T:attname,collname;s|ucoll;t|tcoll C:SELECT 2" },
+        // Never searched unqualified, even with pg_temp on the path
+        .{ 0, "SELECT 'x' COLLATE tcoll", "E:42704" },
+        .{ 0, "SET search_path = pg_temp, public", "C:SET" },
+        .{ 0, "SELECT 'x' COLLATE tcoll", "E:42704" },
+        .{ 0, "DROP COLLATION tcoll", "E:42704" },
+        .{ 0, "RESET search_path", "C:RESET" },
+        // Private to the session
+        .{ 1, "SELECT 'x' COLLATE pg_temp.tcoll", "E:3F000" },
+        .{ 1, "CREATE TEMP TABLE other_tab (a int)", "C:CREATE TABLE" },
+        .{ 1, "SELECT 'x' COLLATE pg_temp.tcoll", "E:42704" },
+        // Dependencies, comments, renames; no moves in or out (0A000)
+        .{ 0, "DROP COLLATION ucoll", "E:2BP01" },
+        .{ 0, "DROP COLLATION pg_temp.tcoll", "E:2BP01" },
+        // PostgreSQL adds NOTICE "drop cascades to column t of table
+        // tcoll_tab"; the engine raises no cascade notices (any DROP).
+        .{ 0, "DROP COLLATION pg_temp.tcoll CASCADE", "C:DROP COLLATION" },
+        .{ 0, "SELECT attname FROM pg_attribute WHERE attrelid = 'tcoll_tab'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "T:attname;s C:SELECT 1" },
+        .{ 0, "CREATE COLLATION pg_temp.tcoll (provider = libc, locale = 'C')", "C:CREATE COLLATION" },
+        .{ 0, "COMMENT ON COLLATION pg_temp.tcoll IS 'temp comment'", "C:COMMENT" },
+        .{ 0, "SELECT obj_description(oid, 'pg_collation') FROM pg_collation WHERE collname = 'tcoll'", "T:obj_description;temp comment C:SELECT 1" },
+        .{ 0, "ALTER COLLATION pg_temp.tcoll RENAME TO tcoll_r", "C:ALTER COLLATION" },
+        .{ 0, "ALTER COLLATION pg_temp.tcoll_r SET SCHEMA public", "E:0A000" },
+        .{ 0, "ALTER COLLATION ucoll SET SCHEMA pg_temp", "E:0A000" },
+        .{ 0, "ALTER COLLATION pg_temp.tcoll_r SET SCHEMA pg_temp", "C:ALTER COLLATION" },
+        .{ 1, "ALTER COLLATION ucoll SET SCHEMA pg_temp", "E:0A000" },
+        .{ 0, "SELECT 'b' < 'B' COLLATE pg_temp.tcoll_r, 'b' < 'B' COLLATE ucoll", "T:?column?,?column?;f|f C:SELECT 1" },
+        .{ 0, "ALTER TABLE tcoll_tab ADD COLUMN u text COLLATE pg_temp.tcoll_r", "C:ALTER TABLE" },
+        .{ 0, "CREATE TEMP VIEW tcoll_v AS SELECT u FROM tcoll_tab", "C:CREATE VIEW" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE COLLATION pg_temp.tcoll_p (provider = libc, locale = 'C')", "C:CREATE COLLATION" },
+        .{ 0, "PREPARE TRANSACTION 'temp_coll'", "E:0A000" },
+        .{ 0, "SELECT count(*) FROM pg_collation WHERE collname = 'tcoll_p'", "T:count;0 C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+        // Deviations from PostgreSQL 18.7 (docs/SQL_TEMP.md): a permanent
+        // column or view of a temporary collation (natively dropped at the
+        // session end) fails at COMMIT, and domains and types in pg_temp
+        // are 0A000.
+        .{ 0, "CREATE TABLE pcoll (k int, s text COLLATE pg_temp.tcoll_r)", "E:0A000" },
+        .{ 0, "CREATE VIEW pcoll_v AS SELECT 'x' COLLATE pg_temp.tcoll_r AS c", "E:0A000" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TABLE pcoll (k int)", "C:CREATE TABLE" },
+        .{ 0, "ALTER TABLE pcoll ADD COLUMN s text COLLATE pg_temp.tcoll_r", "C:ALTER TABLE" },
+        .{ 0, "PREPARE TRANSACTION 'perm_coll'", "E:0A000" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TABLE pcoll (k int, s text COLLATE pg_temp.tcoll_r)", "C:CREATE TABLE" },
+        .{ 0, "COMMIT", "E:0A000" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'pcoll'", "T:count;0 C:SELECT 1" },
+        .{ 0, "CREATE DOMAIN pg_temp.tdom AS int", "E:0A000" },
+        .{ 0, "\\unchanged", "" },
+        // The session end drops its collations and publishes nothing
+        .{ 0, "\\disconnect", "" },
+        .{ 1, "SELECT count(*) FROM pg_collation WHERE collname LIKE 'tcoll%'", "T:count;0 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_description WHERE description = 'temp comment'", "T:count;0 C:SELECT 1" },
+        .{ 0, "\\unchanged", "" },
+        .{ 1, "DROP COLLATION ucoll", "C:DROP COLLATION" },
+};
+
+/// Collations in pg_temp (checked against native PostgreSQL 18.7): made
+/// with the schema, used by temporary tables beside permanent user
+/// collations, never searched unqualified, private to the session, no
+/// moves in or out, never durable, dropped at the session end.
+fn temporaryCollations() !void {
+    try reset();
+    try steps(&collation_scenario);
+    try sameOnReplica("SELECT collname FROM pg_collation WHERE oid >= 16384 ORDER BY 1");
+    try expectRows(&replica, "SELECT count(*) FROM pg_collation WHERE collname LIKE 'tcoll%'", "0");
+    try journalLacks(&.{ "tcoll", "temp comment" });
+}
+
 pub fn main() !void {
     try temporaryScenario();
     try durabilityScenario();
@@ -1103,5 +1191,6 @@ pub fn main() !void {
     try temporaryPrivileges();
     try temporaryAlters();
     try dmlGaps();
+    try temporaryCollations();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

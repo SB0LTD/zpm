@@ -28,6 +28,7 @@ store publishes for its permanent statements alone.
 | Session end | Store `Connection.disconnect()` (RAMSQL's connection close) drops every relation of the session's schema in a transaction of its own, with no record, and frees the schema slot. With no transaction slot free the schema stays orphaned: no session resolves into it, and the next claim of a temporary schema empties it first. A database copy (`copyFrom`) orphans the schemas it copies the same way. |
 | Catalog | `pg_class.relpersistence` `t` for temporary tables, views, sequences and indexes; `pg_namespace` lists claimed `pg_temp_N` schemas (owner the bootstrap superuser, no ACL); `information_schema.tables.table_type` is `LOCAL TEMPORARY` for the session's own relations (information_schema_rows.sig), every information_schema view hides other sessions' temporary relations (`NOT pg_is_other_temp_schema`), and `schemata` lists the session's own `pg_temp_N` (every claimed one for superusers). `pg_my_temp_schema()` (0 before the session has one) and `pg_is_other_temp_schema(oid)` (STRICT). |
 | Detached reads | A session holding a temporary schema reads on the serialized path (`detachedReadEligible` is false), so names resolve into its schema. |
+| Collations | `CREATE COLLATION pg_temp.x` claims the session's schema like a temporary relation and makes a collation there (kind 111, never durable: no op 70 / 71 record, no checkpoint entry, comments on it too). Temporary tables use permanent and temporary user collations (`COLLATE ucoll`, `COLLATE pg_temp.x`) and publish nothing. A temporary collation is reached only qualified: unqualified COLLATE / ALTER / DROP never search the temporary schema, even with `pg_temp` on search_path (42704), and another session's `pg_temp.x` is 3F000 before it has a schema, 42704 after. DROP COLLATION of one a temporary column uses is 2BP01, CASCADE drops the column; ALTER COLLATION ... SET SCHEMA into or out of a temporary schema is 0A000 (the same schema is a no-op); PREPARE TRANSACTION after creating one is 0A000. The session end drops its collations and their comments with its relations. |
 
 ## Never durable
 
@@ -44,7 +45,8 @@ resolution, and what keeps them off disk and off replicas is one filter:
   dirty), triggers (row, statement, transition-table and constraint
   triggers: ops 62, 120 and 63) and rules of temporary tables, and catalog objects that
   name them (owners, grants, policies, statistics, comments on the
-  relation, its columns, constraints, triggers, rules and policies).
+  relation, its columns, constraints, triggers, rules and policies), and
+  collations of a temporary schema with their comments (kind 111).
 - `readOnly(slot)` is true when every write is temporary, so the store
   publishes such a transaction without calling the commit hook; the
   database's autocommit conveniences skip their sink the same way.
@@ -98,8 +100,20 @@ count against `tables` and `sequences`.
 - A role that is not a superuser still cannot create views or sequences,
   temporary ones included (the engine's ownership model for them predates
   this lane; PostgreSQL allows both in pg_temp).
-- `ALTER ... SET SCHEMA` is not parsed; whoever adds it must reject moves
-  into or out of temporary schemas (0A000).
+- `ALTER ... SET SCHEMA` is not parsed for relations; whoever adds it
+  must reject moves into or out of temporary schemas (0A000), as ALTER
+  COLLATION ... SET SCHEMA does.
+- A permanent table column or view column of a temporary collation
+  (`CREATE TABLE p (s text COLLATE pg_temp.c)`, `CREATE VIEW v AS SELECT
+  'x' COLLATE pg_temp.c`): PostgreSQL creates it and the session end drops
+  the column or view (cascade). Here the transaction fails at COMMIT /
+  PREPARE TRANSACTION with 0A000, so no durable definition names a
+  temporary collation. A temporary collation named only inside a permanent
+  object's expression text (a default, CHECK, index expression or a view's
+  WHERE) is not detected: the text stays, and after the session end it no
+  longer resolves (42704) where PostgreSQL would have dropped the object.
+- Domains, enums and composite types in `pg_temp` (`CREATE DOMAIN
+  pg_temp.d`) are 0A000; PostgreSQL creates temporary types.
 - `pg_toast_temp_N` schemas are not listed.
 - `(a, b) < ANY (SELECT ...)` and the other ordering operators with row
   subqueries stay 0A000; MySQL-dialect temporary tables with

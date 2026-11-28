@@ -6494,7 +6494,11 @@ pub fn Database(comptime config: Config) type {
 
         fn createUserType(self: *Self, slot: u16, source: []const u8, qualified: CO.Qualified, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            // Domains and types in pg_temp (PostgreSQL makes them) are
+            // 0A000 here: never a durable type in a temporary schema (F531).
+            if (qualified.has_schema and types.same(objectName(source, qualified.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
             const namespace = try self.typeNamespace(source, qualified, snap);
+            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
             if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
             // CREATE on the schema (privileges lane); the creator owns it.
             try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
@@ -7448,8 +7452,16 @@ pub fn Database(comptime config: Config) type {
                 },
                 .set_schema => {
                     const schema = objectName(source, alter.new_name);
-                    const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse {
+                        // pg_temp before the session has one: PostgreSQL
+                        // creates it, then refuses the move (0A000).
+                        if (types.same(schema.slice(), "pg_temp")) return error.UnsupportedStatement;
+                        return error.UndefinedSchema;
+                    };
                     if (namespace == current.target) return;
+                    // CheckSetNamespace: "cannot move objects into or out of
+                    // temporary schemas" (F531).
+                    if (self.temporaryNamespace(namespace) or self.temporaryNamespace(current.target)) return error.UnsupportedStatement;
                     if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
                     try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
                     for (&self.schemas) |*entry| {
@@ -18176,15 +18188,44 @@ pub fn Database(comptime config: Config) type {
 
         /// A catalog object of a temporary relation or schema: grants,
         /// owners, policies, statistics, comments (also on a temporary
-        /// table's constraints, triggers, rules and policies).
+        /// table's constraints, triggers, rules and policies), and the
+        /// collations of a temporary schema with their comments.
         pub fn temporaryObject(self: *const Self, object: *const O.Object) bool {
             return switch (object.kind) {
                 .acl, .relation, .policy, .column_acl, .sequence_acl => self.temporaryOid(object.target),
                 .statistics, .publication_table => self.temporaryOid(object.target) or self.temporaryOid(object.grantee) or self.temporaryNamespace(object.target),
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
-                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target),
+                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0,
+                .collation => self.temporaryNamespace(object.target),
                 else => false,
             };
+        }
+
+        /// The temporary schema holding collation `oid` (0: none, or a
+        /// collation of a permanent schema).
+        fn temporaryCollation(self: *const Self, oid: u32) u32 {
+            if (oid < change_log.first_oid) return 0;
+            for (&self.catalog_objects.items) |*item| {
+                if (!item.used or item.kind != .collation or item.oid != oid) continue;
+                return if (self.temporaryNamespace(item.target)) item.target else 0;
+            }
+            return 0;
+        }
+
+        /// A permanent table or view has a column of a collation in
+        /// temporary schema `namespace`. PostgreSQL drops such columns and
+        /// views when the session ends; here the transaction that makes
+        /// the dependency fails at COMMIT / PREPARE (0A000) instead, so no
+        /// durable definition names a temporary collation.
+        fn temporaryCollationUse(self: *const Self, namespace: u32) bool {
+            if (namespace == 0) return false;
+            for (&self.tables) |*table| {
+                if (!table.live or table.pending_drop or self.temporaryNamespace(table.namespace)) continue;
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.collation >= change_log.first_oid and self.temporaryCollation(column.collation) == namespace) return true;
+                }
+            }
+            return false;
         }
 
         /// A constraint, trigger, rule or policy OID of a temporary table.
@@ -18230,7 +18271,7 @@ pub fn Database(comptime config: Config) type {
         /// PREPARE TRANSACTION fails (0A000) after the transaction touched
         /// a temporary object.
         pub fn touchedTemporaryObjects(self: *const Self, slot: u16) bool {
-            return self.active(slot) and self.touchedTemporary(slot);
+            return self.active(slot) and (self.touchedTemporary(slot) or self.temporaryCollationUse(self.ownTempNamespace()));
         }
 
         /// The transaction read or wrote a temporary relation (PostgreSQL's
@@ -18277,6 +18318,7 @@ pub fn Database(comptime config: Config) type {
             const state = self.ownSession(slot) orelse return;
             const namespace = state.temp_namespace;
             if (namespace == 0 or self.ownTempNamespace() != namespace) return;
+            if (self.temporaryCollationUse(namespace)) return error.UnsupportedStatement;
             var pending = false;
             for (&self.tables) |*table| {
                 if (table.live and !table.pending_drop and table.namespace == namespace and table.on_commit != 0) pending = true;
@@ -18389,6 +18431,20 @@ pub fn Database(comptime config: Config) type {
                 if (!seq.live or seq.namespace != namespace or seq.pending_drop) continue;
                 try self.dropSequence(slot, found.slot, snap);
             }
+            // Its collations go with it, their comments with them (the
+            // relations that used them went first).
+            var collations: usize = 0;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .collation and o.target == namespace and O.visible(o, snap)) collations += 1;
+            }
+            if (collations == 0) return;
+            try self.reserveWrites(slot, collations);
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind == .collation and o.target == namespace and O.visible(o, snap)) self.objectDelete(slot, index, snap);
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .collation and o.target == namespace and o.xmax.epoch != 0 and o.xmax_csn == 0 and snap.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, snap);
+            }
         }
 
         /// The name of temporary schema `oid` (pg_temp_N), null for others.
@@ -18441,6 +18497,11 @@ pub fn Database(comptime config: Config) type {
                 .create_table => |*create| .{ .temporary = create.temporary, .schema = create.schema },
                 .create_view => |*create| .{ .temporary = create.temporary, .schema = create.name.schema },
                 .create_sequence => |*create| .{ .temporary = create.temporary, .schema = create.name.schema },
+                // CREATE COLLATION pg_temp.x creates the schema too.
+                .catalog_object => |*object| switch (object.*) {
+                    .create_collation => |*create| return create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp"),
+                    else => return false,
+                },
                 else => return false,
             };
             if (created.temporary) return true;
