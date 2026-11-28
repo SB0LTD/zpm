@@ -240,3 +240,111 @@ PostgreSQL 18.7.
   their schema instead of 0A000.
 - Table definition format 8 adds per-column collations, NOT NULL constraint
   names and domain OIDs; pg_constraint lists NOT NULL constraints.
+
+## Wave 6 (planner) updates
+
+Branch `w6/planner` (`contract-sql-planner`, tests/test_sql_planner.sig)
+closes the btree lane's "Not done" entries for expression elements and
+UPDATE / DELETE targets and the ALTER COLUMN TYPE leftovers. Every query
+and data-modifying statement of the contract runs on a database with the
+indexes and on one without them (same rows, same order, same table
+contents) and on a replica; results were checked against native
+PostgreSQL 18.7.
+
+### Expression indexes
+
+- An ordered index orders its expression elements by value. Each index
+  keeps them as an index-key program (`index_key.sig`): a small postfix
+  program compiled from the bound expression that storage runs on a
+  version row at every maintenance point (insert, reclamation, rebuild,
+  replay). Its operations call the evaluator's own kernels, so a program
+  value equals the evaluator's: column references; integer, boolean, NULL
+  and text constants; casts among int2, int4, int8, numeric, text, varchar
+  and bpchar; unary minus and `+ - * / %` over integers and numeric; `||`
+  of text with text or integers; lower() and upper(); COALESCE (lazy, as
+  evaluated). An expression outside that subset, or over
+  `Config.index_key_ops` (16 ops) / `index_key_expressions` (2 expression
+  elements per index), compiles to no program: the index keeps the
+  expression out of its order as before and the planner does not use it
+  (no statement fails). Hash indexes keep expression elements unordered.
+- The planner matches WHERE terms and ORDER BY keys against the bound
+  expression (through value-preserving casts): equality, ranges, BETWEEN,
+  IN lists, IS NULL, after a plain-column prefix, with parameters; ORDER
+  BY the expression (ASC / DESC, NULLS FIRST / LAST matched per element)
+  walks the tree and LIMIT stops the walk. Single-table SELECT, query plans
+  with one FROM item, UPDATE and DELETE use them.
+- A value the program cannot compute fails the write that would add the
+  row to the index (22003 integer out of range, 22012 division by zero),
+  and CREATE INDEX over a live row (a dead version's error orders as NULL;
+  no snapshot reads it), as PostgreSQL's index insertion does. Entry bytes
+  include the expression values (`index_key_bytes`).
+- UNIQUE indexes over expressions (`CREATE UNIQUE INDEX ON t
+  (lower(email))`) check the program's values through the tree with the
+  dirty-snapshot waits of plain unique indexes: 23505 on INSERT, UPDATE
+  and CREATE over duplicates, NULLs distinct unless NULLS NOT DISTINCT,
+  ON CONFLICT with no target, and `ON CONFLICT (lower(email))` inferring
+  the index (42P10 when none matches). A unique index whose expression
+  compiles to no program is 0A000; a unique partial index stays 0A000.
+- Unnamed indexes are named as PostgreSQL's ChooseIndexColumnNames does:
+  an expression element takes FigureIndexColname of its text (`lower`, a
+  cast's column, `coalesce`, `nullif`, `case`, else `expr`), a repeated
+  name gets the first free number (`lower_lower1`), and a unique index
+  that is not a constraint ends in `_idx` (it ended in `_key` before).
+  CREATE TABLE ... LIKE INCLUDING INDEXES names its copies the same way
+  and re-binds their expressions at the copy's column positions.
+- ALTER COLUMN TYPE, RENAME COLUMN and DROP COLUMN re-bind the
+  expressions against the new columns before the trees are rebuilt, as
+  PostgreSQL re-parses an index definition: 42883 when one no longer
+  resolves (`lower(integer)`, `text + integer`), with nothing changed;
+  otherwise the index orders by the new type (`(a + b)` becomes numeric
+  when b does).
+- Durability: no change-log op or format change. Definitions carry the
+  expression texts as before; replay compiles them as the primary did and
+  rebuilds the slot's trees. The decoder now accepts a unique index with
+  expression elements (a unique partial index is still
+  InvalidChangeRecord).
+
+### Index paths for UPDATE and DELETE
+
+- `UPDATE ... WHERE` and `DELETE ... WHERE` plan the index paths a
+  single-table SELECT plans (equality prefixes, ranges, BETWEEN, IN lists,
+  IS NULL, unique point lookups, hash equality, partial indexes whose
+  predicate the WHERE implies, expression elements), also with FROM /
+  USING (constant bounds on the target) and on each inheritance or
+  partition member. Candidates come back in heap order, so rows are
+  visited in a scan's order and WHERE, SET, triggers, key checks and
+  READ COMMITTED re-checks of concurrently updated rows interleave exactly
+  as they do on the scan. A bound that cannot be evaluated, or more
+  candidates than the query workspace holds, falls back to the scan.
+- ON CONFLICT arbiters and UNIQUE checks probe unique btree indexes
+  through the tree (as INSERT already did).
+- `Database.dml_index_walks` counts target walks and unique-index probes
+  through a tree since the top-level statement began; contracts read it.
+
+### ALTER COLUMN TYPE leftovers
+
+- On an inheritance parent or a partitioned table ALTER COLUMN TYPE
+  recurses into every descendant, as PostgreSQL does: the statement is
+  bound again for each member (USING over the member's own row, its
+  indexes and expression indexes re-bound and rebuilt) inside one
+  statement, durable as one op 105 rewrite per member. ALTER TABLE ONLY on
+  a parent with children ("type of inherited column must be changed in
+  child tables too"), an inherited column of a child ("cannot alter
+  inherited column") and a partition key column are 42P16; a child's own
+  column recurses into its children. Each member needs a free table slot
+  for its rewrite (TableCapacity otherwise).
+- A column the same statement adds is 42703 (PostgreSQL resolves ALTER
+  TYPE before ADD COLUMN runs), instead of 0A000.
+
+### Not done
+
+- ORDER BY ... LIMIT walks the tree for single-table SELECT only: OFFSET,
+  joins and other general-engine plans still sort, and a SELECT through an
+  inheritance parent or a partitioned table does not push its WHERE into
+  the members' indexes.
+- UNIQUE constraints and composite primary keys (not indexes) keep their
+  scan checks and give WHERE no index path.
+- pg_indexes / pg_get_indexdef show an expression element as its stored
+  source text in parentheses (`(lower(email))`, `(a + b)`), not
+  PostgreSQL's deparsed form (`lower(email)`, `((a + b))`,
+  `((g)::text)`, implicit casts after ALTER COLUMN TYPE).
