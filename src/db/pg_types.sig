@@ -274,6 +274,8 @@ pub fn Types(comptime Result: type) type {
                         at += size;
                     }
                 },
+                // enum_send (domains lane): the label's bytes.
+                .enum_value => at = (Io.format(cell, false, session, out) catch return error.UnsupportedBinaryType).len,
                 // record_send (B11 wave 5, composite lane): the field count,
                 // then each field's type OID, length (-1 NULL) and binary.
                 .record => |*fields| {
@@ -416,7 +418,7 @@ pub fn Types(comptime Result: type) type {
         /// are returned in place; others are rendered into `out`.
         pub fn receiveText(bytes: []const u8, data_type: DataType, out: []u8) Error![]const u8 {
             switch (data_type) {
-                .text, .name, .json, .varchar, .bpchar, .xml => return bytes,
+                .text, .name, .json, .varchar, .bpchar, .xml, .refcursor => return bytes,
                 .jsonb, .jsonpath => {
                     if (bytes.len == 0 or bytes[0] != 1) return error.ProtocolViolation;
                     return bytes[1..];

@@ -94,7 +94,7 @@ pub fn main(init:std.process.Init) !void {
     try rejects("SELECT ROW() IN (ROW())",error.UnsupportedStatement);
     // Unqualified record payloads are rejected rather than misrepresented.
     try truth("SELECT ROW(1,2) IN (NULL)",null);
-    try rejects("SELECT ROW(ROW(1,2),3) IN (ROW(ROW(1,2),3))",error.UnsupportedStatement);
+    try truth("SELECT ROW(ROW(1,2),3) IN (ROW(ROW(1,2),3))",true);
     var primary:DB=.{};var replayed:DB=.{};var scratch:DB.ReplayScratch=.{};
     var bytes:[32768]u8=undefined;var used:usize=0;
     try primary.executeChanges("CREATE TABLE g(id INT PRIMARY KEY,a INT,b INT,member BOOLEAN GENERATED ALWAYS AS((a,b) IN ((1,2),(2,1))) STORED,absent BOOLEAN DEFAULT(ROW(1,2) NOT IN (ROW(2,1))))",&r,&bytes,&used,null,null);

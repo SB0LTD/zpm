@@ -58,6 +58,7 @@ const types = @import("types.sig");
 const storage = @import("storage.sig");
 const lexer = @import("lexer.sig");
 const role_defaults = @import("role_defaults.sig");
+const collation_module = @import("collation.sig");
 const Error = types.Error;
 
 pub const bootstrap_role: u32 = 10;
@@ -75,6 +76,8 @@ pub const class_server: u32 = 1417;
 pub const class_publication: u32 = 6104;
 pub const class_policy: u32 = 3256;
 pub const class_large_object: u32 = 2613;
+/// pg_collation (B11 wave 6: comments on collations).
+pub const class_collation: u32 = 3456;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -101,17 +104,62 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     type_acl = 101,
     /// USAGE / SELECT / UPDATE grants on a sequence.
     sequence_acl = 102,
+    // Privileges lane (B11 wave 6).
+    /// CREATE / TEMPORARY / CONNECT grants on the current database
+    /// (target `database_target`; pg_database.datacl).
+    database_acl = 103,
+    /// ALTER DEFAULT PRIVILEGES on tables, sequences, types and schemas
+    /// (pg_default_acl): see `default_objtypes`.
+    default_acl = 104,
+    // Domains lane (B11 wave 6): kinds 106-110 match the lane's change-log
+    // range.
+    /// A domain's CHECK or NOT NULL constraint (pg_constraint contypid):
+    /// `oid` the constraint OID, `target` the domain, `name` its name,
+    /// `flags` domain_constraint_* bits, text the CHECK expression (empty
+    /// for NOT NULL).
+    domain_constraint = 106,
+    // Collations lane (B11 wave 6): kind 111 matches the lane's op range.
+    /// A user collation (pg_collation row): oid, namespace (`target`),
+    /// owner, name, flags and locale segments (collation.sig).
+    collation = 111,
     _ };
+
+/// Kind numbers of the domains lane (B11 wave 6).
+pub const first_domain_kind: u8 = @intFromEnum(Kind.domain_constraint);
+pub const last_domain_kind: u8 = @intFromEnum(Kind.domain_constraint);
+/// domain_constraint flags: a NOT NULL constraint (contype 'n'; else
+/// CHECK), and NOT VALID (convalidated false).
+pub const domain_constraint_not_null: u32 = 1;
+pub const domain_constraint_not_valid: u32 = 2;
 
 /// Lowest and highest kind numbers of the privileges lane.
 pub const first_lane_kind: u8 = @intFromEnum(Kind.column_acl);
-pub const last_lane_kind: u8 = @intFromEnum(Kind.sequence_acl);
+pub const last_lane_kind: u8 = @intFromEnum(Kind.default_acl);
+
+/// The target of database grant rows: the database this store holds (the
+/// SQL layer has no OID of its own for it; pg_database's provider does).
+pub const database_target: u32 = 1;
+/// Every database belongs to the bootstrap superuser (pg_database.datdba).
+pub const database_owner: u32 = bootstrap_role;
+/// pg_language OIDs: the trusted languages carry USAGE grants in
+/// database_acl rows keyed by their OID (lanacl); internal is untrusted.
+pub const language_internal: u32 = 12;
+pub const language_sql: u32 = 14;
+pub const language_plpgsql: u32 = 13002;
+
+/// The privileges a database_acl row's target accepts: CREATE, TEMPORARY
+/// and CONNECT on the database, USAGE on a trusted language.
+pub fn sharedAclPrivileges(target: u32) u32 {
+    if (target == database_target) return database_privileges;
+    if (target == language_sql or target == language_plpgsql) return priv_usage;
+    return 0;
+}
 
 /// Grant rows (acl, schema_acl, column_acl, type_acl, sequence_acl): `sub`
 /// is 0 for a grant issued by the object owner (`owner` holds the owner) and
 /// the grantor's OID for a delegated grant (`owner` holds the grantor too).
 pub fn grantRow(kind: Kind) bool {
-    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl;
+    return kind == .acl or kind == .schema_acl or kind == .column_acl or kind == .type_acl or kind == .sequence_acl or kind == .database_acl;
 }
 
 /// Marks the owner's own row (grantee = grantor = owner, sub 0) of a grant
@@ -188,6 +236,29 @@ pub fn defaultAclFlags(kind: Kind, namespace: u32) u32 {
     return if (kind == .routine_default_acl) (if (namespace == 0) priv_execute | routine_default_public else 0) else large_object_privileges;
 }
 
+/// pg_default_acl.defaclobjtype values of the default_acl kind (ALTER
+/// DEFAULT PRIVILEGES ... ON TABLES / SEQUENCES / TYPES / SCHEMAS). A parent
+/// row (oid: the pg_default_acl OID, grantee: the owner) keeps its objtype
+/// in its one text byte; a grantee row keeps it in its oid.
+pub const default_objtypes = "rSTn";
+
+pub fn defaultObjtype(code: u32) bool {
+    for (default_objtypes) |known| if (code == known) return true;
+    return false;
+}
+
+/// The privileges ALTER DEFAULT PRIVILEGES may name per objtype.
+pub fn objtypePrivileges(objtype: u8) u32 {
+    return switch (objtype) {
+        'r' => table_privileges,
+        'S' => sequence_privileges,
+        'T' => type_privileges,
+        'n' => schema_privileges,
+        'f' => priv_execute,
+        else => 0,
+    };
+}
+
 pub fn publicationMembership(kind: Kind) bool {
     return kind == .publication_table or kind == .publication_schema;
 }
@@ -216,6 +287,65 @@ pub const EnumLabels = struct {
 };
 
 pub const EncodedEnumLabels = struct { bytes: usize, count: u16 };
+
+/// One enum label with its pg_enum OID, immutable sort key (enum values
+/// carry it; domains lane, B11 wave 6) and enumsortorder.
+pub const EnumLabel = struct { label: []const u8, oid: u32, key: u64, order: f32 };
+
+/// Version-2 enum labels (after ALTER TYPE ... ADD / RENAME VALUE) follow
+/// each label with its OID u32, sort key u64 and enumsortorder bits u32
+/// (little-endian); version 1 derives them from the label's rank.
+pub const enum_label_extra: usize = 16;
+
+/// The sort key of a version-1 label (rank from 1).
+pub fn enumRankKey(rank: u32) u64 {
+    return @as(u64, rank) << 32;
+}
+
+fn littleWord(comptime T: type, raw: []const u8) T {
+    var value: T = 0;
+    for (raw[0..@sizeOf(T)], 0..) |byte, index| value |= @as(T, byte) << @intCast(index * 8);
+    return value;
+}
+
+/// Iterates the labels of an enum version that passed validation, in sort
+/// order.
+pub const EnumEntries = struct {
+    bytes: []const u8,
+    version: u8,
+    type_oid: u32,
+    rank: u32 = 0,
+
+    pub fn next(self: *EnumEntries) ?EnumLabel {
+        if (self.bytes.len == 0) return null;
+        const len: usize = self.bytes[0];
+        const label = self.bytes[1..][0..len];
+        self.rank += 1;
+        if (self.version == 1) {
+            self.bytes = self.bytes[len + 1 ..];
+            return .{ .label = label, .oid = self.type_oid + 1 + self.rank, .key = enumRankKey(self.rank), .order = @floatFromInt(self.rank) };
+        }
+        const tail = self.bytes[1 + len ..];
+        self.bytes = tail[enum_label_extra..];
+        return .{ .label = label, .oid = littleWord(u32, tail[0..4]), .key = littleWord(u64, tail[4..12]), .order = @bitCast(littleWord(u32, tail[12..16])) };
+    }
+};
+
+/// Appends one version-2 label entry.
+pub fn appendEnumEntry(output: []u8, used: *usize, entry: EnumLabel) Error!void {
+    const length = 1 + entry.label.len + enum_label_extra;
+    if (entry.label.len > enum_label_bytes) return error.InvalidName;
+    if (length > output.len - used.*) return error.TextCapacity;
+    const out = output[used.*..][0..length];
+    out[0] = @intCast(entry.label.len);
+    @memcpy(out[1..][0..entry.label.len], entry.label);
+    const tail = out[1 + entry.label.len ..];
+    for (0..4) |index| tail[index] = @truncate(entry.oid >> @intCast(index * 8));
+    for (0..8) |index| tail[4 + index] = @truncate(entry.key >> @intCast(index * 8));
+    const order: u32 = @bitCast(entry.order);
+    for (0..4) |index| tail[12 + index] = @truncate(order >> @intCast(index * 8));
+    used.* += length;
+}
 
 pub const CompositeField = struct { name: []const u8, oid: u32, typmod: i32 };
 
@@ -305,14 +435,46 @@ pub const DomainComparison = enum(u8) {
 };
 
 pub const Domain = struct {
+    /// The values' type: int2/int4/int8 in version 1; any value type in
+    /// version 2 (through base domains).
     base: types.Type = .unknown,
     not_null: bool = false,
+    /// Version 1's single integer CHECK (VALUE op bound).
     comparison: DomainComparison = .none,
     bound: i64 = 0,
+    // Version 2 (domains lane, B11 wave 6): constraints are
+    // domain_constraint objects; the text holds the array name, then
+    // (from `split`) the DEFAULT expression.
+    version: u8 = 1,
+    /// typbasetype: a built-in type, an enum or composite type, or another
+    /// domain.
+    base_oid: u32 = 0,
+    /// typtypmod: the declared typmod of `base_oid` (-1 none).
+    base_typmod: i32 = -1,
+    /// The values' typmod: the base's through base domains (an enum or
+    /// composite base: its type OID).
+    typmod: i32 = -1,
+    /// typcollation set by COLLATE (0: the base type's).
+    collation: u32 = 0,
+
+    /// typbasetype of either version.
+    pub fn baseOid(self: *const Domain) u32 {
+        if (self.version == 1) return types.typeOid(types.dataTypeOf(self.base));
+        return self.base_oid;
+    }
 };
 
 pub fn domainBase(base: types.Type) bool {
     return base == .int2 or base == .int4 or base == .int8;
+}
+
+/// A version-2 domain's value type and typmod: a built-in scalar or array
+/// type with a valid typmod, or a composite type (record with its OID).
+pub fn domainValueType(comptime config: types.Config, ty: types.Type, typmod: i32) bool {
+    const data_type = types.dataTypeOf(ty);
+    if (types.typeOfData(data_type) != ty or ty == .unknown or ty == .void or ty == .mysql_bigint_unsigned) return false;
+    if (types.pseudoColumn(ty, typmod)) return false;
+    return types.validTypeTypmod(config, data_type, typmod);
 }
 
 /// Role attributes (pg_authid booleans).
@@ -349,6 +511,10 @@ pub const priv_schema_create: u32 = 1 << 9;
 pub const priv_maintain: u32 = 1 << 14;
 pub const priv_temporary: u32 = 1 << 10;
 pub const priv_connect: u32 = 1 << 11;
+/// ACL_SET and ACL_ALTER_SYSTEM (parameters, PostgreSQL 15+).
+pub const priv_set: u32 = 1 << 12;
+pub const priv_alter_system: u32 = 1 << 13;
+pub const database_privileges: u32 = priv_create | priv_temporary | priv_connect;
 pub const table_privileges: u32 = priv_insert | priv_select | priv_update | priv_delete | priv_truncate | priv_references | priv_trigger | priv_maintain;
 /// ACL_USAGE (sequences, schemas, types) and the per-kind privilege sets.
 pub const priv_usage: u32 = priv_schema_usage;
@@ -366,14 +532,15 @@ pub fn kindPrivileges(kind: Kind) u32 {
         .sequence_acl => sequence_privileges,
         .schema_acl => schema_privileges,
         .type_acl => type_privileges,
+        .database_acl => database_privileges,
         else => 0,
     };
 }
 
 /// aclitem letters in PostgreSQL's ACL_ALL_RIGHTS_STR order (acl.h):
 /// a r w d D x t X U C T c s A m.
-pub const acl_letter_bits = [_]u32{ priv_insert, priv_select, priv_update, priv_delete, priv_truncate, priv_references, priv_trigger, priv_execute, priv_usage, priv_create, priv_maintain };
-pub const acl_letters = "arwdDxtXUCm";
+pub const acl_letter_bits = [_]u32{ priv_insert, priv_select, priv_update, priv_delete, priv_truncate, priv_references, priv_trigger, priv_execute, priv_usage, priv_create, priv_temporary, priv_connect, priv_set, priv_alter_system, priv_maintain };
+pub const acl_letters = "arwdDxtXUCTcsAm";
 
 /// Writes the aclitem privilege letters of `flags` with `*` after each
 /// privilege whose grant option `options` holds.
@@ -462,7 +629,7 @@ pub const GranteeKind = enum(u8) { name, public, current_user, session_user, cur
 pub const Grantee = struct { kind: GranteeKind = .name, name: Ident = .{} };
 
 /// What a privilege GRANT / REVOKE names after ON (privileges lane).
-pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences };
+pub const GrantObject = enum(u8) { table, sequence, schema, domain, type_name, all_tables, all_sequences, database, language };
 
 /// `GRANT SELECT (a, b), UPDATE (c)`: one entry per (privilege, column).
 pub const ColumnGrant = struct { privileges: u32 = 0, column: Ident = .{} };
@@ -499,6 +666,9 @@ pub const Grant = struct {
     cascade: bool = false,
     /// REVOKE INHERIT / SET OPTION FOR role (PostgreSQL 16+).
     revoke_option: RevokeOption = .none,
+    /// ALTER DEFAULT PRIVILEGES ... ON TABLES ('r'), SEQUENCES ('S'),
+    /// TYPES ('T') or SCHEMAS ('n'): pg_default_acl.defaclobjtype.
+    default_objtype: u8 = 0,
 };
 
 pub const RevokeOption = enum(u8) { none, inherit, set };
@@ -526,9 +696,15 @@ pub const TableSecurity = struct {
     if_exists: bool = false,
     action: SecurityAction = .enable,
     owner: Grantee = .{},
+    /// The statement's relation kind for OWNER TO (privileges lane, wave
+    /// 6): 0 ALTER TABLE (any relation), 'S' ALTER SEQUENCE, 'v' ALTER
+    /// VIEW, 'm' ALTER MATERIALIZED VIEW.
+    relkind: u8 = 0,
 };
 
-pub const CommentTarget = enum { table, view, materialized_view, sequence, index, foreign_table, column, schema, role, policy, fdw, server, publication, extension, large_object };
+pub const CommentTarget = enum { table, view, materialized_view, sequence, index, foreign_table, column, schema, role, policy, fdw, server, publication, extension, large_object,
+    // B11 wave 6 (collations lane).
+    collation };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -577,7 +753,27 @@ pub const Statistics = struct {
     if_not_exists: bool,
 };
 pub const AlterStatistics = struct { name: Qualified, if_exists: bool, target: i32 };
-pub const CreateDomain = struct { name: Qualified, spec: Domain };
+/// CREATE DOMAIN: `body` spans what follows the name (the main parser's
+/// parseDomainAt reads it; domains lane, B11 wave 6).
+pub const CreateDomain = struct { name: Qualified, body: Span };
+/// ALTER DOMAIN (domains lane, B11 wave 6).
+pub const AlterDomain = struct {
+    name: Qualified,
+    action: union(enum) {
+        set_default: Span,
+        drop_default,
+        set_not_null,
+        drop_not_null,
+        /// ADD [CONSTRAINT name] CHECK (expression) | NOT NULL [NOT VALID].
+        add_constraint: struct { name: ?Ident = null, check: ?Span = null, not_valid: bool = false },
+        drop_constraint: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
+        validate_constraint: Ident,
+        rename_constraint: struct { from: Ident, to: Ident },
+        rename: Ident,
+        owner: Grantee,
+        set_schema: Ident,
+    },
+};
 pub const LargeObjectDefaults = struct {
     owners: [list_capacity]Grantee = @splat(.{}),
     count: usize = 0,
@@ -586,11 +782,77 @@ pub const LargeObjectDefaults = struct {
     revoke: bool = false,
     grant: Grant = .{},
 };
+/// DROP OWNED BY roles [CASCADE | RESTRICT] and REASSIGN OWNED BY roles TO
+/// role (privileges lane, wave 6).
+pub const Owned = struct {
+    roles: [list_capacity]Grantee = @splat(.{}),
+    count: usize = 0,
+    new_owner: Grantee = .{},
+    cascade: bool = false,
+};
 pub const CreateEnum = struct { name: Qualified, labels: Span };
 pub const CreateComposite = struct { name: Qualified, fields: Span };
+/// One ALTER TYPE attribute action (B11 wave 6, records lane): ADD
+/// ATTRIBUTE (`type_span`: the attribute name and its type), DROP ATTRIBUTE
+/// [IF EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (`type_span`: the type)
+/// and RENAME ATTRIBUTE ... TO; CASCADE / RESTRICT are accepted (typed
+/// tables do not exist here).
+pub const AttributeAction = struct {
+    kind: enum { add, drop, alter, rename } = .add,
+    name: Ident = .{},
+    new_name: Ident = .{},
+    type_span: Span = .{},
+    if_exists: bool = false,
+};
+/// ALTER TYPE name { action [, ...] | RENAME TO | OWNER TO | SET SCHEMA }
+/// (records lane), and an enum's ADD VALUE [IF NOT EXISTS] 'v' [BEFORE |
+/// AFTER 'w'] and RENAME VALUE 'v' TO 'w' (domains lane: `label`,
+/// `new_label`, `neighbor`; string literals decoded at execution).
+pub const AlterType = struct {
+    name: Qualified = .{},
+    form: enum { attributes, rename, owner, schema, add_value, rename_value } = .attributes,
+    actions: [list_capacity]AttributeAction = @splat(.{}),
+    count: usize = 0,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+    label: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    new_label: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    neighbor: ?lexer.Quoted = null,
+    before: bool = false,
+    if_not_exists: bool = false,
+};
 pub const DropTypes = struct { names: [list_capacity]Qualified = @splat(.{}), count: usize = 0, if_exists: bool = false,
     /// DROP TYPE ... CASCADE (composite lane: dependents decide).
     cascade: bool = false };
+
+/// CREATE / ALTER / DROP COLLATION (B11 wave 6, collations lane).
+pub const CollationOptionValue = struct {
+    kind: enum { absent, bare, name, string, number } = .absent,
+    name: Ident = .{},
+    string: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    span: Span = .{},
+};
+pub const CreateCollation = struct {
+    name: Qualified = .{},
+    if_not_exists: bool = false,
+    /// FROM existing_collation (or the `from` option).
+    from: ?Qualified = null,
+    from_value: CollationOptionValue = .{},
+    provider: CollationOptionValue = .{},
+    locale: CollationOptionValue = .{},
+    lc_collate: CollationOptionValue = .{},
+    lc_ctype: CollationOptionValue = .{},
+    deterministic: CollationOptionValue = .{},
+    rules: CollationOptionValue = .{},
+    version: CollationOptionValue = .{},
+};
+pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version };
+pub const AlterCollation = struct {
+    name: Qualified = .{},
+    action: AlterCollationAction = .rename,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+};
 
 pub const Statement = union(enum) {
     create_role: RoleSpec,
@@ -618,9 +880,17 @@ pub const Statement = union(enum) {
     create_extension: Named,
     create_domain: CreateDomain,
     drop_domain: DropTypes,
+    alter_domain: AlterDomain,
     create_enum: CreateEnum,
     create_composite: CreateComposite,
     drop_type: DropTypes,
+    create_collation: CreateCollation,
+    alter_collation: AlterCollation,
+    drop_collation: DropTypes,
+    drop_owned: Owned,
+    reassign_owned: Owned,
+    /// B11 wave 6 (records lane).
+    alter_type: AlterType,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -636,6 +906,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
     var p: Parser = .{ .tokens = .{ .source = source, .text_limit = text_bytes, .dialect = dialect }, .source = source, .name_bytes = name_bytes };
     try p.advance();
     if (try p.take("create")) {
+        if (dialect == .postgres and try p.take("collation")) return .{ .create_collation = try p.createCollation() };
         if (try p.take("domain")) return .{ .create_domain = try p.createDomain() };
         if (try p.take("type")) {
             // Enum literals are checked against the PostgreSQL label limit
@@ -695,14 +966,49 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
             return .{ .alter_schema_owner = .{ .name = name, .owner = owner } };
         }
         if (dialect == .postgres and try p.take("statistics")) return .{ .alter_statistics = try p.alterStatistics() };
+        if (dialect == .postgres and try p.take("collation")) return .{ .alter_collation = try p.alterCollation() };
+        if (dialect == .postgres and try p.take("type")) return .{ .alter_type = try p.alterType() };
+        if (dialect == .postgres and try p.take("domain")) return .{ .alter_domain = try p.alterDomain() };
+        if (dialect == .postgres and try p.take("type")) {
+            // Enum values and type identity (domains lane); other ALTER
+            // TYPE forms stay 0A000.
+            p.tokens.text_limit = source.len;
+            return .{ .alter_type = try p.alterType() };
+        }
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
         if (try p.take("table")) return p.tableSecurity();
+        // ALTER SEQUENCE / VIEW / MATERIALIZED VIEW ... OWNER TO (other
+        // forms belong to the main parser).
+        if (dialect == .postgres) {
+            const relkind: u8 = if (try p.take("sequence")) 'S' else if (try p.take("view")) 'v' else if (try p.take("materialized")) blk: {
+                if (!try p.take("view")) return null;
+                break :blk 'm';
+            } else return null;
+            return p.relationOwner(relkind);
+        }
         return null;
     }
+    if (dialect == .postgres and try p.take("reassign")) {
+        try p.expect("owned");
+        var out: Owned = .{};
+        try p.ownedRoles(&out);
+        try p.expect("to");
+        out.new_owner = try p.grantee();
+        try p.finish();
+        return .{ .reassign_owned = out };
+    }
     if (try p.take("drop")) {
+        if (dialect == .postgres and try p.take("owned")) {
+            var out: Owned = .{};
+            try p.ownedRoles(&out);
+            out.cascade = try p.dropBehavior();
+            try p.finish();
+            return .{ .drop_owned = out };
+        }
         if (dialect == .postgres and try p.take("statistics")) return .{ .drop_statistics = try p.dropQualifiedList() };
+        if (dialect == .postgres and try p.take("collation")) return .{ .drop_collation = try p.dropQualifiedList() };
         if (try p.take("domain")) return .{ .drop_domain = try p.dropQualifiedList() };
         if (try p.take("type")) return .{ .drop_type = try p.dropQualifiedList() };
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .drop_role = try p.dropList() };
@@ -847,39 +1153,184 @@ const Parser = struct {
         return op;
     }
 
+    /// CREATE DOMAIN name: the rest of the statement is its body.
     fn createDomain(self: *Parser) Error!CreateDomain {
         const name = try self.qualified();
-        _ = try self.take("as");
-        var spec: Domain = .{};
-        if (try self.take("smallint") or try self.take("int2")) {
-            spec.base = .int2;
-        } else if (try self.take("integer") or try self.take("int") or try self.take("int4")) {
-            spec.base = .int4;
-        } else if (try self.take("bigint") or try self.take("int8")) {
-            spec.base = .int8;
-        } else return error.UnsupportedStatement;
-        var null_seen = false;
+        const start = self.current.start - self.current.prefix;
+        var end = start;
         while (!self.atEnd()) {
-            if (!null_seen and (self.word("null") or self.word("not"))) {
-                spec.not_null = try self.take("not");
-                try self.expect("null");
-                null_seen = true;
-            } else if (spec.comparison == .none and try self.take("check")) {
-                try self.expectSymbol(.lparen);
-                const value_first = try self.take("value");
-                if (!value_first) spec.bound = try self.domainInteger();
-                spec.comparison = try self.domainComparison();
-                if (value_first) {
-                    spec.bound = try self.domainInteger();
-                } else {
-                    try self.expect("value");
-                    spec.comparison = spec.comparison.reverse();
-                }
-                if (!try self.takeSymbol(.rparen)) return error.UnsupportedStatement;
-            } else return error.UnsupportedStatement;
+            end = self.current.end + self.current.suffix;
+            try self.advance();
         }
         try self.finish();
-        return .{ .name = name, .spec = spec };
+        if (end == start) return error.Syntax;
+        return .{ .name = name, .body = .{ .start = start, .len = end - start } };
+    }
+
+    /// The rest of the statement as a span (SET DEFAULT's expression).
+    fn rest(self: *Parser) Error!Span {
+        const start = self.current.start - self.current.prefix;
+        var end = start;
+        while (!self.atEnd()) {
+            end = self.current.end + self.current.suffix;
+            try self.advance();
+        }
+        try self.finish();
+        if (end == start) return error.Syntax;
+        return .{ .start = start, .len = end - start };
+    }
+
+    /// ALTER DOMAIN name action (PostgreSQL's AlterDomainStmt forms).
+    fn alterDomain(self: *Parser) Error!AlterDomain {
+        var out: AlterDomain = .{ .name = try self.qualified(), .action = .drop_default };
+        if (try self.take("set")) {
+            if (try self.take("default")) {
+                out.action = .{ .set_default = try self.rest() };
+                return out;
+            }
+            if (try self.take("not")) {
+                try self.expect("null");
+                out.action = .set_not_null;
+            } else if (try self.take("schema")) {
+                out.action = .{ .set_schema = try self.ident() };
+            } else return error.Syntax;
+        } else if (try self.take("drop")) {
+            if (try self.take("default")) {
+                out.action = .drop_default;
+            } else if (try self.take("not")) {
+                try self.expect("null");
+                out.action = .drop_not_null;
+            } else if (try self.take("constraint")) {
+                const conditional = try self.ifExists();
+                out.action = .{ .drop_constraint = .{ .name = try self.ident(), .if_exists = conditional, .cascade = try self.dropBehavior() } };
+            } else return error.Syntax;
+        } else if (try self.take("add")) {
+            var name: ?Ident = null;
+            if (try self.take("constraint")) name = try self.ident();
+            if (try self.take("check")) {
+                const check = try self.parenthesized();
+                var not_valid = false;
+                if (try self.take("not")) {
+                    try self.expect("valid");
+                    not_valid = true;
+                } else if (self.word("no")) return error.InvalidObjectDefinition;
+                out.action = .{ .add_constraint = .{ .name = name, .check = check, .not_valid = not_valid } };
+            } else if (try self.take("not")) {
+                try self.expect("null");
+                var not_valid = false;
+                if (try self.take("not")) {
+                    try self.expect("valid");
+                    not_valid = true;
+                }
+                out.action = .{ .add_constraint = .{ .name = name, .not_valid = not_valid } };
+            } else if (self.word("unique") or self.word("primary") or self.word("exclude") or self.word("foreign") or self.word("references")) {
+                return error.Syntax;
+            } else return error.Syntax;
+        } else if (try self.take("validate")) {
+            try self.expect("constraint");
+            out.action = .{ .validate_constraint = try self.ident() };
+        } else if (try self.take("rename")) {
+            if (try self.take("constraint")) {
+                const from = try self.ident();
+                try self.expect("to");
+                out.action = .{ .rename_constraint = .{ .from = from, .to = try self.ident() } };
+            } else {
+                try self.expect("to");
+                out.action = .{ .rename = try self.ident() };
+            }
+        } else if (try self.take("owner")) {
+            try self.expect("to");
+            const owner = try self.grantee();
+            if (owner.kind == .public) return error.Syntax;
+            out.action = .{ .owner = owner };
+        } else return error.Syntax;
+        try self.finish();
+        return out;
+    }
+
+    /// CREATE COLLATION [IF NOT EXISTS] name (option [= value] [, ...]) |
+    /// FROM existing (gram.y CreateCollationStmt / def_list). Options are
+    /// checked for duplicates and names here (42601); their values are the
+    /// engine's to check.
+    fn createCollation(self: *Parser) Error!CreateCollation {
+        var out: CreateCollation = .{ .if_not_exists = try self.ifNotExists() };
+        out.name = try self.qualified();
+        if (try self.take("from")) {
+            out.from = try self.qualified();
+            try self.finish();
+            return out;
+        }
+        try self.expectSymbol(.lparen);
+        while (true) {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            var option: [16]u8 = undefined;
+            const raw = self.current.raw(self.source);
+            const quoted = self.current.kind == .quoted_word;
+            const option_len = @min(raw.len, option.len);
+            for (raw[0..option_len], 0..) |byte, index| option[index] = if (quoted) byte else types.lower(byte);
+            const known = option_len == raw.len;
+            const name = option[0..option_len];
+            try self.advance();
+            const slot: *CollationOptionValue = if (!known) return error.Syntax else if (types.same(name, "provider")) &out.provider else if (types.same(name, "locale")) &out.locale else if (types.same(name, "lc_collate")) &out.lc_collate else if (types.same(name, "lc_ctype")) &out.lc_ctype else if (types.same(name, "deterministic")) &out.deterministic else if (types.same(name, "rules")) &out.rules else if (types.same(name, "version")) &out.version else if (types.same(name, "from")) &out.from_value else return error.Syntax;
+            if (slot.kind != .absent) return error.Syntax;
+            slot.* = .{ .kind = .bare };
+            if (try self.takeSymbol(.eq)) {
+                const token = self.current;
+                switch (token.kind) {
+                    // def_arg: any word, reserved ones (true, false) too.
+                    .word => {
+                        if (token.len > self.name_bytes) return error.NameCapacity;
+                        slot.* = .{ .kind = .name, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } };
+                        try self.advance();
+                    },
+                    .quoted_word => slot.* = .{ .kind = .name, .name = try self.ident() },
+                    .string => slot.* = .{ .kind = .string, .string = try self.string() },
+                    .integer, .decimal => {
+                        slot.* = .{ .kind = .number, .span = .{ .start = token.start, .len = token.end - token.start } };
+                        try self.advance();
+                    },
+                    .symbol => {
+                        // A signed number (def_arg NumericOnly).
+                        if (!self.symbol(.minus) and !self.symbol(.plus)) return error.Syntax;
+                        const start = token.start;
+                        try self.advance();
+                        if (self.current.kind != .integer and self.current.kind != .decimal) return error.Syntax;
+                        slot.* = .{ .kind = .number, .span = .{ .start = start, .len = self.current.end - start } };
+                        try self.advance();
+                    },
+                    else => return error.Syntax,
+                }
+            }
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+        try self.finish();
+        return out;
+    }
+
+    /// ALTER COLLATION name RENAME TO new | OWNER TO role | SET SCHEMA s |
+    /// REFRESH VERSION.
+    fn alterCollation(self: *Parser) Error!AlterCollation {
+        var out: AlterCollation = .{ .name = try self.qualified() };
+        if (try self.take("rename")) {
+            try self.expect("to");
+            out.action = .rename;
+            out.new_name = try self.ident();
+        } else if (try self.take("owner")) {
+            try self.expect("to");
+            out.action = .owner;
+            out.owner = try self.grantee();
+            if (out.owner.kind == .public) return error.Syntax;
+        } else if (try self.take("set")) {
+            try self.expect("schema");
+            out.action = .set_schema;
+            out.new_name = try self.ident();
+        } else if (try self.take("refresh")) {
+            try self.expect("version");
+            out.action = .refresh_version;
+        } else return error.Syntax;
+        try self.finish();
+        return out;
     }
 
     fn createType(self: *Parser) Error!Statement {
@@ -904,6 +1355,121 @@ const Parser = struct {
         try self.expectSymbol(.rparen);
         try self.finish();
         return .{ .start = start, .len = end - start };
+    }
+
+    /// ALTER TYPE's forms (records lane).
+    fn alterType(self: *Parser) Error!AlterType {
+        var out: AlterType = .{ .name = try self.qualified() };
+        if (try self.take("rename")) {
+            if (try self.take("to")) {
+                out.form = .rename;
+                out.new_name = try self.ident();
+                try self.finish();
+                return out;
+            }
+            // RENAME VALUE 'v' TO 'w' (domains lane: enums).
+            if (try self.take("value")) {
+                out.form = .rename_value;
+                out.label = try self.string();
+                try self.expect("to");
+                out.new_label = try self.string();
+                try self.finish();
+                return out;
+            }
+            if (!try self.take("attribute")) return error.Syntax;
+            out.actions[0] = .{ .kind = .rename, .name = try self.ident() };
+            try self.expect("to");
+            out.actions[0].new_name = try self.ident();
+            out.count = 1;
+            try self.behavior();
+            try self.finish();
+            return out;
+        }
+        if (try self.take("owner")) {
+            try self.expect("to");
+            out.form = .owner;
+            out.owner = try self.grantee();
+            // PUBLIC is no role (42704).
+            if (out.owner.kind == .public) return error.UndefinedObject;
+            try self.finish();
+            return out;
+        }
+        if (try self.take("set")) {
+            if (!try self.take("schema")) return error.UnsupportedStatement;
+            out.form = .schema;
+            out.new_name = try self.ident();
+            try self.finish();
+            return out;
+        }
+        while (true) {
+            if (out.count == list_capacity) return error.ProgramLimitExceeded;
+            var action: AttributeAction = .{};
+            if (try self.take("add")) {
+                // ADD VALUE (domains lane: enums) stands alone.
+                if (out.count == 0 and try self.take("value")) {
+                    out.form = .add_value;
+                    out.if_not_exists = try self.ifNotExists();
+                    out.label = try self.string();
+                    if (try self.take("before")) {
+                        out.before = true;
+                        out.neighbor = try self.string();
+                    } else if (try self.take("after")) out.neighbor = try self.string();
+                    try self.finish();
+                    return out;
+                }
+                try self.expect("attribute");
+                const start = self.current.start;
+                action.name = try self.ident();
+                action.type_span = try self.attributeType(start);
+            } else if (try self.take("drop")) {
+                try self.expect("attribute");
+                if (try self.take("if")) {
+                    try self.expect("exists");
+                    action.if_exists = true;
+                }
+                action.kind = .drop;
+                action.name = try self.ident();
+            } else if (try self.take("alter")) {
+                try self.expect("attribute");
+                action.kind = .alter;
+                action.name = try self.ident();
+                if (try self.take("set")) try self.expect("data");
+                try self.expect("type");
+                action.type_span = try self.attributeType(self.current.start);
+            } else return error.Syntax;
+            try self.behavior();
+            out.actions[out.count] = action;
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.finish();
+        return out;
+    }
+
+    /// The text of an attribute's type from `start` up to the next `,`,
+    /// CASCADE, RESTRICT or the end (COLLATE is 0A000: composite fields
+    /// carry no collation here).
+    fn attributeType(self: *Parser, start: usize) Error!Span {
+        var depth: usize = 0;
+        var end = start;
+        while (!self.atEnd()) {
+            if (depth == 0 and (self.symbol(.comma) or self.word("cascade") or self.word("restrict"))) break;
+            if (depth == 0 and self.word("collate")) return error.UnsupportedStatement;
+            if (self.symbol(.lparen)) depth += 1;
+            if (self.symbol(.rparen)) {
+                if (depth == 0) return error.Syntax;
+                depth -= 1;
+            }
+            end = self.current.end;
+            try self.advance();
+        }
+        if (end == start) return error.Syntax;
+        return .{ .start = start, .len = end - start };
+    }
+
+    /// CASCADE / RESTRICT after an attribute action.
+    fn behavior(self: *Parser) Error!void {
+        if (!try self.take("cascade")) _ = try self.take("restrict");
     }
 
     fn compositeBody(self: *Parser) Error!Span {
@@ -1214,6 +1780,30 @@ const Parser = struct {
 
     /// ALTER TABLE ... {ENABLE|DISABLE|FORCE|NO FORCE} ROW LEVEL SECURITY
     /// or OWNER TO; null for every other ALTER TABLE.
+    /// `[IF EXISTS] name OWNER TO role`; null for any other form.
+    /// `BY role [, ...]` of DROP / REASSIGN OWNED.
+    fn ownedRoles(self: *Parser, out: *Owned) Error!void {
+        try self.expect("by");
+        while (true) {
+            if (out.count == list_capacity) return error.ProgramLimitExceeded;
+            out.roles[out.count] = try self.grantee();
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+    }
+
+    fn relationOwner(self: *Parser, relkind: u8) Error!?Statement {
+        var out: TableSecurity = .{ .action = .owner, .relkind = relkind };
+        out.if_exists = self.ifExists() catch return null;
+        out.table = self.qualified() catch return null;
+        if (!(self.take("owner") catch return null)) return null;
+        try self.expect("to");
+        out.owner = try self.grantee();
+        if (out.owner.kind == .public) return error.Syntax;
+        try self.finish();
+        return .{ .table_security = out };
+    }
+
     fn tableSecurity(self: *Parser) Error!?Statement {
         var out: TableSecurity = .{ .if_exists = try self.ifExists() };
         _ = try self.take("only");
@@ -1306,7 +1896,7 @@ const Parser = struct {
         out.revoke = try self.take("revoke");
         if (!out.revoke) try self.expect("grant");
         out.grant = try self.grant(out.revoke, true, true);
-        if (out.schema_count != 0 and !out.grant.routine_defaults) return error.InvalidGrantOperation;
+        if (out.schema_count != 0 and !out.grant.routine_defaults and out.grant.default_objtype == 0) return error.InvalidGrantOperation;
         return out;
     }
 
@@ -1370,16 +1960,31 @@ const Parser = struct {
         if (try self.take("on")) {
             out.schema = try self.take("schema");
             out.routine_defaults = defaults and (try self.take("functions") or try self.take("routines"));
-            const large_object = !out.schema and postgres and try self.take("large");
-            if (defaults and !large_object and !out.routine_defaults) return error.UnsupportedStatement;
+            // ALTER DEFAULT PRIVILEGES ... ON TABLES / SEQUENCES / TYPES /
+            // SCHEMAS (privileges lane, wave 6): privilege types are checked
+            // at execution, after the grantees resolve.
+            if (defaults and !out.schema and !out.routine_defaults) {
+                out.default_objtype = if (try self.take("tables")) 'r' else if (try self.take("sequences")) 'S' else if (try self.take("types")) 'T' else if (try self.take("schemas")) 'n' else 0;
+            }
+            const large_object = !out.schema and out.default_objtype == 0 and postgres and try self.take("large");
+            if (defaults and !large_object and !out.routine_defaults and out.default_objtype == 0) return error.UnsupportedStatement;
             if (large_object) try self.expect(if (defaults) "objects" else "object");
-            if (!out.schema and !large_object and !out.routine_defaults) {
+            if (out.default_objtype != 0) {
+                if (out.membership) return error.Syntax;
+                if (!only_privileges and !all) return error.Syntax;
+                out.privileges = privileges;
+                out.all_privileges = all;
+            } else if (!out.schema and !large_object and !out.routine_defaults) {
                 if (postgres and try self.take("sequence")) {
                     out.object = .sequence;
                 } else if (postgres and try self.take("domain")) {
                     out.object = .domain;
                 } else if (postgres and try self.take("type")) {
                     out.object = .type_name;
+                } else if (postgres and try self.take("database")) {
+                    out.object = .database;
+                } else if (postgres and try self.take("language")) {
+                    out.object = .language;
                 } else if (postgres and self.word("all")) {
                     try self.advance();
                     if (try self.take("tables")) {
@@ -1395,8 +2000,10 @@ const Parser = struct {
             }
             if (out.schema) out.object = .schema;
             if (!only_privileges and !all) return error.Syntax;
-            if (out.column_count != 0 and (large_object or out.routine_defaults or out.object != .table)) return error.InvalidGrantOperation;
-            if (large_object) {
+            if (out.column_count != 0 and (large_object or out.routine_defaults or out.default_objtype != 0 or out.object != .table)) return error.InvalidGrantOperation;
+            if (out.default_objtype != 0) {
+                // Privileges kept above; no object names follow.
+            } else if (large_object) {
                 if (out.membership) return error.Syntax;
                 if (privileges & ~large_object_privileges != 0) return error.InvalidGrantOperation;
                 out.privileges = if (all) large_object_privileges else privileges;
@@ -1415,7 +2022,7 @@ const Parser = struct {
             } else if (out.object == .table) {
                 _ = try self.take("table");
             }
-            if (!large_object and !out.routine_defaults) {
+            if (!large_object and !out.routine_defaults and out.default_objtype == 0) {
                 // Privilege types are validated per object at execution
                 // (0LP01 after the objects and grantees resolve).
                 out.privileges = privileges;
@@ -1535,6 +2142,9 @@ const Parser = struct {
         } else if (try self.take("extension")) {
             out.target = .extension;
             out.object = .{ .name = try self.ident() };
+        } else if (try self.take("collation")) {
+            out.target = .collation;
+            out.object = try self.qualified();
         } else return error.UnsupportedStatement;
         try self.expect("is");
         if (self.current.kind == .word and self.current.isWord("NULL")) {
@@ -1717,16 +2327,17 @@ pub const Cursor = struct {
 
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
-    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind);
+    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
+        kind == .domain_constraint;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind);
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation;
 }
 
 fn scoped(kind: Kind) bool {
-    return kind == .policy or kind == .statistics or userType(kind);
+    return kind == .policy or kind == .statistics or userType(kind) or kind == .collation;
 }
 
 pub fn Objects(comptime config: types.Config) type {
@@ -1767,6 +2378,11 @@ pub fn Objects(comptime config: types.Config) type {
             domain: Domain = .{},
             enum_label_count: u16 = 0,
             composite_field_count: u16 = 0,
+            /// Enum layout version (2: explicit label OIDs, keys and sort
+            /// orders) and, in version 2, the OID range the type took at
+            /// CREATE (type, array, original labels; domains lane).
+            enum_version: u8 = 1,
+            enum_width: u32 = 0,
 
             pub fn largeObjectLength(self: *const Object) u64 {
                 if (comptime text_capacity < 8) return 0;
@@ -1783,17 +2399,29 @@ pub fn Objects(comptime config: types.Config) type {
 
             pub fn oidWidth(self: *const Object) u32 {
                 if (self.kind == .composite_type) return 3;
+                if (self.kind == .enum_type and self.enum_version != 1) return self.enum_width;
                 if (userType(self.kind)) return 2 + @as(u32, self.enum_label_count);
                 if (defaultAcl(self.kind)) return @intFromBool(self.oid != 0);
+                if (self.kind == .default_acl) return @intFromBool(self.oid >= first_oid);
                 return @intFromBool(ownsOid(self.kind));
             }
 
             pub fn arrayName(self: *const Object) []const u8 {
-                return if (self.kind == .domain) self.textSlice() else self.text[0..self.split];
+                return if (self.kind == .domain and self.domain.version == 1) self.textSlice() else self.text[0..self.split];
+            }
+
+            /// A version-2 domain's DEFAULT expression text (empty: none).
+            pub fn domainDefault(self: *const Object) []const u8 {
+                return if (self.kind == .domain and self.domain.version != 1) self.text[self.split..self.text_len] else "";
             }
 
             pub fn enumLabels(self: *const Object) EnumLabels {
                 return .{ .bytes = self.text[self.split..self.text_len] };
+            }
+
+            /// An enum's labels with OIDs, sort keys and sort orders.
+            pub fn enumEntries(self: *const Object) EnumEntries {
+                return .{ .bytes = self.text[self.split..self.text_len], .version = self.enum_version, .type_oid = self.oid };
             }
 
             pub fn compositeFields(self: *const Object) CompositeFields {
@@ -1858,12 +2486,15 @@ pub fn Objects(comptime config: types.Config) type {
             return switch (a.kind) {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
-                .domain, .enum_type, .composite_type => a.oid == b.oid and a.target == b.target,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint => a.oid == b.oid and a.target == b.target,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
-                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl,
+                .member, .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl, .database_acl,
                 .large_object_acl, .builtin_routine_acl, .routine_default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub,
+                // Parents by their OID, grantee rows by (owner, grantee,
+                // namespace, objtype in the oid).
+                .default_acl => a.target == b.target and a.grantee == b.grantee and a.sub == b.sub and a.oid == b.oid,
                 .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => a.target == b.target,
                 .comment => a.grantee == b.grantee and a.target == b.target and a.sub == b.sub,
                 _ => false,
@@ -2172,7 +2803,7 @@ pub fn Objects(comptime config: types.Config) type {
                 if (o.grant_flags & acl_explicit_owner != 0) return o.flags;
                 if (kind == .schema_acl and o.oid == 0 and o.flags == 0) return priv_schema_create;
             }
-            return kindPrivileges(kind);
+            return if (kind == .database_acl) sharedAclPrivileges(target) else kindPrivileges(kind);
         }
 
         /// Whether a grant row is an ordinary grant (not the owner's marker
@@ -2328,12 +2959,26 @@ pub fn Objects(comptime config: types.Config) type {
             try writer.int(u16, o.text_len);
             try writer.bytes(o.textSlice());
             try writer.int(u16, o.split);
-            if (o.kind == .domain) {
+            if (o.kind == .domain and o.domain.version != 1) {
+                // Version 2 (domains lane, B11 wave 6).
+                try writer.int(u8, 2);
+                try writer.int(u32, o.domain.base_oid);
+                try writer.int(i32, o.domain.base_typmod);
+                try writer.int(u8, @intFromEnum(o.domain.base));
+                try writer.int(i32, o.domain.typmod);
+                try writer.int(u8, @intFromBool(o.domain.not_null));
+                try writer.int(u32, o.domain.collation);
+            } else if (o.kind == .domain) {
                 try writer.int(u8, 1);
                 try writer.int(u8, @intFromEnum(o.domain.base));
                 try writer.int(u8, @intFromBool(o.domain.not_null));
                 try writer.int(u8, @intFromEnum(o.domain.comparison));
                 try writer.int(i64, o.domain.bound);
+            } else if (o.kind == .enum_type and o.enum_version != 1) {
+                // Version 2 (domains lane): the creation OID width.
+                try writer.int(u8, 2);
+                try writer.int(u16, o.enum_label_count);
+                try writer.int(u32, o.enum_width);
             } else if (o.kind == .enum_type) {
                 try writer.int(u8, 1);
                 try writer.int(u16, o.enum_label_count);
@@ -2353,7 +2998,8 @@ pub fn Objects(comptime config: types.Config) type {
 
         fn decodeKind(cursor: Cursor) Error!Kind {
             const raw = try cursor.int(u8);
-            const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind);
+            const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
+                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -2374,7 +3020,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
-                .domain, .enum_type, .composite_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -2382,6 +3028,11 @@ pub fn Objects(comptime config: types.Config) type {
                 // their ACL position in `oid` (0 on legacy rows).
                 .member => o.oid != 0 and o.target != 0 and o.grantee != 0,
                 .acl, .schema_acl, .column_acl, .type_acl, .sequence_acl => o.target != 0,
+                .database_acl => sharedAclPrivileges(o.target) != 0,
+                // A parent (its pg_default_acl OID, grantee = owner) or a
+                // grantee row (objtype in its oid, grantee another role).
+                .default_acl => o.target != 0 and ((o.oid >= first_oid and o.grantee == o.target) or
+                    (defaultObjtype(o.oid) and o.grantee != o.target)),
                 // Legacy owner-issued grants keep sub = 0. Delegated grants
                 // put their grantor OID in that key field, including in drops.
                 .large_object_acl => o.oid == 0 and o.target != 0,
@@ -2391,7 +3042,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -2442,6 +3093,10 @@ pub fn Objects(comptime config: types.Config) type {
                     grantRowValid(&o, table_privileges)),
                 .sequence_acl, .type_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
                     grantRowValid(&o, kindPrivileges(o.kind)),
+                // Owner-issued rows name the database owner.
+                .database_acl => !has_name and o.role_count == 0 and o.text_len == 0 and o.owner != 0 and
+                    (o.sub != 0 or o.owner == database_owner) and grantRowValid(&o, sharedAclPrivileges(o.target)),
+                .default_acl => !has_name and o.owner == o.target and o.role_count == 0 and o.split == 0 and defaultAclRowValid(&o),
                 .column_acl => !has_name and o.role_count == 0 and o.owner != 0 and o.split == 0 and
                     (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and columnRowValid(&o),
                 .large_object => !has_name and o.owner != 0 and o.role_count == 0 and
@@ -2486,16 +3141,48 @@ pub fn Objects(comptime config: types.Config) type {
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
                 .publication_table, .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
-                .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
-                    o.text_len != 0 and o.text_len <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.textSlice()),
+                // Version 1 keeps only the array name (split 0); version 2
+                // splits it from the DEFAULT text (checked with the version).
+                .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and
+                    o.text[0] == '_' and if (o.split == 0) o.text_len <= config.name_bytes and !types.same(o.name.slice(), o.textSlice()) else
+                    o.split <= config.name_bytes and !types.same(o.name.slice(), o.text[0..o.split]),
+                .domain_constraint => has_name and o.owner == 0 and o.flags & ~(domain_constraint_not_null | domain_constraint_not_valid) == 0 and
+                    o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and (o.flags & domain_constraint_not_null != 0) == (o.text_len == 0),
                 .enum_type, .composite_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()),
+                // Collations (wave 6): the payload a CREATE COLLATION stores.
+                .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
+                    collation_module.validPayload(o.flags, o.textSlice()),
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;
             if (o.kind == .domain) {
                 for (o.textSlice()) |byte| if (byte == 0) return error.InvalidChangeRecord;
-                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
+                const version = try cursor.int(u8);
+                if (version == 2) {
+                    // Version 2 (domains lane, B11 wave 6): the array name,
+                    // then the DEFAULT text.
+                    if (o.split == 0) return error.InvalidChangeRecord;
+                    var domain: Domain = .{ .version = 2 };
+                    domain.base_oid = try cursor.int(u32);
+                    domain.base_typmod = try cursor.int(i32);
+                    domain.base = @enumFromInt(try cursor.int(u8));
+                    domain.typmod = try cursor.int(i32);
+                    const not_null = try cursor.int(u8);
+                    domain.collation = try cursor.int(u32);
+                    if (not_null > 1 or !domainValueType(config, domain.base, domain.typmod) or domain.base_typmod < -1 or
+                        (domain.collation != 0 and !@import("collation.sig").storedOid(domain.collation))) return error.InvalidChangeRecord;
+                    // A built-in base is the value type itself.
+                    if (domain.base_oid < first_oid) {
+                        const data_type = types.typeFromOid(domain.base_oid) orelse return error.InvalidChangeRecord;
+                        if (types.typeOfData(data_type) != domain.base or domain.base_typmod != domain.typmod) return error.InvalidChangeRecord;
+                    }
+                    domain.not_null = not_null != 0;
+                    o.domain = domain;
+                    return o;
+                }
+                if (version != 1) return error.UnsupportedLogVersion;
+                if (o.split != 0) return error.InvalidChangeRecord;
                 const base: types.Type = @enumFromInt(try cursor.int(u8));
                 const not_null = try cursor.int(u8);
                 const comparison = try cursor.int(u8);
@@ -2504,7 +3191,15 @@ pub fn Objects(comptime config: types.Config) type {
                 o.domain = .{ .base = base, .not_null = not_null != 0, .comparison = @enumFromInt(comparison), .bound = bound };
             } else if (o.kind == .enum_type) {
                 for (o.arrayName()) |byte| if (byte == 0) return error.InvalidChangeRecord;
-                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
+                const version = try cursor.int(u8);
+                if (version == 2) {
+                    o.enum_version = 2;
+                    o.enum_label_count = try cursor.int(u16);
+                    o.enum_width = try cursor.int(u32);
+                    try validateEnumEntries(&o);
+                    return o;
+                }
+                if (version != 1) return error.UnsupportedLogVersion;
                 o.enum_label_count = try cursor.int(u16);
                 try validateEnumLabels(o.text[o.split..o.text_len], o.enum_label_count);
             } else if (o.kind == .composite_type) {
@@ -2532,6 +3227,21 @@ pub fn Objects(comptime config: types.Config) type {
             return o.oid != 0 and o.flags != 0 and o.flags & ~all == 0 and o.grant_flags & ~o.flags == 0 and
                 (o.sub == 0 or o.owner == @as(u32, @bitCast(o.sub))) and !(o.sub == 0 and o.grantee == o.owner) and
                 (o.grantee != public_role or o.grant_flags == 0);
+        }
+
+        /// A default_acl row: the parent holds the owner's own privileges
+        /// (possibly none) and its objtype byte; a grantee row holds some
+        /// privileges of its objtype (PUBLIC without options). Schemas
+        /// have global entries only.
+        fn defaultAclRowValid(o: *const Object) bool {
+            const parent = o.oid >= first_oid;
+            if (parent and o.text_len != 1) return false;
+            if (!parent and (o.text_len != 0 or o.flags == 0)) return false;
+            const objtype: u8 = if (parent) o.text[0] else @intCast(o.oid);
+            if (!defaultObjtype(objtype)) return false;
+            if (objtype == 'n' and o.sub != 0) return false;
+            const all = objtypePrivileges(objtype);
+            return o.flags & ~all == 0 and o.grant_flags & ~o.flags == 0 and (o.grantee != public_role or o.grant_flags == 0);
         }
 
         /// Column grant bytes: per column a privilege / option byte and its
@@ -2571,6 +3281,42 @@ pub fn Objects(comptime config: types.Config) type {
             if (count != expected) return error.InvalidChangeRecord;
         }
 
+        /// Version-2 enum labels: distinct labels within the name limits,
+        /// strictly increasing sort keys and sort orders, distinct OIDs that
+        /// lie inside the creation range [oid + 2, oid + width) or after it.
+        fn validateEnumEntries(o: *const Object) Error!void {
+            if (o.enum_width < 2 or o.oid > 0xffffffff - o.enum_width) return error.InvalidChangeRecord;
+            const bytes = o.text[o.split..o.text_len];
+            var offset: usize = 0;
+            var count: usize = 0;
+            while (offset < bytes.len) {
+                const length: usize = bytes[offset];
+                if (length > bytes.len - offset - 1 or length > enum_label_bytes or length > config.name_bytes or length > config.text_bytes or
+                    bytes.len - offset - 1 - length < enum_label_extra) return error.InvalidChangeRecord;
+                for (bytes[offset + 1 ..][0..length]) |byte| if (byte == 0) return error.InvalidChangeRecord;
+                offset += 1 + length + enum_label_extra;
+                count += 1;
+            }
+            if (count != o.enum_label_count) return error.InvalidChangeRecord;
+            var entries = o.enumEntries();
+            var index: usize = 0;
+            var last_key: u64 = 0;
+            var last_order: f32 = 0;
+            while (entries.next()) |entry| : (index += 1) {
+                if (entry.order != entry.order) return error.InvalidChangeRecord;
+                if (index != 0 and (entry.key <= last_key or !(entry.order > last_order))) return error.InvalidChangeRecord;
+                const inside = entry.oid >= o.oid + 2 and entry.oid < o.oid + o.enum_width;
+                if (!inside and (entry.oid < o.oid + o.enum_width or entry.oid < first_oid)) return error.InvalidChangeRecord;
+                var earlier = o.enumEntries();
+                for (0..index) |_| {
+                    const prior = earlier.next().?;
+                    if (prior.oid == entry.oid or types.same(prior.label, entry.label)) return error.InvalidChangeRecord;
+                }
+                last_key = entry.key;
+                last_order = entry.order;
+            }
+        }
+
         fn validateCompositeFields(bytes: []const u8, expected: u16) Error!void {
             if (expected > config.columns) return error.ChangeRecordConflict;
             var fields: CompositeFields = .{ .bytes = bytes };
@@ -2581,9 +3327,15 @@ pub fn Objects(comptime config: types.Config) type {
                     name_len + composite_field_header > fields.bytes.len) return error.InvalidChangeRecord;
                 const offset = bytes.len - fields.bytes.len;
                 const field = fields.next().?;
-                const data_type = types.typeFromOid(field.oid) orelse return error.InvalidChangeRecord;
-                if (data_type == .record) return error.InvalidChangeRecord;
-                if (!types.validTypeTypmod(config, data_type, field.typmod)) return error.InvalidChangeRecord;
+                // A composite field (records lane): an allocated type OID,
+                // typmod -1, checked live when the object applies.
+                if (types.typeFromOid(field.oid) == null) {
+                    if (field.oid < first_oid or field.oid > 0x7fffffff or field.typmod != -1) return error.InvalidChangeRecord;
+                } else {
+                    const data_type = types.typeFromOid(field.oid).?;
+                    if (data_type == .record) return error.InvalidChangeRecord;
+                    if (!types.validTypeTypmod(config, data_type, field.typmod)) return error.InvalidChangeRecord;
+                }
                 for (field.name) |byte| if (byte == 0) return error.InvalidChangeRecord;
                 var earlier: CompositeFields = .{ .bytes = bytes[0..offset] };
                 while (earlier.next()) |prior| if (types.same(prior.name, field.name)) return error.InvalidChangeRecord;
@@ -2634,6 +3386,11 @@ pub fn Objects(comptime config: types.Config) type {
             last_statistics_column: u8 = 0,
             /// Columns a column_acl row covers (privileges lane).
             acl_columns: u16 = 0,
+            /// A default_acl row's objtype (privileges lane, wave 6).
+            default_objtype: u8 = 0,
+            /// A version-2 domain's base type and collation (domains lane).
+            base_oid: u32 = 0,
+            collation: u32 = 0,
         };
 
         pub const Overlay = struct {
@@ -2645,12 +3402,17 @@ pub fn Objects(comptime config: types.Config) type {
                 out.publication_all_tables = o.kind == .publication and o.flags & pub_all_tables != 0;
                 out.large_object_explicit_acl = o.kind == .large_object and o.flags & large_object_explicit_acl != 0;
                 if (o.kind == .large_object) out.large_object_length = o.largeObjectLength();
-                if (o.kind == .large_object_acl or o.kind == .builtin_routine_acl) {
+                if (o.kind == .large_object_acl or o.kind == .builtin_routine_acl or o.kind == .relation) {
                     out.acl_flags = o.flags;
                     out.acl_options = o.grant_flags;
                 }
                 if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
+                if (o.kind == .default_acl) out.default_objtype = if (o.oid >= first_oid) o.text[0] else @intCast(o.oid);
+                if (o.kind == .domain and o.domain.version != 1) {
+                    out.base_oid = o.domain.base_oid;
+                    out.collation = o.domain.collation;
+                }
                 if (userType(o.kind)) {
                     const name = o.arrayName();
                     out.array_name.len = name.len;
@@ -2714,9 +3476,42 @@ pub fn Objects(comptime config: types.Config) type {
                 return false;
             }
 
+            /// A live user collation (wave 6: stored column collations).
+            pub fn collationLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.collation, oid);
+            }
+
             /// A live composite type (B11 wave 5: composite table columns).
             pub fn compositeLive(self: *const Overlay, oid: u32) bool {
                 return self.liveOid(.composite_type, oid);
+            }
+
+            /// Whether a live composite type has a field of type `oid`
+            /// (records lane: nested composite types).
+            pub fn fieldUses(self: *const Overlay, oid: u32) bool {
+                for (&self.items) |*v| {
+                    if (!v.live or v.kind != .composite_type) continue;
+                    const object = asObject(v);
+                    var fields = object.compositeFields();
+                    while (fields.next()) |field| if (field.oid == oid or (field.oid == types.record_array_oid and field.typmod == @as(i64, oid))) return true;
+                }
+                return false;
+            }
+
+            /// A live domain's array type (domain-routines lane: VARIADIC).
+            pub fn domainArrayLive(self: *const Overlay, oid: u32) bool {
+                return oid > first_oid and !self.liveOid(.domain, oid) and self.liveOid(.domain, oid - 1);
+            }
+
+            /// A live enum type (domains lane: enum table columns).
+            pub fn enumLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.enum_type, oid);
+            }
+
+            /// A live domain, or a live domain's array type (domains lane:
+            /// domain table columns).
+            pub fn domainTypeLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.domain, oid) or (oid > first_oid and self.liveOid(.domain, oid - 1));
             }
 
             /// Op 70 against the overlay. `ctx` answers objectTableLive,
@@ -2731,12 +3526,27 @@ pub fn Objects(comptime config: types.Config) type {
                 if (userType(o.kind) and (self.userTypeNameTaken(o.target, o.name.slice()) or self.userTypeNameTaken(o.target, o.arrayName()) or
                     ctx.objectRelationNameTaken(o.target, o.name.slice()) or ctx.objectRelationNameTaken(o.target, o.arrayName()))) return error.ChangeRecordConflict;
                 if (o.kind == .composite_type and ctx.objectSequenceNameTaken(o.target, o.name.slice())) return error.ChangeRecordConflict;
+                // Composite fields name live composite or row types (records lane).
+                if (o.kind == .composite_type) {
+                    var nested = o.compositeFields();
+                    while (nested.next()) |field| {
+                        if (types.typeFromOid(field.oid) == null and !ctx.compositeLive(field.oid)) return error.ChangeRecordConflict;
+                        // record[] of a composite type (records lane).
+                        if (field.oid == types.record_array_oid and (field.typmod <= 0 or !ctx.compositeLive(@intCast(field.typmod)))) return error.ChangeRecordConflict;
+                    }
+                }
                 for (&self.items) |*v| {
                     if (!v.live) continue;
                     const existing = asObject(v);
                     if (sameKey(&existing, o)) return error.ChangeRecordConflict;
                     if (publicationMembership(o.kind) and v.kind == o.kind and v.target == o.target and v.grantee == o.grantee) return error.ChangeRecordConflict;
+                    // One default ACL per (role, namespace, objtype).
+                    if (o.kind == .default_acl and o.oid >= first_oid and v.kind == .default_acl and v.oid >= first_oid and
+                        v.target == o.target and v.sub == o.sub and v.default_objtype == o.text[0]) return error.ChangeRecordConflict;
                     if (!userType(o.kind) and named(o.kind) and v.kind == o.kind and (!scoped(o.kind) or v.target == o.target) and
+                        types.same(v.name.slice(), o.name.slice())) return error.ChangeRecordConflict;
+                    // A domain's constraint names are unique (domains lane).
+                    if (o.kind == .domain_constraint and v.kind == .domain_constraint and v.target == o.target and
                         types.same(v.name.slice(), o.name.slice())) return error.ChangeRecordConflict;
                 }
                 if (o.kind == .role and (types.same(o.name.slice(), bootstrap_name) or reservedRoleName(o.name.slice()))) return error.ChangeRecordConflict;
@@ -2747,6 +3557,11 @@ pub fn Objects(comptime config: types.Config) type {
                     // A decoded version is not yet an entry: mark it taken.
                     v.used = true;
                     if (width != 0) ctx.noteObjectOid(o.oid + width - 1);
+                    // Labels ALTER TYPE ... ADD VALUE took later (domains lane).
+                    if (o.kind == .enum_type and o.enum_version != 1) {
+                        var entries = o.enumEntries();
+                        while (entries.next()) |entry| ctx.noteObjectOid(entry.oid);
+                    }
                     if (o.kind == .large_object and o.grant_flags & large_object_generated_oid != 0) ctx.noteObjectOid(o.target);
                     return;
                 };
@@ -2850,10 +3665,25 @@ pub fn Objects(comptime config: types.Config) type {
                         if (!ctx.objectSequenceLive(target)) return error.ChangeRecordConflict;
                         if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
                     },
+                    .database_acl => {
+                        if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
+                    },
+                    .default_acl => {
+                        if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
+                        if (v.sub != 0 and !ctx.objectSchemaLive(@as(u32, @bitCast(v.sub)))) return error.ChangeRecordConflict;
+                        if (v.oid < first_oid) {
+                            for (&self.items) |*entry| {
+                                if (entry.live and entry.kind == .default_acl and entry.oid >= first_oid and entry.target == target and
+                                    entry.sub == v.sub and entry.default_objtype == v.default_objtype) break;
+                            } else return error.ChangeRecordConflict;
+                        }
+                    },
                     .schema_owner => if (ctx.objectPrivateSchemaOwner(target) == null) return error.ChangeRecordConflict,
                     .role_settings => if (!self.roleExists(target)) return error.ChangeRecordConflict,
+                    // A table's owner and RLS flags, or a standalone
+                    // sequence's owner (privileges lane, wave 6).
                     .relation => {
-                        if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict;
+                        if (!ctx.objectTableLive(target) and (v.acl_flags != 0 or !ctx.objectSequenceLive(target))) return error.ChangeRecordConflict;
                     },
                     .policy => {
                         if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict;
@@ -2865,9 +3695,15 @@ pub fn Objects(comptime config: types.Config) type {
                     .server => {
                         if (!self.liveOid(.fdw, target)) return error.ChangeRecordConflict;
                     },
-                    .domain, .enum_type, .composite_type => {
+                    .domain, .enum_type, .composite_type, .collation => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
+                        // A version-2 domain's user base type (domains lane).
+                        if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or
+                            (!self.typeLive(v.base_oid) and !(v.base_oid > first_oid and self.typeLive(v.base_oid - 1))))) return error.ChangeRecordConflict;
+                        // Its user collation (wave 6 collations).
+                        if (v.kind == .domain and v.collation >= first_oid and !self.collationLive(v.collation)) return error.ChangeRecordConflict;
                     },
+                    .domain_constraint => if (!self.liveOid(.domain, target)) return error.ChangeRecordConflict,
                     .comment => {
                         const exists = switch (grantee) {
                             class_relation => if (ctx.objectTableColumns(target)) |columns| v.sub <= columns else v.sub == 0 and ctx.objectSequenceLive(target),
@@ -2877,6 +3713,7 @@ pub fn Objects(comptime config: types.Config) type {
                             class_server => self.liveOid(.server, target),
                             class_publication => self.liveOid(.publication, target),
                             class_policy => self.liveOid(.policy, target),
+                            class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),
                             class_large_object => blk: {
                                 for (&self.items) |*entry| {
                                     if (entry.live and entry.kind == .large_object and entry.target == target) break :blk true;

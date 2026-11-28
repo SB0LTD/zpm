@@ -90,7 +90,16 @@ pub fn Rows(comptime config: types.Config) type {
     return struct {
         pub fn fill(db: anytype, session: *const value.Session, snap: Snapshot, pool: *A.Pool, view: View, sink: *Sink) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
-            const count = db.catalog.visibleRelations(snap, &relations);
+            const visible = db.catalog.visibleRelations(snap, &relations);
+            // Other sessions' temporary schemas are hidden everywhere
+            // (PostgreSQL's NOT pg_is_other_temp_schema, B11 wave 5 F531).
+            var count: usize = 0;
+            for (relations[0..visible]) |found| {
+                const namespace = if (found.kind == 'S') db.seqs[found.slot].namespace else db.tables[found.slot].namespace;
+                if (db.otherTempNamespace(namespace)) continue;
+                relations[count] = found;
+                count += 1;
+            }
             var context: Context(@TypeOf(db)) = .{
                 .db = db,
                 .session = session,
@@ -352,17 +361,112 @@ pub fn Rows(comptime config: types.Config) type {
 
                 /// A composite type's schema and name (composite lane): a
                 /// composite column's typmod, or a routine type's OID.
-                const UserType = struct { schema: []const u8, name: []const u8 };
+                const UserType = struct { schema: []const u8, name: []const u8,
+                    /// A domain's or enum's array type (domain-routines lane).
+                    array: bool = false };
 
                 fn compositeType(self: *const Self, oid: u32) ?UserType {
+                    // A table's row type (records lane).
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        return .{ .schema = self.namespaceName(table.namespace), .name = table.name.slice() };
+                    }
                     const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
                     const object = &self.objects().items[index];
                     return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
                 }
 
+                /// A routine result's or parameter's user type: a composite or
+                /// row type, a domain or an enum type (B11 wave 6,
+                /// domain-routines lane: USER-DEFINED with the type as udt).
+                fn signatureUserType(self: *const Self, oid: u32) ?UserType {
+                    if (self.compositeType(oid)) |known| return known;
+                    if (self.objects().byOid(.domain, oid, self.snap) orelse self.objects().byOid(.enum_type, oid, self.snap)) |index| {
+                        const object = &self.objects().items[index];
+                        return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
+                    }
+                    // Their array types: ARRAY with the array type as udt.
+                    const index = self.objects().byOid(.domain, oid -% 1, self.snap) orelse self.objects().byOid(.enum_type, oid -% 1, self.snap) orelse return null;
+                    const object = &self.objects().items[index];
+                    return .{ .schema = self.namespaceName(object.target), .name = object.arrayName(), .array = true };
+                }
+
+                /// The array type over composite or row type `oid` (records
+                /// lane): its schema and `_name` (written into `buffer` for a
+                /// table's).
+                fn compositeArrayType(self: *const Self, oid: u32, buffer: *[64]u8) ?UserType {
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        buffer[0] = '_';
+                        const kept = @min(table.name.len, 62);
+                        @memcpy(buffer[1..][0..kept], table.name.slice()[0..kept]);
+                        return .{ .schema = self.namespaceName(table.namespace), .name = buffer[0 .. kept + 1] };
+                    }
+                    const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
+                    const object = &self.objects().items[index];
+                    return .{ .schema = self.namespaceName(object.target), .name = object.arrayName() };
+                }
+
+                /// A user type of any kind (domain, enum, composite) by OID.
+                fn userTypeObject(self: *const Self, oid: u32) ?*const O.Object {
+                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                        if (self.objects().byOid(kind, oid, self.snap)) |index| return &self.objects().items[index];
+                    }
+                    return null;
+                }
+
+                /// The udt a column, domain or element reports (domains lane,
+                /// B11 wave 6): a built-in type (pg_catalog, owned by the
+                /// bootstrap role) or a user type (its schema, name, owner).
+                const Udt = struct { schema: []const u8, name: []const u8, owner: u32 = CO.bootstrap_role, user_defined: bool = false };
+
+                fn builtinUdt(data_type: DataType) Udt {
+                    return .{ .schema = "pg_catalog", .name = udtName(data_type) };
+                }
+
+                /// A domain's base type (typbasetype).
+                fn domainBaseUdt(self: *const Self, o: *const O.Object) Udt {
+                    const base = o.domain.baseOid();
+                    if (base >= CO.first_oid) if (self.userTypeObject(base)) |user| {
+                        return .{ .schema = self.namespaceName(user.target), .name = user.name.slice(), .owner = user.owner, .user_defined = true };
+                    };
+                    return builtinUdt(types.dataTypeOf(o.domain.base));
+                }
+
+                /// A column's domain (null for a domain array column).
+                fn columnDomain(self: *const Self, column: *const V.Column) ?*const O.Object {
+                    if (column.domain == 0) return null;
+                    const index = self.objects().byOid(.domain, column.domain, self.snap) orelse return null;
+                    return &self.objects().items[index];
+                }
+
+                /// The udt of a column: a domain's base type, a domain
+                /// array's array type, a composite type, else the built-in.
+                fn columnUdt(self: *const Self, column: *const V.Column) Udt {
+                    if (self.columnDomain(column)) |o| return self.domainBaseUdt(o);
+                    if (column.domain > CO.first_oid) if (self.objects().byOid(.domain, column.domain - 1, self.snap)) |index| {
+                        const o = &self.objects().items[index];
+                        return .{ .schema = self.namespaceName(o.target), .name = o.arrayName(), .owner = o.owner, .user_defined = true };
+                    };
+                    if (column.data_type == .record and column.typmod > 0) {
+                        if (self.userTypeObject(@intCast(column.typmod))) |o| {
+                            return .{ .schema = self.namespaceName(o.target), .name = o.name.slice(), .owner = o.owner, .user_defined = true };
+                        }
+                        // A table's row type (records lane).
+                        if (self.compositeType(@intCast(column.typmod))) |known| return .{ .schema = known.schema, .name = known.name, .user_defined = true };
+                    }
+                    // An enum column: its type (an array: its array type).
+                    const enum_array = types.elementData(column.data_type) == .enum_value;
+                    if ((column.data_type == .enum_value or enum_array) and column.typmod > 0) if (self.userTypeObject(@intCast(column.typmod))) |o| {
+                        return .{ .schema = self.namespaceName(o.target), .name = if (enum_array) o.arrayName() else o.name.slice(), .owner = o.owner, .user_defined = true };
+                    };
+                    return builtinUdt(if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type);
+                }
+
                 fn namespaceName(self: *const Self, oid: u32) []const u8 {
                     for (catalog.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
                     for (&self.db.schemas) |*schema| if (schema.live and schema.oid == oid) return schema.name.slice();
+                    if (self.db.temporarySchemaName(oid)) |name| return name;
                     return "";
                 }
 
@@ -626,6 +730,12 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.hasRole(owner) and !self.schemaPrivilege(found.oid, owner)) continue;
                         try self.schemaRow(schema.name.slice(), owner);
                     }
+                    // Temporary schemas (F531): the bootstrap superuser's;
+                    // a session may always use its own.
+                    for (&self.db.temp_spaces) |*space| {
+                        if (space.oid == 0 or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
+                        try self.schemaRow(space.slice(), CO.bootstrap_role);
+                    }
                 }
 
                 fn schemaRow(self: *Self, name: []const u8, owner: u32) Error!void {
@@ -639,7 +749,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const view = self.systemView(index) orelse continue;
                         if (!self.seesSystemRelation(view)) continue;
                         const kind = systemRelkind(view);
-                        try self.tableRow(systemNamespace(view), @tagName(view), kind, kind == 'r');
+                        try self.tableRow(systemNamespace(view), @tagName(view), kind, kind == 'r', false);
                     }
                     for (self.relations) |found| {
                         if (found.kind == 'S') continue;
@@ -650,12 +760,15 @@ pub fn Rows(comptime config: types.Config) type {
                         }
                         if (!self.seesRelation(table)) continue;
                         const insertable = table.relkind != 'v' or self.updatableEvents(table) & event_insert != 0;
-                        try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable);
+                        const own_temporary = table.namespace != 0 and table.namespace == self.db.ownTempNamespace();
+                        try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable, own_temporary);
                     }
                 }
 
-                fn tableRow(self: *Self, schema: []const u8, name: []const u8, relkind: u8, insertable: bool) Error!void {
-                    const table_type: []const u8 = switch (relkind) {
+                /// table_type: LOCAL TEMPORARY for the session's own
+                /// temporary relations (F531), else by relation kind.
+                fn tableRow(self: *Self, schema: []const u8, name: []const u8, relkind: u8, insertable: bool, own_temporary: bool) Error!void {
+                    const table_type: []const u8 = if (own_temporary) "LOCAL TEMPORARY" else switch (relkind) {
                         'v' => "VIEW",
                         'f' => "FOREIGN",
                         else => "BASE TABLE",
@@ -879,6 +992,10 @@ pub fn Rows(comptime config: types.Config) type {
                     /// A stored column collation (ddl-alter definition format
                     /// 8): its pg_collation OID, 0 for the type's default.
                     collation_oid: u32 = 0,
+                    /// A user domain column's domain, and the udt of a user
+                    /// column (domains lane, B11 wave 6).
+                    user_domain: ?UserType = null,
+                    udt: ?Udt = null,
                 };
 
                 fn columns(self: *Self) Error!void {
@@ -925,19 +1042,22 @@ pub fn Rows(comptime config: types.Config) type {
                                 .identity_by_default => 'd',
                                 else => 0,
                             };
-                            const DbType = @typeInfo(Db).pointer.child;
+                            const domain = self.columnDomain(column);
                             try self.columnRow(schema, table.name.slice(), .{
                                 .name = column.name.slice(),
                                 .position = index + 1,
                                 .data_type = if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type,
                                 .typmod = column.typmod,
-                                .not_null = notNullColumn(table, index, primary),
+                                .user_domain = if (domain) |o| .{ .schema = self.namespaceName(o.target), .name = o.name.slice() } else null,
+                                .udt = self.columnUdt(column),
+                                // A NOT NULL domain makes the column NOT NULL.
+                                .not_null = notNullColumn(table, index, primary) or (domain != null and domain.?.domain.not_null),
                                 .collation_oid = column.collation,
-                                .default = if (kind == .default) DbType.expressionTextWithPool(self.pool, column) else .null_value,
+                                .default = if (kind == .default) self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .identity = identity,
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
-                                .generated = if (kind == .generated) DbType.expressionTextWithPool(self.pool, column) else .null_value,
+                                .generated = if (kind == .generated) self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
                             });
                         }
@@ -956,9 +1076,21 @@ pub fn Rows(comptime config: types.Config) type {
                 fn columnRow(self: *Self, schema: []const u8, table: []const u8, column: ColumnShape) Error!void {
                     const data_type = column.data_type;
                     const typmod = column.typmod;
-                    const collation_name = if (column.collation_oid != 0) collation.nameOfOid(column.collation_oid) else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
+                    const stored = if (column.collation_oid != 0) self.storedCollation(column.collation_oid) else null;
+                    const collation_name = if (stored) |pair| pair[1] else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
+                    const collation_schema = if (stored) |pair| pair[0] else "pg_catalog";
+                    var array_name: [64]u8 = undefined;
+                    const composite_array: ?UserType = if (types.elementData(data_type) == .record and typmod > 0) self.compositeArrayType(@intCast(typmod), &array_name) else null;
                     const composite: ?UserType = if (data_type == .record and typmod > 0) self.compositeType(@intCast(typmod)) else null;
-                    const udt = if (composite) |known| known.name else udtName(data_type);
+                    // A user type's udt (domains lane): its type facts are
+                    // NULL unless it is a domain over a built-in type. An
+                    // array of a composite or row type reports its array
+                    // type (records lane).
+                    const shape_udt = if (composite_array == null) column.udt else null;
+                    const user_defined = if (shape_udt) |known| known.user_defined and types.elementData(data_type) == null else composite != null;
+                    const udt_schema = if (shape_udt) |known| known.schema else if (composite) |known| known.schema else if (composite_array) |known| known.schema else "pg_catalog";
+                    const udt = if (shape_udt) |known| known.name else if (composite) |known| known.name else if (composite_array) |known| known.name else udtName(data_type);
+                    const facts = !user_defined;
                     var identity_cells: [5]Cell = @splat(.null_value);
                     var cycle: Cell = try yesNo(false);
                     if (column.seq_index) |slot| {
@@ -970,17 +1102,18 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.catalogName(),                         try self.text(schema),
                         try self.text(table),                           try self.text(column.name),
                         int(@intCast(column.position)),                 if (column.is_generated) .null_value else column.default,
-                        try yesNo(!column.not_null),                        try static(if (composite != null) "USER-DEFINED" else dataTypeName(data_type)),
-                        optionalInt(charMaxLength(data_type, typmod)),  optionalInt(charOctetLength(data_type, typmod)),
-                        optionalInt(numericPrecision(data_type, typmod)), optionalInt(numericRadix(data_type)),
-                        optionalInt(numericScale(data_type, typmod)),   optionalInt(datetimePrecision(data_type, typmod)),
+                        try yesNo(!column.not_null),                        try static(if (user_defined) "USER-DEFINED" else dataTypeName(data_type)),
+                        optionalInt(if (facts) charMaxLength(data_type, typmod) else null),  optionalInt(if (facts) charOctetLength(data_type, typmod) else null),
+                        optionalInt(if (facts) numericPrecision(data_type, typmod) else null), optionalInt(if (facts) numericRadix(data_type) else null),
+                        optionalInt(if (facts) numericScale(data_type, typmod) else null),   optionalInt(if (facts) datetimePrecision(data_type, typmod) else null),
                         .null_value,                                    .null_value,
                         .null_value,                                    .null_value,
                         .null_value,                                    if (collation_name != null) try self.catalogName() else .null_value,
-                        if (collation_name != null) try static("pg_catalog") else .null_value, try self.optionalText(collation_name),
-                        if (column.domain != null) try self.catalogName() else .null_value, if (column.domain != null) try static("information_schema") else .null_value,
-                        if (column.domain) |domain| try static(IS.domainName(domain)) else .null_value, try self.catalogName(),
-                        if (composite) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
+                        if (collation_name != null) try self.text(collation_schema) else .null_value, try self.optionalText(collation_name),
+                        if (column.domain != null or column.user_domain != null) try self.catalogName() else .null_value,
+                        if (column.domain != null) try static("information_schema") else if (column.user_domain) |known| try self.text(known.schema) else .null_value,
+                        if (column.domain) |domain| try static(IS.domainName(domain)) else if (column.user_domain) |known| try self.text(known.name) else .null_value, try self.catalogName(),
+                        try self.text(udt_schema), try self.text(udt),
                         .null_value,                                    .null_value,
                         .null_value,                                    .null_value,
                         try self.number(@intCast(column.position)),     try yesNo(false),
@@ -1058,6 +1191,18 @@ pub fn Rows(comptime config: types.Config) type {
                             var clause: [64]u8 = undefined;
                             try self.checkRow(self.namespaceName(o.target), domainConstraintName(o.name.slice(), "check", &name), domainCheckClause(o.domain, &clause));
                         }
+                        // Version-2 domains: their CHECK constraint objects
+                        // (domains lane, B11 wave 6).
+                        for (&self.objects().items) |*c| {
+                            if (c.kind != .domain_constraint or c.target != o.oid or !O.visible(c, self.snap)) continue;
+                            if (c.flags & CO.domain_constraint_not_null != 0) continue;
+                            var clause: [O.text_capacity + 2]u8 = undefined;
+                            const expression = c.textSlice();
+                            clause[0] = '(';
+                            @memcpy(clause[1..][0..expression.len], expression);
+                            clause[expression.len + 1] = ')';
+                            try self.checkRow(self.namespaceName(o.target), c.name.slice(), clause[0 .. expression.len + 2]);
+                        }
                     }
                     for (self.relations) |found| {
                         if (found.kind == 'S') continue;
@@ -1067,12 +1212,8 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .check) continue;
                             var clause: [config.text_bytes + 2]u8 = undefined;
-                            const expression = constraint.expression.slice();
-                            if (expression.len + 2 > clause.len) return error.TextCapacity;
-                            clause[0] = '(';
-                            @memcpy(clause[1..][0..expression.len], expression);
-                            clause[expression.len + 1] = ')';
-                            try self.checkRow(schema, constraint.name.slice(), clause[0 .. expression.len + 2]);
+                            const length = try self.db.checkConstraintText(table, constraint, false, &clause);
+                            try self.checkRow(schema, constraint.name.slice(), clause[0..length]);
                         }
                     }
                     for (self.relations) |found| {
@@ -1094,6 +1235,14 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                     for (&self.objects().items) |*o| {
                         if (o.kind != .domain or !O.visible(o, self.snap) or !self.hasRole(o.owner) or !o.domain.not_null) continue;
+                        if (o.domain.version != 1) {
+                            for (&self.objects().items) |*c| {
+                                if (c.kind != .domain_constraint or c.target != o.oid or !O.visible(c, self.snap)) continue;
+                                if (c.flags & CO.domain_constraint_not_null == 0) continue;
+                                try self.checkRow(self.namespaceName(o.target), c.name.slice(), "VALUE IS NOT NULL");
+                            }
+                            continue;
+                        }
                         var name: [max_identifier + 1]u8 = undefined;
                         try self.checkRow(self.namespaceName(o.target), domainConstraintName(o.name.slice(), "not_null", &name), "VALUE IS NOT NULL");
                     }
@@ -1192,7 +1341,7 @@ pub fn Rows(comptime config: types.Config) type {
                                 if (unique_name != null) try self.catalogName() else .null_value,
                                 if (unique_name != null) try self.text(self.namespaceName(parent.?.namespace)) else .null_value,
                                 try self.optionalText(unique_name),
-                                try static("NONE"), try static(actionText(constraint.on_update)), try static(actionText(constraint.on_delete)),
+                                try static(if (constraint.match_full) "FULL" else "NONE"), try static(actionText(constraint.on_update)), try static(actionText(constraint.on_delete)),
                             });
                         }
                     }
@@ -1555,7 +1704,7 @@ pub fn Rows(comptime config: types.Config) type {
                     const routine = &self.db.objects.routines[position];
                     if (!routine.live or !routine.stamp.visible(self.snap)) return null;
                     return .{ .oid = routine.oid, .name = routine.name.slice(), .namespace = routine.namespace, .owner = routine.owner,
-                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else catalog.plpgsql_language_oid,
+                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else if (routine.language == 3) operator_catalog.internal_language_oid else catalog.plpgsql_language_oid,
                         .volatility = routine.volatility, .strict = routine.strict, .result = routine.return_oid,
                         .source = routine.body.slice(), .definer = routine.security_definer, .user = routine };
                 }
@@ -1684,8 +1833,8 @@ pub fn Rows(comptime config: types.Config) type {
                         cells[5] = try self.text(routine.name);
                         cells[6] = try static(if (procedure) "PROCEDURE" else "FUNCTION");
                         if (!procedure) {
-                            const composite = self.compositeType(routine.result);
-                            cells[13] = try static(if (composite != null) "USER-DEFINED" else typeDataName(routine.result));
+                            const composite = self.signatureUserType(routine.result);
+                            cells[13] = try static(if (composite) |known| (if (known.array) "ARRAY" else "USER-DEFINED") else typeDataName(routine.result));
                             cells[28] = try self.catalogName();
                             cells[29] = if (composite) |known| try self.text(known.schema) else try static("pg_catalog");
                             cells[30] = if (composite) |known| try self.text(known.name) else try static(typeUdtName(routine.result));
@@ -1778,8 +1927,8 @@ pub fn Rows(comptime config: types.Config) type {
                             cells[5] = try yesNo(false);
                             cells[6] = try yesNo(false);
                             if (parameter.name.len != 0) cells[7] = try self.text(parameter.name);
-                            const composite = self.compositeType(parameter.oid);
-                            cells[8] = try static(if (composite != null) "USER-DEFINED" else typeDataName(parameter.oid));
+                            const composite = self.signatureUserType(parameter.oid);
+                            cells[8] = try static(if (composite) |known| (if (known.array) "ARRAY" else "USER-DEFINED") else typeDataName(parameter.oid));
                             cells[23] = try self.catalogName();
                             cells[24] = if (composite) |known| try self.text(known.schema) else try static("pg_catalog");
                             cells[25] = if (composite) |known| try self.text(known.name) else try static(typeUdtName(parameter.oid));
@@ -1834,8 +1983,7 @@ pub fn Rows(comptime config: types.Config) type {
                 // ---- sequences ----------------------------------------------
 
                 fn sequenceOwner(self: *const Self, seq: anytype) u32 {
-                    if (seq.owner == 0) return CO.bootstrap_role;
-                    return self.objects().owner(seq.owner, self.snap);
+                    return self.objects().owner(if (seq.owner == 0) seq.oid else seq.owner, self.snap);
                 }
 
                 /// An identity column's sequence (pg_depend deptype 'i').
@@ -1887,7 +2035,11 @@ pub fn Rows(comptime config: types.Config) type {
                     for (&self.objects().items) |*o| {
                         if (o.kind != .domain or !O.visible(o, self.snap)) continue;
                         if (!self.hasRole(o.owner) and !self.typeUsage(o)) continue;
-                        try self.domainRow(self.namespaceName(o.target), o.name.slice(), types.dataTypeOf(o.domain.base), -1, null, null);
+                        if (o.domain.version == 1) {
+                            try self.domainRow(self.namespaceName(o.target), o.name.slice(), types.dataTypeOf(o.domain.base), -1, null, null);
+                            continue;
+                        }
+                        try self.userDomainRow(o);
                     }
                 }
 
@@ -1895,6 +2047,40 @@ pub fn Rows(comptime config: types.Config) type {
                 /// until the type's ACL is materialized.
                 fn typeUsage(self: *const Self, o: *const O.Object) bool {
                     return self.objects().objectPrivilegeMask(.type_acl, o.oid, o.owner, self.role, CO.priv_usage, self.snap) & CO.priv_usage != 0;
+                }
+
+                /// A version-2 domain (domains lane, B11 wave 6): its base
+                /// type's facts (NULL over a user type), COLLATE, DEFAULT.
+                fn userDomainRow(self: *Self, o: *const O.Object) Error!void {
+                    const udt = self.domainBaseUdt(o);
+                    const data_type = types.dataTypeOf(o.domain.base);
+                    const typmod = o.domain.base_typmod;
+                    const facts = !udt.user_defined;
+                    // A built-in or user collation (wave 6 collations).
+                    const stored = if (o.domain.collation != 0) self.storedCollation(o.domain.collation) else null;
+                    const collation_name: ?[]const u8 = if (stored) |pair| pair[1] else null;
+                    const DbType = @typeInfo(Db).pointer.child;
+                    var column: V.Column = .{ .data_type = data_type, .typmod = typmod };
+                    const default_text = o.domainDefault();
+                    if (default_text.len > column.expression.bytes.len) return error.TextCapacity;
+                    @memcpy(column.expression.bytes[0..default_text.len], default_text);
+                    column.expression.len = default_text.len;
+                    try self.add(&.{
+                        try self.catalogName(),                               try self.text(self.namespaceName(o.target)),
+                        try self.text(o.name.slice()),                        try static(if (udt.user_defined) "USER-DEFINED" else dataTypeName(data_type)),
+                        optionalInt(if (facts) charMaxLength(data_type, typmod) else null), optionalInt(if (facts) charOctetLength(data_type, typmod) else null),
+                        .null_value,                                          .null_value,
+                        .null_value,                                          if (collation_name != null) try self.catalogName() else .null_value,
+                        if (stored) |pair| try self.text(pair[0]) else .null_value, try self.optionalText(collation_name),
+                        optionalInt(if (facts) numericPrecision(data_type, typmod) else null), optionalInt(if (facts) numericRadix(data_type) else null),
+                        optionalInt(if (facts) numericScale(data_type, typmod) else null), optionalInt(if (facts) datetimePrecision(data_type, typmod) else null),
+                        .null_value,                                          .null_value,
+                        if (default_text.len == 0) .null_value else DbType.expressionTextWithPool(self.pool, &column), try self.catalogName(),
+                        try self.text(udt.schema),                            try self.text(udt.name),
+                        .null_value,                                          .null_value,
+                        .null_value,                                          .null_value,
+                        try static("1"),
+                    });
                 }
 
                 fn domainRow(self: *Self, schema: []const u8, name: []const u8, data_type: DataType, typmod: i32, collation_name: ?[]const u8, default: ?[]const u8) Error!void {
@@ -1924,6 +2110,13 @@ pub fn Rows(comptime config: types.Config) type {
                         if (!self.hasRole(o.owner) and !self.typeUsage(o)) continue;
                         const schema = self.namespaceName(o.target);
                         var name: [max_identifier + 1]u8 = undefined;
+                        if (o.domain.version != 1) {
+                            for (&self.objects().items) |*c| {
+                                if (c.kind != .domain_constraint or c.target != o.oid or !O.visible(c, self.snap)) continue;
+                                try self.domainConstraintRow(schema, c.name.slice(), o.name.slice());
+                            }
+                            continue;
+                        }
                         if (o.domain.not_null) try self.domainConstraintRow(schema, domainConstraintName(o.name.slice(), "not_null", &name), o.name.slice());
                         if (o.domain.comparison != .none) try self.domainConstraintRow(schema, domainConstraintName(o.name.slice(), "check", &name), o.name.slice());
                     }
@@ -1935,12 +2128,15 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn domainUdtUsage(self: *Self) Error!void {
-                    if (!self.hasRole(CO.bootstrap_role)) return;
+                    // The base type's owner's members see a row.
                     for (&self.objects().items) |*o| {
                         if (o.kind != .domain or !O.visible(o, self.snap)) continue;
-                        try self.add(&.{ try self.catalogName(), try static("pg_catalog"), try static(udtName(types.dataTypeOf(o.domain.base))),
+                        const udt = self.domainBaseUdt(o);
+                        if (!self.hasRole(udt.owner)) continue;
+                        try self.add(&.{ try self.catalogName(), try self.text(udt.schema), try self.text(udt.name),
                             try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()) });
                     }
+                    if (!self.hasRole(CO.bootstrap_role)) return;
                     for (is_domains) |domain| {
                         try self.add(&.{ try self.catalogName(), try static("pg_catalog"), try static(udtName(types.dataTypeOf(IS.domainType(domain)))),
                             try self.catalogName(), try static("information_schema"), try static(IS.domainName(domain)) });
@@ -1959,6 +2155,13 @@ pub fn Rows(comptime config: types.Config) type {
                             try self.add(&.{ try static(CO.bootstrap_name), try static("PUBLIC"), try self.catalogName(), try static("pg_catalog"),
                                 try static(name), try static("COLLATION"), try static("USAGE"), try yesNo(false) });
                         }
+                    }
+                    // User collations (B11 wave 6): their owner grants PUBLIC.
+                    for (&self.objects().items) |*o| {
+                        if (o.kind != .collation or !O.visible(o, self.snap)) continue;
+                        if (role_grants and !self.hasRole(o.owner)) continue;
+                        try self.add(&.{ try self.text(self.roleName(o.owner)), try static("PUBLIC"), try self.catalogName(), try self.text(self.namespaceName(o.target)),
+                            try self.text(o.name.slice()), try static("COLLATION"), try static("USAGE"), try yesNo(false) });
                     }
                     // Domains: acldefault('T') = PUBLIC and owner USAGE.
                     for (is_domains) |domain| {
@@ -2032,6 +2235,23 @@ pub fn Rows(comptime config: types.Config) type {
                                 try yesNo(self.roleHasRole(entry.grantee, o.owner) or entry.options & CO.priv_usage != 0) });
                         }
                     }
+                    // Table and view row types (records lane): their default
+                    // ACL (the owner's and PUBLIC's USAGE).
+                    for (self.relations) |found| {
+                        if (found.kind == 'S') continue;
+                        const table = &self.db.tables[found.slot];
+                        if (!@import("row_types.sig").hasRowType(table.relkind)) continue;
+                        const owner = self.objects().owner(table.oid, self.snap);
+                        var cursor: AclCursor = .{ .kind = .type_acl, .target = @import("row_types.sig").rowTypeOf(table.oid), .owner = owner };
+                        while (cursor.next(self)) |entry| {
+                            if (entry.flags & CO.priv_usage == 0) continue;
+                            if (!self.showsGrant(entry.grantor, entry.grantee)) continue;
+                            if (role_grants and !self.enabledGrant(entry.grantor, entry.grantee)) continue;
+                            try self.add(&.{ try self.text(self.roleName(entry.grantor)), try self.text(self.roleName(entry.grantee)), try self.catalogName(),
+                                try self.text(self.namespaceName(table.namespace)), try self.text(table.name.slice()), try static("TYPE USAGE"),
+                                try yesNo(self.roleHasRole(entry.grantee, owner) or entry.options & CO.priv_usage != 0) });
+                        }
+                    }
                 }
 
                 fn attributes(self: *Self) Error!void {
@@ -2042,6 +2262,30 @@ pub fn Rows(comptime config: types.Config) type {
                         var fields = o.compositeFields();
                         var position: usize = 1;
                         while (fields.next()) |field| : (position += 1) {
+                            // A composite field, or an array of one (records lane).
+                            var array_name: [64]u8 = undefined;
+                            const nested: ?UserType = if (types.typeFromOid(field.oid) == null) self.compositeType(field.oid) else if (field.oid == types.record_array_oid and field.typmod > 0) self.compositeArrayType(@intCast(field.typmod), &array_name) else null;
+                            if (nested) |known| {
+                                try self.add(&.{
+                                    try self.catalogName(),                               try self.text(schema),
+                                    try self.text(o.name.slice()),                        try self.text(field.name),
+                                    int(@intCast(position)),                              .null_value,
+                                    try yesNo(true),                                          try static(if (field.oid == types.record_array_oid) "ARRAY" else "USER-DEFINED"),
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    try self.catalogName(),                               try self.text(known.schema),
+                                    try self.text(known.name),                            .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          try self.number(@intCast(position)),
+                                    try yesNo(false),
+                                });
+                                continue;
+                            }
                             const data_type = types.typeFromOid(field.oid) orelse continue;
                             const typmod = field.typmod;
                             const collation_name = collationName(data_type, null);
@@ -2301,12 +2545,13 @@ pub fn Rows(comptime config: types.Config) type {
                             'r', 'p', 'v', 'f' => {},
                             else => continue,
                         }
-                        // Built-in types are owned by the bootstrap role.
-                        if (!self.hasRole(CO.bootstrap_role)) continue;
                         const schema = self.namespaceName(table.namespace);
+                        // The udt's owner's members see a row (built-in
+                        // types belong to the bootstrap role).
                         for (table.columns[0..table.column_count]) |*column| {
-                            const data_type = if (column.data_type == .mysql_bigint_unsigned) .numeric else column.data_type;
-                            try self.add(&.{ try self.catalogName(), try static("pg_catalog"), try static(udtName(data_type)),
+                            const udt = self.columnUdt(column);
+                            if (!self.hasRole(udt.owner)) continue;
+                            try self.add(&.{ try self.catalogName(), try self.text(udt.schema), try self.text(udt.name),
                                 try self.catalogName(), try self.text(schema), try self.text(table.name.slice()), try self.text(column.name.slice()) });
                         }
                     }
@@ -2316,6 +2561,22 @@ pub fn Rows(comptime config: types.Config) type {
                 /// own relations (their domains belong to the bootstrap
                 /// role). Table columns cannot have a domain type yet.
                 fn columnDomainUsage(self: *Self) Error!void {
+                    // User domain columns of tables and views (domains lane).
+                    for (self.relations) |found| {
+                        if (found.kind == 'S') continue;
+                        const table = &self.db.tables[found.slot];
+                        switch (table.relkind) {
+                            'r', 'p', 'v', 'f' => {},
+                            else => continue,
+                        }
+                        const schema = self.namespaceName(table.namespace);
+                        for (table.columns[0..table.column_count]) |*column| {
+                            const o = self.columnDomain(column) orelse continue;
+                            if (!self.hasRole(o.owner)) continue;
+                            try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()),
+                                try self.catalogName(), try self.text(schema), try self.text(table.name.slice()), try self.text(column.name.slice()) });
+                        }
+                    }
                     if (!self.hasRole(CO.bootstrap_role)) return;
                     for (0..IS.relation_count) |index| {
                         const view = IS.viewAt(index);
@@ -2499,6 +2760,28 @@ pub fn Rows(comptime config: types.Config) type {
                             try self.add(&.{ try self.catalogName(), try static("pg_catalog"), try static(name), .null_value, .null_value, try static("UTF8") });
                         }
                     }
+                    // User collations (B11 wave 6): UTF8 or any encoding.
+                    for (&self.objects().items) |*o| {
+                        if (o.kind != .collation or !O.visible(o, self.snap)) continue;
+                        if (view == .collations) {
+                            try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()), try static("NO PAD") });
+                        } else {
+                            try self.add(&.{ try self.catalogName(), try self.text(self.namespaceName(o.target)), try self.text(o.name.slice()), .null_value, .null_value, try static("UTF8") });
+                        }
+                    }
+                }
+
+                /// The schema and name of a stored column collation (a
+                /// built-in or a user collation; null when unknown).
+                fn storedCollation(self: *Self, oid: u32) ?[2][]const u8 {
+                    if (collation.builtin(oid)) {
+                        const name = collation.nameOfOid(oid);
+                        return if (name.len == 0) null else .{ "pg_catalog", name };
+                    }
+                    for (&self.objects().items) |*o| {
+                        if (o.kind == .collation and o.oid == oid and O.visible(o, self.snap)) return .{ self.namespaceName(o.target), o.name.slice() };
+                    }
+                    return null;
                 }
 
                 /// The owner, or anyone with USAGE (wrapper and server ACLs

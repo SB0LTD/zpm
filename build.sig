@@ -188,8 +188,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-alter", "tests/test_sql_ddl_alter.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 (collations lane): CREATE / ALTER / DROP COLLATION, COLLATE
+    // and collation derivation, checked against native PostgreSQL 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-collations", "tests/test_sql_collations.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-index-external", "tests/test_sql_index_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -281,6 +285,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // B11 wave 5 temp lane: temporary relations (F531) and DML gaps
+    // (docs/SQL_TEMP.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-temp", "tests/test_sql_temp.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_db, "contract-pg-domain", "tests/test_pg_domain.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
@@ -290,10 +300,30 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
     _ = try addContract(ctx, test_sql, "contract-sql-composite-catalog", "tests/test_sql_composite_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 domains lane: domains, enums and arrays of them as column types.
+    _ = try addContract(ctx, test_db, "contract-sql-domains", "tests/test_sql_domains.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 6 domain-routines lane: domain and enum types in routine
+    // signatures and PL/pgSQL (S211).
+    _ = try addContract(ctx, test_db, "contract-sql-domain-routines", "tests/test_sql_domain_routines.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     // B11 wave 5 composite lane: composite values, user casts, ProjectSet.
     _ = try addContract(ctx, test_sql, "contract-sql-composite", "tests/test_sql_composite.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 records lane: table row types, nested records, arrays of
+    // composite values, record operators, ALTER TYPE on composites.
+    _ = try addContract(ctx, test_sql, "contract-sql-records", "tests/test_sql_records.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Privileges lane (B11 wave 5): programs recorded from native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-privileges", "tests/test_sql_privileges.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Messages lane (B11 wave 6): ErrorResponse / NoticeResponse fields
+    // recorded from native PostgreSQL 18.7, checked as wire bytes.
+    _ = try addContract(ctx, test_sql, "contract-sql-messages", "tests/test_sql_messages.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
@@ -303,6 +333,19 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // catalog lane): native PostgreSQL 18.7 recordings plus snapshots, replay
     // and capacity.
     _ = try addContract(ctx, test_sql, "contract-sql-catalog-views", "tests/test_sql_catalog_views.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Client introspection and ruleutils-faithful deparse (B11 wave 6,
+    // catalog lane): native PostgreSQL 18.7 recordings of the deparse
+    // functions, index catalogs and real drivers' catalog queries.
+    _ = try addContract(ctx, test_sql, "contract-sql-introspection", "tests/test_sql_introspection.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 6 routines lane: PL/pgSQL cursors and loops, routine
+    // leftovers, rules and views (docs/SQL_ROUTINES.md, "Wave 6").
+    _ = try addContract(ctx, test_sql, "contract-sql-plpgsql", "tests/test_sql_plpgsql.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });

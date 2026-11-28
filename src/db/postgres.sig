@@ -368,6 +368,7 @@ pub fn Session(comptime DB: type) type {
 pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool) type {
     const T = pg_types.Types(DB.Result);
     const has_copy = @hasDecl(DB, "copyBegin");
+    const inline_wide_values = @hasDecl(DB.Result, "inline_value_bytes") and DB.Result.inline_value_bytes != 0;
     const has_simple_batch = @hasDecl(DB, "simple_query_batches") and DB.simple_query_batches;
     const detects_admission = @hasDecl(DB, "admitPostgresStartup");
     const has_admission = detects_admission or external_admission;
@@ -488,6 +489,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             command: []const u8 = "",
             /// Savepoint depth when bound: ROLLBACK TO closes newer portals.
             level: usize = 0,
+            /// Bytes the portal's text shares with its statement's (before
+            /// the first interpolated parameter): error positions there.
+            shared: usize = 0,
             fn source(self: *const Portal) []const u8 {
                 return self.sql[0..self.len];
             }
@@ -543,12 +547,23 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         statements: [statement_capacity]Statement = @splat(.{}),
         portals: [portal_capacity]Portal = @splat(.{}),
         result: DB.Result = .{},
+        /// Inline-result builds: the bounded wide-value memory of `result`
+        /// (DB.Result.inline_value_bytes; 54000 beyond it), bound on first
+        /// use. External-result builds bind wide values with the rows.
+        wide_values: if (inline_wide_values) [DB.Result.inline_value_bytes]u8 else void = if (inline_wide_values) undefined else {},
         active_portal: ?usize = null,
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
         copy: CopyState = .{},
         simple_batch: SimpleBatch = .{},
+        /// Messages lane (B11 wave 6): the client's query text the running
+        /// statement came from, where the statement starts in it, and the
+        /// first byte from which engine positions no longer map onto it
+        /// (an interpolated parameter). Valid while one frame is handled.
+        message_query: []const u8 = "",
+        message_offset: usize = 0,
+        message_limit: usize = std.math.maxInt(usize),
 
         /// Copy a verifier and a fresh CSPRNG nonce before any startup bytes.
         /// Every accepted connection needs its own unpredictable nonce; the
@@ -728,7 +743,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
             }
             if (execution_error) |err| {
-                try failure(&w, sqlstate(err), diagnosticMessage(err));
+                try self.writeError(db, &w, err);
                 if (@hasDecl(DB, "failTransaction")) db.failTransaction();
             }
             // A detached read cannot open an implicit extended transaction.
@@ -843,6 +858,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
             if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            if (comptime inline_wide_values) {
+                if (self.result.values.bytes.len == 0) self.result.bindValueMemory(&self.wide_values);
+            }
             if (self.oversize_remaining != 0) return self.discardOversize(db, input, output, 0);
             if (comptime has_admission) if (self.admission.rejected) return .{ .close = true };
             if (self.authentication) |*auth| if (auth.state == .failed) return .{ .close = true };
@@ -899,6 +917,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn dispatchFrame(self: *Self, db: *DB, tag: u8, body: []const u8, output: []u8, total: usize) error{BufferTooSmall}!Reply {
             self.waiting_for_command = false;
+            self.messageQuery("", 0);
+            // Every frame starts with no error description (messages lane).
+            if (comptime @hasDecl(DB, "clearMessages")) db.clearMessages();
             var w: Writer = .{ .bytes = output };
             var close = false;
             if (self.authentication != null and self.authentication.?.state != .complete) {
@@ -920,7 +941,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                     w.at = 0;
                     try writeNotice(db, &w);
-                    try failure(&w, sqlstate(err), diagnosticMessage(err));
+                    try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
                     if (@hasDecl(DB, "failTransaction")) db.failTransaction();
                     if (tag == 'Q' or tag == 'S' or tag == 'F') {
@@ -1075,7 +1096,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (!try self.admitStartup(db, startup_request, w)) return true;
                 } else if (self.role_authentication) {
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
-                        try db.bindAuthenticatedRole(auth.verifier.identity());
+                        db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
+                            if (err != error.InsufficientPrivilege) return err;
+                            // Authenticated, but without CONNECT on the
+                            // database: AuthenticationOk, then FATAL 42501.
+                            const p = try w.begin('R');
+                            try w.u32be(12);
+                            try w.append(final);
+                            w.end(p);
+                            const ok = try w.begin('R');
+                            try w.u32be(0);
+                            w.end(ok);
+                            const name = if (comptime @hasDecl(DB, "databaseName")) db.databaseName() else "postgres";
+                            try connectDenied(w, name);
+                            auth.state = .failed;
+                            return true;
+                        };
                     } else return error.AuthenticationFailed;
                 }
                 const p = try w.begin('R');
@@ -1145,12 +1181,95 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// Every queued notice, in the order raised, with its fields.
         fn writeNotice(db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                if (db.takeNotice()) |notice| {
-                    try diagnostic(w, 'N', notice.level.label(), notice.state, notice.message);
+                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
+            }
+        }
+
+        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+            const p = try w.begin('N');
+            try w.byte('S');
+            try w.string(notice.level.label());
+            try w.byte('V');
+            try w.string(notice.level.label());
+            try w.byte('C');
+            try w.string(notice.state);
+            try w.byte('M');
+            try w.string(notice.message);
+            if (@hasField(@TypeOf(notice), "detail")) {
+                try optionalField(w, 'D', notice.detail);
+                try optionalField(w, 'H', notice.hint);
+                try optionalField(w, 'W', notice.context);
+            }
+            try w.byte(0);
+            w.end(p);
+        }
+
+        fn messageQuery(self: *Self, query: []const u8, offset: usize) void {
+            self.message_query = query;
+            self.message_offset = offset;
+            self.message_limit = std.math.maxInt(usize);
+        }
+
+        /// ErrorResponse for `err`: the engine's description when it
+        /// recorded one (messages lane), else the error's fixed text.
+        fn writeError(self: *Self, db: *DB, w: *Writer, err: anyerror) !void {
+            if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
+                if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
+            }
+            // A RAISE with its own SQLSTATE (B11 wave 6, routines lane).
+            var raised_state: [5]u8 = undefined;
+            try failure(w, errorState(db, err, &raised_state), diagnosticMessage(err));
+        }
+
+        /// PostgreSQL's field order: S V C M D H P p q W s t c d n (the
+        /// server's F L R are not sent).
+        fn reportFailure(self: *Self, w: *Writer, err: anyerror, report: anytype) !void {
+            var message = report.text(.message);
+            if (message.len == 0) message = diagnosticMessage(err);
+            var position: usize = 0;
+            if (report.position != 0 and self.message_query.len != 0) {
+                const byte = self.message_offset + report.position - 1;
+                if (byte <= self.message_query.len and report.position - 1 < self.message_limit) {
+                    position = sql.messages.characterPosition(self.message_query, byte);
+                    // The engine ran the statement without its `;`: the
+                    // grammar's end of input is the terminator's token.
+                    if (byte < self.message_query.len and self.message_query[byte] == ';' and equal(message, "syntax error at end of input"))
+                        message = "syntax error at or near \";\"";
                 }
             }
+            const p = try w.begin('E');
+            try w.byte('S');
+            try w.string("ERROR");
+            try w.byte('V');
+            try w.string("ERROR");
+            try w.byte('C');
+            try w.string(report.sqlstate() orelse sqlstate(err));
+            try w.byte('M');
+            try w.string(message);
+            try optionalField(w, 'D', report.text(.detail));
+            try optionalField(w, 'H', report.text(.hint));
+            if (position != 0) {
+                try w.byte('P');
+                try w.number(@intCast(position));
+                try w.byte(0);
+            }
+            if (report.internal_position != 0) {
+                try w.byte('p');
+                try w.number(@intCast(report.internal_position));
+                try w.byte(0);
+                try optionalField(w, 'q', report.text(.internal_query));
+            }
+            try optionalField(w, 'W', report.text(.context));
+            try optionalField(w, 's', report.text(.schema));
+            try optionalField(w, 't', report.text(.table));
+            try optionalField(w, 'c', report.text(.column));
+            try optionalField(w, 'd', report.text(.datatype));
+            try optionalField(w, 'n', report.text(.constraint));
+            try w.byte(0);
+            w.end(p);
         }
 
         /// Notifications committed while the client is idle (PostgreSQL
@@ -1294,16 +1413,28 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn simpleLargeObject(db: *DB, source: []const u8, w: *Writer) !bool {
             if (comptime !@hasDecl(DB, "largeObject")) return false;
-            const call = (try LargeObject.parseSql(source)) orelse return false;
+            // Text the scanner rejects is not a call: the SQL parser
+            // reports it (with its message and position).
+            const parsed = LargeObject.parseSql(source) catch |err| {
+                if (err == error.Syntax) return false;
+                return err;
+            };
+            const call = parsed orelse return false;
             try largeDescription(w, call.function, false);
             try largeResult(db, call.request, false, false, false, w);
             return true;
         }
 
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
-            try writeNotice(db, w);
-            if (self.result.column_count == 0) return;
+            // PostgreSQL describes a query's rows before running it: the
+            // notices it raised follow the RowDescription.
+            if (self.result.column_count == 0) return writeNotice(db, w);
+            // Parse-time notices (identifier truncation) come first.
+            if (comptime @hasDecl(DB, "takeParseNotice")) {
+                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+            }
             try self.description(w, null);
+            try writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
@@ -1315,6 +1446,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position };
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
+            self.messageQuery(source, span.start);
             try db.beginSimpleQueryStep();
             try DB.checkSimpleQueryUtility(command_source);
             const copying = has_copy and word(command_source, "copy");
@@ -1349,14 +1481,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         return false;
                     };
                     try self.beginSimpleFrame(source);
-                    if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) {
+                    self.messageQuery(source, 0);
+                    if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
                         var boundaries: sql.PostgresStatements = .{ .source = source };
-                        if (try boundaries.next()) |first| {
-                            if (try boundaries.next() != null) {
+                        const first_span = boundaries.next() catch |err| {
+                            if (err == error.Syntax) break :scan;
+                            return err;
+                        };
+                        if (first_span) |first| {
+                            const second = boundaries.next() catch |err| {
+                                if (err == error.Syntax) break :scan;
+                                return err;
+                            };
+                            if (second != null) {
                                 try self.beginSimpleBatch(db, source);
                                 try self.simpleBatchStep(db, source, w);
                                 return false;
                             }
+                            self.message_offset = first.start;
                             source = first.slice(source);
                         } else source = "";
                     };
@@ -1462,6 +1604,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         }
                     };
                     if (self.active_portal == null) {
+                        self.messageQuery(p.source(), 0);
+                        self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
                         try writeNotice(db, w);
                         self.active_portal = index;
@@ -1502,7 +1646,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     self.failed = false;
                     if (comptime @hasDecl(DB, "finishExtended")) self.finishGroup(db) catch |err| {
                         if (@as(anyerror, err) == error.TransactionTimeout) return err;
-                        try failure(w, sqlstate(err), @errorName(err));
+                        try self.writeError(db, w, err);
                     };
                     self.closeIdlePortals(db);
                     try self.ready(db, w);
@@ -1716,7 +1860,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             try sink.append(options.null_string);
                             continue;
                         }
-                        const nominal = try self.nominalText(field, cell, &text);
+                        const nominal = try self.nominalText(field, cell, session, &text);
                         const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
                         if (options.format == .csv) {
                             const forced = if (comptime @hasDecl(CopyInfo, "forceQuoteColumn")) info.forceQuoteColumn(field) else false;
@@ -1876,7 +2020,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return true;
             }
             db.copyFail();
-            try failure(w, sqlstate(err), @errorName(err));
+            try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
             self.copy.mode = .discard;
             self.copy.carry_len = 0;
@@ -2124,6 +2268,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (count > parameter_capacity) return error.ParameterCapacity;
             for (0..count) |i| next.oids[i] = try r.u32be();
             try r.done();
+            self.messageQuery(source, 0);
             next.single_parameter = null;
             next.count = try scan(source, null, null, &next.single_parameter);
             if (count != 0 and count != next.count) return error.ProtocolViolation;
@@ -2362,6 +2507,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // The prior SQL/format tails may contain old bytes; every accessor
             // is bounded by len/format_count and cannot observe those tails.
             p.name=next.name;p.len=next.len;p.format_count=next.format_count;p.level=next.level;
+            p.shared = sharedPrefix(s.source(), next.sql[0..next.len]);
             @memcpy(p.sql[0..next.len],next.sql[0..next.len]);
             @memcpy(p.formats[0..next.format_count],next.formats[0..next.format_count]);
             if (comptime has_primary_key) {
@@ -2399,9 +2545,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             w.end(p);
         }
 
-        fn nominalText(self: *const Self, column_index: usize, cell: anytype, out: []u8) !?usize {
+        fn nominalText(self: *const Self, column_index: usize, cell: anytype, session: *const T.Session, out: []u8) !?usize {
             if (comptime @hasDecl(DB.Result, "formatNominalText"))
-                return self.result.formatNominalText(column_index, cell, out) catch error.BufferTooSmall;
+                return self.result.formatNominalTextIn(column_index, cell, session, out) catch error.BufferTooSmall;
             return null;
         }
 
@@ -2430,11 +2576,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .null_value => unreachable,
                 .integer => |n| if (binary) {
                     w.at += T.sendBinary(cell, data_type, session, w.bytes[w.at..]) catch return error.BufferTooSmall;
+                } else if (if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null) |size| {
+                    // regclass / regtype / regnamespace (B11 wave 6): the name.
+                    w.at += size;
                 } else try w.number(n),
                 .boolean => |b| try w.byte(if (binary) @intFromBool(b) else if (b) 't' else 'f'),
                 .text => |*t| try w.append(t.slice()),
                 else => {
-                    const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, w.bytes[w.at..]) else null;
+                    const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null;
                     const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch return error.BufferTooSmall);
                     w.at += size;
                 },
@@ -2477,12 +2626,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .alter_statistics => "ALTER STATISTICS",
                 .alter_schema => "ALTER SCHEMA",
                 .alter_large_object => "ALTER LARGE OBJECT",
+                .alter_view => "ALTER VIEW",
+                .alter_materialized_view => "ALTER MATERIALIZED VIEW",
+                .drop_owned => "DROP OWNED",
+                .reassign_owned => "REASSIGN OWNED",
                 .drop_statistics => "DROP STATISTICS",
                 .create_extension => "CREATE EXTENSION",
                 .create_domain => "CREATE DOMAIN",
                 .drop_domain => "DROP DOMAIN",
+                .alter_domain => "ALTER DOMAIN",
+                .alter_type => "ALTER TYPE",
                 .create_type => "CREATE TYPE",
                 .drop_type => "DROP TYPE",
+                .create_collation => "CREATE COLLATION",
+                .alter_collation => "ALTER COLLATION",
+                .drop_collation => "DROP COLLATION",
                 else => null,
             };
         }
@@ -2552,6 +2710,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_rule => "DROP RULE",
                 .create_cast => "CREATE CAST",
                 .drop_cast => "DROP CAST",
+                .alter_type => "ALTER TYPE",
                 else => "",
             };
         }
@@ -2634,8 +2793,31 @@ fn parameter(w: *Writer, key: []const u8, value: []const u8) !void {
     try w.string(value);
     w.end(p);
 }
+/// The SQLSTATE of a failed statement: a PL/pgSQL RAISE of a code the
+/// engine has no error for keeps its own (B11 wave 6, routines lane).
+fn errorState(db: anytype, err: anyerror, buffer: *[5]u8) []const u8 {
+    if (err == error.RaisedCondition) if (comptime @hasDecl(@TypeOf(db.*), "raisedState")) {
+        buffer.* = db.raisedState();
+        return buffer;
+    };
+    return sqlstate(err);
+}
+
 fn failure(w: *Writer, state: []const u8, message: []const u8) !void {
     return diagnostic(w, 'E', "ERROR", state, message);
+}
+
+fn optionalField(w: *Writer, tag: u8, value: []const u8) !void {
+    if (value.len == 0) return;
+    try w.byte(tag);
+    try w.string(value);
+}
+
+/// Bytes `a` and `b` share from their start.
+fn sharedPrefix(a: []const u8, b: []const u8) usize {
+    var at: usize = 0;
+    while (at < a.len and at < b.len and a[at] == b[at]) at += 1;
+    return at;
 }
 
 fn diagnostic(w: *Writer, tag: u8, severity: []const u8, state: []const u8, message: []const u8) !void {
@@ -2651,6 +2833,22 @@ fn diagnostic(w: *Writer, tag: u8, severity: []const u8, state: []const u8, mess
     try w.byte(0);
     w.end(p);
 }
+/// CheckMyDatabase without CONNECT: FATAL 42501 with PostgreSQL's text.
+fn connectDenied(w: *Writer, database: []const u8) !void {
+    const p = try w.begin('E');
+    for ([_][]const u8{ "SFATAL", "VFATAL", "C42501" }) |item| {
+        try w.byte(item[0]);
+        try w.string(item[1..]);
+    }
+    try w.byte('M');
+    var message: [128]u8 = undefined;
+    try w.string(std.fmt.bufPrint(&message, "permission denied for database \"{s}\"", .{database[0..@min(database.len, 64)]}) catch "permission denied for database");
+    try w.byte('D');
+    try w.string("User does not have CONNECT privilege.");
+    try w.byte(0);
+    w.end(p);
+}
+
 fn authenticationFailure(w: *Writer) !void {
     return fatal(w, "28P01", "password authentication failed");
 }
@@ -2694,8 +2892,33 @@ fn diagnosticMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.RestrictedNonSystemView => "access to non-system view is restricted",
         error.RestrictedNonSystemForeignTable => "access to non-system foreign table is restricted",
-        else => @errorName(err),
+        else => fixedMessage(@errorName(err)) orelse @errorName(err),
     };
+}
+
+/// PostgreSQL's primary message for engine errors that always read the
+/// same (messages lane, B11 wave 6); raise sites describe the others.
+fn fixedMessage(name: []const u8) ?[]const u8 {
+    const texts = [_][2][]const u8{
+        .{ "TransactionFailed", "current transaction is aborted, commands ignored until end of transaction block" },
+        .{ "DivisionByZero", "division by zero" },
+        .{ "Syntax", "syntax error" },
+        .{ "IntegerOverflow", "integer out of range" },
+        .{ "SerializationFailure", "could not serialize access due to concurrent update" },
+        .{ "DeadlockDetected", "deadlock detected" },
+        .{ "QueryCanceled", "canceling statement due to user request" },
+        .{ "NoDataFound", "query returned no rows" },
+        .{ "TooManyRows", "query returned more than one row" },
+        .{ "AssertFailure", "assertion failed" },
+        .{ "CaseNotFound", "case not found" },
+        .{ "FunctionExecutedNoReturn", "control reached end of function without RETURN" },
+        .{ "StackDepthExceeded", "stack depth limit exceeded" },
+        .{ "NoActiveTransaction", "there is no transaction in progress" },
+        .{ "ActiveSqlTransaction", "there is already a transaction in progress" },
+        .{ "ProtocolViolation", "protocol violation" },
+    };
+    for (texts) |entry| if (equal(entry[0], name)) return entry[1];
+    return null;
 }
 
 /// SQLSTATE for every engine, store and protocol error this codec knows;
@@ -2741,6 +2964,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "SequenceLimit")) return "2200H";
     if (equal(name, "SequenceNotReady")) return "55000";
     if (equal(name, "WrongObjectType")) return "42809";
+    if (equal(name, "AmbiguousAlias")) return "42P09";
     if (equal(name, "DependentObjects")) return "2BP01";
     if (equal(name, "UndefinedObject")) return "42704";
     if (equal(name, "UndefinedFile")) return "58P01";
@@ -2782,6 +3006,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidTableDefinition")) return "42P16";
     if (equal(name, "InvalidColumnDefinition")) return "42611";
     if (equal(name, "InvalidSchemaDefinition")) return "42P15";
+    if (equal(name, "UnsafeNewEnumValueUsage")) return "55P04";
     if (equal(name, "UndefinedSchema")) return "3F000";
     if (equal(name, "DuplicateSchema")) return "42P06";
     if (equal(name, "IndeterminateDatatype")) return "42P18";
@@ -2795,6 +3020,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidArgumentForXquery")) return "10608";
     if (equal(name, "InternalError")) return "XX000";
     if (equal(name, "CollationMismatch")) return "42P21";
+    if (equal(name, "IndeterminateCollation")) return "42P22";
     if (equal(name, "InvalidRegularExpression")) return "2201B";
     if (equal(name, "InvalidEscapeCharacterUse")) return "2200C";
     if (equal(name, "InvalidTablesampleArgument")) return "2202H";
@@ -2840,6 +3066,9 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "StatementNotFound")) return "26000";
     if (equal(name, "PortalNotFound")) return "34000";
     if (equal(name, "InvalidCursorState")) return "24000";
+    // B11 wave 6 (routines lane).
+    if (equal(name, "InvalidCursorDefinition")) return "42P11";
+    if (equal(name, "RaisedCondition")) return "P0001";
     if (equal(name, "DuplicateStatement")) return "42P05";
     if (equal(name, "DuplicatePortal")) return "42P03";
     if (equal(name, "TransactionFailed")) return "25P02";

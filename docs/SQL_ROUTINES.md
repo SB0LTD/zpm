@@ -580,21 +580,322 @@ New SQLSTATE mappings: none. Used: 42846, 42809, 42703, 42804, 42P16,
 
 Not covered (open):
 
-- Records of records (a composite field of a composite or row type),
-  arrays of composite types, domain and enum table columns.
-- A table's row type: PostgreSQL gives every table a pg_type row; this
-  catalog has none, so `SELECT t FROM t`, `t.*` as a function argument,
-  `DECLARE r t` and `RETURNS t` stay 42703 / 42704. `(ROW(1,'a')).*` on
-  a constant row constructor works here where PostgreSQL raises XX000.
+- (Domain and enum table columns: the wave-6 domains lane; records of
+  records, arrays of composite types and table row types: the records lane
+  below.)
+- `(ROW(1,'a')).*` on a constant row constructor works here where
+  PostgreSQL raises XX000.
 - DROP TYPE ... CASCADE over columns, routines or casts (0A000); field
-  assignment in UPDATE (`SET d.body = ...`); `FOR r IN SELECT` loops.
-- S211's probe also creates a domain over NUMERIC(10,2) and a function
-  returning it: domains support only integer bases with a comparison CHECK
-  (0A000), so that probe stays open although CREATE / DROP CAST pass.
+  assignment in UPDATE (`SET d.body = ...`). (`FOR r IN SELECT` loops:
+  wave 6, routines lane.)
+- (S211's probe, a function returning a domain over NUMERIC(10,2), passes
+  since wave 6: domain and enum types in routine signatures and PL/pgSQL
+  are docs/SQL_DOMAINS.md's "Routines" section.)
 - A set-returning call nested in another one's arguments
   (`generate_series(1, generate_series(1, 3))`) is 0A000 where PostgreSQL
   stacks ProjectSet nodes. JSON set-returning functions (json_each,
   jsonb_array_elements, ...) and string_to_table do not exist yet.
+
+## Wave 6: table row types, nested records, composite arrays (records lane)
+
+`contract-sql-records` (tests/test_sql_records.sig) covers this section with
+values in PostgreSQL text output, column names and type OIDs, exact errors
+(the SQLSTATE through the error name), atomicity after a failure, replay
+(every committed record is applied to a replica that must answer every
+probe like the primary) and corrupted records that must fail closed. Every
+expectation was checked against native PostgreSQL 18.7.
+
+- **Table row types (S211 surroundings).** Every table, view, materialized
+  view and partitioned table has a composite pg_type row (typtype `c`,
+  category `C`, typrelid the relation, record_in) and an array type over it
+  (`_name`, array_in); pg_class.reltype names it. Their OIDs are derived
+  from the relation's OID (`src/core/sql/row_types.sig`: row type =
+  relation + 2^29, array = relation + 2^30) instead of being taken from the
+  OID counter, so existing OIDs, change records and catalog images stay
+  byte-identical and old logs gain row types on replay. Allocated OIDs stay
+  below 2^29 (TableCapacity, 54000) and replay refuses records naming OIDs
+  there. A type name resolves to a table's row type wherever a composite
+  type name does: casts (`ROW(...)::t`, `'(1,x)'::t`), column, parameter,
+  result and variable types, regtype input (`t`, `t[]`, `_t`) and output,
+  format_type and pg_typeof. CREATE TYPE / DOMAIN with a table's name is
+  42710 as before.
+- **Whole-row references.** A name no column binds that names a FROM item
+  is its whole row (transformWholeRowRef: innermost query block first;
+  42P09 when two items share it): `SELECT t FROM t`, `t.*` as a function
+  argument or field operand, `(t).col`, `(t.*).col`; `ROW(t.*, 9)` expands
+  the columns. A table's or view's whole row has its row type; a derived
+  table's or CTE's is an anonymous record whose fields keep the column
+  names. The column is named after the reference.
+- **Table types in use.** A table type is a column type (stored as a
+  record of that type), a parameter and result type (`RETURNS t`, `SETOF
+  t`) and a PL/pgSQL variable type; `name%ROWTYPE` (a table's, view's or
+  composite type's row type; 42P01 for none) and `table.column%TYPE`
+  (42703 without the column), optionally schema-qualified, declare
+  variables. DROP TABLE is 2BP01 while a column, routine, cast or composite
+  field uses its row type (CASCADE over them 0A000). ALTER TABLE adding,
+  dropping or retyping a column of a row type another table stores is
+  0A000 (PostgreSQL refuses ALTER COLUMN TYPE the same way and reshapes
+  stored values for ADD / DROP COLUMN); RENAME COLUMN works. A column may
+  not contain its own table's row type, directly or nested (42P16).
+- **Composite parameters and results.** `$n.field` and `$n[i]` parse in
+  routine bodies; `(p).field` and `p.field` in SQL and PL/pgSQL bodies. A
+  routine returning a composite or SETOF composite (or a table's row type)
+  is one column per field in FROM: an inlined SQL body may give the field
+  columns or one record column, other bodies yield a record per row that
+  the scan spreads (a NULL record: NULLs); RETURNS TABLE / OUT columns may
+  be composite. RETURNS SETOF composite from a SQL body or RETURN QUERY
+  works in the select list too. SELECT ... INTO a composite variable takes
+  the columns as its fields even from one record column (converted through
+  its text, as PL/pgSQL's I/O coercion: 22P02 for a record into an integer
+  field); SELECT ... INTO a `record` variable takes the row, a record
+  column becoming a nested record field. CREATE CAST ... WITH FUNCTION over
+  composite types works end to end (the S211 probe's composite half).
+- **Nested records.** A record field may be a record (`ROW(ROW(1,2),3)`,
+  CREATE TYPE fields naming composite or table row types, tables storing
+  them, whole rows holding them, OUT parameters): its typmod is the
+  composite type's OID (-1 anonymous). record_out quotes nested text in
+  place and record_in parses nested fields from one scratch buffer, so the
+  recursion keeps no buffer per level. Nesting is bounded by
+  Config.record_depth (8 levels; StatementTooComplex, 54001, beyond) and
+  checked without recursion when a value is built. In a row-wise
+  comparison a pair of nested rows compares with the record operators
+  (`ROW(ROW(1,2),3) = ROW(ROW(1,2),3)` is true); record_eq over anonymous
+  records with an untyped field is 42883, and record_eq / record_cmp of two
+  record values check their column counts and types at run time (42804).
+  A nested row inside a row IN list stays 0A000 because
+  `test_sql_row_membership` (evidence-pinned) still expects that;
+  PostgreSQL answers it.
+- **Arrays of composite values.** `record[]` exists (typmod: the element's
+  composite type, -1 for an anonymous record): ARRAY[...] of records (row
+  constructors take the first composite type; two different composite
+  types are 42846), ARRAY(subquery), array_agg, `x::pt[]` (array_in with
+  record_in elements; record[] converts explicitly only), `pt[]` columns,
+  CREATE TYPE fields and ALTER TYPE attributes, subscripts and slices,
+  `= ANY`, comparisons, array functions and `||` (keeping the composite
+  type), to_json, unnest in the select list and in FROM (one column per
+  field for one composite array, WITH ORDINALITY). pg_typeof, RowDescription,
+  pg_attribute and information_schema.columns (`ARRAY`, `_pt`) name the
+  array type (a composite type's array OID is its OID + 1, a table's is
+  derived as above).
+- **record_image operators.** `*= *<> *< *<= *> *>=` compare two records'
+  binary images as rowtypes.c does: by-value types as unsigned Datums
+  (sign-extended integers, float bits), fixed-length ones bytewise in
+  memory order (interval, timetz, uuid, macaddr, point, box), varlena ones
+  bytewise then shorter first (text, bytea, bit strings, inet, numeric in
+  PostgreSQL's short or long digit format), NULLs last. Equality compares
+  the stored bytes of every field type; ordering a field whose image is not
+  modelled (jsonb, arrays, ranges, records) is 0A000. Two row constructors
+  stay row-wise (42883 for scalar operands).
+- **ALTER TYPE on composite types.** ADD ATTRIBUTE, DROP ATTRIBUTE [IF
+  EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (several comma-separated,
+  applied in order), RENAME ATTRIBUTE ... TO, RENAME TO (the array type is
+  renamed too), OWNER TO (grants follow) and SET SCHEMA, with PostgreSQL's
+  errors (42701, 42703, 42P16, 42P07 / 42710, 42501, 42809 for a table,
+  42P01 / 42704 for none). CASCADE / RESTRICT are accepted; typed tables
+  (CREATE TABLE OF) do not exist here. Each change is a new catalog version
+  of the type under its OID.
+
+Durability: value tag 49 carries a record with record fields (each a
+composite type OID with that OID as its typmod, or 2249 with -1, holding
+NULL, a flat tag-57 record of that type or another tag-49 record),
+decoded with an explicit stack into one output; flat records keep tag 57.
+Arrays of records use value tag 21 with element type 2249 (NULLs and
+tag-57 / tag-49 records); a record's array field holds flat records only,
+which V.validate requires of stored values (0A000 otherwise), so decoding
+never recurses beyond two fixed levels. ALTER TYPE writes ops 71 + 70 (drop
+and re-create the object version); replay checks a dropped composite
+type's users only at the end of the record, so a re-created version keeps
+them. Composite fields (including record[] fields, type 2287 with the
+element's OID as typmod) must name live composite or row types. No new op
+or object kind was needed (113-114 and 123-124 stay reserved); value tag
+50 stays reserved. Existing records, the table definition format and
+catalog images are unchanged.
+
+New Config constant: `record_depth` (8). New SQLSTATE mapping: 42P09
+(AmbiguousAlias). Used: 42P09, 42P16, 42P01, 42P07, 42701, 42703, 42704,
+42710, 42804, 42809, 42846, 42883, 2BP01, 22P02, 0A000, 54000, 54001,
+42501, 3F000.
+
+Not covered (open):
+
+- PostgreSQL rewrites stored values when ALTER TABLE adds or drops a
+  column of a row type another table stores, or when ALTER TYPE adds or
+  drops an attribute of a stored type; both are 0A000 here.
+- A record nests at most 8 levels; an array of records inside a record
+  holds flat records only (0A000 when storing deeper structures).
+- A whole-row reference to the null-extended side of an outer join is a
+  row of NULLs here, where PostgreSQL gives NULL (its `IS NULL` agrees).
+- `(ROW(1,'a')).*` expands the anonymous record where PostgreSQL raises an
+  internal error (XX000), which is not copied.
+- Typed tables (CREATE TABLE OF) are not provided. (`variable.*` and
+  FOR r IN query loops: the routines lane below.)
+- record_image ordering over jsonb, arrays, ranges and nested records.
+- Composite attributes carry no collation (COLLATE on an ALTER TYPE
+  attribute is 0A000).
+- S211's probe also needs a NUMERIC domain (domains lane).
+## Wave 6: PL/pgSQL completeness, routine leftovers, rules and views (routines lane)
+
+`contract-sql-plpgsql` (tests/test_sql_plpgsql.sig) runs every statement
+through the PostgreSQL wire over store connections and compares type
+OIDs, rows, command tags, SQLSTATEs and notifications with responses
+recorded from native PostgreSQL 18.7 (checked against native PostgreSQL
+18.7, statement by statement); after each step the replica, fed every
+committed change record, answers the section's probe like the primary.
+
+- **refcursor (OID 1790).** A type of its own with text storage (array
+  2201): input and output as text, no comparison or ordering operators
+  (42883), strings by I/O conversion only (explicit from text, assignment
+  to text), `refcursor || text`, table columns, parameters and results.
+  Table values are ordinary text cells in the change log (value tag 56 is
+  not needed and stays reserved).
+- **Cursors.** `name refcursor`, bound `name [NO] SCROLL CURSOR [(arg
+  type, ...)] FOR | IS query`, `OPEN unbound [[NO] SCROLL] FOR query | FOR
+  EXECUTE command [USING ...]`, `OPEN bound [(args)]` (positional or `name
+  := / => value`; 42601 for missing, extra or unknown arguments, and for
+  FOR on a bound or none on an unbound cursor), `FETCH [direction {FROM |
+  IN}] cursor INTO targets` (NEXT, PRIOR, FIRST, LAST, ABSOLUTE n,
+  RELATIVE n, FORWARD, BACKWARD; n an expression; a FETCH that could
+  return several rows is 0A000), `MOVE [direction] cursor` (also ALL and
+  counts), `CLOSE cursor` and `UPDATE / DELETE ... WHERE CURRENT OF
+  cursor_variable`. A PL/pgSQL cursor is a session portal: OPEN runs the
+  query as a statement of the routine and keeps its rows in the shared
+  cursor pool (Config.cursors, Config.cursor_rows), named after the
+  variable's value or a new `<unnamed portal N>` (the session's counter,
+  as PostgreSQL's CreateNewPortal), which the variable then holds. The
+  client can FETCH / MOVE / CLOSE it in the same transaction, a function
+  can FETCH from a cursor the client DECLAREd, pg_cursors lists them, a
+  name in use is 42P03, a NULL variable 22004, a closed portal 34000 and a
+  backward step of a NO SCROLL cursor 55000. Portals close at the end of
+  their transaction; a portal opened inside a block whose EXCEPTION
+  handler catches an error closes with it (PostgreSQL's subtransaction
+  abort). FETCH assigns like PostgreSQL's exec_move_row: a lone record
+  variable takes the whole row and its shape, otherwise columns go to the
+  targets in order, missing ones NULL and extra ones ignored; no row
+  leaves NULLs. FOUND and GET DIAGNOSTICS ROW_COUNT are the rows fetched
+  or moved over. A cursor whose query is a simple single-table scan keeps
+  its rows' rowids, so WHERE CURRENT OF works as for DECLARE.
+- **Loops.** `FOR record | scalar, ... IN query LOOP`, `FOR ... IN EXECUTE
+  command [USING ...] LOOP` and `FOR record IN bound_cursor [(args)] LOOP`
+  (an unbound cursor is 42601; the loop variable is a new record variable
+  and the cursor variable names the portal while the loop runs). The
+  query runs once into an unnamed portal (visible in pg_cursors, as in
+  PostgreSQL) that the loop reads row by row; the targets keep the last
+  row and FOUND tells whether any came. In a procedure the portal outlives
+  COMMIT and ROLLBACK inside the loop (PostgreSQL holds pinned portals).
+  `FOREACH target [SLICE n] IN ARRAY expression LOOP`: elements in storage
+  order, or n-dimensional slices (lower bounds 1); NULL is 22004, a
+  non-array 42804, a slice into a non-array variable 42804, an element
+  into an array variable 42804 and n past the dimensions 2202E. EXIT /
+  CONTINUE with labels work in every loop.
+- **`variable.*`.** A row-typed or composite PL/pgSQL variable's `r.*`
+  and a trigger's `NEW.*` / `OLD.*` expand to their fields in a select
+  list (SELECT INTO, RETURN QUERY, PERFORM, INSERT ... SELECT, derived
+  tables) and in INSERT VALUES rows, as PostgreSQL expands them. A
+  `record` variable's `r.*` is 42809 (PostgreSQL passes it as an
+  unregistered record type) and a scalar's 42P01. `SELECT t.*` without
+  FROM is 42P01 (only `SELECT *` is 42601).
+- **Queries that lock rows.** `SELECT ... FOR UPDATE / SHARE` in PL/pgSQL
+  (SELECT INTO, OPEN, FOR) runs on the row-locking select path as a
+  top-level SELECT does (it was 0A000); STRICT gives P0002 / P0003.
+- **RAISE and ASSERT.** RAISE SQLSTATE and USING ERRCODE take any
+  five-character code of digits and upper-case letters (42601 otherwise);
+  a code no engine error has is raised as itself (error.RaisedCondition,
+  reported through Database.raisedState() / Connection.raisedState() on
+  the wire) and caught by `WHEN SQLSTATE 'code'`, its class (`SQLSTATE
+  'AB000'`, `data_exception` for 22xxx) or OTHERS. USING ERRCODE is
+  evaluated when the RAISE runs (a variable works; an unknown name is
+  42704 then, as in PostgreSQL). `RAISE SQLSTATE '...' USING MESSAGE`
+  works. `plpgsql.check_asserts = off` skips ASSERT.
+- **Declarations.** `variable%TYPE`, `table.column%TYPE` and
+  `schema.table.column%TYPE` (42P01 / 42703 when missing), `name ALIAS
+  FOR $n | variable` (42704 for a missing parameter), and assignment that
+  keeps the target's typmod (a value too long for varchar(n) is 22001 as
+  in PostgreSQL; it was truncated).
+- **LANGUAGE internal.** `CREATE FUNCTION / PROCEDURE ... LANGUAGE
+  internal AS 'symbol'` for about 150 of PostgreSQL's built-in symbols
+  (arithmetic and comparison of int2 / int4 / int8 / float4 / float8 /
+  numeric, text functions, now(), ...): pg_proc reports language 12 and
+  the symbol as prosrc; each runs as the SQL body it stands for, bound
+  with the routine's own parameter types. An unknown symbol is 42883 and
+  an inline SQL body 42P13. PostgreSQL does not check the C function's
+  signature (a mismatch reads garbage there; here the body is bound with
+  the declared types).
+- **Schema privilege.** A non-superuser creating a function or procedure
+  needs CREATE on its schema, public included (42501; PostgreSQL 15+
+  grants none on public to PUBLIC).
+- **Deferred triggers behind RETURNING.** An autocommit INSERT / UPDATE /
+  DELETE with RETURNING whose rows leave deferred constraint-trigger
+  events fires them at commit above its staged rows and returns them (it
+  was 0A000).
+- **ALTER VIEW.** `ALTER VIEW [IF EXISTS] v RENAME TO n`, `RENAME [COLUMN]
+  a TO b`, `ALTER [COLUMN] c SET DEFAULT e | DROP DEFAULT`, `SET SCHEMA
+  s` and `SET (check_option = local | cascaded,
+  security_barrier [= bool], security_invoker [= bool]) / RESET (...)`
+  (OWNER TO is the privileges lane's, wave 6);
+  `CREATE VIEW ... WITH (...)` takes the same options and ALTER TABLE
+  accepts RENAME, column defaults and SET SCHEMA on a view. A table is
+  42809, an unknown option or a bad value 22023, a taken name 42P07; SET
+  SCHEMA into or out of a temporary schema is 0A000 (even pg_temp to
+  itself, as PostgreSQL's CheckSetNamespace). View column defaults fill columns an INSERT through the view leaves out and
+  its DEFAULT items (PostgreSQL's rewriteTargetListIU; INSERT ... SELECT
+  keeps the base defaults here). pg_class.reloptions shows the options
+  (`{check_option=local,security_barrier=true}`), pg_views.viewowner the
+  owner. security_barrier is stored only (it changes plans, not results,
+  here); security_invoker is stored and reported.
+- **Rule actions.** NOTIFY actions (`DO ALSO | INSTEAD NOTIFY channel [,
+  'payload']`) run once per statement whatever rows it changed, as
+  PostgreSQL runs a utility action unconditionally; a rule with WHERE
+  cannot have one (42P17). RETURNING in a non-INSTEAD action is 0A000 at
+  CREATE RULE. LISTEN / NOTIFY live in ZPM (docs/SQL_TX_SESSION.md), so
+  RAMSQL needs nothing new for them.
+
+Durability: change-log op 125 `view_options` (oid u32, check_option u8,
+view flags u8: 1 security_barrier set, 2 its value, 4 security_invoker
+set, 8 its value) after the definition of a view with security_barrier
+or security_invoker set; other views keep op 115 byte for byte. An op-12
+view redefinition may change the view's namespace (SET SCHEMA): replay
+checks the schema is live and the name free there. Routine records (ops
+60 / 80) gain language 3 (internal), validated on replay against the
+symbol table. Op 126 and object kinds 125-126 stay reserved; value tag
+56 stays reserved. No table definition format change.
+
+New SQLSTATE mappings: 42P11 (InvalidCursorDefinition, an OPEN of an
+INSERT / UPDATE / DELETE without RETURNING) and RaisedCondition (the
+raised code). Used: 34000, 42P03, 22004, 55000, 0A000, 42601, 42804,
+2202E, P0002, P0003, P0004, 42704, 42883, 42P13, 42501, 22001, 22023,
+42809, 42P07, 42P17, 3F000.
+
+Not covered (open):
+
+- A lock wait after a COMMIT inside a procedure still fails with 55P03
+  (docs/SQL_PROC_TX.md): blocking would need the CALL to resume after its
+  last COMMIT, that is a saved interpreter state (variables, the position
+  inside nested blocks, loops and handlers, and the CALL stack) that the
+  re-delivered statement continues from. The interpreter walks the body
+  text recursively, so that needs a resumable interpreter.
+- Referential actions still run while the parent rows change, so the
+  referencing table's BEFORE triggers fire before the parent's later
+  BEFORE ROW triggers and its AFTER ROW triggers (PostgreSQL runs the
+  action of each parent row from its after-trigger queue, by trigger name
+  among the parent's AFTER ROW triggers). The AFTER events' order already
+  matches. Moving the actions into the after-trigger queue changes where
+  their lock waits and the foreign-key checks happen in every DML path.
+- Rule SELECT actions and RETURNING in INSTEAD actions stay 0A000 (a
+  statement's result would need several row sets, or the action rows
+  collected across the per-row action runs), and an action still runs
+  once per row where PostgreSQL runs it once joined with all the original
+  rows.
+- A view another view reads cannot be renamed, moved or have its columns
+  renamed (0A000): views keep their stored text. security_invoker does
+  not change whose privileges the base relations are checked with.
+  reloptions list the options in a fixed order with values true / false
+  (PostgreSQL keeps their order and spelling).
+- An OPEN without SCROLL / NO SCROLL is scrollable unless its query has
+  no FROM or locks rows (PostgreSQL asks the plan); a FOR loop's portal is
+  NO SCROLL.
+- FOREACH over arrays of composite types. `t.*` of a FROM table when a
+  PL/pgSQL variable has the same name reads the table (PostgreSQL's
+  variable_conflict = error makes that 42702).
 
 ## Not covered (open)
 
@@ -604,18 +905,19 @@ Not covered (open):
   expression, RETURN QUERY and CALL from a function run as nested
   statements (wave 4 nested-stmts lane, docs/SQL_NESTED_STATEMENTS.md,
   which lists what stays open).
-- RETURNS record without OUT parameters, polymorphic types, %TYPE /
-  %ROWTYPE, cursors, FOREACH and FOR over queries remain open (record
-  values and record variables: the composite lane above).
+- RETURNS record without OUT parameters and polymorphic types remain
+  open (cursors, FOREACH, FOR over queries, %TYPE and %ROWTYPE: wave 6
+  above; record values and record variables: the composite lane above).
 - COMMIT / ROLLBACK where PostgreSQL allows them work through the store
   (docs/SQL_PROC_TX.md); a lock wait after one fails instead of waiting.
 - A SQL body is validated under the session's settings, not the
   routine's SET clauses (PostgreSQL applies them at CREATE).
 - A SQL function whose query body calls itself exceeds the inlining
   capacity (Config.subqueries, 54000).
-- RAISE messages are not delivered to the client (no notice channel);
-  RAISE / USING ERRCODE accept the conditions of the handler table only
-  (an unknown five-character SQLSTATE is 0A000).
+- RAISE DEBUG .. WARNING reach the client as notices and RAISE
+  EXCEPTION carries its USING fields (docs/SQL_MESSAGES.md); since wave 6
+  RAISE takes any five-character SQLSTATE (above). The internal query and
+  position (`q`, `p`) of an error in a routine statement are not sent.
 - pg_rules shows a WHERE qualification as written, where PostgreSQL
   deparses it (`(old.id < 3)`); overload resolution is a simplified form
   of PostgreSQL's (exact > implicit, untyped literal prefers text).

@@ -66,7 +66,7 @@ continues to use its existing single-verifier bootstrap path.
 | Program | Implemented | Not covered |
 |---|---|---|
 | PG.CATALOG | pg_namespace / schemata list pg_toast (99); it is always empty and closed to CREATE TABLE / DROP SCHEMA | TOAST storage |
-| PG.SECURITY.ROLE | CREATE / ALTER (attributes, CONNECTION LIMIT, RENAME) / DROP ROLE, CREATE ROLE ... IN ROLE, GRANT / REVOKE role [WITH ADMIN OPTION], GRANT / REVOKE table privileges [WITH GRANT OPTION] incl. ALL and PUBLIC, ALTER TABLE OWNER TO, SET [LOCAL] ROLE / RESET ROLE / SHOW role, current_user / session_user / current_role / user; 42501 checks on reads (FROM items, also subqueries), INSERT / UPDATE / DELETE / TRUNCATE / MERGE / COPY FROM, ownership for ALTER / DROP / REFRESH / CREATE INDEX, CREATE only for superusers (PostgreSQL 15+ public schema); pg_roles, pg_authid (superusers), pg_auth_members, pg_tables, information_schema.table_privileges | privileges on databases; passwords and VALID UNTIL; CREATEROLE creators are not made ADMIN of their roles. Column, sequence, schema and type privileges, grant chains with grantors, predefined roles and role grants keyed by grantor: [SQL_PRIVILEGES.md](SQL_PRIVILEGES.md) (wave 5) |
+| PG.SECURITY.ROLE | CREATE / ALTER (attributes, CONNECTION LIMIT, RENAME) / DROP ROLE, CREATE ROLE ... IN ROLE, GRANT / REVOKE role [WITH ADMIN OPTION], GRANT / REVOKE table privileges [WITH GRANT OPTION] incl. ALL and PUBLIC, ALTER TABLE OWNER TO, SET [LOCAL] ROLE / RESET ROLE / SHOW role, current_user / session_user / current_role / user; 42501 checks on reads (FROM items, also subqueries), INSERT / UPDATE / DELETE / TRUNCATE / MERGE / COPY FROM, ownership for ALTER / DROP / REFRESH / CREATE INDEX, CREATE only for superusers (PostgreSQL 15+ public schema); pg_roles, pg_authid (superusers), pg_auth_members, pg_tables, information_schema.table_privileges | passwords and VALID UNTIL. Column, sequence, schema and type privileges, grant chains with grantors, predefined roles and role grants keyed by grantor: [SQL_PRIVILEGES.md](SQL_PRIVILEGES.md) (wave 5); database and language privileges, ALTER DEFAULT PRIVILEGES, DROP / REASSIGN OWNED, PostgreSQL 16 CREATEROLE rules: same file (wave 6) |
 | PG.SECURITY.RLS | ENABLE / DISABLE / [NO] FORCE ROW LEVEL SECURITY, CREATE / ALTER (RENAME, TO, USING, WITH CHECK) / DROP POLICY, AS PERMISSIVE / RESTRICTIVE, FOR ALL / SELECT / INSERT / UPDATE / DELETE, TO roles / PUBLIC; reads see USING-filtered rows (permissive OR, restrictive AND, no policy = deny), UPDATE / DELETE targets are filtered (plus SELECT policies when they filter or return), new rows of INSERT / UPDATE must pass WITH CHECK (USING when absent; NULL fails) or 42501; owners bypass unless FORCE, superusers and BYPASSRLS always; views run with their owner's rights; pg_policy, pg_policies (canonical qual text) | subqueries in policy expressions (0A000, bound like CHECK); COPY FROM, MERGE, ON CONFLICT and data-modifying WITH under RLS (0A000); dropping a column a policy names is not prevented (the policy then fails when used). RLS on partitioned and inheritance parents, SELECT policies on returned rows and WITH CHECK before constraints: ddl-dml wave 4 (docs/SQL_DDL_DML.md) |
 | PG.UTILITY.COMMENT | COMMENT ON TABLE / VIEW / MATERIALIZED VIEW / COLUMN / SEQUENCE / SCHEMA / ROLE / POLICY / FOREIGN DATA WRAPPER / SERVER / PUBLICATION IS 'text' / NULL ('' removes too); obj_description(oid [, catalog]), col_description, shobj_description; pg_description, pg_shdescription; comments die with their object and column comments follow ALTER TABLE | comments on indexes, extensions, functions, types, constraints (0A000) |
 | PG.INTEGRATION.EXTENSION | pg_extension's plpgsql row; CREATE EXTENSION plpgsql is 42710 (IF NOT EXISTS: no-op) | every other extension (0A000), DROP / ALTER EXTENSION |
@@ -157,16 +157,168 @@ NULL constraints, foreign tables, options and user mappings, transforms,
 dependencies of routines and of system views (`routine_*_usage`,
 `check_constraint_routine_usage`, `view_routine_usage` are empty; system
 views have no `view_definition`). `views.view_definition`,
-`check_clause` and `triggers.action_condition` show the stored text as
-pg_get_viewdef / pg_get_constraintdef / pg_get_triggerdef do, not
-PostgreSQL's deparsed form. The public schema's owner is the bootstrap
-role (PostgreSQL 15+ uses pg_database_owner).
+`check_clause`, `columns.column_default` / `generation_expression` and
+`triggers.action_condition` show PostgreSQL's deparsed text (see
+Introspection and deparse below). The public schema's owner is
+pg_database_owner, as in PostgreSQL 15+.
 
 `contract-sql-catalog-views` (tests/test_sql_catalog_views.sig) replays
 tests/sql_conformance/catalog_views/*.sql through the wire and compares
 every response with the native PostgreSQL 18.7 recording
 (tools/capture_sql_catalog_views.py, test_sql_catalog_views_cases.sig),
 then checks snapshots, atomicity, replay and capacity.
+
+## Introspection and deparse (B11 wave 6, catalog lane)
+
+Clients read a database back through PostgreSQL's deparse functions and
+index catalogs. They now answer as PostgreSQL 18.7 does.
+
+**One deparser.** src/core/sql/ruleutils.sig (with ruleutils_types.sig) is a
+port of PostgreSQL 18's ruleutils.c over ZPM's parse tree. The tree is first
+annotated with PostgreSQL's typing: operator and function resolution
+(func_select_candidate), the implicit cast table and type categories,
+select_common_type, and implicit coercions, which print as casts (a
+function cast, a RelabelType or a CoerceViaIO). It is then printed by
+ruleutils' rules:
+
+- pretty indentation (PRETTYINDENT_STD 8, JOIN 4, VAR 4) and wrapColumn 0;
+- isSimpleNode parentheses and get_const_expr labels;
+- target lists, FROM and join parentheses, set operations, CTEs, VALUES and
+  sublinks;
+- quote_identifier, which quotes PostgreSQL's non-unreserved keywords
+  (kwlist categories).
+
+It serves:
+
+- pg_get_viewdef (pretty and not, by OID or name), pg_views and pg_matviews
+  `definition`, and information_schema.views `view_definition`;
+- pg_get_constraintdef for CHECK, FOREIGN KEY (MATCH FULL, ON UPDATE, ON
+  DELETE, DEFERRABLE / INITIALLY DEFERRED), UNIQUE [NULLS NOT DISTINCT],
+  PRIMARY KEY and NOT NULL, plus check_constraints `check_clause`;
+- pg_get_indexdef (whole and per column; expression, partial, INCLUDE,
+  DESC / NULLS, hash) and pg_indexes `indexdef`;
+- pg_get_triggerdef, with WHEN over OLD and NEW;
+- pg_get_functiondef, pg_get_function_arguments and pg_get_function_result;
+- pg_get_expr over pg_attrdef.adbin, pg_constraint.conbin, pg_index.indexprs
+  and indpred;
+- pg_get_ruledef and pg_rules;
+- pg_get_serial_sequence;
+- information_schema.columns `column_default` and `generation_expression`.
+
+An expression outside the deparser's subset keeps its stored text.
+
+**pg_node_tree columns.** adbin, conbin, indexprs, indpred and
+proargdefaults are typed pg_node_tree (194). They hold a reference to the
+definition (`{DEFAULT :adnum N}`, `{CHECK :conoid N}`, `{INDEXPRS
+:indexrelid N}`, `{INDPRED :indexrelid N}`, `{ARGDEFAULTS :oid N}`), which
+pg_get_expr resolves against the current catalog. Clients only pass these
+columns to pg_get_expr. Read directly, they show the reference, not
+PostgreSQL's node dump. pg_get_expr on proargdefaults is not resolved yet.
+
+**Index catalogs.**
+
+- pg_index has PostgreSQL's column order. indkey and indoption are int2vector
+  (22) and indclass and indcollation are oidvector (30). Vectors have lower
+  bound 0, print space-separated, and become ordinary arrays when cast.
+- The indexes behind PRIMARY KEY and UNIQUE constraints appear in pg_class
+  (relkind `i`, relam, relpages) and pg_index, and pg_constraint.conindid
+  points at them.
+- A UNIQUE constraint's index OID is derived from its constraint OID
+  (`0xb0000000 | (oid - 16384)`). Such indexes therefore sort after the user
+  OIDs, while PostgreSQL assigns them in creation order.
+- pg_attribute lists index attributes and the system columns (ctid, xmin,
+  cmin, xmax, cmax, tableoid, with attnum < 0). attstattarget is NULL.
+- indclass uses PostgreSQL's default operator classes (btree and hash).
+- A COLLATE index element (collations lane) is stored as written. As
+  PostgreSQL's ComputeIndexAttrs strips a top-level COLLATE clause into
+  indcollation, `column COLLATE name` stays a simple attribute (indkey its
+  attnum, no indexprs entry) and `(expr) COLLATE name` keeps `expr` as the
+  expression. pg_get_indexdef's one-column form prints no COLLATE.
+
+**Other catalog changes.**
+
+- regclass, regtype and regnamespace results report types 2205, 2206 and 4089
+  and print names through the session (qualified when not on the
+  search_path).
+- pg_constraint has PostgreSQL's column order and adds coninhcount,
+  connoinherit, the foreign-key equality operators (conpfeqop, conppeqop,
+  conffeqop), confdelsetcols, conexclop and conbin. Constraint OIDs come from
+  the global OID counter, and replay advances that counter past them.
+- pg_attrdef is `(oid, adrelid, adnum, adbin)`.
+- pg_proc adds proargtypes (oidvector), provariadic, pronargdefaults,
+  proallargtypes, proargmodes, proargnames, proargdefaults and prosqlbody.
+- pg_type lists int2vector, tid, cid, oidvector, pg_node_tree, regclass and
+  regnamespace with their arrays. pg_type_is_visible and format_type cover
+  user and catalog types.
+- pg_settings has the preset rows block_size, integer_datetimes,
+  max_function_args, max_identifier_length and max_index_keys.
+- json_build_object, jsonb_build_object, json_build_array and
+  jsonb_build_array are available. Django uses them.
+
+**FOREIGN KEY ... MATCH FULL.**
+
+- A key whose columns are all NULL skips the check. A key that mixes NULL and
+  non-NULL columns is 23503: at COMMIT when the constraint is deferred, and on
+  ALTER TABLE ADD over existing rows.
+- confmatchtype is `f` and referential_constraints `match_option` is `FULL`.
+- MATCH PARTIAL is 0A000, as in PostgreSQL.
+
+**Wide results.**
+
+- Deparsed text can be wider than a text cell. pg_get_viewdef, pg_get_expr,
+  pg_get_indexdef, pg_views and pg_indexes then use the statement's value
+  region.
+- An inline-result build (Config.external_results false) gives its
+  PostgreSQL session `DB.Result.inline_value_bytes` of wide-value memory
+  (eight text cells). Wide values of one result come back whole up to that
+  bound, and the statement is 54000 beyond it, never truncated. X047's
+  860-byte table_to_xmlschema now passes the features gate with 512-byte
+  text cells.
+- External-result builds keep their bound value region.
+
+**Clients checked.** tests/sql_conformance/introspection/ holds the exact
+catalog queries of these clients, each script naming its source and
+version, recorded against PostgreSQL 18.7:
+
+- psql 18.7: \d, \d+, \dt, \di, \dv, \ds, \df, \dn, \du and \dT;
+- pgJDBC 42.7.4 DatabaseMetaData: getTables, getColumns, getPrimaryKeys,
+  getIndexInfo, getProcedures, getFunctions, getSchemas, the user types of
+  getTypeInfo (table row types and their arrays included), getUDTs,
+  getProcedureColumns and getFunctionColumns;
+- Npgsql 8.0.5: composite and enum loading;
+- SQLAlchemy 2.0.36: PostgreSQL reflection;
+- Django 5.1.4 introspection, with psycopg 3.2.3 TypeInfo.
+
+Still open:
+
+- psql \dD and SQLAlchemy get_domains belong to the domains lane.
+- pgJDBC getImportedKeys and getExportedKeys join nine comma-separated
+  catalogs before filtering, which is 54000 in the planner.
+- Npgsql's full type load and pgJDBC's getTypeInfo over the built-in types
+  need pg_type typinput / typreceive and every built-in type.
+- ALTER INDEX ... RENAME is 0A000.
+- procost is not stored.
+- UNIQUE ... INCLUDE is 42601.
+- regrole is not implemented.
+- Rule actions: a single INSERT ... VALUES is deparsed. UPDATE and DELETE
+  actions, multi-action rules and polymorphic operators (text || integer,
+  PostgreSQL's anytextcat) keep their stored text.
+- A MATCH FULL mixed-NULL violation is 23503 without PostgreSQL's DETAIL
+  line.
+
+**Durability.** MATCH FULL is change-log constraint flag bit 5 (foreign keys
+only). It is written with definition version 7 (not_valid_format_version),
+and only when a key has it, so older logs are unchanged. No op, value tag or
+definition version was added. Constraint OIDs replay through the OID
+counter's high water.
+
+`contract-sql-introspection` (tests/test_sql_introspection.sig) runs
+tests/sql_conformance/introspection/*.sql through the wire. It compares
+every response with the native PostgreSQL 18.7 recording
+(tools/capture_sql_introspection.py, test_sql_introspection_cases.sig), with
+OIDs canonicalized. It then rebuilds a replica from each script's change
+records, compares the deparse and index probes (OIDs included) with the
+primary, and checks the wide-value bound.
 
 ## PG.TYPE.ENUM_DOMAIN_COMPOSITE
 
@@ -183,14 +335,10 @@ The driver runs every program on a fresh ZPM database whose counter starts
 at 16384, and ZPM allocates two OIDs per keyed table where PostgreSQL
 allocates five. The only way to report 18673 would be to seed the counter
 with the oracle's value, which is special-casing an expected value; the
-program therefore stays incomplete. Real support would also need a type
-catalog (versioned pg_type / pg_enum / pg_attribute rows), a dynamic type
-identity whose OID reaches result metadata (`sql.typeOid` maps the u8
-DataType statically; widening DataType or adding per-column OIDs to Result
-touches every lane), type-name resolution in the parser and binder,
-domain constraint checks (23514 / 23502), composite row values and their
-I/O, and table definition format 4 for columns of user-defined types. The
-lane's reserved value tags 36-41 and definition format 4 stay unused.
+program therefore stays incomplete. The types themselves are implemented
+since: composite values (wave 5, composite lane), and domains, enum
+columns and arrays of them (wave 6, domains lane; docs/SQL_DOMAINS.md).
+The lane's reserved value tags 36-41 and definition format 4 stay unused.
 
 ## Errors (SQLSTATE)
 

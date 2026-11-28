@@ -358,7 +358,9 @@ fn arrays() !void {
     // Declarations: every spelling names the same array type; declared sizes
     // and dimensions are ignored; the typmod applies to the elements.
     try exec("CREATE TABLE a(id INT PRIMARY KEY, i INTEGER ARRAY, t TEXT[], n NUMERIC(5,2)[], v VARCHAR(3)[], g INT[3][3], b BOOLEAN ARRAY[2])");
-    try rows("SELECT atttypid, atttypmod FROM pg_attribute WHERE attrelid = 'a'::regclass ORDER BY attnum", "23|-1;1007|-1;1009|-1;1231|327686;1015|7;1007|-1;1000|-1");
+    // The system columns come first (tableoid, cmax, xmax, cmin, xmin, ctid),
+    // as in PostgreSQL (catalog lane, wave 6).
+    try rows("SELECT atttypid, atttypmod FROM pg_attribute WHERE attrelid = 'a'::regclass ORDER BY attnum", "26|-1;29|-1;28|-1;29|-1;28|-1;27|-1;23|-1;1007|-1;1009|-1;1231|327686;1015|7;1007|-1;1000|-1");
     try rows("SELECT data_type FROM information_schema.columns WHERE table_name = 'a' AND column_name IN ('i', 'v') ORDER BY ordinal_position", "ARRAY;ARRAY");
     try rows("SELECT format_type(1007, NULL), format_type(1015, 7), format_type(1231, 327686), 'int4[]'::regtype::text, 'integer[]'::regtype::oid, '_text'::regtype::oid, 1009::regtype::text",
         "integer[]|character varying(3)[]|numeric(5,2)[]|integer[]|1007|1009|text[]");

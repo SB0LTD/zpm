@@ -12,7 +12,10 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
+// pg_attribute lists system and index attributes and pg_constraint has
+// PostgreSQL 18's columns since the catalog lane (wave 6): the user-column
+// queries below filter attnum > 0, and catalog joins get 64 work rows.
+const DB = sql.Database(.{ .tables = 16, .columns = 8, .rows_per_table = 32, .work_rows = 64, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 1024 });
 /// One secondary index per table holding at most six entries.
 const Small = sql.Database(.{ .tables = 4, .columns = 4, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 64, .nulls_first_ascending = false, .integer_bits = 32, .table_indexes = 1, .index_entries = 6, .expansion_bytes = 160 });
 
@@ -289,7 +292,11 @@ fn secondaryIndexes() !void {
     try run("INSERT INTO t VALUES (8, 9, NULL)");
     try run("UPDATE t SET v = v WHERE id = 3");
     try rejects("CREATE UNIQUE INDEX t_n_key ON t (v) NULLS NOT DISTINCT", error.PrimaryKeyViolation, names, "t_g_idx;t_ix;t_pkey;t_v_key");
-    try rejects("CREATE UNIQUE INDEX t_e_key ON t ((v + 1))", error.UnsupportedStatement, names, "t_g_idx;t_ix;t_pkey;t_v_key");
+    // A unique index over an expression (wave 6 planner) is checked
+    // through its key program; v is unique, so v + 1 is (PostgreSQL 18.7).
+    try run("CREATE UNIQUE INDEX t_e_key ON t ((v + 1))");
+    try expect(names, "t_e_key;t_g_idx;t_ix;t_pkey;t_v_key");
+    try run("DROP INDEX t_e_key");
     try indexAgrees(&db, "t", "t_v_key");
     // A unique index race: the second inserter waits for the first and
     // fails after its commit, or inserts after its abort.
@@ -688,7 +695,7 @@ const view_probes = [_][]const u8{
     "SELECT * FROM totals ORDER BY g",
     "SELECT viewname, definition FROM pg_views WHERE schemaname = 'public' ORDER BY viewname",
     "SELECT relname, relkind, relnatts FROM pg_class WHERE relnamespace = 2200 ORDER BY oid",
-    "SELECT attname, atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'labels' ORDER BY attnum",
+    "SELECT attname, atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'labels' AND a.attnum > 0 ORDER BY attnum",
 };
 
 var read_context: DB.ReadContext = .{};
@@ -724,7 +731,9 @@ fn views() !void {
     const inserted = try replicate("INSERT INTO a SELECT id + 10, 9, v FROM v WHERE id = 1 RETURNING id");
     try same(try render(&inserted), "11");
     try run("DELETE FROM a WHERE id = 11");
-    try expect(view_probes[3], "labels|SELECT id, 'row ' || CAST(id AS TEXT) FROM v WHERE id < 4;totals|SELECT g, SUM(v) AS total, COUNT(*) AS n FROM a GROUP BY g;v|SELECT id, v FROM a WHERE v IS NOT NULL OR id = 4");
+    // PostgreSQL 18.7's deparsed definitions (checked natively; catalog
+    // lane, wave 6).
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    v\n   FROM a\n  WHERE ((v IS NOT NULL) OR (id = 4));");
     try expect(view_probes[5], "id|23;label|25");
     try expect("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name", "a|BASE TABLE;labels|VIEW;totals|VIEW;v|VIEW");
     // Detached reads expand views too.
@@ -804,7 +813,7 @@ fn viewColumnNames() !void {
     const definition = "SELECT pg_get_viewdef('v'::regclass)";
     const aliases = "SELECT \"Item\", \"a\"\"b\", total FROM v";
     try expect(aliases, "1|20|21");
-    try expect(definition, "SELECT id AS \"Item\", n AS \"a\"\"b\", n+1 AS total FROM public.t\n;");
+    try expect(definition, " SELECT id AS \"Item\",\n    n AS \"a\"\"b\",\n    (n + 1) AS total\n   FROM t;");
     try run("INSERT INTO t VALUES (2,30)");
     try run("CREATE VIEW ranked (value) AS SELECT n+1 AS original FROM t ORDER BY original DESC LIMIT 1");
     const ordered = "SELECT value FROM ranked";
@@ -833,7 +842,7 @@ fn materializedViews() !void {
     try check(refreshed.command == .refresh_materialized_view);
     try expect(matview_probes[0], "1|31|2;2|30|2;3|50|1");
     try expect("SELECT relkind FROM pg_class WHERE relname = 'mv'", "m");
-    try expect(matview_probes[1], "mv|t|SELECT g, SUM(v) AS total, COUNT(*) AS n FROM a WHERE g < 9 GROUP BY g");
+    try expect(matview_probes[1], "mv|t| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  WHERE (g < 9)\n  GROUP BY g;");
     try expect("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'mv'", "0");
     try sameState(&matview_probes);
     // WITH NO DATA: unpopulated until REFRESH (55000); REFRESH WITH NO DATA
@@ -846,7 +855,7 @@ fn materializedViews() !void {
     try run("DROP TABLE empty_later");
     try rejects("SELECT * FROM later_report", error.ObjectNotInPrerequisiteState, "SELECT COUNT(*) FROM a", "5");
     try rejects("REFRESH MATERIALIZED VIEW later_copy", error.ObjectNotInPrerequisiteState, "SELECT COUNT(*) FROM a", "5");
-    try rejects("SELECT * FROM later", error.ObjectNotInPrerequisiteState, matview_probes[1], "later|f|SELECT id FROM a;later_copy|f|SELECT id FROM later;mv|t|SELECT g, SUM(v) AS total, COUNT(*) AS n FROM a WHERE g < 9 GROUP BY g");
+    try rejects("SELECT * FROM later", error.ObjectNotInPrerequisiteState, matview_probes[1], "later|f| SELECT id\n   FROM a;;later_copy|f| SELECT id\n   FROM later;;mv|t| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  WHERE (g < 9)\n  GROUP BY g;");
     try run("REFRESH MATERIALIZED VIEW later");
     try expect("SELECT COUNT(*) FROM later", "5");
     try expect("SELECT COUNT(*) FROM later_report", "5");
@@ -909,11 +918,15 @@ fn createVariants() !void {
     const copied = try replicate("CREATE TABLE ctas (k, doubled) AS SELECT id, v * 2 FROM a WHERE v IS NOT NULL");
     try check(copied.command == .create_table_as and copied.affected_rows == 3);
     try expect("SELECT k, doubled FROM ctas ORDER BY k", "1|20;2|40;3|60");
-    try expect("SELECT attname, atttypid, attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'ctas' ORDER BY attnum", "k|23|f;doubled|23|f");
+    try expect("SELECT attname, atttypid, attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'ctas' AND a.attnum > 0 ORDER BY attnum", "k|23|f;doubled|23|f");
     try run("CREATE TABLE empty_copy AS SELECT id, label FROM a WITH NO DATA");
     try expect("SELECT COUNT(*) FROM empty_copy", "0");
     try run("CREATE TEMPORARY TABLE tmp AS SELECT id FROM a WHERE id > 2");
     try expect("SELECT * FROM tmp ORDER BY id", "3;4");
+    // A temporary table is never durable (B11 wave 5, F531): the replica
+    // has none, and it goes before the replay comparison below.
+    try same(try query(&replica, "SELECT COUNT(*) FROM pg_class WHERE relname = 'tmp'"), "0");
+    try run("DROP TABLE tmp");
     try rejects("CREATE TABLE ctas AS SELECT 1 AS one", error.TableExists, "SELECT COUNT(*) FROM ctas", "3");
     try rejects("CREATE TABLE bad AS SELECT id, v AS id FROM a", error.DuplicateColumn, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("CREATE TABLE bad (x, y, z) AS SELECT id FROM a", error.Syntax, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
@@ -921,10 +934,10 @@ fn createVariants() !void {
     // LIKE: columns and NOT NULL always; defaults, generation, CHECK,
     // primary key, UNIQUE and indexes with INCLUDING ALL (new names).
     try run("CREATE TABLE plain (LIKE a)");
-    try expect("SELECT attname, attnotnull, atthasdef, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'plain' ORDER BY attnum", "id|t|f|;g|t|f|;v|f|f|;label|f|f|");
+    try expect("SELECT attname, attnotnull, atthasdef, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'plain' AND a.attnum > 0 ORDER BY attnum", "id|t|f|;g|t|f|;v|f|f|;label|f|f|");
     try expect("SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'plain'", "0");
     try run("CREATE TABLE full_copy (extra INT, LIKE a INCLUDING ALL, tail TEXT)");
-    try expect("SELECT attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'full_copy' ORDER BY attnum", "extra;id;g;v;label;tail");
+    try expect("SELECT attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'full_copy' AND a.attnum > 0 ORDER BY attnum", "extra;id;g;v;label;tail");
     try expect("SELECT indexname FROM pg_indexes WHERE tablename = 'full_copy' ORDER BY indexname", "full_copy_g_idx;full_copy_pkey;full_copy_v_key");
     try run("INSERT INTO full_copy (extra, id, v) VALUES (0, 1, 5)");
     try expect("SELECT extra, id, g, v, label, tail FROM full_copy", "0|1|7|5|v5|NULL");
@@ -935,7 +948,6 @@ fn createVariants() !void {
     try rejects("CREATE TABLE bad (id INT, LIKE a)", error.DuplicateColumn, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try sameState(&[_][]const u8{
         "SELECT k, doubled FROM ctas ORDER BY k",
-        "SELECT * FROM tmp ORDER BY id",
         "SELECT extra, id, g, v, label, tail FROM full_copy",
         "SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname",
         "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_schema = 'public' ORDER BY constraint_name",
@@ -1029,8 +1041,9 @@ fn advancedIndexes() !void {
     try run("CREATE INDEX a_multi ON a (g DESC, v NULLS FIRST, id)");
     try run("CREATE INDEX ON a ((g * 2), (v - 1))");
     try expect("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'a' AND indexname <> 'a_pkey' ORDER BY indexname",
-        "a_adv|CREATE INDEX a_adv ON public.a USING btree (g, (v + 1)) INCLUDE (id) WHERE (v IS NOT NULL);" ++
-        "a_expr_expr1_idx|CREATE INDEX a_expr_expr1_idx ON public.a USING btree ((g * 2), (v - 1));" ++
+        // PostgreSQL 18.7 wraps the deparsed expressions (checked natively).
+        "a_adv|CREATE INDEX a_adv ON public.a USING btree (g, ((v + 1))) INCLUDE (id) WHERE (v IS NOT NULL);" ++
+        "a_expr_expr1_idx|CREATE INDEX a_expr_expr1_idx ON public.a USING btree (((g * 2)), ((v - 1)));" ++
         "a_multi|CREATE INDEX a_multi ON public.a USING btree (g DESC, v NULLS FIRST, id)");
     try expect("SELECT c.relname, c.relnatts, i.indnkeyatts, i.indkey FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname <> 'a_pkey' ORDER BY c.relname", "a_adv|3|2|2 0 1;a_expr_expr1_idx|2|2|0 0;a_multi|3|3|2 3 1");
     // Entries cover every version; probes over the plain key column g
@@ -1062,7 +1075,7 @@ fn advancedIndexes() !void {
     try indexAgrees(&replica, "a", "a_adv");
     // Renames reach the stored texts; a dropped column drops its indexes.
     try run("ALTER TABLE a RENAME COLUMN v TO w");
-    try expect("SELECT indexdef FROM pg_indexes WHERE indexname = 'a_adv'", "CREATE INDEX a_adv ON public.a USING btree (g, (w + 1)) INCLUDE (id) WHERE (w IS NOT NULL)");
+    try expect("SELECT indexdef FROM pg_indexes WHERE indexname = 'a_adv'", "CREATE INDEX a_adv ON public.a USING btree (g, ((w + 1))) INCLUDE (id) WHERE (w IS NOT NULL)");
     try run("ALTER TABLE a DROP COLUMN w");
     try expect(names, "a_pkey");
     try run("CREATE INDEX a_cover ON a (g) INCLUDE (id)");
@@ -1085,7 +1098,7 @@ fn virtualColumns() !void {
     try expect("SELECT v, doubled, tripled, kept FROM vg ORDER BY v", "3|6|9|4;NULL|NULL|NULL|NULL");
     try run("UPDATE vg SET v = 5 WHERE v = 3");
     try expect("SELECT doubled, tripled, kept FROM vg WHERE v = 5", "10|15|6");
-    try expect("SELECT attname, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'vg' ORDER BY attnum", "v|;doubled|v;tripled|v;kept|s");
+    try expect("SELECT attname, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'vg' AND a.attnum > 0 ORDER BY attnum", "v|;doubled|v;tripled|v;kept|s");
     try expect("SELECT column_name, is_generated, generation_expression FROM information_schema.columns WHERE table_name = 'vg' AND is_generated = 'ALWAYS' ORDER BY ordinal_position", "doubled|ALWAYS|(v * 2);tripled|ALWAYS|(v * 3);kept|ALWAYS|(v + 1)");
     // Values cannot be written (428C9); expressions must be immutable and
     // reference no generated column; indexes on them are 0A000.
@@ -1095,7 +1108,7 @@ fn virtualColumns() !void {
     try rejects("CREATE INDEX vg_doubled ON vg (doubled)", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'vg'", "0");
     try sameState(&[_][]const u8{
         "SELECT v, doubled, tripled, kept FROM vg ORDER BY v",
-        "SELECT attname, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'vg' ORDER BY attnum",
+        "SELECT attname, attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'vg' AND a.attnum > 0 ORDER BY attnum",
     });
 }
 
@@ -1106,7 +1119,7 @@ const inherit_probes = [_][]const u8{
     "SELECT id FROM ONLY a ORDER BY id",
     "SELECT id, g, v, extra FROM child ORDER BY id",
     "SELECT inhrelid, inhparent FROM pg_inherits ORDER BY inhrelid",
-    "SELECT attname, attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'child' ORDER BY attnum",
+    "SELECT attname, attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'child' AND a.attnum > 0 ORDER BY attnum",
 };
 
 fn inheritance() !void {

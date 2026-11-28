@@ -147,11 +147,13 @@ fn sqlContracts() !void {
     try rejects(&primary, "CREATE DOMAIN enums.\"Mood\" AS INT", error.DuplicateObject);
     try rejects(&primary, "CREATE TYPE old_domain AS ENUM ('q')", error.DuplicateObject);
     try rejects(&primary, "CREATE TABLE enums.\"Mood\" (i INTEGER)", error.DuplicateObject);
-    try rejects(&primary, "CREATE TABLE unsupported (e enums.\"Mood\")", error.UnsupportedStatement);
+    // Enum columns, comparisons, casts and ALTER TYPE ... ADD VALUE
+    // (domains lane, B11 wave 6; tests/test_sql_domains.sig).
+    try rejects(&primary, "CREATE TABLE unsupported (e enums.\"Missing\")", error.UndefinedObject);
     try rejects(&primary, "SELECT 'Z'::enums.\"Mood\"", error.InvalidTextRepresentation);
-    try rejects(&primary, "SELECT 'z'::enums.\"Mood\" = 'z'::enums.\"Mood\"", error.UnsupportedStatement);
-    try rejects(&primary, "SELECT CAST('z'::text AS enums.\"Mood\")", error.UnsupportedStatement);
-    try rejects(&primary, "ALTER TYPE enums.\"Mood\" ADD VALUE 'q'", error.UnsupportedStatement);
+    try rejects(&primary, "SELECT 'z'::enums.\"Mood\" = 1", error.UndefinedFunction);
+    try rejects(&primary, "SELECT CAST(1 AS enums.\"Mood\")", error.CannotCoerce);
+    try rejects(&primary, "ALTER TYPE enums.\"Mood\" ADD VALUE 'z'", error.DuplicateObject);
     try rejects(&primary, "CREATE TYPE composites AS (a enums.\"Mood\")", error.UnsupportedStatement);
     try rejects(&primary, "DROP DOMAIN enums.\"Mood\"", error.WrongObjectType);
     try rejects(&primary, "DROP ROLE enumowner", error.DependentObjects);

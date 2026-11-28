@@ -42,15 +42,7 @@ New: 24000 InvalidCursorState. Also used: 44000, 42601, 42703, 0A000,
 
 ## Not done
 
-- **TEMP tables (F531)** need real session-private storage: a per-session
-  `pg_temp_N` namespace that unqualified relation lookup searches first (but
-  never routines or CREATE without TEMP), change-record filtering for every
-  write kind on temp relations (rows, create / drop / alter, sequences,
-  triggers and other objects that name them), ON COMMIT DELETE ROWS / DROP
-  inside the committing transaction, a drop transaction at session end, a
-  per-session slot bound, information_schema's `LOCAL TEMPORARY` and a
-  PREPARE TRANSACTION rejection. CREATE TEMP TABLE still creates an ordinary
-  table and ON COMMIT is 42601.
+- **TEMP tables (F531)**: done by the wave-5 temp lane (docs/SQL_TEMP.md).
 - **COMMIT / ROLLBACK inside procedures (T261 in CALL / DO)** needs the store
   to write, sync and publish a change record in the middle of a statement and
   to make a lock wait after such a commit block instead of re-running the CALL
@@ -65,6 +57,7 @@ New: 24000 InvalidCursorState. Also used: 44000, 42601, 42703, 0A000,
   (catalog lane), and **F672's probe** fails only because the features
   harness store has no wall clock.
 - pg_cursors.statement is the single statement, not the whole Query message
-  text PostgreSQL shows (with its trailing semicolon). RETURNING subqueries
-  and `(a, b) IN (SELECT x, y ...)` stay 0A000. A three-part
-  `schema.table.column` reference does not check the schema.
+  text PostgreSQL shows (with its trailing semicolon). RETURNING
+  subqueries, `(a, b) IN (SELECT x, y ...)` and the schema check of
+  three-part `schema.table.column` references: done by the wave-5 temp lane
+  (docs/SQL_TEMP.md).

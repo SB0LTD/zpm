@@ -118,7 +118,7 @@ pub fn main(init:std.process.Init) !void {
     try check(r.row_count==1 and r.rows[0].cells[0]==.record);
     try r.textify(DB.Result.default_session);
     try check(std.mem.eql(u8,r.rows[0].cells[0].text.slice(),"(1,2)"));
-    try unsupported("SELECT ROW(ROW(1,2),3)=ROW(ROW(1,2),3)");
+    try truth("SELECT ROW(ROW(1,2),3)=ROW(ROW(1,2),3)",true);
     // Source-based schema metadata must round-trip without a record value type.
     var primary:DB=.{};var replayed:DB=.{};var scratch:DB.ReplayScratch=.{};
     var bytes:[32768]u8=undefined;var used:usize=0;

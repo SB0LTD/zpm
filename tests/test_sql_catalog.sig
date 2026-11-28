@@ -82,7 +82,7 @@ const public_classes = "SELECT relname, relkind FROM pg_class WHERE relnamespace
 fn types() !void {
     try expect("SELECT oid, typname FROM pg_catalog.pg_type WHERE typname = 'int4'", "23|int4");
     // record and _record are pseudo-types since B11 wave 5 (composite lane).
-    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "125|11|11");
+    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "140|11|11");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (1033,1034) ORDER BY oid", "1033|aclitem|16|1034|0;1034|_aclitem|-1|0|1033");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (18,1002) ORDER BY oid", "18|char|1|1002|0;1002|_char|-1|0|18");
     try expect("SELECT typname, typlen, typcategory, typarray, typinput FROM pg_type WHERE oid IN (4072, 4073) ORDER BY oid", "jsonpath|-1|U|4073|jsonpath_in;_jsonpath|-1|A|0|array_in");
@@ -302,9 +302,11 @@ fn columnDiscovery() !void {
         ++ "pg_typeof(a.attmissingval)::text,a.attmissingval IS NULL,a.attoptions IS NULL,a.attfdwoptions IS NULL "
         ++ "FROM pg_attribute a JOIN pg_type t ON a.atttypid=t.oid "
         ++ "WHERE a.attrelid='attr_child'::regclass ORDER BY a.attnum",
-        "id|-1|p|p|f|f|anyarray|t|t|t;amount|-1|m|m|f|f|anyarray|t|t|t;label|-1|x|x|t|f|anyarray|t|t|t");
+        "tableoid|NULL|p|p|t|f|anyarray|t|t|t;cmax|NULL|p|p|t|f|anyarray|t|t|t;xmax|NULL|p|p|t|f|anyarray|t|t|t;cmin|NULL|p|p|t|f|anyarray|t|t|t;" ++
+        "xmin|NULL|p|p|t|f|anyarray|t|t|t;ctid|NULL|p|p|t|f|anyarray|t|t|t;" ++
+        "id|NULL|p|p|f|f|anyarray|t|t|t;amount|NULL|m|m|f|f|anyarray|t|t|t;label|NULL|x|x|t|f|anyarray|t|t|t");
     try expect("SELECT attname,CASE WHEN atthasmissing AND NOT attisdropped THEN attmissingval ELSE NULL END IS NULL "
-        ++ "FROM pg_attribute WHERE attrelid='attr_child'::regclass ORDER BY attnum", "id|t;amount|t;label|t");
+        ++ "FROM pg_attribute WHERE attrelid='attr_child'::regclass ORDER BY attnum", "tableoid|t;cmax|t;xmax|t;cmin|t;xmin|t;ctid|t;id|t;amount|t;label|t");
     try expect("SELECT conname,conislocal,convalidated FROM pg_constraint WHERE conrelid='attr_child'::regclass AND contype='c'",
         "parent_check|f|t");
     try run("DROP TABLE attr_child");

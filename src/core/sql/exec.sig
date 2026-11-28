@@ -478,6 +478,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const routine: usize = @intCast(call.integer);
                 const columns = p.count - @intFromBool(p.ordinality);
                 var sink: RoutineSink = .{ .query = self, .plan = p, .columns = columns, .list = .{ .start = @intCast(self.work.ref_low) } };
+                // A composite result yields one record per row (records
+                // lane), unless an inlined body gives the field columns.
+                sink.split = p.split_record and (call.c == none or self.plans.items[@intCast(self.pool.nodes[call.c].integer)].count == 1);
                 if (call.c != none) {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
@@ -516,10 +519,21 @@ pub fn Exec(comptime config: types.Config) type {
                 plan: *const B.Plan,
                 columns: usize,
                 list: List,
+                split: bool = false,
 
                 fn emit(self: *RoutineSink, values: [*]const V.Cell) Error!void {
                     const at = try self.query.cells(self.plan.width);
-                    @memcpy(self.query.work.cells[at..][0..self.columns], values[0..self.columns]);
+                    if (self.split) {
+                        // The fields of the record (a NULL one: NULLs).
+                        const target = self.query.work.cells[at..][0..self.columns];
+                        @memset(target, .null_value);
+                        if (values[0] == .record) {
+                            var reader = V.Records.Reader.init(values[0].record.slice());
+                            var field: V.Records.Field = .{};
+                            var index: usize = 0;
+                            while (index < target.len and reader.next(&field)) : (index += 1) target[index] = field.cell;
+                        } else if (values[0] != .null_value) return error.TypeMismatch;
+                    } else @memcpy(self.query.work.cells[at..][0..self.columns], values[0..self.columns]);
                     if (self.plan.ordinality) self.query.work.cells[at + self.columns] = .{ .integer = @as(i64, self.list.count) + 1 };
                     try self.query.push(&self.list, at);
                 }
@@ -533,6 +547,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// unnest(array [, array ...]) in FROM: the arrays in lockstep,
             /// shorter ones padded with NULL (B11 wave 4: several arrays).
             fn unnestRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                if (p.split_record) return self.unnestRecords(p, ctx);
                 const columns = p.count - @intFromBool(p.ordinality);
                 var readers: [config.columns]V.Arrays.Reader = undefined;
                 var longest: usize = 0;
@@ -554,6 +569,35 @@ pub fn Exec(comptime config: types.Config) type {
                         var element: V.Cell = .null_value;
                         if (!readers[column].next(&element)) element = .null_value;
                         self.work.cells[at + column] = element;
+                    }
+                    if (p.ordinality) self.work.cells[at + columns] = .{ .integer = @as(i64, @intCast(index)) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// unnest of one array of a composite type in FROM (records
+            /// lane): every element's fields are the columns (a NULL
+            /// element: NULLs).
+            fn unnestRecords(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const columns = p.count - @intFromBool(p.ordinality);
+                const slot = try self.cells(1);
+                self.work.cells[slot] = try E.eval(ctx, self.pool.nodes[p.function].b);
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                if (self.work.cells[slot] == .null_value) return self.finish(p, rows);
+                var reader = V.Arrays.Reader.init(self.work.cells[slot].array.slice());
+                var element: V.Cell = undefined;
+                var index: usize = 0;
+                while (reader.next(&element)) : (index += 1) {
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.width);
+                    const target = self.work.cells[at..][0..columns];
+                    @memset(target, .null_value);
+                    if (element == .record) {
+                        var fields = V.Records.Reader.init(element.record.slice());
+                        var field: V.Records.Field = .{};
+                        var column: usize = 0;
+                        while (column < columns and fields.next(&field)) : (column += 1) target[column] = field.cell;
                     }
                     if (p.ordinality) self.work.cells[at + columns] = .{ .integer = @as(i64, @intCast(index)) + 1 };
                     try self.push(&rows, at);
@@ -3862,6 +3906,8 @@ pub fn Exec(comptime config: types.Config) type {
                         if (acc.value == .null_value) {
                             acc.value = input.*;
                         } else {
+                            // No determinable collation (B11 wave 6): 42P22.
+                            if (agg.indeterminate) return error.IndeterminateCollation;
                             const order = V.compare(input, &acc.value);
                             if ((agg.kind == .min and order < 0) or (agg.kind == .max and order > 0)) acc.value = input.*;
                         }
@@ -5643,7 +5689,7 @@ pub fn Exec(comptime config: types.Config) type {
                         row_cells[definition.ord_key_column] = .{ .text = key };
                         if (!with_ord) {} else if (definition.breadth) {
                             row_cells[definition.ord_column] = try self.breadthRecord(definition, row_cells, depth);
-                        } else try self.recordPath(definition, row_cells, parent, definition.ord_column, definition.search_columns[0..definition.search_count]);
+                        } else try self.depthPath(definition, row_cells, parent);
                     }
                     if (seed) row_cells[link] = .null_value;
                 }
@@ -5661,6 +5707,37 @@ pub fn Exec(comptime config: types.Config) type {
                     try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
                 }
                 return .{ .record = out };
+            }
+
+            /// DEPTH FIRST's sequence value (B11 wave 6): a real record[] of
+            /// anonymous records of the search columns, the parent's elements
+            /// then this row's, so `o > ARRAY[ROW(1)]` and the other record[]
+            /// operators behave as PostgreSQL's.
+            noinline fn depthPath(self: *Query, definition: *const B.CteDef, row_cells: []V.Cell, parent: ?u32) Error!void {
+                const tys = &self.plans.items[definition.plan].tys;
+                var element: V.Text = .{};
+                var builder = try V.Records.Builder.begin(&element, types.record_oid);
+                for (definition.search_columns[0..definition.search_count]) |column| {
+                    try builder.append(types.dataTypeOf(tys[column]), -1, &row_cells[column]);
+                }
+                const above: ?*const V.Cell = if (parent) |up| &self.work.cells[up + definition.ord_column] else null;
+                var count: usize = 1;
+                if (above) |cell| {
+                    if (cell.* != .array) return error.InvalidParameterValue;
+                    count += V.Arrays.shape(cell.array.slice()).count();
+                }
+                var layout: array_module.Shape = .{ .element = .record, .ndim = 1 };
+                if (count > 0xffff_ffff) return error.TextCapacity;
+                layout.dims[0] = @intCast(count);
+                var path: V.Text = .{};
+                var writer = try V.Arrays.Writer.begin(&path, &layout);
+                if (above) |cell| {
+                    var reader = V.Arrays.Reader.init(cell.array.slice());
+                    var item: V.Cell = .null_value;
+                    while (reader.next(&item)) try writer.append(&item);
+                }
+                try writer.append(&.{ .record = element });
+                row_cells[definition.ord_column] = .{ .array = path };
             }
 
             /// A record[] path value: the parent's elements, then this row's
@@ -5856,6 +5933,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .exists_subquery => return .{ .boolean = list.count != 0 },
                     .in_subquery => {
+                        if (self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
                         const value = try E.eval(ctx, n.a);
                         if (list.count == 0) return .{ .boolean = n.negated };
                         // All currently admitted comparison operators are
@@ -5865,6 +5943,8 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(list)) |offset| {
                             try ctx.session.checkpoint();
                             const candidate = &self.work.cells[offset];
+                            // Conflicting implicit collations (B11 wave 6).
+                            if (n.input_ctype == .indeterminate and candidate.* != .null_value) return error.IndeterminateCollation;
                             if (E.compareOp(n.op, &value, candidate)) |matched| {
                                 if (matched) return .{ .boolean = !n.negated };
                             } else {
@@ -5883,6 +5963,43 @@ pub fn Exec(comptime config: types.Config) type {
             if (!ok) unreachable;
         }
 
+        /// `(a, b) IN (SELECT x, y ...)` over the subquery's rows `list`
+        /// (B11 wave 5): a row matches when every field is equal; a row
+        /// with no unequal field and a NULL comparison is unknown. TRUE on
+        /// a match, else NULL when any row was unknown, else FALSE (NOT IN
+        /// and <> ALL negate it).
+        fn rowInRows(self: *Query, ctx: *const E.Context, n: *const ast.Node, list: List) Error!V.Cell {
+            if (list.count == 0) return .{ .boolean = n.negated };
+            const width: usize = n.column;
+            const left = try self.cells(width);
+            var item = self.pool.nodes[n.a].b;
+            var field: usize = 0;
+            while (item != none and field < width) : (field += 1) {
+                self.work.cells[left + field] = try E.eval(ctx, item);
+                item = self.pool.nodes[item].next;
+            }
+            var unknown = false;
+            for (self.handles(list)) |offset| {
+                try ctx.session.checkpoint();
+                const candidate = self.row(offset);
+                var unequal = false;
+                var row_unknown = false;
+                for (0..width) |column| {
+                    if (E.compareOp(.eq, &self.work.cells[left + column], &candidate[column])) |matched| {
+                        if (!matched) {
+                            unequal = true;
+                            break;
+                        }
+                    } else row_unknown = true;
+                }
+                if (unequal) continue;
+                if (!row_unknown) return .{ .boolean = !n.negated };
+                unknown = true;
+            }
+            if (unknown) return .null_value;
+            return .{ .boolean = n.negated };
+        }
+
         /// Runs the plan `root` and writes its rows into `result`.
         pub fn runQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
             const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
@@ -5896,6 +6013,17 @@ pub fn Exec(comptime config: types.Config) type {
                 result.column_names[column] = p.names[column];
                 result.column_types[column] = types.dataTypeOf(p.tys[column]);
                 result.column_typmods[column] = p.typmods[column];
+            }
+            // Domain arrays report their array type (domains lane).
+            for (0..p.count) |column| {
+                if (p.targets[column] == none or p.targets[column] >= pool.len) continue;
+                const target = &pool.nodes[p.targets[column]];
+                if (!target.nominal_array) continue;
+                if (!result.has_nominal_types) {
+                    @memset(result.nominal_types[0..p.count], .{});
+                    result.has_nominal_types = true;
+                }
+                result.nominal_types[column] = .{ .oid = target.nominal, .len = -1 };
             }
             for (work.refs[list.start..][0..list.count], 0..) |offset, index| {
                 const output = result.rows[index].cells[0..p.count];
@@ -6438,16 +6566,16 @@ pub fn Exec(comptime config: types.Config) type {
         /// Walks one span, appending the visible versions WHERE keeps. A
         /// backward walk restores heap order within runs of equal keys (a
         /// stable sort's tie order); `stop` ends at LIMIT rows.
-        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
-            const which: usize = query.index.which;
-            const backward = query.index.backward;
+        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
+            const which: usize = path.which;
+            const backward = path.backward;
             var scan = S.indexScan(table, which, span, backward);
             var run_start = found.*;
             while (S.scanNext(table, which, &scan)) |version| {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
                 if (backward and found.* != run_start and !S.sameIndexKey(table, which, indices[found.* - 1], version)) {
                     reverseRun(indices[run_start..found.*]);
                     if (found.* >= stop) return;
@@ -6497,8 +6625,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Equality through a hash index: the chain's visible versions
         /// WHERE keeps, in heap order.
-        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
-            const which: usize = query.index.which;
+        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
             var cells: [config.columns]V.Cell = @splat(.null_value);
             cells[table.indexes[which].keys[0]] = span.cells[0];
             var scan = S.hashScan(table, which, &cells);
@@ -6507,7 +6634,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
                 if (found == indices.len) return error.WorkspaceCapacity;
                 indices[found] = version;
                 found += 1;
@@ -6520,7 +6647,33 @@ pub fn Exec(comptime config: types.Config) type {
         /// ORDER BY, else in heap order (a scan's order). Null when a bound
         /// cannot be evaluated: the caller scans, as without the index.
         fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
-            const path = &query.index;
+            // Only an ordered walk without row locks can stop at LIMIT.
+            const stop: u64 = if (query.index.ordered and !locking) query.limit else 0xffffffffffffffff;
+            return pathCandidates(ctx, table, row_scratch, &query.index, query.where, stop, snap, indices, session, stats);
+        }
+
+        /// The visible versions of an UPDATE / DELETE target that an index
+        /// path finds (wave 6 planner), in heap order: the rows a scan
+        /// would visit, in the scan's order, minus rows the path rules out.
+        /// WHERE is not applied here (the caller re-checks it per row, with
+        /// any FROM / USING rows). Null when a bound cannot be evaluated or
+        /// the candidates overflow `indices`: the caller scans instead.
+        pub fn dmlCandidates(ctx: *E.Context, table: *const S.Table, path: *const B.IndexPath, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+            if (path.which == B.no_index or !S.hasIndexHash(table, path.which) or table.indexes[path.which].hash != path.hash) return null;
+            var row_scratch: S.VersionRowScratch = undefined;
+            var unordered = path.*;
+            unordered.ordered = false;
+            unordered.backward = false;
+            return pathCandidates(ctx, table, &row_scratch, &unordered, none, 0xffffffffffffffff, snap, indices, session, stats) catch |err| switch (err) {
+                error.WorkspaceCapacity => null,
+                else => err,
+            };
+        }
+
+        /// Candidates of index path `path`, WHERE `where` applied: in index
+        /// order when the path serves ORDER BY (stopping at `stop` rows),
+        /// else in heap order. Null when a bound cannot be evaluated.
+        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             var span: S.Span = .{};
             ctx.row = null;
             // Bounds are row-independent; a bound that fails to evaluate
@@ -6540,17 +6693,15 @@ pub fn Exec(comptime config: types.Config) type {
             }
             stats.index_scans += 1;
             if (empty) return 0;
-            if (path.hash) return try hashCandidates(ctx, table, row_scratch, query, snap, &span, indices, session, stats);
-            // Only an ordered walk without row locks can stop at LIMIT.
-            const stop: u64 = if (path.ordered and !locking) query.limit else 0xffffffffffffffff;
+            if (path.hash) return try hashCandidates(ctx, table, row_scratch, path.which, where, snap, &span, indices, session, stats);
             var found: usize = 0;
             if (path.list != none) {
                 span.eq = path.eq_count + 1;
                 for (values[0..value_count]) |*value| {
                     span.cells[path.eq_count] = value.*;
-                    try walkSpan(ctx, table, row_scratch, query, snap, &span, indices, &found, stop, session, stats);
+                    try walkSpan(ctx, table, row_scratch, path, where, snap, &span, indices, &found, stop, session, stats);
                 }
-            } else try walkSpan(ctx, table, row_scratch, query, snap, &span, indices, &found, stop, session, stats);
+            } else try walkSpan(ctx, table, row_scratch, path, where, snap, &span, indices, &found, stop, session, stats);
             if (!path.ordered) heapOrder(table, indices[0..found]);
             return found;
         }

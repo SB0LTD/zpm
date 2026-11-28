@@ -121,6 +121,18 @@ fn tags(bytes: []const u8, wanted: []const u8) !void {
     }
     try check((try frames.next()) == null);
 }
+/// `tags` with any NoticeResponse frames skipped (an IF NOT EXISTS that
+/// skips sends PostgreSQL's NOTICE first; contract-sql-messages checks it).
+fn tagsAfterNotices(bytes: []const u8, wanted: []const u8) !void {
+    var frames: Frames = .{ .bytes = bytes };
+    var position: usize = 0;
+    while (try frames.next()) |f| {
+        if (f.tag == 'N') continue;
+        try check(position < wanted.len and f.tag == wanted[position]);
+        position += 1;
+    }
+    try check(position == wanted.len);
+}
 fn state(bytes: []const u8, wanted: []const u8) !void {
     var f: Frames = .{ .bytes = bytes };
     const first = (try f.next()) orelse return error.MissingError;
@@ -1594,7 +1606,7 @@ fn completedStoreCommand(s: *StoreSession, db: *Store.Connection, source: []cons
     errdefer std.debug.print("{s} completion for {s}\n", .{ if (extended_query) "extended" else "simple", source });
     if (!extended_query) {
         const bytes = try storeQuery(s, db, source);
-        try tags(bytes, "CZ");
+        try tagsAfterNotices(bytes, "CZ");
         try commandTag(bytes, expected);
         return;
     }
@@ -1619,7 +1631,7 @@ fn completedStoreCommand(s: *StoreSession, db: *Store.Connection, source: []cons
     execute_packet.number32(0);
     const executed = try storeSend(s, db, &execute_packet);
     const bytes = store_output[0..executed.written];
-    try tags(bytes, "C");
+    try tagsAfterNotices(bytes, "C");
     try commandTag(bytes, expected);
 
     var sync_packet = Packet.init('S');
@@ -1731,6 +1743,32 @@ fn roleAuthenticationContracts() !void {
         try state(try storeQuery(&session, &conn, "SELECT id FROM auth_rows"), "42501");
         try tags(try storeQuery(&session, &conn, "SELECT current_user"), "TDCZ");
         try check(equal(session.result.rows[0].cells[0].text.slice(), username));
+    }
+    // CONNECT on the database (privileges lane, wave 6): without it the
+    // authenticated login ends with AuthenticationOk and FATAL 42501, as
+    // PostgreSQL's CheckMyDatabase; a grant to the role admits it again.
+    try admin.execute("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC", &result);
+    for (0..2) |attempt| {
+        if (attempt == 1) try admin.execute("GRANT CONNECT ON DATABASE postgres TO wire_reader", &result);
+        var conn: Store.Connection = .{ .store = &store, .id = 3 };
+        defer conn.disconnect();
+        var session: StoreSession = .{};
+        try session.configureRoleAuthentication(&verifier, scram_nonce);
+        try authStartup(&session, &conn, username);
+        try authFirst(&session, &conn);
+        const reply = try storeSend(&session, &conn, &final);
+        const bytes = store_output[0..reply.written];
+        if (attempt == 1) {
+            try check(!reply.close and session.authentication.?.state == .complete);
+            try tags(bytes, "RRSSSSSSSSSKZ");
+            continue;
+        }
+        try check(reply.close and session.authentication.?.state == .failed);
+        try tags(bytes, "RRE");
+        var frames: Frames = .{ .bytes = bytes };
+        _ = try frames.next();
+        _ = try frames.next();
+        try state(bytes[frames.at..], "42501");
     }
     admin.disconnect();
 }

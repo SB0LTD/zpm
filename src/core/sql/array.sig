@@ -28,6 +28,18 @@ const DataType = types.DataType;
 pub const max_dims: usize = 6;
 const header_bytes: usize = 4;
 
+/// Header byte 3 of an int2vector / oidvector (B11 wave 6, catalog lane):
+/// a one-dimensional array with lower bound 0 that prints as its elements
+/// separated by spaces (int2vectorout / oidvectorout). Every other array
+/// leaves the byte 0; casting a vector to an array clears it.
+pub fn isVector(bytes: []const u8) bool {
+    return bytes.len >= header_bytes and bytes[3] & 1 != 0;
+}
+
+pub fn markVector(bytes: []u8, vector: bool) void {
+    if (bytes.len >= header_bytes) bytes[3] = @intFromBool(vector);
+}
+
 pub const Shape = struct {
     element: DataType = .integer,
     ndim: usize = 0,
@@ -321,7 +333,14 @@ pub fn Arrays(comptime V: type) type {
                     try putInt(out, u64, @bitCast(value.y));
                 },
                 .box => |value| for ([_]f64{ value.high.x, value.high.y, value.low.x, value.low.y }) |coordinate| try putInt(out, u64, @bitCast(coordinate)),
-                .array, .record => return error.TypeMismatch,
+                // A composite element (records lane): its record bytes.
+                .record => |*text| try putText(out, text.slice()),
+                // Enum elements (domains lane): type and sort key.
+                .enum_value => |value| {
+                    try putInt(out, u32, value.type_oid);
+                    try putInt(out, u64, value.key);
+                },
+                .array => return error.TypeMismatch,
             }
         }
 
@@ -334,7 +353,8 @@ pub fn Arrays(comptime V: type) type {
 
         fn decode(bytes: []const u8, at: *usize, element: DataType) Cell {
             return switch (V.cellTag(element)) {
-                .null_value, .array, .record => unreachable,
+                .null_value, .array => unreachable,
+                .record => .{ .record = takeText(bytes, at) },
                 .integer => .{ .integer = switch (element) {
                     .smallint => getInt(i16, bytes, at),
                     .integer32 => getInt(i32, bytes, at),
@@ -413,6 +433,10 @@ pub fn Arrays(comptime V: type) type {
                 .point => blk: {
                     const x: f64 = @bitCast(getInt(u64, bytes, at));
                     break :blk .{ .point = .{ .x = x, .y = @bitCast(getInt(u64, bytes, at)) } };
+                },
+                .enum_value => blk: {
+                    const type_oid = getInt(u32, bytes, at);
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = getInt(u64, bytes, at) } };
                 },
                 .box => blk: {
                     var coordinates: [4]f64 = undefined;

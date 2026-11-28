@@ -295,19 +295,22 @@ fn constraintIdentityRoundTrip() !void {
         if (table.live and table.dead_csn == 0) active = i;
     }
     try check(primary.tables[active].primary_constraint_oid == oid and restored.tables[0].primary_constraint_oid == oid);
-    try check(primary.tables[active].constraints[0].oid == oid + 1 and restored.tables[0].constraints[0].oid == oid + 1);
+    // New constraints take the database OID counter (B11 wave 6): ck gets
+    // oid + 2, after t and its key index; the legacy key keeps oid.
+    try check(primary.tables[active].constraints[0].oid == oid + 2 and restored.tables[0].constraints[0].oid == oid + 2);
 
     var used: usize = 0;
     try primary.executeChanges("CREATE TABLE u (k INT PRIMARY KEY)", &result, &record, &used, null, null);
     var bad: [1024]u8 = undefined;
     @memcpy(bad[0..used], record[0..used]);
-    std.mem.writeInt(u32, bad[used - 4 ..][0..4], oid + 1, .little);
+    std.mem.writeInt(u32, bad[used - 4 ..][0..4], oid + 2, .little);
     if (restored.applyChangeRecord(bad[0..used], &scratch)) |_|
         return error.CollidingConstraintIdentityAccepted
     else |err| try check(err == error.ChangeRecordConflict);
-    try check(restored.tableCount() == 1 and restored.next_constraint_oid == oid + 2);
+    try check(restored.tableCount() == 1 and restored.next_constraint_oid == oid + 3);
     try restored.applyChangeRecord(record[0..used], &scratch);
-    try check(restored.tables[1].primary_constraint_oid == oid + 2);
+    // u (oid + 3) and its key index (oid + 4), then its constraint.
+    try check(restored.tables[1].primary_constraint_oid == oid + 5);
     try check(try sameDatabase(&primary, &restored));
 }
 
@@ -504,8 +507,9 @@ fn integer(db: *DB, source: []const u8) !i64 {
 fn outOfOrderTables() !void {
     var db: DB = .{};
     var log: Log = .{};
-    // A takes t (oid, key index oid + 1); C takes sequence g and aborts,
-    // leaving a gap; B takes u above both and commits first.
+    // A takes t (oid, key index oid + 1, key constraint oid + 2); C takes
+    // sequence g and aborts, leaving a gap; B takes u above both and
+    // commits first.
     const a = try db.begin();
     try run(&db, a, "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
     try run(&db, a, "INSERT INTO t VALUES (1, 'one')");
@@ -518,9 +522,9 @@ fn outOfOrderTables() !void {
     db.abort(c);
     try run(&db, a, "INSERT INTO t VALUES (2, 'two')");
     try log.commit(&db, a);
-    try check(log.count == 2 and db.tableCount() == 2 and db.oid_counter == 4);
+    try check(log.count == 2 and db.tableCount() == 2 and db.oid_counter == 5);
     try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't'") == oid);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'u'") == oid + 3);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'u'") == oid + 4);
     var restarted: DB = .{};
     try log.replay(&restarted);
     try check(try sameDatabase(&db, &restarted));
@@ -538,7 +542,8 @@ fn outOfOrderTables() !void {
         try target.execute("CREATE SEQUENCE w", &result);
     }
     try check(try sameDatabase(&db, &restarted) and try sameCatalog(&db, &restarted));
-    try check(try integer(&restarted, "SELECT oid FROM pg_class WHERE relname = 'w'") == oid + 6);
+    // v (oid + 5), its key index and constraint, then w.
+    try check(try integer(&restarted, "SELECT oid FROM pg_class WHERE relname = 'w'") == oid + 8);
 }
 
 /// STO-01 with sequences: a bare CREATE SEQUENCE (D) and an identity table
@@ -559,10 +564,12 @@ fn outOfOrderSequences() !void {
     try log.commit(&db, b);
     try log.commit(&db, a);
     try log.commit(&db, d);
-    try check(log.count == 3 and db.oid_counter == 6);
+    // r (oid); t, its key index and key constraint (oid + 1..3); t_id_seq;
+    // s; u.
+    try check(log.count == 3 and db.oid_counter == 7);
     try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'r'") == oid);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't_id_seq'") == oid + 3);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'u'") == oid + 5);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 't_id_seq'") == oid + 4);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'u'") == oid + 6);
     var restarted: DB = .{};
     try log.replay(&restarted);
     try check(try sameDatabase(&db, &restarted));
@@ -573,8 +580,8 @@ fn outOfOrderSequences() !void {
     try check(try integer(&restarted, "SELECT nextval('s')") > 10);
     var result: DB.Result = .{};
     for ([_]*DB{ &db, &restarted }) |target| try target.execute("CREATE SEQUENCE z", &result);
-    try check(try integer(&restarted, "SELECT oid FROM pg_class WHERE relname = 'z'") == oid + 6);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'z'") == oid + 6);
+    try check(try integer(&restarted, "SELECT oid FROM pg_class WHERE relname = 'z'") == oid + 7);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'z'") == oid + 7);
 }
 
 fn scopedIdentitySequences() !void {
@@ -761,14 +768,16 @@ fn oidConflicts() !void {
     try db.execute("CREATE SEQUENCE s", &result);
     try db.execute("CREATE SEQUENCE gap", &result);
     try db.execute("DROP SEQUENCE gap", &result);
-    try check(db.oid_counter == 4);
+    // t (oid), its key index (oid + 1) and key constraint (oid + 2), s
+    // (oid + 3), the dropped gap (oid + 4).
+    try check(db.oid_counter == 5);
     var reference: DB = .{};
     reference.copyFrom(&db);
     const Case = struct { table: ?u32 = null, keyed: bool = false, sequence: ?u32 = null };
     const cases = [_]Case{
         .{ .table = oid },
         .{ .table = oid + 1 },
-        .{ .table = oid + 2 },
+        .{ .table = oid + 3 },
         .{ .table = oid + 1, .keyed = true },
         .{ .table = oid - 1 },
         .{ .table = oid - 1, .keyed = true },
@@ -776,7 +785,7 @@ fn oidConflicts() !void {
         .{ .table = 0xfffffffe },
         .{ .sequence = oid },
         .{ .sequence = oid + 1 },
-        .{ .sequence = oid + 2 },
+        .{ .sequence = oid + 3 },
         .{ .sequence = oid - 1 },
         .{ .sequence = 0xffffffff },
         .{ .table = oid + 20, .sequence = oid + 20 },
@@ -789,14 +798,14 @@ fn oidConflicts() !void {
         if (db.applyChangeRecord(builder.record(), &scratch)) |_| return error.OidConflictAccepted else |err| try check(err == error.ChangeRecordConflict);
         try check(try sameDatabase(&db, &reference) and try sameCatalog(&db, &reference));
     }
-    // first_oid + 3 (the dropped sequence's gap) is unused: accepted after
+    // first_oid + 4 (the dropped sequence's gap) is unused: accepted after
     // w's higher OID, and it does not lower the counter (w's end, 31).
     var builder: Builder = .{};
     builder.createSequence(oid + 30, "w");
-    builder.createTable(oid + 3, "v", false);
+    builder.createTable(oid + 4, "v", false);
     try db.applyChangeRecord(builder.record(), &scratch);
     try check(db.oid_counter == 31 and db.tableCount() == 2);
-    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'v'") == oid + 3);
+    try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'v'") == oid + 4);
     try db.execute("CREATE SEQUENCE x", &result);
     try check(try integer(&db, "SELECT oid FROM pg_class WHERE relname = 'x'") == oid + 31);
 }
@@ -836,13 +845,13 @@ fn rewoundOidReplay() !void {
     var db: DB = .{};
     var log: Log = .{};
     const a = try db.begin();
-    try run(&db, a, "CREATE TABLE t (id INTEGER PRIMARY KEY)"); // oid, oid + 1
+    try run(&db, a, "CREATE TABLE t (id INTEGER PRIMARY KEY)"); // oid, index oid + 1, key constraint oid + 2
     const b = try db.begin();
-    try run(&db, b, "CREATE SEQUENCE g"); // oid + 2
-    db.abort(b); // top: rewinds to oid + 2
-    try check(db.oid_counter == 2);
+    try run(&db, b, "CREATE SEQUENCE g"); // oid + 3
+    db.abort(b); // top: rewinds to oid + 3
+    try check(db.oid_counter == 3);
     const c = try db.begin();
-    try run(&db, c, "CREATE SEQUENCE h"); // oid + 2 again
+    try run(&db, c, "CREATE SEQUENCE h"); // oid + 3 again
     try log.commit(&db, c);
     try log.commit(&db, a);
     var restarted: DB = .{};

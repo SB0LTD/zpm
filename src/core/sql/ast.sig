@@ -8,6 +8,7 @@ const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const sequence = @import("sequence.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const collation = @import("collation.sig");
 const Error = types.Error;
 
 /// Absent child / end of a sibling list.
@@ -57,7 +58,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     // SIMILAR TO (its pattern converted by similar_to_escape).
     regex_match,
     // Full text search @@ (tsvector @@ tsquery, either order).
-    text_match };
+    text_match,
+    // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
+    // 6, records lane).
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 
@@ -231,7 +235,25 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // path name marker (the row path's AS name) for the uniqueness check.
     json_table_nested, json_table_path_name,
     // querytree(tsquery): the query without its ! parts (wave 5).
-    ts_querytree };
+    ts_querytree,
+    // COLLATION FOR (expr) / pg_collation_for (B11 wave 6, collations):
+    // `integer` holds the argument's collation OID (0: none, -1: a type
+    // without collations, 42804 when it runs).
+    pg_collation_for,
+    // casefold(text) (PostgreSQL 18; B11 wave 6): lower() under the
+    // libc provider, so it follows the input collation's ctype.
+    casefold,
+    // The rest of the family (privileges lane, B11 wave 6).
+    has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
+    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
+    // Temporary schemas (B11 wave 5, F531; Database session hook).
+    pg_my_temp_schema, pg_is_other_temp_schema,
+    // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
+    // catalog lane).
+    pg_type_is_visible, pg_get_functiondef,
+    // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
+    // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
+    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -336,7 +358,7 @@ pub fn immutableFunction(func: Func) bool {
 pub fn immutableBuiltin(func: Func) bool {
     return switch (func) {
         .quote_ident, .quote_literal => true,
-        .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
@@ -369,10 +391,10 @@ pub fn strictFunction(func: Func) bool {
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
         .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
-        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
-        .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
@@ -390,7 +412,7 @@ pub fn strictFunction(func: Func) bool {
         // jsonb_set_lax reads NULL arguments itself.
         .jsonb_set_lax => false,
         .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
-        .pg_function_is_visible => true,
+        .pg_function_is_visible, .pg_type_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
         .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
@@ -422,6 +444,13 @@ pub const regnamespace_typmod: i32 = -5;
 pub const mysql_unsigned_sum_typmod: i32 = -7;
 /// Contextual MySQL CAST(... AS SIGNED/UNSIGNED), distinct from assignment.
 pub const mysql_integer_cast_typmod: i32 = -6;
+/// Catalog columns whose wire identity differs from their value storage
+/// (B11 wave 6, catalog lane): int2vector / oidvector are int2[] / oid[]
+/// arrays with lower bound 0 that print space-separated; pg_node_tree is
+/// text.
+pub const int2vector_typmod: i32 = -8;
+pub const oidvector_typmod: i32 = -9;
+pub const pg_node_tree_typmod: i32 = -10;
 
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
 pub const Reg = enum(u8) { none, regclass, regtype, regnamespace };
@@ -602,11 +631,47 @@ pub const Node = struct {
     /// keys: an index into Pool.windows whose `order` keys hold them (B11).
     order: u16 = none,
     within_group: bool = false,
-    /// Explicit collation (collation.sig): set by a COLLATE clause on this
-    /// node (`collate_clause`) or derived by the binder from its inputs.
-    collation: u8 = 0,
+    /// Collation (collation.sig): a COLLATE clause on this node
+    /// (`collate_clause`: a built-in OID, or a Pool.collation_names slot
+    /// while `collation_state` is pending) or the binder's derivation from
+    /// its inputs (an OID with its strength).
+    collation: u32 = 0,
     collate_clause: bool = false,
+    collation_state: collation.State = .none,
+    /// The ctype of the collation the node's inputs derive (PostgreSQL's
+    /// inputcollid): what upper / lower / initcap, ILIKE and regular
+    /// expressions follow, or indeterminate (42P22 when one runs).
+    input_ctype: collation.Ctype = .utf8,
+    /// The user type naming this expression's value (domains lane, B11
+    /// wave 6): a domain or a domain's array type, for a column of one or
+    /// a cast to one (0: the value type's own). pg_typeof reports it.
+    nominal: u32 = 0,
+    /// `nominal` is a domain's array type (`domain[]`): results report
+    /// it as the column type (a domain itself reports its base type).
+    nominal_array: bool = false,
 };
+
+/// A COLLATE clause of a column definition or ALTER COLUMN TYPE (wave 6
+/// collations): state none (no clause), explicit (a built-in OID in
+/// `value`), pending (a Pool.collation_names slot) or unsupported.
+pub const CollateClause = struct { state: collation.State = .none, value: u32 = 0 };
+
+/// A collation name a COLLATE clause wrote that the binder resolves
+/// through the catalog (user collations). `inner` is the slot of a COLLATE
+/// clause this one wraps (`x COLLATE a COLLATE b`): it is resolved first, as
+/// PostgreSQL checks every clause; `builtin` / `unsupported` stand for a
+/// built-in outer clause over such an inner one.
+pub const CollationName = struct {
+    schema: Ident = .{},
+    name: Ident = .{},
+    inner: u32 = no_inner_collation,
+    builtin: u32 = 0,
+    unsupported: bool = false,
+};
+pub const no_inner_collation: u32 = 0xffff_ffff;
+
+/// Collation names one statement may write (54001 beyond).
+pub const collation_name_capacity: usize = 16;
 
 /// The member layout of an aggregate_input node (its `integer`): value
 /// argument count in bits 0..3, sort key count in bits 4..11, then per key
@@ -641,8 +706,28 @@ pub const AggregateInput = struct {
 /// Catalog qualifiers one statement may write (`catalog.schema.name`).
 pub const catalog_ref_capacity: usize = 8;
 
+/// The schema part of a `schema.table.column` reference (B11 wave 5): a
+/// column node keeps it in `text` (otherwise unused by column nodes), the
+/// quoted flag in the top bit of `len`.
+pub fn setColumnSchema(node: *Node, schema: Ident) void {
+    node.text = .{ .start = schema.span.start, .end = schema.span.start + schema.span.len, .len = schema.len | (if (schema.quoted) schema_quoted_bit else 0) };
+}
+
+const schema_quoted_bit: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+
+pub fn columnSchema(node: *const Node) ?Ident {
+    if (node.kind != .column or node.text.end <= node.text.start) return null;
+    return .{ .span = .{ .start = node.text.start, .len = node.text.end - node.text.start }, .quoted = node.text.len & schema_quoted_bit != 0, .len = node.text.len & ~schema_quoted_bit };
+}
+/// Constraints one CREATE DOMAIN may declare (domains lane, B11 wave 6;
+/// 54001 beyond).
+pub const domain_constraints: usize = 16;
+
 pub fn Ast(comptime config: types.Config) type {
     return struct {
+        /// What a syntax error was found at (scan.l / gram.y messages).
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+
         pub const Pool = struct {
             windows:[config.columns*config.subqueries]Window=undefined,
             window_len:usize=0,
@@ -665,8 +750,19 @@ pub fn Ast(comptime config: types.Config) type {
             /// The first identifier the lexer clipped to NAMEDATALEN - 1
             /// bytes, as written (the 42622 notice).
             truncated: ?Span = null,
+            /// Collation names of COLLATE clauses the binder resolves
+            /// (wave 6 collations).
+            collation_names: [collation_name_capacity]CollationName = undefined,
+            collation_name_len: usize = 0,
+            /// Where the last parse failed with a syntax error (B11 wave 6,
+            /// messages lane): the offending token's bytes (its delimiters
+            /// included) and what failed there.
+            syntax_start: usize = 0,
+            syntax_end: usize = 0,
+            syntax_kind: SyntaxKind = .none,
 
             pub fn reset(self: *Pool) void {
+                self.syntax_kind = .none;
                 self.window_len=0;
                 self.truncated = null;
                 self.len = 0;
@@ -675,6 +771,15 @@ pub fn Ast(comptime config: types.Config) type {
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
+                self.collation_name_len = 0;
+            }
+
+            /// Records a collation name; its slot (54001 past the capacity).
+            pub fn addCollationName(self: *Pool, name: CollationName) Error!u32 {
+                if (self.collation_name_len == collation_name_capacity) return error.StatementTooComplex;
+                self.collation_names[self.collation_name_len] = name;
+                self.collation_name_len += 1;
+                return @intCast(self.collation_name_len - 1);
             }
 
             /// Records a catalog qualifier (54001 past the capacity).
@@ -735,9 +840,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// it to a composite type; B11 wave 5, composite lane).
             user_type: Ident = .{},
             user_type_schema: Ident = .{},
-            /// COLLATE clause (ddl-alter, wave 5): a collation.lookup value,
-            /// 0 when none was written.
-            collation: u8 = 0,
+            /// `user_type[]`: an array of the user type (domains lane).
+            user_array: bool = false,
+            /// COLLATE clause (ddl-alter, wave 5; user collations wave 6).
+            collation: CollateClause = .{},
             /// CONSTRAINT name NOT NULL (ddl-alter): the constraint's name.
             not_null_name: ?Ident = null,
         };
@@ -777,6 +883,9 @@ pub fn Ast(comptime config: types.Config) type {
             ref_count: usize = 0,
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// MATCH FULL: a foreign key whose columns are all NULL or all
+            /// non-NULL (MATCH SIMPLE is the default).
+            match_full: bool = false,
             /// EXCLUDE: operator per element (1 `=`, 2 `&&`).
             operators: [config.columns]u8 = undefined,
             /// NOT VALID (ddl-dml, wave 4): ALTER TABLE ADD skips the
@@ -820,7 +929,8 @@ pub fn Ast(comptime config: types.Config) type {
             count: usize = 0,
             constraints: [config.table_constraints]ConstraintDef = undefined,
             constraint_count: usize = 0,
-            /// CREATE TEMP / TEMPORARY (an ordinary table in this engine).
+            /// CREATE [LOCAL | GLOBAL] TEMP / TEMPORARY (B11 wave 5): a
+            /// relation of the session's pg_temp_N schema.
             temporary: bool = false,
             like: ?Like = null,
             inherits: ?TableRef = null,
@@ -834,7 +944,14 @@ pub fn Ast(comptime config: types.Config) type {
             as_columns: [config.columns]Ident = undefined,
             as_column_count: usize = 0,
             with_data: bool = true,
+            /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
+            global_temp: bool = false,
+            /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
+            on_commit: ?OnCommit = null,
         };
+
+        /// A temporary table's ON COMMIT action (F531).
+        pub const OnCommit = enum(u8) { preserve_rows = 0, delete_rows = 1, drop = 2 };
 
         /// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING m]
         /// (element [ASC|DESC] [NULLS FIRST|LAST], ...) [INCLUDE (columns)]
@@ -875,6 +992,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// WITH [LOCAL | CASCADED] CHECK OPTION or WITH (check_option =
             /// ...) (B11 wave 5): 0 none, 1 LOCAL, 2 CASCADED.
             check_option: u8 = 0,
+            /// CREATE [OR REPLACE] TEMP VIEW (F531).
+            temporary: bool = false,
+            /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
+            view_options: ViewOptions = .{},
         };
 
         /// MERGE INTO target [AS alias] USING source ON condition WHEN ...
@@ -919,6 +1040,8 @@ pub fn Ast(comptime config: types.Config) type {
             if_not_exists: bool = false,
             name: TableRef = .{},
             options: sequence.Options = .{},
+            /// CREATE TEMP SEQUENCE (F531).
+            temporary: bool = false,
         };
 
         pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };
@@ -966,6 +1089,10 @@ pub fn Ast(comptime config: types.Config) type {
             assignments: [config.columns]Assignment = undefined,
             count: usize = 0,
             where: u16 = none,
+            /// Expression elements of the inference target (B11 wave 6:
+            /// `ON CONFLICT (lower(email))` infers a unique expression index).
+            expressions: [config.columns]u16 = undefined,
+            expression_count: usize = 0,
         };
 
         pub const Insert = struct {
@@ -1034,6 +1161,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// A derived table expanded from a stored view definition.
             view: bool = false,
             view_table: u16 = none,
+            /// The table a row-security expansion reads (privileges lane,
+            /// wave 6): the statement's column reads of the item are that
+            /// table's, its policy quals' are not checked.
+            secured_table: u16 = none,
             // Query composition (B11). NATURAL join: USING over every common
             // column name of the two operands.
             natural: bool = false,
@@ -1169,6 +1300,9 @@ pub fn Ast(comptime config: types.Config) type {
             from: u16 = none,
             /// WHERE CURRENT OF cursor (E121-06, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave
+            /// 6): their columns need no SELECT.
+            security: u16 = none,
         };
 
         pub const Delete = struct {
@@ -1182,6 +1316,8 @@ pub fn Ast(comptime config: types.Config) type {
             using: u16 = none,
             /// WHERE CURRENT OF cursor (E121-07, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
+            security: u16 = none,
         };
 
         /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO
@@ -1245,26 +1381,38 @@ pub fn Ast(comptime config: types.Config) type {
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
-            /// (ddl-alter, wave 5). `collation` is a collation.lookup value
-            /// (0: no clause); `using` is the expression's source span.
-            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: u8 = 0, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{} },
+            /// (ddl-alter, wave 5). `collation` is the COLLATE clause;
+            /// `using` is the expression's source span.
+            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{}, user_array: bool = false },
             /// ALTER [COLUMN] c SET STATISTICS n / SET STORAGE s / SET
             /// COMPRESSION m (ddl-alter): checked, nothing is stored.
             column_option: struct { column: Ident, option: ColumnOption, value: i64 = 0 },
             /// ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY
             /// {DEFERRED | IMMEDIATE}] (ddl-alter): 0 unset, 1 no, 2 yes.
             alter_deferrable: struct { name: Ident, deferrable: u8 = 0, deferred: u8 = 0 },
+            /// ALTER VIEW / ALTER TABLE ... SET SCHEMA s (B11 wave 6; views only).
+            set_schema: Ident,
+            /// ALTER VIEW ... SET / RESET (view options) (B11 wave 6).
+            view_options: ViewOptions,
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
         pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default };
 
+        /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
+        /// security_barrier, 4 security_invoker; SET gives their values.
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+
         /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
         pub const AlterTable = struct {
             if_exists: bool = false,
+            /// ALTER VIEW (B11 wave 6): the relation must be a view.
+            view: bool = false,
             table: TableRef = .{},
             actions: [config.columns]AlterAction = undefined,
             count: usize = 0,
+            /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
+            only: bool = false,
         };
 
         pub const Statement = union(enum) {

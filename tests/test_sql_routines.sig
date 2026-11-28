@@ -252,6 +252,8 @@ fn routineDiscovery() !void {
     reset();
     try run("CREATE ROLE routine_owner");
     try run("CREATE ROLE routine_guest");
+    // PostgreSQL 15+: CREATE on public is the owner's (B11 wave 6).
+    try run("GRANT CREATE ON SCHEMA public TO routine_owner");
     try run("SET ROLE routine_owner");
     try run("CREATE FUNCTION discover_fn(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'");
     try run("RESET ROLE");
@@ -289,6 +291,7 @@ fn routineDiscovery() !void {
     db.abort(pending);
     try expect(acl, "{routine_owner=X/routine_owner,routine_guest=X/routine_owner}");
     try run("DROP FUNCTION discover_fn(INT)");
+    try run("REVOKE CREATE ON SCHEMA public FROM routine_owner");
     try run("DROP ROLE routine_owner");
     try run("DROP ROLE routine_guest");
 }
@@ -317,8 +320,10 @@ fn oraclePrograms() !void {
     try completes("CREATE RULE tdd_rule AS ON DELETE TO tdd_a DO INSTEAD NOTHING", .create_rule, 0);
     try completes("DELETE FROM tdd_a WHERE id=1", .delete, 0);
     try expectColumn("SELECT id FROM tdd_a ORDER BY id", "id", 23, "1;2;3;4;5");
-    try expect(proc_probe, "16388|tdd_fn|f|14|i|f|1|23|23;16389|tdd_proc|p|14|v|f|0|2278|;16390|tdd_trigger_fn|f|13002|v|f|0|2279|");
-    try expect(trigger_probe, "16391|16384|tdd_trigger|16390|7|O|0");
+    // tdd_a and tdd_b each take three OIDs (table, key index, key
+    // constraint) since constraints share the OID counter (wave 6).
+    try expect(proc_probe, "16390|tdd_fn|f|14|i|f|1|23|23;16391|tdd_proc|p|14|v|f|0|2278|;16392|tdd_trigger_fn|f|13002|v|f|0|2279|");
+    try expect(trigger_probe, "16393|16384|tdd_trigger|16392|7|O|0");
     try expect("SELECT schemaname, tablename, rulename, definition FROM pg_rules", "public|tdd_a|tdd_rule|CREATE RULE tdd_rule AS\n    ON DELETE TO public.tdd_a DO INSTEAD NOTHING;");
     try run("REVOKE EXECUTE ON FUNCTION tdd_trigger_fn() FROM PUBLIC");
     try sameState(&.{ proc_probe, trigger_probe, rule_probe, "SELECT id, g, v FROM tdd_a ORDER BY id", "SELECT tdd_fn(41)" });
@@ -371,9 +376,9 @@ fn sqlFunctions() !void {
     try fails("CREATE FUNCTION bad11(VARIADIC x INT) RETURNS INT LANGUAGE SQL AS 'SELECT 1'", error.InvalidFunctionDefinition);
     try fails("CREATE FUNCTION bad12() RETURNS INT LANGUAGE SQL STRICT STRICT AS 'SELECT 1'", error.Syntax);
     // OR REPLACE keeps the OID; the result type and names cannot change.
-    try expect("SELECT oid FROM pg_proc WHERE proname = 'add1'", "16388");
+    try expect("SELECT oid FROM pg_proc WHERE proname = 'add1'", "16390");
     try run("CREATE OR REPLACE FUNCTION add1(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x+2'");
-    try expect("SELECT add1(2), oid, provolatile FROM pg_proc WHERE proname = 'add1'", "4|16388|v");
+    try expect("SELECT add1(2), oid, provolatile FROM pg_proc WHERE proname = 'add1'", "4|16390|v");
     try fails("CREATE OR REPLACE FUNCTION add1(x INT) RETURNS BIGINT LANGUAGE SQL AS 'SELECT 1'", error.InvalidFunctionDefinition);
     try fails("CREATE OR REPLACE FUNCTION add1(y INT) RETURNS INT LANGUAGE SQL AS 'SELECT y'", error.InvalidFunctionDefinition);
     try fails("CREATE OR REPLACE PROCEDURE add1(x INT) LANGUAGE SQL AS 'SELECT 1'", error.WrongObjectType);
@@ -605,7 +610,7 @@ fn triggers() !void {
     try rejects("DELETE FROM b WHERE false", error.RaiseException, "SELECT count(*) FROM b", "2");
     try rejects("TRUNCATE b", error.RaiseException, "SELECT count(*) FROM b", "2");
     try completes("UPDATE b SET id = id + 10", .update, 2);
-    try expect(trigger_probe, "16387|16384|a_bi|16386|23|O|0;16389|16384|a_skip|16388|7|O|0;16391|16384|a_bd|16390|11|O|0;16393|16384|a_ai|16392|5|O|0;16395|16384|a_bu|16394|19|O|0;16399|16397|b_bs|16396|42|O|0");
+    try expect(trigger_probe, "16388|16384|a_bi|16387|23|O|0;16390|16384|a_skip|16389|7|O|0;16392|16384|a_bd|16391|11|O|0;16394|16384|a_ai|16393|5|O|0;16396|16384|a_bu|16395|19|O|0;16401|16398|b_bs|16397|42|O|0");
     // Definition errors.
     try fails("CREATE TRIGGER x AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION nosuch()", error.UndefinedFunction);
     try run("CREATE FUNCTION plain() RETURNS INT LANGUAGE SQL AS 'SELECT 1'");
@@ -668,14 +673,14 @@ fn rules() !void {
     try fails("INSERT INTO r VALUES (1, 1) ON CONFLICT DO NOTHING", error.UnsupportedStatement);
     try fails("WITH d AS (DELETE FROM r RETURNING id) SELECT count(*) FROM d", error.UnsupportedStatement);
     try fails("DROP RULE nosuch ON r", error.UndefinedObject);
-    // PostgreSQL deparses the qualification (`(old.id < 3)`); it is shown
-    // as written here (pending native verification).
+    // PostgreSQL 18.7's deparsed qualifications (checked natively; catalog
+    // lane, wave 6). r's key constraint takes 16386.
     try expect(rule_probe,
-        \\16386|r_protect|4|t|CREATE RULE r_protect AS
+        \\16387|r_protect|4|t|CREATE RULE r_protect AS
         \\    ON DELETE TO public.r
-        \\   WHERE (OLD.id < 3) DO INSTEAD NOTHING;;16387|r_noins|3|t|CREATE RULE r_noins AS
+        \\   WHERE (old.id < 3) DO INSTEAD NOTHING;;16388|r_noins|3|t|CREATE RULE r_noins AS
         \\    ON INSERT TO public.r
-        \\   WHERE (NEW.v > 100) DO INSTEAD NOTHING;;16388|r_also|2|f|CREATE RULE r_also AS
+        \\   WHERE (new.v > 100) DO INSTEAD NOTHING;;16389|r_also|2|f|CREATE RULE r_also AS
         \\    ON UPDATE TO public.r DO NOTHING;
     );
     try sameState(&.{ rule_probe, "SELECT id, v FROM r ORDER BY id" });
@@ -1602,7 +1607,9 @@ fn longViewDefinitions() !void {
     try run("CREATE MATERIALIZED VIEW long_materialized AS SELECT id,v*3 AS v FROM public.long_source WHERE long_source.id=1 OR long_source.id=2 OR long_source.id=3 OR long_source.id=4 OR long_source.id=5 OR long_source.id=6 OR long_source.id=7 OR long_source.id=8");
     try expect("SELECT id,v FROM long_materialized ORDER BY id", "1|21;2|-9");
     try expect("SELECT length(definition)>128 FROM pg_matviews WHERE matviewname='long_materialized'", "t");
-    try check(std.mem.startsWith(u8, held.rows[0].cells[0].text.slice(), "SELECT id,v FROM"));
+    // The held result keeps the replaced definition, as PostgreSQL 18.7
+    // deparses it (pg_views.definition, catalog lane wave 6).
+    try check(std.mem.startsWith(u8, held.rows[0].cells[0].text.slice(), " SELECT id,\n    v\n   FROM long_source\n  WHERE ((id = 1) OR"));
     var count: DB.Result = .{};
     try db.execute("SELECT count(*) FROM pg_views", &count);
     try check(count.rows[0].cells[0].integer == 1);
@@ -1653,7 +1660,9 @@ fn viewReturnRuleDiscovery() !void {
     try run("INSERT INTO rule_source VALUES (1,7),(2,-3)");
     try run("CREATE VIEW \"Rule Space\".\"The Returning View\" (\"Renamed Column\",v) AS SELECT \"a\"\"b\" AS \"old name\",v FROM public.rule_source WHERE v>0");
     const probe = "SELECT pg_get_ruledef(r.oid) FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE c.relname='The Returning View'";
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>0\n;");
+    // PostgreSQL 18.7's deparsed _RETURN rules (catalog lane, wave 6).
+    const returning = "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD  SELECT \"a\"\"b\" AS \"Renamed Column\",\n    v\n   FROM rule_source\n  WHERE (v > 0);";
+    try expect(probe, returning);
     try expect("SELECT count(*) FROM pg_rules", "0");
     try expect("SELECT pg_get_ruledef('public.rule_source'::regclass)", "NULL");
     try expect("SELECT \"Renamed Column\",v FROM \"Rule Space\".\"The Returning View\"", "1|7");
@@ -1663,15 +1672,15 @@ fn viewReturnRuleDiscovery() !void {
     const before = db.csn;
     if (db.execute(probe, &result)) |_| return error.ReturnRuleBudgetIgnored else |err| try check(err == error.WorkspaceCapacity);
     try check(db.csn == before and db.usage().transactions == 0);
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>0\n;");
+    try expect(probe, returning);
     try run("CREATE MATERIALIZED VIEW rule_mat AS SELECT 1 AS n");
-    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO rule_mat DO INSTEAD SELECT 1 AS n\n;");
+    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO rule_mat DO INSTEAD  SELECT 1 AS n;");
     try run("SET quote_all_identifiers=on");
-    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='public.rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"rule_mat\" DO INSTEAD SELECT 1 AS n\n;");
+    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='public.rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"rule_mat\" DO INSTEAD  SELECT 1 AS \"n\";");
     try run("RESET quote_all_identifiers");
     try run("DROP VIEW \"Rule Space\".\"The Returning View\"");
     try run("CREATE VIEW \"Rule Space\".\"The Returning View\" AS SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>=7");
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>=7\n;");
+    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD  SELECT \"a\"\"b\" AS \"Renamed Column\",\n    v\n   FROM rule_source\n  WHERE (v >= 7);");
     const transaction = try db.begin();
     try statement(transaction, "DROP VIEW \"Rule Space\".\"The Returning View\"");
     try same(try rows(transaction, "SELECT count(*) FROM pg_rewrite WHERE ev_class=(SELECT oid FROM pg_class WHERE relname='The Returning View')"), "0");

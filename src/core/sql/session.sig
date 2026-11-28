@@ -91,6 +91,9 @@ pub fn Sessions(comptime config: types.Config) type {
             search_path: SettingText = SettingText.literal("\"$user\", public"),
             /// default_text_search_config, canonical (wave 4 text-json).
             text_search_config: SettingText = SettingText.literal("pg_catalog.english"),
+            /// createrole_self_grant (PostgreSQL 16+, privileges lane): the
+            /// text as set; empty, or `set` and / or `inherit`.
+            createrole_self_grant: SettingText = .{},
             /// Origin bits for the named engine settings in pg_settings.
             client_settings: u8 = 0,
             session_settings: u8 = 0,
@@ -197,6 +200,12 @@ pub fn Sessions(comptime config: types.Config) type {
             listen_action_count: usize = 0,
             /// Index in Notify.listeners once a LISTEN committed.
             listener: ?u16 = null,
+            /// The session's temporary schema (pg_temp_N, B11 wave 5): its
+            /// OID once the session claimed one, 0 before.
+            temp_namespace: u32 = 0,
+            /// PL/pgSQL portals named "<unnamed portal N>" so far (B11 wave
+            /// 6; PostgreSQL's per-backend CreateNewPortal counter).
+            unnamed_portals: u32 = 0,
 
             pub fn sessionUser(self: *const State) u32 {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
@@ -353,6 +362,12 @@ pub fn Sessions(comptime config: types.Config) type {
             statement_offset: usize = 0,
             statement_len: usize = 0,
             created_us: ?i64 = null,
+            /// Opened by PL/pgSQL (B11 wave 6): `sequence` orders the opens
+            /// (an EXCEPTION block closes the ones opened inside it) and a
+            /// pinned portal (a FOR loop's) outlives COMMIT / ROLLBACK in a
+            /// procedure until the loop releases it.
+            sequence: u64 = 0,
+            pinned: bool = false,
         };
 
         pub const Cursors = struct {
@@ -363,6 +378,8 @@ pub fn Sessions(comptime config: types.Config) type {
             used_rows: usize = 0,
             value_backing: [types.catalogValueBytes(config) / 2]u8 = undefined,
             value_used: usize = 0,
+            /// The next PL/pgSQL open's sequence number (B11 wave 6).
+            next_sequence: u64 = 1,
 
             pub fn find(self: *const Cursors, session: u64, name: []const u8) ?usize {
                 for (&self.slots, 0..) |*cursor, index| {
