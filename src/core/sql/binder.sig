@@ -349,6 +349,8 @@ pub fn Binder(comptime config: types.Config) type {
             rewrite_source: []const u8 = "",
             /// DROP COLUMN ... CASCADE: dependent views are dropped (ddl-alter).
             drop_cascade: bool = false,
+            /// ALTER VIEW ... SET SCHEMA (B11 wave 6): the view's new namespace.
+            namespace: ?u32 = null,
             /// Views reading the table are checked column by column by the
             /// engine (dropped or retyped columns they use).
             view_check: bool = false,
@@ -13630,19 +13632,90 @@ pub fn Binder(comptime config: types.Config) type {
             out.count -= 1;
         }
 
+        /// ALTER VIEW, or ALTER TABLE naming a view (B11 wave 6): RENAME,
+        /// RENAME COLUMN, column defaults (used by INSERT through the view),
+        /// SET SCHEMA and the view options. Views keep their stored text,
+        /// which names the relations it reads: a view another view reads
+        /// cannot be renamed or moved (0A000, as for tables here).
+        fn bindAlterView(context: *const Context, alter: *const Ast.AlterTable, index: usize) Error!Bound {
+            const entry = &context.tables[index];
+            if (entry.relkind != 'v') return error.WrongObjectType;
+            var out = alterOf(context, index, if (alter.view) .alter_view else .alter_table);
+            out.rewrite_source = context.source;
+            const dependents = dependentViews(context, entry.oid);
+            for (alter.actions[0..alter.count]) |*action| switch (action.*) {
+                .rename_table => |ident| {
+                    if (dependents) return error.UnsupportedStatement;
+                    const name = toName(context, ident);
+                    if (relationNameTaken(context, out.namespace orelse entry.namespace, name.slice())) return error.TableExists;
+                    out.name = name;
+                },
+                .rename_column => |*rename| {
+                    if (dependents) return error.UnsupportedStatement;
+                    const from = toName(context, rename.from);
+                    const to = toName(context, rename.to);
+                    const position = alterColumn(&out, from.slice()) orelse return error.ColumnNotFound;
+                    if (alterColumn(&out, to.slice()) != null) return error.DuplicateColumn;
+                    out.columns[position].name = to;
+                },
+                .set_default => |*set| {
+                    const position = alterColumn(&out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const text = set.expression.slice(context.source);
+                    if (text.len > config.text_bytes) return error.TextCapacity;
+                    var candidate = out.columns[position];
+                    candidate.default_kind = .default;
+                    candidate.expression.len = text.len;
+                    @memcpy(candidate.expression.bytes[0..text.len], text);
+                    _ = try bindExpressionText(context, &candidate, null, -1);
+                    out.columns[position] = candidate;
+                },
+                .drop_default => |ident| {
+                    const position = alterColumn(&out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    out.columns[position].default_kind = .none;
+                    out.columns[position].expression = .{};
+                },
+                .set_schema => |ident| {
+                    const target = try qualifierNamespace(context, ident);
+                    if (target == entry.namespace) continue;
+                    if (dependents) return error.UnsupportedStatement;
+                    if (context.namespace_create) |privilege| try privilege.check(privilege.ptr, context.session.role, target, context.snapshot, true);
+                    if (relationNameTaken(context, target, out.name.slice())) return error.TableExists;
+                    out.namespace = target;
+                },
+                .view_options => |options| {
+                    if (options.set & 1 != 0) out.extras.check_option = options.check_option;
+                    if (options.reset & 1 != 0) out.extras.check_option = 0;
+                    out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
+                },
+                else => return error.WrongObjectType,
+            };
+            return .{ .alter_table = out };
+        }
+
+        /// View flags after SET / RESET of security_barrier and
+        /// security_invoker (B11 wave 6).
+        pub fn viewFlags(current: u8, options: *const Ast.ViewOptions) u8 {
+            var flags = current;
+            if (options.set & 2 != 0) flags = (flags & ~S.view_barrier_on) | S.view_barrier_set | (if (options.barrier) S.view_barrier_on else 0);
+            if (options.set & 4 != 0) flags = (flags & ~S.view_invoker_on) | S.view_invoker_set | (if (options.invoker) S.view_invoker_on else 0);
+            if (options.reset & 2 != 0) flags &= ~(S.view_barrier_set | S.view_barrier_on);
+            if (options.reset & 4 != 0) flags &= ~(S.view_invoker_set | S.view_invoker_on);
+            return flags;
+        }
+
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable) Error!Bound {
             const wanted = toName(context, alter.table.name);
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                    if (alter.if_exists) return .{ .noop = .alter_table };
+                    if (alter.if_exists) return .{ .noop = if (alter.view) .alter_view else .alter_table };
                     return described;
                 }
                 return err;
             };
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
-                if (alter.if_exists) return .{ .noop = .alter_table };
+                if (alter.if_exists) return .{ .noop = if (alter.view) .alter_view else .alter_table };
                 return described;
             };
             const index = found.slot;
@@ -13677,6 +13750,14 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 return .{ .legacy_attribute_options = .{ .table = index, .validation = validation } };
             }
+            // ALTER VIEW, and the ALTER TABLE forms a view accepts (B11 wave 6).
+            if (alter.view and found.kind != 'v') return error.WrongObjectType;
+            if (found.kind == 'v') return bindAlterView(context, alter, index);
+            for (alter.actions[0..alter.count]) |*action| switch (action.*) {
+                .set_schema => if (found.kind == 'r') return error.UnsupportedStatement,
+                .view_options => return error.WrongObjectType,
+                else => {},
+            };
             if (found.kind != 'r') return error.WrongObjectType;
             const entry = &context.tables[index];
             if (entry.relkind != 'r') return error.WrongObjectType;
@@ -14030,6 +14111,8 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (!named) return error.UndefinedObject;
                 },
+                // Views only (bindAlterView); rejected above for tables.
+                .set_schema, .view_options => return error.UnsupportedStatement,
                 .rename_constraint => |*rename| {
                     // ddl-dml (wave 4): 42704 when missing, 42710 when the
                     // table has the new name, 42P07 when an index-backed
@@ -14709,6 +14792,7 @@ pub fn Binder(comptime config: types.Config) type {
             const text = create.text.slice(context.source);
             if (create.check_option != 0) try checkOptionUpdatable(context, create.query, plan);
             out.extras.check_option = create.check_option;
+            out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
             if (context.view_qualifiers.len != 0) {
                 out.extras.query.len = try qualifiedViewText(context, create.text, &out.extras.query.bytes);

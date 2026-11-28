@@ -1599,7 +1599,7 @@ pub fn Rows(comptime config: types.Config) type {
                     const routine = &self.db.objects.routines[position];
                     if (!routine.live or !routine.stamp.visible(self.snap)) return null;
                     return .{ .oid = routine.oid, .name = routine.name.slice(), .namespace = routine.namespace, .owner = routine.owner,
-                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else catalog.plpgsql_language_oid,
+                        .kind = routine.kind, .language = if (routine.language == 0) catalog.sql_language_oid else if (routine.language == 3) operator_catalog.internal_language_oid else catalog.plpgsql_language_oid,
                         .volatility = routine.volatility, .strict = routine.strict, .result = routine.return_oid,
                         .source = routine.body.slice(), .definer = routine.security_definer, .user = routine };
                 }

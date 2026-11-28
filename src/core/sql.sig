@@ -12392,6 +12392,8 @@ pub fn Database(comptime config: Config) type {
             access: u32 = 0,
             /// relpersistence: 'p' permanent, 't' temporary (F531).
             temporary: bool = false,
+            /// A view's options (B11 wave 6).
+            reloptions: Cell = .null_value,
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
@@ -12411,8 +12413,38 @@ pub fn Database(comptime config: Config) type {
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner), intCell(0), .{ .float4 = -1 },
-                intCell(0), intCell(0), intCell(0), intCell(0), properties.acl, .null_value,
+                intCell(0), intCell(0), intCell(0), intCell(0), properties.acl, properties.reloptions,
             });
+        }
+
+        /// pg_class.reloptions of a view (B11 wave 6): check_option,
+        /// security_barrier and security_invoker as `name=value` texts.
+        fn viewOptionsCell(table: *const S.Table) Error!Cell {
+            var items: [3][]const u8 = undefined;
+            var count: usize = 0;
+            if (table.check_option != 0) {
+                items[count] = if (table.check_option == 1) "check_option=local" else "check_option=cascaded";
+                count += 1;
+            }
+            if (table.view_flags & S.view_barrier_set != 0) {
+                items[count] = if (table.view_flags & S.view_barrier_on != 0) "security_barrier=true" else "security_barrier=false";
+                count += 1;
+            }
+            if (table.view_flags & S.view_invoker_set != 0) {
+                items[count] = if (table.view_flags & S.view_invoker_on != 0) "security_invoker=true" else "security_invoker=false";
+                count += 1;
+            }
+            if (count == 0) return .null_value;
+            var out: V.Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (items[0..count]) |item| {
+                var cell: Cell = .{ .text = .{} };
+                R.setText(&cell.text, item);
+                try writer.append(&cell);
+            }
+            return .{ .array = out };
         }
 
         fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool) Error!ClassProperties {
@@ -12429,6 +12461,7 @@ pub fn Database(comptime config: Config) type {
                 .temporary = self.temporaryNamespace(table.namespace),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
+            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,
@@ -13079,11 +13112,11 @@ pub fn Database(comptime config: Config) type {
                     },
                     .pg_views => if (table.relkind == 'v') {
                         const definition = if (sink.referencesColumn(3)) try definitionCell(table.query.slice(), sink) else V.Cell.null_value;
-                        try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell("ramsql"), definition });
+                        try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(self.catalog_objects.roleName(self.catalog_objects.owner(table.oid, snapshot), snapshot) orelse ""), definition });
                     },
                     .pg_matviews => if (table.relkind == 'm') {
                         const definition = if (sink.referencesColumn(6)) try definitionCell(table.query.slice(), sink) else V.Cell.null_value;
-                        try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell("ramsql"), .null_value, boolCell(table.index_count != 0), boolCell(table.populated), definition });
+                        try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(self.catalog_objects.roleName(self.catalog_objects.owner(table.oid, snapshot), snapshot) orelse ""), .null_value, boolCell(table.index_count != 0), boolCell(table.populated), definition });
                     },
                     .pg_inherits => if (table.parent != 0) {
                         try sink.add(&.{ intCell(oid), intCell(table.parent), intCell(1), boolCell(false) });
@@ -14547,7 +14580,7 @@ pub fn Database(comptime config: Config) type {
                 if (!S.keysFit(source, &alter.extras.indexes[alter.extras.index_count - 1])) return error.IndexCapacity;
             }
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
-            copy.namespace = source.namespace;
+            copy.namespace = alter.namespace orelse source.namespace;
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
             // Foreign keys reference tables of the same persistence (42P16, F531).
             try self.checkReferencePersistence(copy.constraints[0..copy.constraint_count], copy.oid, self.temporaryNamespace(copy.namespace));
@@ -20679,10 +20712,20 @@ pub fn Database(comptime config: Config) type {
             return index;
         }
 
+        /// The text a routine runs: its body, or for LANGUAGE internal the SQL
+        /// body its built-in symbol stands for (B11 wave 6).
+        fn routineText(routine: *const RC.Routine) []const u8 {
+            if (routine.language == R.internal_language) return routine_catalog.internalBody(routine.body.slice()) orelse "";
+            return routine.body.slice();
+        }
+
         fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot) Error!void {
             var frame: R.Frame = .{};
             const plpgsql = definition.language == 1;
             try routineFrame(&frame, definition);
+            // LANGUAGE internal names a built-in (checked when parsed): nothing
+            // else to validate, as PostgreSQL's fmgr_internal_validator.
+            if (definition.language == R.internal_language) return;
             if (plpgsql) {
                 const purpose: R.Purpose = if (definition.kind == 'p') .procedure else if (definition.return_oid == tg.trigger_oid) .trigger else .function;
                 if (purpose == .trigger) try triggerVariableNames(&frame);
@@ -21267,7 +21310,7 @@ pub fn Database(comptime config: Config) type {
             defer if (sql_body) self.routineAtomic(false);
 
             try self.enterScope(routine, &scope);
-            const text_body = routine.body.slice();
+            const text_body = routineText(routine);
             if (routine.language == 1) {
                 var interpreter: Interp = .{ .host = self, .source = text_body, .frame = &frame, .purpose = .procedure, .void_result = true, .routine_index = chosen, .routine_oid = routine.oid };
                 try interpreter.execute(.run);
@@ -21404,7 +21447,7 @@ pub fn Database(comptime config: Config) type {
             try routineFrame(&frame, routine);
             for (args[0..count], 0..) |cell, position| frame.cells[position] = cell;
             const result_column = columnOfOid(routine.return_oid, routine.return_typmod);
-            const text_body = routine.body.slice();
+            const text_body = routineText(routine);
             if (routine.language == 1) {
                 var interpreter: Interp = .{ .host = self, .source = text_body, .frame = &frame, .purpose = .function, .return_column = result_column, .void_result = routine.out_count != 0 or routine.retset or routine.return_oid == tg.void_oid, .retset = routine.retset, .rows = .{ .ptr = sink, .call = emit }, .routine_index = index, .routine_oid = routine.oid };
                 for (0..routine.out_count) |output| interpreter.outputs[output] = @intCast(outputVariable(routine, output));
@@ -21496,7 +21539,7 @@ pub fn Database(comptime config: Config) type {
             try routineFrame(&frame, routine);
             for (args[0..count], 0..) |cell, position| frame.cells[position] = cell;
             const result_column = columnOfOid(routine.return_oid, routine.return_typmod);
-            const text_body = routine.body.slice();
+            const text_body = routineText(routine);
             if (routine.language == 1) {
                 // A function with OUT parameters returns their final values.
                 const outputs = routine.out_count != 0;
@@ -23559,6 +23602,92 @@ pub fn Database(comptime config: Config) type {
 
         /// The base column a view column assignment or INSERT target names
         /// (0A000 for a column that is not a base column).
+        /// The view's column defaults (ALTER VIEW ... ALTER COLUMN SET
+        /// DEFAULT, B11 wave 6) in an INSERT on it, as PostgreSQL's
+        /// rewriteTargetListIU: a column the INSERT leaves out gets its
+        /// default in every VALUES row (DEFAULT VALUES becomes one such
+        /// row) and a DEFAULT item becomes it. INSERT ... SELECT keeps the
+        /// base relation's defaults here.
+        fn viewDefaults(self: *Self, text: *RewriteText, view: usize, insert: *A.Insert) Error!void {
+            const table = &self.tables[view];
+            var any = false;
+            for (table.columns[0..table.column_count]) |*column| any = any or column.default_kind == .default;
+            if (!any or insert.source == .query) return;
+            const pool = &self.workspace.nodes;
+            // The view column of each INSERT position.
+            var positions: [config.columns]?usize = @splat(null);
+            var listed: usize = 0;
+            if (insert.explicit_columns) {
+                for (insert.columns[0..insert.column_count], 0..) |ident, at| {
+                    const wanted = identName(text.bytes[0..text.len], ident);
+                    for (table.columns[0..table.column_count], 0..) |*column, index| {
+                        if (types.same(column.name.slice(), wanted.slice())) positions[at] = index;
+                    }
+                }
+                listed = insert.column_count;
+            } else {
+                if (insert.source == .values and insert.rows != ast.none) listed = @intCast(@max(pool.nodes[insert.rows].integer, 0));
+                if (listed > table.column_count) listed = table.column_count;
+                for (0..listed) |at| {
+                    positions[at] = at;
+                    insert.columns[at] = try text.ident(table.columns[at].name.slice());
+                }
+                insert.column_count = listed;
+                insert.explicit_columns = listed != 0;
+            }
+            if (insert.source == .default_values) {
+                insert.rows = try pool.add(.{ .kind = .values_row });
+                insert.row_count = 1;
+                insert.source = .values;
+            }
+            // DEFAULT items of listed columns.
+            var row = insert.rows;
+            while (row != ast.none) : (row = pool.nodes[row].next) {
+                var item = pool.nodes[row].b;
+                var at: usize = 0;
+                while (item != ast.none) : (item = pool.nodes[item].next) {
+                    defer at += 1;
+                    if (pool.nodes[item].kind != .default_value or at >= listed) continue;
+                    const column = &table.columns[positions[at] orelse continue];
+                    if (column.default_kind != .default) continue;
+                    const id = try self.defaultNode(text, column.expression.slice());
+                    var copy = pool.nodes[id];
+                    copy.next = pool.nodes[item].next;
+                    pool.nodes[item] = copy;
+                }
+            }
+            // Columns left out.
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind != .default) continue;
+                var present = false;
+                for (positions[0..listed]) |position| present = present or position == index;
+                if (present) continue;
+                if (insert.column_count == config.columns) return error.ColumnCapacity;
+                insert.columns[insert.column_count] = try text.ident(column.name.slice());
+                insert.column_count += 1;
+                insert.explicit_columns = true;
+                row = insert.rows;
+                while (row != ast.none) : (row = pool.nodes[row].next) {
+                    const id = try self.defaultNode(text, column.expression.slice());
+                    if (pool.nodes[row].b == ast.none) {
+                        pool.nodes[row].b = id;
+                    } else {
+                        var last = pool.nodes[row].b;
+                        while (pool.nodes[last].next != ast.none) last = pool.nodes[last].next;
+                        pool.nodes[last].next = id;
+                    }
+                    pool.nodes[row].integer += 1;
+                }
+            }
+        }
+
+        /// A view column default parsed in the rewritten statement's text.
+        fn defaultNode(self: *Self, text: *RewriteText, expression: []const u8) Error!u16 {
+            _ = try text.add(" ");
+            const start = try text.add(expression);
+            return P.parseExpressionAt(text.bytes[0..text.len], start, start + expression.len, &self.workspace.nodes);
+        }
+
         fn viewTargetColumn(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, ident: ast.Ident) Error!ast.Ident {
             const wanted = identName(text, ident);
             const table = &self.tables[view];
@@ -23610,6 +23739,7 @@ pub fn Database(comptime config: Config) type {
                 }, snap);
                 if (depth != 0) try self.lockTable(slot, view, .row_exclusive);
                 const shape = try self.viewShape(view, &text, event != tg.tg_delete);
+                if (rewritten.* == .insert) try self.viewDefaults(&text, view, &rewritten.insert);
                 const current = text.bytes[0..text.len];
                 var names: [2]ast.Ident = undefined;
                 var name_count: usize = 0;
@@ -24583,7 +24713,7 @@ pub fn Database(comptime config: Config) type {
                             @memcpy(argtypes[at..][0..length], digits[digits.len - length ..]);
                             at += length;
                         }
-                        const language = if (routine.language == 0) catalog_module.sql_language_oid else catalog_module.plpgsql_language_oid;
+                        const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
                         const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
                         try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value);
                     }

@@ -252,6 +252,8 @@ fn routineDiscovery() !void {
     reset();
     try run("CREATE ROLE routine_owner");
     try run("CREATE ROLE routine_guest");
+    // PostgreSQL 15+: CREATE on public is the owner's (B11 wave 6).
+    try run("GRANT CREATE ON SCHEMA public TO routine_owner");
     try run("SET ROLE routine_owner");
     try run("CREATE FUNCTION discover_fn(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x + 1'");
     try run("RESET ROLE");

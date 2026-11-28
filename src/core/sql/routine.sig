@@ -51,6 +51,11 @@ pub fn Routines(comptime config: types.Config) type {
         /// CreateRoutine.language of a LANGUAGE C routine while it parses
         /// (B11 wave 5; never stored: it is 58P01).
         const c_language: u8 = 2;
+        /// CreateRoutine.language of LANGUAGE internal (B11 wave 6): the body
+        /// names a built-in C function; pg_proc reports language 12.
+        pub const internal_language: u8 = routine_catalog.internal_language;
+
+        pub const internalBody = routine_catalog.internalBody;
 
         pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
@@ -733,7 +738,7 @@ pub fn Routines(comptime config: types.Config) type {
                     } else return error.Syntax;
                     // C (B11 wave 5): no library can be loaded here, so a C
                     // routine fails as PostgreSQL's does for a missing file.
-                    if (types.keyword(raw, "sql")) out.language = 0 else if (types.keyword(raw, "plpgsql")) out.language = 1 else if (types.keyword(raw, "c")) out.language = c_language else return error.UndefinedObject;
+                    if (types.keyword(raw, "sql")) out.language = 0 else if (types.keyword(raw, "plpgsql")) out.language = 1 else if (types.keyword(raw, "c")) out.language = c_language else if (types.keyword(raw, "internal")) out.language = internal_language else return error.UndefinedObject;
                 } else if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     if (volatility) return error.Syntax;
                     volatility = true;
@@ -802,6 +807,9 @@ pub fn Routines(comptime config: types.Config) type {
             if (language and out.language == c_language) return error.UndefinedFile;
             if (c_symbol) return error.InvalidFunctionDefinition;
             if (out.sql_body and language and out.language != 0) return error.InvalidFunctionDefinition;
+            // LANGUAGE internal (B11 wave 6): the symbol must name a built-in
+            // function (42883, "there is no built-in function named ...").
+            if (language and out.language == internal_language and internalBody(out.body.slice()) == null) return error.UndefinedFunction;
             if (!language and !out.sql_body) return error.InvalidFunctionDefinition;
             if (out.procedure and (volatility or strictness)) return error.InvalidFunctionDefinition;
             try validateSignature(out);
