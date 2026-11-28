@@ -25,7 +25,7 @@ store publishes for its permanent statements alone.
 | READ ONLY | INSERT / UPDATE / DELETE / MERGE of a temporary table and nextval / setval of a temporary sequence run in READ ONLY transactions; DDL (CREATE TEMP, TRUNCATE, DROP) stays 25006. |
 | PREPARE TRANSACTION | 0A000 ("cannot PREPARE a transaction that has operated on temporary objects") once the transaction read or wrote a temporary relation (a lock or write on one), checked before the prepared-transaction limit as PostgreSQL does; the transaction rolls back. |
 | Session end | Store `Connection.disconnect()` (RAMSQL's connection close) drops every relation of the session's schema in a transaction of its own, with no record, and frees the schema slot. With no transaction slot free the schema stays orphaned: no session resolves into it, and the next claim of a temporary schema empties it first. A database copy (`copyFrom`) orphans the schemas it copies the same way. |
-| Catalog | `pg_class.relpersistence` `t` for temporary tables, views, sequences and indexes; `pg_namespace` and `information_schema.schemata` list claimed `pg_temp_N` schemas (owner the bootstrap superuser, no ACL); `information_schema.tables.table_type` is `LOCAL TEMPORARY` for the session's own relations, and information_schema's tables, columns, table_constraints and key_column_usage hide other sessions' temporary schemas (`NOT pg_is_other_temp_schema`). `pg_my_temp_schema()` (0 before the session has one) and `pg_is_other_temp_schema(oid)` (STRICT). |
+| Catalog | `pg_class.relpersistence` `t` for temporary tables, views, sequences and indexes; `pg_namespace` lists claimed `pg_temp_N` schemas (owner the bootstrap superuser, no ACL); `information_schema.tables.table_type` is `LOCAL TEMPORARY` for the session's own relations (information_schema_rows.sig), every information_schema view hides other sessions' temporary relations (`NOT pg_is_other_temp_schema`), and `schemata` lists the session's own `pg_temp_N` (every claimed one for superusers). `pg_my_temp_schema()` (0 before the session has one) and `pg_is_other_temp_schema(oid)` (STRICT). |
 | Detached reads | A session holding a temporary schema reads on the serialized path (`detachedReadEligible` is false), so names resolve into its schema. |
 
 ## Never durable
@@ -102,7 +102,3 @@ count against `tables` and `sequences`.
 - A permanent CREATE TABLE still waits for another session's uncommitted
   CREATE of the same name in any schema, including temporary ones (the
   catalog's creator check is name-wide); a temporary CREATE never waits.
-- The F531 feature probe's last open statement is
-  `information_schema.tables.table_type`'s type (text here, character_data
-  in PostgreSQL), which the catalog lane's information_schema rewrite
-  changes; its value is already `LOCAL TEMPORARY`.
