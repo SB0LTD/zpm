@@ -261,8 +261,15 @@ PostgreSQL 18.7.
   value equals the evaluator's: column references; integer, boolean, NULL
   and text constants; casts among int2, int4, int8, numeric, text, varchar
   and bpchar; unary minus and `+ - * / %` over integers and numeric; `||`
-  of text with text or integers; lower() and upper(); COALESCE (lazy, as
-  evaluated). An expression outside that subset, or over
+  of text with text or integers; lower() and upper() under their input
+  collation's ctype (C maps ASCII only); COALESCE (lazy, as evaluated).
+  Index elements with a COLLATE clause (collations lane) are column
+  references of the program: every supported collation orders by code
+  point, so they are ordered too, and a WHERE or ORDER BY with the same
+  collation walks them (one with the column's own collation does not, as
+  in PostgreSQL); UNIQUE ones are checked instead of 0A000. An index
+  element's collation is part of its match (a hook for collation-aware
+  index order). An expression outside that subset, or over
   `Config.index_key_ops` (16 ops) / `index_key_expressions` (2 expression
   elements per index), compiles to no program: the index keeps the
   expression out of its order as before and the planner does not use it
@@ -294,10 +301,13 @@ PostgreSQL 18.7.
   and re-binds their expressions at the copy's column positions.
 - ALTER COLUMN TYPE, RENAME COLUMN and DROP COLUMN re-bind the
   expressions against the new columns before the trees are rebuilt, as
-  PostgreSQL re-parses an index definition: 42883 when one no longer
-  resolves (`lower(integer)`, `text + integer`), with nothing changed;
-  otherwise the index orders by the new type (`(a + b)` becomes numeric
-  when b does).
+  PostgreSQL re-parses an index definition: 42883 when one over a retyped
+  column no longer resolves (`lower(integer)`, `text + integer`), with
+  nothing changed; otherwise the index orders by the new type (`(a + b)`
+  becomes numeric when b does). The index CREATE INDEX creates and unique
+  indexes report a binding error too; any other index whose stored text
+  no longer binds (a renamed collation) keeps no program and an
+  unrelated ALTER still succeeds.
 - Durability: no change-log op or format change. Definitions carry the
   expression texts as before; replay compiles them as the primary did and
   rebuilds the slot's trees. The decoder now accepts a unique index with
