@@ -133,10 +133,12 @@ pub const Options = struct {
     /// Matrix passes of at least this many tokens take the tiled kernels
     /// (lfm3_kir.matrixTiled: TILE_ROWS rows by up to TILE_TOKENS tokens a
     /// workgroup, each weight block read once for all of them); fewer take
-    /// passes of up to 8 tokens. 0: never tiled. null: the target's
-    /// default, 9 where it was measured faster (sm_75: the RTX 2080 Ti) and
-    /// on the interpreter, 0 elsewhere (the RTX 5070's and the Adreno's
-    /// passes stay as they were timed). The same bits either way.
+    /// passes of up to 8 tokens (one: decode's tuned layouts). 0: never
+    /// tiled. null: the target's default, 2 on sm_75 (the RTX 2080 Ti: a
+    /// tile's weights are read once whatever its tokens, so even a call of
+    /// a few tokens is quicker tiled) and on the interpreter, 0 elsewhere
+    /// (the RTX 5070's and the Adreno's passes stay as they were timed).
+    /// The same bits either way.
     tiled_tokens: ?u32 = null,
     /// The tiled passes of Q4_K matrices on the tensor cores where the GPU
     /// has them (Caps.mma: lfm3_kir.matrixMma, IMMA on Turing); the same
@@ -2294,7 +2296,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         fn tiledFrom(self: *const Self) u32 {
             if (self.options.tiled_tokens) |n| return n;
             return switch (self.caps.target) {
-                .sm_75, .interp => 9,
+                .sm_75, .interp => 2,
                 else => 0,
             };
         }
