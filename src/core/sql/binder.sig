@@ -13105,6 +13105,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .create_schema => {
                     const create = &statement.create_schema;
                     const name = toName(context, create.name);
+                    // "unacceptable schema name": pg_ is reserved for system
+                    // schemas, temporary ones included (42939, before IF NOT
+                    // EXISTS, as PostgreSQL's IsReservedName check).
+                    if (std.mem.startsWith(u8, name.slice(), "pg_")) return error.ReservedName;
                     var exists = context.catalog.findSchema(name.slice(), context.snapshot) != null;
                     for (catalog.namespaces) |namespace| exists = exists or types.same(namespace.name, name.slice());
                     if (exists) {

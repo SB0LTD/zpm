@@ -347,7 +347,8 @@ fn namespacesAndExtensions() !void {
     // pg_toast is not writable and never dropped.
     try rejects("CREATE TABLE pg_toast.t (id INT)", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_class WHERE relnamespace = 99", "0");
     try rejects("DROP SCHEMA pg_toast", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_namespace", "4");
-    try rejects("CREATE SCHEMA pg_toast", error.DuplicateSchema, "SELECT COUNT(*) FROM pg_namespace", "4");
+    // pg_ names are reserved (42939; native PostgreSQL 18.7).
+    try rejects("CREATE SCHEMA pg_toast", error.ReservedName, "SELECT COUNT(*) FROM pg_namespace", "4");
     try fails("SELECT * FROM pg_toast.t", error.TableNotFound);
     // plpgsql: catalog-only (extension lifecycle is not provided).
     try expect("SELECT extname, extowner, extnamespace, extrelocatable, extversion, extconfig, extcondition FROM pg_extension", "plpgsql|10|11|f|1.0|NULL|NULL");

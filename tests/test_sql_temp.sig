@@ -991,6 +991,42 @@ fn temporaryPrivileges() !void {
     try journalLacks(&.{"mine"});
 }
 
+const alter_scenario = [_]Step{
+        // ALTER COLUMN TYPE and DROP COLUMN CASCADE on temporary tables
+        .{ 0, "CREATE TABLE alt_keep (id int PRIMARY KEY, n int)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO alt_keep VALUES (1, 10)", "C:INSERT 0 1" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "CREATE TEMP TABLE alt_t (id int PRIMARY KEY, n int NOT NULL, s text)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO alt_t VALUES (1, 10, 'a'), (2, 20, 'b')", "C:INSERT 0 2" },
+        .{ 0, "ALTER TABLE alt_t ALTER COLUMN n TYPE bigint", "C:ALTER TABLE" },
+        .{ 0, "ALTER TABLE alt_t ALTER COLUMN s TYPE varchar(5)", "C:ALTER TABLE" },
+        .{ 0, "CREATE TEMP VIEW alt_v AS SELECT id, s FROM alt_t", "C:CREATE VIEW" },
+        // PostgreSQL also sends NOTICE 00000 "drop cascades to view alt_v";
+        // the engine sends no cascade notices (any table, not this lane).
+        .{ 0, "ALTER TABLE alt_t DROP COLUMN s CASCADE", "C:ALTER TABLE" },
+        .{ 0, "SELECT id, n, pg_typeof(n) FROM alt_t ORDER BY id", "T:id,n,pg_typeof;1|10|bigint;2|20|bigint C:SELECT 2" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'alt_v'", "T:count;0 C:SELECT 1" },
+        .{ 0, "SELECT contype, count(*) FROM pg_constraint WHERE conrelid = 'alt_t'::regclass GROUP BY 1 ORDER BY 1", "T:contype,count;n|2;p|1 C:SELECT 2" },
+        .{ 0, "\\unchanged", "" },
+        .{ 0, "ALTER TABLE alt_keep ALTER COLUMN n TYPE bigint", "C:ALTER TABLE" },
+        .{ 0, "SELECT id, n, pg_typeof(n) FROM alt_keep", "T:id,n,pg_typeof;1|10|bigint C:SELECT 1" },
+        // Temporary schemas are not user schemas
+        .{ 0, "CREATE SCHEMA pg_temp", "E:42939" },
+        .{ 0, "CREATE SCHEMA pg_temp_1", "E:42939" },
+        .{ 0, "CREATE SCHEMA pg_temp CREATE TABLE x (a int)", "E:42939" },
+};
+
+/// ALTER COLUMN TYPE (op 105 when durable) and DROP COLUMN ... CASCADE on
+/// a temporary table publish nothing; its NOT NULL constraints show in
+/// pg_constraint; a temporary schema name is no user schema (42939).
+fn temporaryAlters() !void {
+    try reset();
+    try steps(&alter_scenario);
+    try sameOnReplica("SELECT id, n, pg_typeof(n) FROM alt_keep");
+    try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
+    try journalLacks(&.{"alt_t"});
+}
+
 // ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
 
 const dml_scenario = [_]Step{
@@ -1065,6 +1101,7 @@ pub fn main() !void {
     try procedureCommits();
     try compositeTemporary();
     try temporaryPrivileges();
+    try temporaryAlters();
     try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
