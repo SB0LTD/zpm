@@ -23,7 +23,7 @@ SELECT table_name, column_name, data_type, numeric_precision, numeric_precision_
 SELECT table_schema, table_name, table_type, is_insertable_into, is_typed FROM information_schema.tables WHERE table_schema = 'information_schema' ORDER BY table_name;
 SELECT table_schema, table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = 'information_schema' AND table_name IN ('columns', 'tables', 'views') ORDER BY table_name;
 SELECT catalog_name, schema_name, default_character_set_catalog, default_character_set_schema, default_character_set_name, sql_path FROM information_schema.schemata ORDER BY schema_name;
-SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_name <> 'public' ORDER BY schema_name;
+SELECT schema_name, schema_owner FROM information_schema.schemata ORDER BY schema_name;
 SELECT * FROM information_schema.information_schema_catalog_name;
 SELECT * FROM information_schema.character_sets;
 SELECT * FROM information_schema.sequences ORDER BY sequence_schema, sequence_name;

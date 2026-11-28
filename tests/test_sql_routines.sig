@@ -1602,7 +1602,9 @@ fn longViewDefinitions() !void {
     try run("CREATE MATERIALIZED VIEW long_materialized AS SELECT id,v*3 AS v FROM public.long_source WHERE long_source.id=1 OR long_source.id=2 OR long_source.id=3 OR long_source.id=4 OR long_source.id=5 OR long_source.id=6 OR long_source.id=7 OR long_source.id=8");
     try expect("SELECT id,v FROM long_materialized ORDER BY id", "1|21;2|-9");
     try expect("SELECT length(definition)>128 FROM pg_matviews WHERE matviewname='long_materialized'", "t");
-    try check(std.mem.startsWith(u8, held.rows[0].cells[0].text.slice(), "SELECT id,v FROM"));
+    // The held result keeps the replaced definition, as PostgreSQL 18.7
+    // deparses it (pg_views.definition, catalog lane wave 6).
+    try check(std.mem.startsWith(u8, held.rows[0].cells[0].text.slice(), " SELECT id,\n    v\n   FROM long_source\n  WHERE ((id = 1) OR"));
     var count: DB.Result = .{};
     try db.execute("SELECT count(*) FROM pg_views", &count);
     try check(count.rows[0].cells[0].integer == 1);

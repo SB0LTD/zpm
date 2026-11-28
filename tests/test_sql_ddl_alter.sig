@@ -628,9 +628,10 @@ fn schemaElements() !void {
     // (sequences, tables, views, indexes, triggers, grants).
     try run("CREATE SCHEMA s3 CREATE VIEW v AS SELECT a FROM x CREATE TABLE x(a INT) CREATE INDEX ix ON x(a) CREATE SEQUENCE q");
     try expect(schema_probes[0], "s2|x|r;s2|y|v;s3|ix|i;s3|q|S;s3|v|v;s3|x|r");
-    // The stored view text names its schema (resolved like PostgreSQL's
-    // stored parse tree), whatever the search path is later.
-    try expect(schema_probes[2], "s2|y|SELECT a FROM s2.x;s3|v|SELECT a FROM s3.x");
+    // The view resolved its names in its schema, whatever the search path
+    // is later; pg_views shows PostgreSQL 18.7's deparsed text, qualified
+    // where the schema is not on the search path (catalog lane, wave 6).
+    try expect(schema_probes[2], "s2|y| SELECT a\n   FROM s2.x;;s3|v| SELECT a\n   FROM s3.x;");
     try run("CREATE TABLE x(a INT)");
     try run("INSERT INTO x VALUES (99)");
     try expect("SELECT a FROM s2.y", "1");
@@ -660,7 +661,7 @@ fn schemaElements() !void {
     try run("SET search_path = s4, public");
     try run("CREATE VIEW s4.av AS SELECT v FROM a");
     try run("RESET search_path");
-    try expect("SELECT definition FROM pg_views WHERE viewname = 'av'", "SELECT v FROM s4.a");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'av'", " SELECT v\n   FROM s4.a;");
     try sameState(&.{ schema_probes[0], schema_probes[1], schema_probes[2], "SELECT a FROM s2.y", "SELECT a FROM s5.t" });
 }
 

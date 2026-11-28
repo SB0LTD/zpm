@@ -949,10 +949,12 @@ fn searchPath() !void {
     try expect("SELECT nextval('sq'), nextval('s1.sq')", "1|2");
     try run("CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 42'");
     try expect("SELECT f()", "42");
-    // A view stores its text: an unqualified name outside public is stored
-    // with its schema (ddl-alter, wave 5; 0A000 before).
+    // A view resolves an unqualified name outside public in its schema
+    // (ddl-alter, wave 5; 0A000 before); pg_views shows PostgreSQL 18.7's
+    // deparsed text, unqualified while s1 is on the search path (catalog
+    // lane, wave 6).
     try run("CREATE VIEW v AS SELECT a FROM t");
-    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", "SELECT a FROM s1.t");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", " SELECT a\n   FROM t;");
     try run("DROP VIEW v");
     try run("CREATE VIEW v2 AS SELECT a FROM s1.t");
     try expect("SELECT * FROM v2", "1");
