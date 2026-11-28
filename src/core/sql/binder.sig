@@ -8110,8 +8110,8 @@ pub fn Binder(comptime config: types.Config) type {
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
-                // A subscript keeps the array's typmod (reftypmod).
-                // A routine's domain result reports the domain's typmod, as
+                // A subscript keeps the array's typmod (reftypmod); a
+                // routine's domain result reports the domain's typmod, as
                 // getBaseTypeAndTypmod (B11 wave 6, domain-routines lane).
                 .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function or
                     n.func == .current_timestamp or n.func == .current_time or n.func == .localtime or n.func == .localtimestamp or

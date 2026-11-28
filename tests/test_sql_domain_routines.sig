@@ -651,6 +651,29 @@ fn loops() !void {
     try sameState(&.{ routine_probe });
 }
 
+// ---- signature texts -------------------------------------------------------
+
+/// Signature texts naming domains and enums (native PostgreSQL 18.7):
+/// GRANT / REVOKE EXECUTE, DROP FUNCTION and has_function_privilege's
+/// regprocedure text, also `name[]` for the array types.
+fn grants() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+    try run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    try run("CREATE FUNCTION dbl(x posint) RETURNS posint LANGUAGE SQL AS $$SELECT x * 2$$");
+    try run("CREATE FUNCTION up(m mood[]) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try run("REVOKE EXECUTE ON FUNCTION dbl(posint) FROM PUBLIC");
+    try expect("SELECT has_function_privilege('dbl(posint)', 'EXECUTE'), has_function_privilege('up(mood[])', 'EXECUTE')", "t|t");
+    try expect("SELECT proacl IS NULL FROM pg_proc WHERE proname = 'dbl'", "f");
+    try run("GRANT EXECUTE ON FUNCTION dbl(posint) TO PUBLIC");
+    try rejects("DROP FUNCTION up(mood)", error.UndefinedFunction);
+    try run("DROP FUNCTION up(mood[])");
+    try run("DROP FUNCTION IF EXISTS dbl(int)");
+    try run("DROP FUNCTION dbl(posint)");
+    try expect("SELECT count(*) FROM pg_proc WHERE proname IN ('dbl', 'up')", "0");
+    try sameState(&.{ routine_probe });
+}
+
 // ---- concurrent DDL on a domain or enum type ---------------------------------
 
 /// A statement in an open transaction.
@@ -917,6 +940,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "dependencies", .run = &dependencies },
         .{ .name = "variadic", .run = &variadic },
         .{ .name = "loops", .run = &loops },
+        .{ .name = "signature texts", .run = &grants },
         .{ .name = "concurrency", .run = &concurrency },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },

@@ -12542,16 +12542,31 @@ pub fn Database(comptime config: Config) type {
             return out[0..text.len];
         }
 
-        /// A built-in or user type name of a signature text.
+        /// A built-in or user type name of a signature text; `name[]` and
+        /// `_name` spell a domain's or enum's array type (domain-routines
+        /// lane).
         fn signatureTypeOid(self: *Self, spelled: []const u8) ?u32 {
             if (types.typeByName(spelled)) |data_type| return types.typeOid(data_type);
+            var text = spelled;
+            const array = std.mem.endsWith(u8, text, "[]");
+            if (array) text = std.mem.trimEnd(u8, text[0 .. text.len - 2], " \t\n\r");
             var buffer: [64]u8 = undefined;
-            const name = identifierText(spelled, &buffer) catch return null;
+            const name = identifierText(text, &buffer) catch return null;
             var path: [routine_path_capacity]u32 = undefined;
             const count = self.routinePath(self.seq_snap, &path);
-            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
-                if (self.catalog_objects.byName(kind, namespace, name, self.seq_snap)) |index| return self.catalog_objects.items[index].oid;
-            };
+            for (path[0..count]) |namespace| {
+                for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                    const index = self.catalog_objects.byName(kind, namespace, name, self.seq_snap) orelse continue;
+                    const oid = self.catalog_objects.items[index].oid;
+                    if (!array) return oid;
+                    return if (kind == .composite_type) null else oid + 1;
+                }
+                if (array) continue;
+                for (&self.catalog_objects.items) |*o| {
+                    if ((o.kind != .domain and o.kind != .enum_type) or o.target != namespace or !O.visible(o, self.seq_snap)) continue;
+                    if (types.same(o.arrayName(), name)) return o.oid + 1;
+                }
+            }
             return null;
         }
 
