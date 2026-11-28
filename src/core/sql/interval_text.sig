@@ -48,6 +48,20 @@ pub fn precisionOf(value: i32) i32 {
     return value & 0xffff;
 }
 
+/// A typmod intervaltypmodin can produce: a field range of the grammar
+/// and a precision 0..6 (or none).
+pub fn validTypmod(value: i32) bool {
+    if (value < 0) return value == -1;
+    const precision = precisionOf(value);
+    if (precision != full_precision and precision > max_precision) return false;
+    return switch (rangeOf(value)) {
+        mask_year, mask_month, mask_day, mask_hour, mask_minute, mask_second, mask_year | mask_month, mask_day | mask_hour,
+        mask_day | mask_hour | mask_minute, mask_day | mask_hour | mask_minute | mask_second, mask_hour | mask_minute,
+        mask_hour | mask_minute | mask_second, mask_minute | mask_second, full_range => true,
+        else => false,
+    };
+}
+
 /// intervaltypmodout: ` year to month`, `(3)`, ` second(2)` or empty.
 pub fn typmodText(value: i32, out: []u8) []const u8 {
     if (value < 0) return out[0..0];

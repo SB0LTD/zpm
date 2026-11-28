@@ -1870,9 +1870,10 @@ pub fn Engine(comptime config: types.Config) type {
                 }
                 var found = false;
                 for (iso_formats) |format| {
-                    parsed = formats.parseDatetime(text, format, ctx.control) catch |err| {
-                        if (err == error.QueryCanceled) return err;
-                        continue;
+                    parsed = formats.parseDatetime(text, format, ctx.control) catch |err| switch (err) {
+                        // This format does not fit: try the next one.
+                        error.InvalidDatetimeFormat, error.DatetimeFieldOverflow, error.InvalidTimeZoneDisplacement => continue,
+                        else => return err,
                     };
                     found = true;
                     break;

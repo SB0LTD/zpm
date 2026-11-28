@@ -1001,6 +1001,8 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
             break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
         },
         .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
+        // INTERVAL fields / precision (wave 5).
+        .interval => @import("interval_text.sig").validTypmod(typmod),
         .varchar, .bpchar => character.validTypmod(typmod),
         .bit, .varbit => bit_string.validTypmod(typmod),
         // A composite column's typmod is its type's OID (composite lane).
