@@ -145,13 +145,16 @@ pub fn Records(comptime V: type) type {
             var deepest: usize = 1;
             var item: Field = .{};
             while (top != 0) {
-                if (!stack[top - 1].next(&item)) {
+                const level = &stack[top - 1];
+                if (!level.next(&item)) {
                     top -= 1;
                     continue;
                 }
                 if (item.cell != .record) continue;
                 if (top == V.record_depth) return error.StatementTooComplex;
-                stack[top] = Reader.init(item.cell.record.slice());
+                // The nested bytes inside the outer value (u16 length, then
+                // the record), not the field copy `item` is reused for.
+                stack[top] = Reader.init(level.bytes[level.last + 2 .. level.at]);
                 top += 1;
                 deepest = @max(deepest, top);
             }

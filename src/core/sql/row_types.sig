@@ -79,7 +79,7 @@ pub fn hasRowType(relkind: u8) bool {
 /// The composite field a table column contributes to its row type.
 pub fn columnField(column: anytype) catalog_objects.CompositeField {
     if (column.data_type == .record) return .{ .name = column.name.slice(), .oid = types.recordTypeOid(column.typmod), .typmod = -1 };
-    if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = recordArrayTypeOid(column.typmod), .typmod = -1 };
+    if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = types.record_array_oid, .typmod = column.typmod };
     return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
 }
 

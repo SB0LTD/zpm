@@ -692,6 +692,107 @@ fn arrayCorruption() !void {
     try expectColumns("SELECT ps FROM arr_ta WHERE id = 20", "ps", &.{0}, "_arr_pt", "{\"(5,e)\"}");
 }
 
+// ---- ALTER TYPE on composite types ---------------------------------------------
+
+/// ADD / DROP / ALTER / RENAME ATTRIBUTE, RENAME TO, OWNER TO and SET SCHEMA,
+/// each a new catalog version replayed as ops 71 + 70.
+fn alterTypes() !void {
+    try run("CREATE TYPE at1 AS (x INT, y TEXT)");
+    try run("ALTER TYPE at1 ADD ATTRIBUTE z NUMERIC(5,2)");
+    try expect("SELECT attname, format_type(atttypid, atttypmod), attnum FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'at1') ORDER BY attnum", "x|integer|1;y|text|2;z|numeric(5,2)|3");
+    try expect("SELECT ROW(1,'a',2.5)::at1", "(1,a,2.50)");
+    try run("ALTER TYPE at1 DROP ATTRIBUTE y");
+    try expect("SELECT ROW(1,2.5)::at1", "(1,2.50)");
+    try run("ALTER TYPE at1 RENAME ATTRIBUTE x TO xx");
+    try expect("SELECT (ROW(1,2.5)::at1).xx", "1");
+    try run("ALTER TYPE at1 ALTER ATTRIBUTE xx TYPE BIGINT");
+    try expect("SELECT pg_typeof((ROW(1,2.5)::at1).xx)", "bigint");
+    try fails("ALTER TYPE at1 ADD ATTRIBUTE z INT", error.DuplicateColumn);
+    try fails("ALTER TYPE at1 DROP ATTRIBUTE nosuch", error.ColumnNotFound);
+    try run("ALTER TYPE at1 DROP ATTRIBUTE IF EXISTS nosuch");
+    try fails("ALTER TYPE at1 RENAME ATTRIBUTE nosuch TO q", error.ColumnNotFound);
+    try fails("ALTER TYPE at1 RENAME ATTRIBUTE xx TO z", error.DuplicateColumn);
+    try run("ALTER TYPE at1 ADD ATTRIBUTE a INT, ADD ATTRIBUTE b TEXT");
+    try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
+    try fails("ALTER TYPE at1 ADD ATTRIBUTE c INT, DROP ATTRIBUTE c", error.ColumnNotFound);
+    try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
+    try fails("ALTER TYPE at1 ADD ATTRIBUTE d INT, ADD ATTRIBUTE d TEXT", error.DuplicateColumn);
+    try expect("SELECT ROW(1,2.5,3,'b')::at1", "(1,2.50,3,b)");
+    try run("ALTER TYPE at1 ALTER ATTRIBUTE b SET DATA TYPE VARCHAR(5) RESTRICT");
+    try expect("SELECT pg_typeof((ROW(1,2.5,3,'b')::at1).b)", "character varying");
+    try run("CREATE TABLE att(id INT, v at1)");
+    try run("INSERT INTO att VALUES (1, ROW(1,2.5,3,'b'))");
+    try fails("ALTER TYPE at1 ALTER ATTRIBUTE b TYPE TEXT", error.UnsupportedStatement);
+    // PostgreSQL adds / drops the attribute and reshapes the stored value;
+    // here a stored type keeps its fields (0A000).
+    try fails("ALTER TYPE at1 ADD ATTRIBUTE e INT", error.UnsupportedStatement);
+    try fails("ALTER TYPE at1 DROP ATTRIBUTE a", error.UnsupportedStatement);
+    try run("ALTER TYPE at1 RENAME ATTRIBUTE b TO bb");
+    try expect("SELECT (v).bb FROM att", "b");
+    try run("ALTER TYPE at1 RENAME TO at2");
+    try expect("SELECT pg_typeof(v) FROM att", "at2");
+    try expect("SELECT typname FROM pg_type WHERE typname IN ('at1', '_at1', 'at2', '_at2') ORDER BY 1", "_at2;at2");
+    try run("DROP ROLE IF EXISTS rec_at_owner");
+    try run("CREATE ROLE rec_at_owner");
+    try run("ALTER TYPE at2 OWNER TO rec_at_owner");
+    try expect("SELECT typowner = (SELECT oid FROM pg_roles WHERE rolname = 'rec_at_owner') FROM pg_type WHERE typname = 'at2'", "t");
+    try run("CREATE SCHEMA ats");
+    try run("ALTER TYPE at2 SET SCHEMA ats");
+    try expect("SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname", "_at2|t;at2|t");
+    try expect("SELECT pg_typeof(v) FROM att", "ats.at2");
+    try expect("SELECT v FROM att", "(1,2.50,3,b)");
+    try run("CREATE TYPE at4 AS (q INT)");
+    try run("CREATE FUNCTION at4f(a at4) RETURNS INT LANGUAGE SQL AS $$SELECT a.q$$");
+    try run("ALTER TYPE at4 ADD ATTRIBUTE r INT");
+    try expect("SELECT at4f(ROW(1,2)::at4)", "1");
+    try run("ALTER TYPE at4 ALTER ATTRIBUTE q TYPE TEXT");
+    try fails("ALTER TYPE nosuch ADD ATTRIBUTE r INT", error.TableNotFound);
+    try fails("ALTER TYPE nosuch RENAME TO x", error.UndefinedObject);
+    try run("CREATE TYPE at6 AS (q INT)");
+    try fails("ALTER TYPE at4 RENAME TO at6", error.TableExists);
+    try fails("ALTER TYPE at4 RENAME TO at4", error.TableExists);
+    try run("CREATE TABLE at_tab(a INT)");
+    try fails("ALTER TYPE at_tab ADD ATTRIBUTE r INT", error.WrongObjectType);
+    try fails("ALTER TYPE at4 RENAME TO at_tab", error.TableExists);
+    try fails("ALTER TYPE at4 ADD ATTRIBUTE s at4", error.InvalidTableDefinition);
+    try run("CREATE TYPE at5 AS (p at4)");
+    try fails("ALTER TYPE at4 ADD ATTRIBUTE t at5", error.InvalidTableDefinition);
+    try fails("ALTER TYPE at4 ADD ATTRIBUTE ts at5[]", error.InvalidTableDefinition);
+    try run("ALTER TYPE at4 ADD ATTRIBUTE u at6[]");
+    try expect("SELECT ROW('1',2,ARRAY[ROW(3)::at6])::at4", "(1,2,\"{(3)}\")");
+    try run("ALTER TYPE at4 DROP ATTRIBUTE q, DROP ATTRIBUTE r, DROP ATTRIBUTE u");
+    try expect("SELECT ROW()::at4", "()");
+    try run("DROP TYPE at5");
+    try fails("ALTER TYPE at4 OWNER TO PUBLIC", error.UndefinedObject);
+    try fails("ALTER TYPE at4 OWNER TO nosuch_role", error.UndefinedObject);
+    try fails("ALTER TYPE at4 SET SCHEMA nosuch_schema", error.UndefinedSchema);
+    try run("CREATE TYPE ats.at4 AS (z INT)");
+    try fails("ALTER TYPE at4 SET SCHEMA ats", error.DuplicateObject);
+    try expect("SELECT attribute_name, data_type, attribute_udt_name FROM information_schema.attributes WHERE udt_name = 'at4' ORDER BY ordinal_position", "z|integer|int4");
+    try run("CREATE TYPE at7 AS (w at6, ws at6[], n INT)");
+    try expect("SELECT attribute_name, data_type, attribute_udt_schema, attribute_udt_name, ordinal_position FROM information_schema.attributes WHERE udt_name = 'at7' ORDER BY ordinal_position", "w|USER-DEFINED|public|at6|1;ws|ARRAY|public|_at6|2;n|integer|pg_catalog|int4|3");
+    try expect("SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_type WHERE typname = 'at7') ORDER BY attnum", "w|at6;ws|at6[];n|integer");
+    try sameState(&.{ "SELECT v, pg_typeof(v) FROM att", "SELECT ROW()::at4", "SELECT typname, typnamespace = 'ats'::regnamespace FROM pg_type WHERE typname IN ('at2', '_at2') ORDER BY typname" });
+}
+
+// ---- row types in information_schema -------------------------------------------
+
+/// Table row types in udt_privileges (the owner's and PUBLIC's USAGE), not in
+/// user_defined_types or attributes (relkind c only); routines name them.
+fn rowTypeCatalog() !void {
+    try run("CREATE TABLE ut(a INT)");
+    try run("CREATE TYPE uc AS (q INT)");
+    try expect("SELECT udt_name, privilege_type, is_grantable FROM information_schema.udt_privileges WHERE udt_name IN ('ut', 'uc') ORDER BY 1, 2, 3", "uc|TYPE USAGE|NO;uc|TYPE USAGE|YES;ut|TYPE USAGE|NO;ut|TYPE USAGE|YES");
+    try expect("SELECT user_defined_type_name FROM information_schema.user_defined_types WHERE user_defined_type_name IN ('ut', 'uc') ORDER BY 1", "uc");
+    try fails("SELECT udt_name, attribute_name FROM information_schema.attributes WHERE udt_name IN ('ut', 'uc') ORDER BY 1, 2, 3", error.InvalidColumnReference);
+    try expect("SELECT object_name, object_type, privilege_type FROM information_schema.usage_privileges WHERE object_name IN ('ut', 'uc') ORDER BY 1", "");
+    try expect("SELECT data_type, udt_name FROM information_schema.routines WHERE routine_name = 'utf'", "");
+    try run("CREATE FUNCTION utf(r ut) RETURNS ut LANGUAGE SQL AS $$SELECT r$$");
+    try expect("SELECT data_type, type_udt_schema, type_udt_name FROM information_schema.routines WHERE routine_name = 'utf'", "USER-DEFINED|public|ut");
+    try expect("SELECT has_type_privilege('ut', 'USAGE'), has_type_privilege('_ut', 'USAGE')", "t|t");
+    try sameState(&.{ "SELECT udt_name, privilege_type, is_grantable FROM information_schema.udt_privileges WHERE udt_name IN ('ut', 'uc') ORDER BY 1, 2, 3" });
+}
+
 fn contract() !void {
     try rowTypes();
     try tableTypeUses();
@@ -703,6 +804,8 @@ fn contract() !void {
     try limits();
     try compositeArrays();
     try arrayCorruption();
+    try alterTypes();
+    try rowTypeCatalog();
 }
 
 pub fn main(init: std.process.Init) !void {

@@ -2063,6 +2063,23 @@ pub fn Rows(comptime config: types.Config) type {
                                 try yesNo(self.roleHasRole(entry.grantee, o.owner) or entry.options & CO.priv_usage != 0) });
                         }
                     }
+                    // Table and view row types (records lane): their default
+                    // ACL (the owner's and PUBLIC's USAGE).
+                    for (self.relations) |found| {
+                        if (found.kind == 'S') continue;
+                        const table = &self.db.tables[found.slot];
+                        if (!@import("row_types.sig").hasRowType(table.relkind)) continue;
+                        const owner = self.objects().owner(table.oid, self.snap);
+                        var cursor: AclCursor = .{ .kind = .type_acl, .target = @import("row_types.sig").rowTypeOf(table.oid), .owner = owner };
+                        while (cursor.next(self)) |entry| {
+                            if (entry.flags & CO.priv_usage == 0) continue;
+                            if (!self.showsGrant(entry.grantor, entry.grantee)) continue;
+                            if (role_grants and !self.enabledGrant(entry.grantor, entry.grantee)) continue;
+                            try self.add(&.{ try self.text(self.roleName(entry.grantor)), try self.text(self.roleName(entry.grantee)), try self.catalogName(),
+                                try self.text(self.namespaceName(table.namespace)), try self.text(table.name.slice()), try static("TYPE USAGE"),
+                                try yesNo(self.roleHasRole(entry.grantee, owner) or entry.options & CO.priv_usage != 0) });
+                        }
+                    }
                 }
 
                 fn attributes(self: *Self) Error!void {
@@ -2073,6 +2090,30 @@ pub fn Rows(comptime config: types.Config) type {
                         var fields = o.compositeFields();
                         var position: usize = 1;
                         while (fields.next()) |field| : (position += 1) {
+                            // A composite field, or an array of one (records lane).
+                            var array_name: [64]u8 = undefined;
+                            const nested: ?UserType = if (types.typeFromOid(field.oid) == null) self.compositeType(field.oid) else if (field.oid == types.record_array_oid and field.typmod > 0) self.compositeArrayType(@intCast(field.typmod), &array_name) else null;
+                            if (nested) |known| {
+                                try self.add(&.{
+                                    try self.catalogName(),                               try self.text(schema),
+                                    try self.text(o.name.slice()),                        try self.text(field.name),
+                                    int(@intCast(position)),                              .null_value,
+                                    try yesNo(true),                                          try static(if (field.oid == types.record_array_oid) "ARRAY" else "USER-DEFINED"),
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          .null_value,
+                                    try self.catalogName(),                               try self.text(known.schema),
+                                    try self.text(known.name),                            .null_value,
+                                    .null_value,                                          .null_value,
+                                    .null_value,                                          try self.number(@intCast(position)),
+                                    try yesNo(false),
+                                });
+                                continue;
+                            }
                             const data_type = types.typeFromOid(field.oid) orelse continue;
                             const typmod = field.typmod;
                             const collation_name = collationName(data_type, null);

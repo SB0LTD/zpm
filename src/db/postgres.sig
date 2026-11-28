@@ -2574,6 +2574,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_rule => "DROP RULE",
                 .create_cast => "CREATE CAST",
                 .drop_cast => "DROP CAST",
+                .alter_type => "ALTER TYPE",
                 else => "",
             };
         }

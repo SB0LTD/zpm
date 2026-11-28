@@ -2392,6 +2392,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var reader = Reader{ .bytes = record };
             var row: V.Row = .{};
             var check_schema_owners = false;
+            // Composite types the record drops (records lane: ALTER TYPE
+            // drops and re-creates a version, so the in-use check waits for
+            // the end of the record).
+            var dropped_composites: [16]u32 = undefined;
+            var dropped_composite_count: usize = 0;
             var check_routine_references = false;
             var check_large_object_grants = false;
             // A collation dropped (or replaced: ALTER COLLATION) by the
@@ -2793,8 +2798,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                     scratch.large_pages.audit = true;
                             }
                         }
-                        // A composite type a live column uses stays (composite lane).
-                        if (key.kind == .composite_type and (compositeInUse(scratch, key.oid) or RC.overlayUsesType(&scratch.objects, key.oid) or scratch.object_overlay.fieldUses(key.oid))) return error.ChangeRecordConflict;
+                        // A composite type a live column uses stays (composite
+                        // lane), unless the record re-creates it (checked below).
+                        if (key.kind == .composite_type) {
+                            if (dropped_composite_count == dropped_composites.len) return error.InvalidChangeRecord;
+                            dropped_composites[dropped_composite_count] = key.oid;
+                            dropped_composite_count += 1;
+                        }
                         check_collations = check_collations or key.kind == .collation;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;
@@ -2809,6 +2819,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
             }
             if (reader.position != record.len) return error.InvalidChangeRecord;
+            for (dropped_composites[0..dropped_composite_count]) |oid| {
+                if (scratch.object_overlay.compositeLive(oid)) continue;
+                if (compositeInUse(scratch, oid) or RC.overlayUsesType(&scratch.objects, oid) or scratch.object_overlay.fieldUses(oid)) return error.ChangeRecordConflict;
+            }
             for (&scratch.seqs) |*seq| {
                 if (!seq.live or seq.namespace == public_namespace) continue;
                 if (!object_check.objectSchemaLive(seq.namespace)) return error.ChangeRecordConflict;

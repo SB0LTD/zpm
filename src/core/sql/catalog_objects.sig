@@ -666,6 +666,28 @@ pub const Owned = struct {
 };
 pub const CreateEnum = struct { name: Qualified, labels: Span };
 pub const CreateComposite = struct { name: Qualified, fields: Span };
+/// One ALTER TYPE attribute action (B11 wave 6, records lane): ADD
+/// ATTRIBUTE (`type_span`: the attribute name and its type), DROP ATTRIBUTE
+/// [IF EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (`type_span`: the type)
+/// and RENAME ATTRIBUTE ... TO; CASCADE / RESTRICT are accepted (typed
+/// tables do not exist here).
+pub const AttributeAction = struct {
+    kind: enum { add, drop, alter, rename } = .add,
+    name: Ident = .{},
+    new_name: Ident = .{},
+    type_span: Span = .{},
+    if_exists: bool = false,
+};
+/// ALTER TYPE name { action [, ...] | RENAME TO | OWNER TO | SET SCHEMA }
+/// (records lane; enum ADD / RENAME VALUE stay 0A000).
+pub const AlterType = struct {
+    name: Qualified = .{},
+    form: enum { attributes, rename, owner, schema } = .attributes,
+    actions: [list_capacity]AttributeAction = @splat(.{}),
+    count: usize = 0,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+};
 pub const DropTypes = struct { names: [list_capacity]Qualified = @splat(.{}), count: usize = 0, if_exists: bool = false,
     /// DROP TYPE ... CASCADE (composite lane: dependents decide).
     cascade: bool = false };
@@ -733,6 +755,8 @@ pub const Statement = union(enum) {
     drop_collation: DropTypes,
     drop_owned: Owned,
     reassign_owned: Owned,
+    /// B11 wave 6 (records lane).
+    alter_type: AlterType,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -809,6 +833,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         }
         if (dialect == .postgres and try p.take("statistics")) return .{ .alter_statistics = try p.alterStatistics() };
         if (dialect == .postgres and try p.take("collation")) return .{ .alter_collation = try p.alterCollation() };
+        if (dialect == .postgres and try p.take("type")) return .{ .alter_type = try p.alterType() };
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
@@ -1129,6 +1154,101 @@ const Parser = struct {
         try self.expectSymbol(.rparen);
         try self.finish();
         return .{ .start = start, .len = end - start };
+    }
+
+    /// ALTER TYPE's forms (records lane).
+    fn alterType(self: *Parser) Error!AlterType {
+        var out: AlterType = .{ .name = try self.qualified() };
+        if (try self.take("rename")) {
+            if (try self.take("to")) {
+                out.form = .rename;
+                out.new_name = try self.ident();
+                try self.finish();
+                return out;
+            }
+            if (!try self.take("attribute")) return if (self.word("value")) error.UnsupportedStatement else error.Syntax;
+            out.actions[0] = .{ .kind = .rename, .name = try self.ident() };
+            try self.expect("to");
+            out.actions[0].new_name = try self.ident();
+            out.count = 1;
+            try self.behavior();
+            try self.finish();
+            return out;
+        }
+        if (try self.take("owner")) {
+            try self.expect("to");
+            out.form = .owner;
+            out.owner = try self.grantee();
+            // PUBLIC is no role (42704).
+            if (out.owner.kind == .public) return error.UndefinedObject;
+            try self.finish();
+            return out;
+        }
+        if (try self.take("set")) {
+            if (!try self.take("schema")) return error.UnsupportedStatement;
+            out.form = .schema;
+            out.new_name = try self.ident();
+            try self.finish();
+            return out;
+        }
+        while (true) {
+            if (out.count == list_capacity) return error.ProgramLimitExceeded;
+            var action: AttributeAction = .{};
+            if (try self.take("add")) {
+                if (self.word("value")) return error.UnsupportedStatement;
+                try self.expect("attribute");
+                const start = self.current.start;
+                action.name = try self.ident();
+                action.type_span = try self.attributeType(start);
+            } else if (try self.take("drop")) {
+                try self.expect("attribute");
+                if (try self.take("if")) {
+                    try self.expect("exists");
+                    action.if_exists = true;
+                }
+                action.kind = .drop;
+                action.name = try self.ident();
+            } else if (try self.take("alter")) {
+                try self.expect("attribute");
+                action.kind = .alter;
+                action.name = try self.ident();
+                if (try self.take("set")) try self.expect("data");
+                try self.expect("type");
+                action.type_span = try self.attributeType(self.current.start);
+            } else return error.Syntax;
+            try self.behavior();
+            out.actions[out.count] = action;
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.finish();
+        return out;
+    }
+
+    /// The text of an attribute's type from `start` up to the next `,`,
+    /// CASCADE, RESTRICT or the end (COLLATE is 0A000: composite fields
+    /// carry no collation here).
+    fn attributeType(self: *Parser, start: usize) Error!Span {
+        var depth: usize = 0;
+        var end = start;
+        while (!self.atEnd()) {
+            if (depth == 0 and (self.symbol(.comma) or self.word("cascade") or self.word("restrict"))) break;
+            if (depth == 0 and self.word("collate")) return error.UnsupportedStatement;
+            if (self.symbol(.lparen)) depth += 1;
+            if (self.symbol(.rparen)) {
+                if (depth == 0) return error.Syntax;
+                depth -= 1;
+            }
+            end = self.current.end;
+            try self.advance();
+        }
+        if (end == start) return error.Syntax;
+        return .{ .start = start, .len = end - start };
+    }
+
+    /// CASCADE / RESTRICT after an attribute action.
+    fn behavior(self: *Parser) Error!void {
+        if (!try self.take("cascade")) _ = try self.take("restrict");
     }
 
     fn compositeBody(self: *Parser) Error!Span {
@@ -3041,7 +3161,7 @@ pub fn Objects(comptime config: types.Config) type {
                     if (!v.live or v.kind != .composite_type) continue;
                     const object = asObject(v);
                     var fields = object.compositeFields();
-                    while (fields.next()) |field| if (field.oid == oid) return true;
+                    while (fields.next()) |field| if (field.oid == oid or (field.oid == types.record_array_oid and field.typmod == @as(i64, oid))) return true;
                 }
                 return false;
             }
@@ -3063,6 +3183,8 @@ pub fn Objects(comptime config: types.Config) type {
                     var nested = o.compositeFields();
                     while (nested.next()) |field| {
                         if (types.typeFromOid(field.oid) == null and !ctx.compositeLive(field.oid)) return error.ChangeRecordConflict;
+                        // record[] of a composite type (records lane).
+                        if (field.oid == types.record_array_oid and (field.typmod <= 0 or !ctx.compositeLive(@intCast(field.typmod)))) return error.ChangeRecordConflict;
                     }
                 }
                 for (&self.items) |*v| {

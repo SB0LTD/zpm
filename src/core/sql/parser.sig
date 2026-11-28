@@ -452,21 +452,40 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.current.kind == .end) return null;
             const name = try self.identifier();
             var out: CompositeFieldAt = .{ .name = name, .spec = undefined, .next = null };
-            if (!typeWord(self.current) and !(try self.catalogTypeAhead())) {
-                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
-                // A user type name (records lane: nested composite fields).
-                out.user_name = try self.identifier();
-                if (try self.takeSymbol(.dot)) {
-                    out.user_schema = out.user_name;
-                    out.user_name = try self.identifier();
-                }
-                out.spec = .{ .ty = .record };
-            } else out.spec = try self.typeName();
+            // A built-in type, or a user type name (records lane: nested
+            // composite fields and arrays of them).
+            try self.fieldType(&out);
             if (self.current.kind == .end) return out;
             if (!try self.takeSymbol(.comma)) return error.UnsupportedStatement;
             if (self.current.kind == .end) return error.Syntax;
             out.next = self.current.start - self.current.prefix;
             return out;
+        }
+
+        /// A composite attribute's type alone (ALTER TYPE ... ALTER
+        /// ATTRIBUTE ... TYPE; records lane): a built-in type or a user
+        /// type name, optionally `[]`; `name` stays empty.
+        pub fn parseFieldTypeAt(source: []const u8, start: usize, pool: *Ast.Pool) Error!CompositeFieldAt {
+            var self = Self{ .tokens = .{ .source = source, .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source, .mode = .standard };
+            try self.advance();
+            var out: CompositeFieldAt = .{ .name = .{}, .spec = undefined, .next = null };
+            try self.fieldType(&out);
+            if (self.current.kind != .end) return error.Syntax;
+            return out;
+        }
+
+        /// A composite field's type into `out` (built-in, or a user type
+        /// name with an optional `[]`).
+        fn fieldType(self: *Self, out: *CompositeFieldAt) Error!void {
+            if (!typeWord(self.current) and !(try self.catalogTypeAhead())) {
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                out.user_name = try self.identifier();
+                if (try self.takeSymbol(.dot)) {
+                    out.user_schema = out.user_name;
+                    out.user_name = try self.identifier();
+                }
+                out.spec = .{ .ty = if (try self.userArraySuffix()) types.arrayType(.record).? else .record };
+            } else out.spec = try self.typeName();
         }
 
         fn statement(self: *Self) Error!Ast.Statement {
