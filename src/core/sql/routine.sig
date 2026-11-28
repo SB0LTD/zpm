@@ -1364,12 +1364,35 @@ pub fn Routines(comptime config: types.Config) type {
             var statements: Statements = .{ .source = cursor.source[0..out.action.end], .position = out.action.start };
             var count: usize = 0;
             while (try statements.next()) |span| {
-                const word = firstWordOf(cursor.source[span.start..span.end]);
+                const text = cursor.source[span.start..span.end];
+                const word = firstWordOf(text);
+                // NOTIFY actions (B11 wave 6) run once per statement, so a
+                // conditional rule cannot have one (42P17).
+                if (types.keyword(word, "notify")) {
+                    if (out.where.end != out.where.start) return error.InvalidObjectDefinition;
+                    count += 1;
+                    continue;
+                }
                 const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete");
-                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "notify") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                // "RETURNING lists are not supported in non-INSTEAD rules".
+                if (!out.instead and try topLevelWord(text, "returning")) return error.UnsupportedStatement;
                 count += 1;
             }
             if (count == 0) return error.Syntax;
+        }
+
+        /// `word` outside parentheses in a statement's text.
+        fn topLevelWord(text: []const u8, comptime word: []const u8) Error!bool {
+            var cursor = try Cursor.init(text, 0);
+            var depth: usize = 0;
+            while (!cursor.atEnd()) {
+                if (cursor.symbol(.lparen)) depth += 1;
+                if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                if (depth == 0 and cursor.is(word)) return true;
+                try cursor.advance();
+            }
+            return false;
         }
 
         pub fn firstWordOf(text: []const u8) []const u8 {

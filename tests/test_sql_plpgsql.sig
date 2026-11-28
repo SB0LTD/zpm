@@ -117,8 +117,8 @@ const Out = struct {
 };
 
 /// Reduces backend messages to `T:name/oid,...`, `;cells|...` per row
-/// (NULL as \N), ` C:tag` and ` E:state` (a failing command's rows are
-/// dropped; notices are not compared).
+/// (NULL as \N), ` C:tag`, ` E:state` (a failing command's rows are
+/// dropped; notices are not compared) and ` A:channel:payload`.
 fn reduce(bytes: []const u8, out: *Out) !void {
     var mark: usize = out.len;
     var at: usize = 0;
@@ -172,6 +172,16 @@ fn reduce(bytes: []const u8, out: *Out) !void {
                     offset = end + 1;
                 }
                 mark = out.len;
+            },
+            'A' => {
+                // NotificationResponse: pid, channel, payload.
+                const channel_end = std.mem.indexOfScalarPos(u8, body, 4, 0) orelse return error.MalformedFrame;
+                const payload_end = std.mem.indexOfScalarPos(u8, body, channel_end + 1, 0) orelse return error.MalformedFrame;
+                if (out.len != 0) out.put(" ");
+                out.put("A:");
+                out.put(body[4..channel_end]);
+                out.put(":");
+                out.put(body[channel_end + 1 .. payload_end]);
             },
             else => {},
         }
@@ -551,6 +561,201 @@ fn section_declarations() !void {
     });
 }
 
+fn section_internal() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE FUNCTION myadd(int, int) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'int4pl'", "C:CREATE FUNCTION" },
+    });
+    probe = "SELECT proname, prosrc FROM pg_proc WHERE pronamespace = 2200 ORDER BY proname";
+    try steps(0, &.{
+        .{ "SELECT myadd(2, 3), myadd(NULL, 1)", "T:myadd/23,myadd/23;5|\\N C:SELECT 1" },
+        .{ "SELECT proname, prolang, prosrc, provolatile, proisstrict FROM pg_proc WHERE proname = 'myadd'", "T:proname/19,prolang/26,prosrc/25,provolatile/18,proisstrict/16;myadd|12|int4pl|i|t C:SELECT 1" },
+        .{ "SELECT l.lanname, p.prosrc FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE proname = 'myadd'", "T:lanname/19,prosrc/25;internal|int4pl C:SELECT 1" },
+        .{ "CREATE FUNCTION mylen(text) RETURNS int LANGUAGE internal AS 'textlen'", "C:CREATE FUNCTION" },
+        .{ "SELECT mylen('hello')", "T:mylen/23;5 C:SELECT 1" },
+        .{ "CREATE FUNCTION bad1(int) RETURNS int LANGUAGE internal AS 'no_such_symbol'", "E:42883" },
+        .{ "CREATE FUNCTION myupper(text) RETURNS text LANGUAGE internal AS 'upper'", "C:CREATE FUNCTION" },
+        .{ "SELECT myupper('abc')", "T:myupper/25;ABC C:SELECT 1" },
+        .{ "CREATE FUNCTION myabs(int) RETURNS int LANGUAGE internal AS 'int4abs'", "C:CREATE FUNCTION" },
+        .{ "SELECT myabs(-4)", "T:myabs/23;4 C:SELECT 1" },
+        .{ "CREATE FUNCTION myeq(int, int) RETURNS boolean LANGUAGE internal AS 'int4eq'", "C:CREATE FUNCTION" },
+        .{ "SELECT myeq(1, 1), myeq(1, 2)", "T:myeq/16,myeq/16;t|f C:SELECT 1" },
+        .{ "CREATE FUNCTION mycat(text, text) RETURNS text LANGUAGE internal STRICT AS 'textcat'", "C:CREATE FUNCTION" },
+        .{ "SELECT mycat('a', 'b'), mycat('a', NULL)", "T:mycat/25,mycat/25;ab|\\N C:SELECT 1" },
+        .{ "CREATE FUNCTION mynum(numeric, numeric) RETURNS numeric LANGUAGE internal AS 'numeric_add'", "C:CREATE FUNCTION" },
+        .{ "SELECT mynum(1.5, 2.25)", "T:mynum/1700;3.75 C:SELECT 1" },
+        .{ "CREATE FUNCTION myf8(float8, float8) RETURNS float8 LANGUAGE internal AS 'float8mul'", "C:CREATE FUNCTION" },
+        .{ "SELECT myf8(1.5, 4)", "T:myf8/701;6 C:SELECT 1" },
+        .{ "CREATE FUNCTION mysub(text, int, int) RETURNS text LANGUAGE internal AS 'text_substr'", "C:CREATE FUNCTION" },
+        .{ "SELECT mysub('abcdef', 2, 3)", "T:mysub/25;bcd C:SELECT 1" },
+        .{ "CREATE PROCEDURE proc_internal(int) LANGUAGE internal AS 'int4abs'", "C:CREATE PROCEDURE" },
+        .{ "SELECT prokind, prosrc FROM pg_proc WHERE proname = 'proc_internal'", "T:prokind/18,prosrc/25;p|int4abs C:SELECT 1" },
+        .{ "CREATE FUNCTION wrong_body() RETURNS int LANGUAGE internal RETURN 1", "E:42P13" },
+        .{ "SELECT routine_name, routine_body, external_language FROM information_schema.routines WHERE routine_name IN ('myadd', 'mylen') ORDER BY 1", "T:routine_name/19,routine_body/1043,external_language/1043;myadd|EXTERNAL|INTERNAL;mylen|EXTERNAL|INTERNAL C:SELECT 2" },
+        .{ "DROP FUNCTION myadd(int, int)", "C:DROP FUNCTION" },
+        .{ "SELECT count(*) FROM pg_proc WHERE proname = 'myadd'", "T:count/20;0 C:SELECT 1" },
+    });
+}
+
+fn section_returning_deferred() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE d (id int, note text)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE dlog (msg text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION dtrig() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO dlog VALUES ('deferred ' || NEW.id || ' ' || NEW.note);\n  RETURN NULL;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE CONSTRAINT TRIGGER dct AFTER INSERT OR UPDATE ON d DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION dtrig()", "C:CREATE TRIGGER" },
+    });
+    probe = "SELECT msg FROM dlog ORDER BY msg";
+    try steps(0, &.{
+        .{ "INSERT INTO d VALUES (1, 'a'), (2, 'b') RETURNING id, note", "T:id/23,note/25;1|a;2|b C:INSERT 0 2" },
+        .{ "SELECT * FROM dlog ORDER BY msg", "T:msg/25;deferred 1 a;deferred 2 b C:SELECT 2" },
+        .{ "UPDATE d SET note = note || '!' WHERE id = 2 RETURNING *", "T:id/23,note/25;2|b! C:UPDATE 1" },
+        .{ "DELETE FROM dlog WHERE msg LIKE '%a' RETURNING msg", "T:msg/25;deferred 1 a C:DELETE 1" },
+        .{ "WITH x AS (INSERT INTO d VALUES (3, 'c') RETURNING id) SELECT id * 10 FROM x", "T:?column?/23;30 C:SELECT 1" },
+        .{ "SELECT * FROM dlog ORDER BY msg", "T:msg/25;deferred 2 b;deferred 2 b!;deferred 3 c C:SELECT 3" },
+        .{ "CREATE FUNCTION dfail() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  IF NEW.id = 9 THEN RAISE EXCEPTION 'deferred failure %', NEW.id; END IF;\n  RETURN NULL;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE CONSTRAINT TRIGGER dct2 AFTER INSERT ON d DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION dfail()", "C:CREATE TRIGGER" },
+        .{ "INSERT INTO d VALUES (9, 'z') RETURNING id", "E:P0001" },
+        .{ "INSERT INTO d VALUES (8, 'y') RETURNING id, note || '?'", "T:id/23,?column?/25;8|y? C:INSERT 0 1" },
+        .{ "SELECT count(*) FROM d", "T:count/20;4 C:SELECT 1" },
+        .{ "SELECT * FROM dlog ORDER BY msg", "T:msg/25;deferred 2 b;deferred 2 b!;deferred 3 c;deferred 8 y C:SELECT 4" },
+    });
+}
+
+fn section_schema_create() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE SCHEMA s1", "C:CREATE SCHEMA" },
+        .{ "CREATE ROLE w6r_alice LOGIN", "C:CREATE ROLE" },
+        .{ "SET ROLE w6r_alice", "C:SET" },
+        .{ "CREATE FUNCTION s1.f1() RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:42501" },
+        .{ "CREATE PROCEDURE s1.p1() LANGUAGE sql AS 'SELECT 1'", "E:42501" },
+        .{ "CREATE FUNCTION public.f2() RETURNS int LANGUAGE sql AS 'SELECT 2'", "E:42501" },
+        .{ "CREATE FUNCTION f3() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 3; END $$", "E:42501" },
+        .{ "RESET ROLE", "C:RESET" },
+        .{ "GRANT CREATE ON SCHEMA s1 TO w6r_alice", "C:GRANT" },
+        .{ "SET ROLE w6r_alice", "C:SET" },
+        .{ "CREATE FUNCTION s1.f1() RETURNS int LANGUAGE sql AS 'SELECT 1'", "C:CREATE FUNCTION" },
+        .{ "CREATE OR REPLACE FUNCTION s1.f1() RETURNS int LANGUAGE sql AS 'SELECT 11'", "C:CREATE FUNCTION" },
+        .{ "RESET ROLE", "C:RESET" },
+        .{ "SELECT s1.f1()", "T:f1/23;11 C:SELECT 1" },
+        .{ "REVOKE CREATE ON SCHEMA s1 FROM w6r_alice", "C:REVOKE" },
+        .{ "SET ROLE w6r_alice", "C:SET" },
+        .{ "CREATE OR REPLACE FUNCTION s1.f1() RETURNS int LANGUAGE sql AS 'SELECT 111'", "E:42501" },
+        .{ "RESET ROLE", "C:RESET" },
+        .{ "SELECT s1.f1()", "T:f1/23;11 C:SELECT 1" },
+        .{ "GRANT CREATE ON SCHEMA public TO w6r_alice", "C:GRANT" },
+        .{ "SET ROLE w6r_alice", "C:SET" },
+        .{ "CREATE FUNCTION public.f2() RETURNS int LANGUAGE sql AS 'SELECT 2'", "C:CREATE FUNCTION" },
+        .{ "CREATE PROCEDURE p3() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$", "C:CREATE PROCEDURE" },
+        .{ "RESET ROLE", "C:RESET" },
+        .{ "SELECT p.proname, r.rolname FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname IN ('f1', 'f2', 'p3') ORDER BY 1", "T:proname/19,rolname/19;f1|w6r_alice;f2|w6r_alice;p3|w6r_alice C:SELECT 3" },
+    });
+}
+
+fn section_alter_view() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE t (id int primary key, v text)", "C:CREATE TABLE" },
+        .{ "INSERT INTO t VALUES (1, 'a'), (2, 'b')", "C:INSERT 0 2" },
+        .{ "CREATE VIEW v1 AS SELECT id, v FROM t WHERE id > 0", "C:CREATE VIEW" },
+    });
+    probe = "SELECT relname, relnamespace, reloptions::text FROM pg_class WHERE relkind = 'v' ORDER BY relname";
+    try steps(0, &.{
+        .{ "ALTER VIEW v1 SET (check_option = local)", "C:ALTER VIEW" },
+        .{ "SELECT relname, reloptions FROM pg_class WHERE relname = 'v1'", "T:relname/19,reloptions/1009;v1|{check_option=local} C:SELECT 1" },
+        .{ "SELECT table_name, check_option FROM information_schema.views WHERE table_name = 'v1'", "T:table_name/19,check_option/1043;v1|LOCAL C:SELECT 1" },
+        .{ "INSERT INTO v1 VALUES (-1, 'neg')", "E:44000" },
+        .{ "ALTER VIEW v1 SET (security_barrier = true, security_invoker)", "C:ALTER VIEW" },
+        .{ "SELECT reloptions FROM pg_class WHERE relname = 'v1'", "T:reloptions/1009;{check_option=local,security_barrier=true,security_invoker=true} C:SELECT 1" },
+        .{ "ALTER VIEW v1 RESET (check_option)", "C:ALTER VIEW" },
+        .{ "SELECT reloptions FROM pg_class WHERE relname = 'v1'", "T:reloptions/1009;{security_barrier=true,security_invoker=true} C:SELECT 1" },
+        .{ "INSERT INTO v1 VALUES (-1, 'neg')", "C:INSERT 0 1" },
+        .{ "ALTER VIEW v1 SET (check_option = bogus)", "E:22023" },
+        .{ "ALTER VIEW v1 SET (unknown_opt = 1)", "E:22023" },
+        .{ "ALTER VIEW v1 SET (security_barrier = maybe)", "E:22023" },
+        .{ "ALTER VIEW v1 SET (security_invoker = false)", "C:ALTER VIEW" },
+        .{ "SELECT reloptions FROM pg_class WHERE relname = 'v1'", "T:reloptions/1009;{security_barrier=true,security_invoker=false} C:SELECT 1" },
+        .{ "ALTER VIEW v1 RESET (security_barrier, security_invoker)", "C:ALTER VIEW" },
+        .{ "SELECT reloptions FROM pg_class WHERE relname = 'v1'", "T:reloptions/1009;\\N C:SELECT 1" },
+        .{ "ALTER VIEW v1 SET (check_option = 'cascaded')", "C:ALTER VIEW" },
+        .{ "SELECT reloptions FROM pg_class WHERE relname = 'v1'", "T:reloptions/1009;{check_option=cascaded} C:SELECT 1" },
+        .{ "ALTER VIEW v1 RESET (check_option)", "C:ALTER VIEW" },
+        .{ "CREATE VIEW v2 WITH (security_barrier) AS SELECT * FROM t", "C:CREATE VIEW" },
+        .{ "CREATE VIEW v3 WITH (check_option = local, security_invoker = true) AS SELECT * FROM t WHERE v <> 'x'", "C:CREATE VIEW" },
+        .{ "SELECT relname, reloptions FROM pg_class WHERE relname IN ('v2', 'v3') ORDER BY 1", "T:relname/19,reloptions/1009;v2|{security_barrier=true};v3|{check_option=local,security_invoker=true} C:SELECT 2" },
+        .{ "INSERT INTO v3 VALUES (3, 'x')", "E:44000" },
+        .{ "ALTER VIEW v1 ALTER COLUMN v SET DEFAULT 'dflt'", "C:ALTER VIEW" },
+        .{ "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'v1' ORDER BY ordinal_position", "T:column_name/19,column_default/1043;id|\\N;v|'dflt'::text C:SELECT 2" },
+        .{ "INSERT INTO v1 (id) VALUES (20)", "C:INSERT 0 1" },
+        .{ "INSERT INTO v1 VALUES (22)", "C:INSERT 0 1" },
+        .{ "INSERT INTO v1 VALUES (23, DEFAULT), (24, 'given')", "C:INSERT 0 2" },
+        .{ "SELECT * FROM t WHERE id >= 20 ORDER BY id", "T:id/23,v/25;20|dflt;22|dflt;23|dflt;24|given C:SELECT 4" },
+        .{ "ALTER VIEW v1 ALTER COLUMN v DROP DEFAULT", "C:ALTER VIEW" },
+        .{ "INSERT INTO v1 (id) VALUES (21)", "C:INSERT 0 1" },
+        .{ "SELECT * FROM t WHERE id = 21", "T:id/23,v/25;21|\\N C:SELECT 1" },
+        .{ "ALTER VIEW v1 ALTER COLUMN nope SET DEFAULT 1", "E:42703" },
+        .{ "ALTER VIEW v1 ALTER v SET DEFAULT 'again'", "C:ALTER VIEW" },
+        .{ "INSERT INTO v1 (id) VALUES (25) RETURNING *", "T:id/23,v/25;25|again C:INSERT 0 1" },
+        .{ "ALTER VIEW v1 RENAME TO v1r", "C:ALTER VIEW" },
+        .{ "SELECT count(*) FROM v1r", "T:count/20;8 C:SELECT 1" },
+        .{ "SELECT count(*) FROM v1", "E:42P01" },
+        .{ "ALTER VIEW v1r RENAME COLUMN v TO vv", "C:ALTER VIEW" },
+        .{ "SELECT vv FROM v1r WHERE id = 1", "T:vv/25;a C:SELECT 1" },
+        .{ "INSERT INTO v1r (id) VALUES (26)", "C:INSERT 0 1" },
+        .{ "SELECT v FROM t WHERE id = 26", "T:v/25;again C:SELECT 1" },
+        .{ "CREATE ROLE w6r_bob", "C:CREATE ROLE" },
+        .{ "ALTER VIEW v1r OWNER TO w6r_bob", "C:ALTER VIEW" },
+        .{ "GRANT SELECT ON t TO w6r_bob", "C:GRANT" },
+        .{ "SELECT viewowner FROM pg_views WHERE viewname = 'v1r'", "T:viewowner/19;w6r_bob C:SELECT 1" },
+        .{ "CREATE SCHEMA vs", "C:CREATE SCHEMA" },
+        .{ "ALTER VIEW v1r SET SCHEMA vs", "C:ALTER VIEW" },
+        .{ "SELECT schemaname, viewname FROM pg_views WHERE viewname = 'v1r'", "T:schemaname/19,viewname/19;vs|v1r C:SELECT 1" },
+        .{ "SELECT count(*) FROM vs.v1r", "T:count/20;9 C:SELECT 1" },
+        .{ "SELECT count(*) FROM v1r", "E:42P01" },
+        .{ "ALTER VIEW IF EXISTS nosuch RENAME TO x", "C:ALTER VIEW" },
+        .{ "ALTER VIEW t RENAME TO tt", "E:42809" },
+        .{ "ALTER VIEW v2 RENAME TO v3", "E:42P07" },
+        .{ "ALTER TABLE v2 RENAME TO v2t", "C:ALTER TABLE" },
+        .{ "SELECT count(*) FROM v2t", "T:count/20;10 C:SELECT 1" },
+        .{ "ALTER TABLE v2t ALTER COLUMN v SET DEFAULT 'via table'", "C:ALTER TABLE" },
+        .{ "INSERT INTO v2t (id) VALUES (30)", "C:INSERT 0 1" },
+        .{ "SELECT v FROM t WHERE id = 30", "T:v/25;via table C:SELECT 1" },
+        .{ "ALTER VIEW nosuch OWNER TO w6r_bob", "E:42P01" },
+        .{ "ALTER VIEW t OWNER TO w6r_bob", "E:42809" },
+        .{ "CREATE VIEW v4 AS SELECT id FROM v3", "C:CREATE VIEW" },
+        .{ "DROP VIEW v4", "C:DROP VIEW" },
+        .{ "ALTER VIEW v3 RENAME TO v3x", "C:ALTER VIEW" },
+        .{ "SELECT count(*) FROM v3x", "T:count/20;10 C:SELECT 1" },
+    });
+}
+
+fn section_rules() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE t (id int primary key, v text)", "C:CREATE TABLE" },
+        .{ "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c')", "C:INSERT 0 3" },
+        .{ "CREATE TABLE audit (op text, id int)", "C:CREATE TABLE" },
+        .{ "LISTEN tchan", "C:LISTEN" },
+        .{ "CREATE RULE r1 AS ON DELETE TO t DO ALSO NOTIFY tchan", "C:CREATE RULE" },
+    });
+    probe = "SELECT id, v FROM t ORDER BY id";
+    try steps(0, &.{
+        .{ "DELETE FROM t WHERE id = 99", "C:DELETE 0 A:tchan:" },
+        .{ "DELETE FROM t WHERE id = 3", "C:DELETE 1 A:tchan:" },
+        .{ "SELECT definition FROM pg_rules WHERE rulename = 'r1'", "T:definition/25;CREATE RULE r1 AS\n    ON DELETE TO public.t DO\n NOTIFY tchan; C:SELECT 1" },
+        .{ "CREATE RULE r2 AS ON UPDATE TO t DO INSTEAD NOTIFY tchan, 'payload'", "C:CREATE RULE" },
+        .{ "UPDATE t SET v = 'z'", "C:UPDATE 0 A:tchan:payload" },
+        .{ "SELECT * FROM t ORDER BY id", "T:id/23,v/25;1|a;2|b C:SELECT 2" },
+        .{ "DROP RULE r2 ON t", "C:DROP RULE" },
+        .{ "CREATE RULE r3 AS ON INSERT TO t DO ALSO (INSERT INTO audit VALUES ('ins', NEW.id); NOTIFY tchan)", "C:CREATE RULE" },
+        .{ "INSERT INTO t VALUES (4, 'd'), (5, 'e')", "C:INSERT 0 2 A:tchan:" },
+        .{ "SELECT * FROM audit ORDER BY id", "T:op/25,id/23;ins|4;ins|5 C:SELECT 2" },
+        .{ "CREATE RULE r4 AS ON INSERT TO audit WHERE NEW.id > 100 DO ALSO NOTIFY big", "E:42P17" },
+        .{ "CREATE RULE r5 AS ON INSERT TO audit DO ALSO INSERT INTO t VALUES (NEW.id + 100, 'x') RETURNING *", "E:0A000" },
+    });
+}
+
 // GENERATED-END
 
 pub fn main() !void {
@@ -561,6 +766,11 @@ pub fn main() !void {
     try section_foreach();
     try section_raise();
     try section_declarations();
+    try section_internal();
+    try section_returning_deferred();
+    try section_schema_create();
+    try section_alter_view();
+    try section_rules();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

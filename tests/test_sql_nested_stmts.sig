@@ -722,11 +722,13 @@ fn ruleActions() !void {
     try completes("INSERT INTO s (v) VALUES ('a'), ('b')", .insert, 2);
     try expect("SELECT id FROM s ORDER BY id", "1;2");
     try expect("SELECT n FROM sl ORDER BY n", "3;4");
-    // Definition errors and recursion (42P17), SELECT / NOTIFY actions (0A000).
+    // Definition errors and recursion (42P17), SELECT actions (0A000).
     try fails("CREATE RULE bad AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (old.v)", error.InvalidObjectDefinition);
     try fails("CREATE RULE bad2 AS ON DELETE TO t DO ALSO INSERT INTO log VALUES (new.v)", error.InvalidObjectDefinition);
     try fails("CREATE RULE s1 AS ON INSERT TO t DO ALSO SELECT 1", error.UnsupportedStatement);
-    try fails("CREATE RULE n1 AS ON INSERT TO t DO ALSO NOTIFY ch", error.UnsupportedStatement);
+    // NOTIFY actions run once per statement since B11 wave 6.
+    try run("CREATE RULE n1 AS ON INSERT TO t DO ALSO NOTIFY ch");
+    try run("DROP RULE n1 ON t");
     try run("CREATE RULE rec AS ON INSERT TO log DO ALSO INSERT INTO log VALUES ('again')");
     try rejects("INSERT INTO log VALUES ('x')", error.InvalidObjectDefinition, "SELECT count(*) FROM log", "10");
     try run("DROP RULE rec ON log");

@@ -13636,7 +13636,8 @@ pub fn Database(comptime config: Config) type {
                 text.add(if (rule.instead) " DO INSTEAD NOTHING;" else " DO NOTHING;");
             } else {
                 // Actions as written (PostgreSQL deparses them).
-                text.add(if (rule.instead) " DO INSTEAD " else " DO ");
+                const utility = !rule.multiple and types.keyword(R.firstWordOf(rule.action.slice()), "notify");
+                text.add(if (rule.instead) (if (utility) " DO INSTEAD" else " DO INSTEAD ") else (if (utility) " DO" else " DO "));
                 if (rule.multiple) {
                     text.add("( ");
                     var statements: R.Statements = .{ .source = rule.action.slice() };
@@ -13646,7 +13647,8 @@ pub fn Database(comptime config: Config) type {
                     }
                     text.add(");");
                 } else {
-                    text.add(" ");
+                    // A utility action (NOTIFY) starts on a new line.
+                    text.add(if (utility) "\n " else " ");
                     text.add(rule.action.slice());
                     text.add(";");
                 }
@@ -22717,6 +22719,8 @@ pub fn Database(comptime config: Config) type {
                 while (try statements.next()) |span| : (index += 1) {
                     try self.session.checkpoint();
                     const text = action[span.start..span.end];
+                    // NOTIFY runs once per statement (notifyRuleActions).
+                    if (types.keyword(R.firstWordOf(text), "notify")) continue;
                     const rows = try self.ruleStatement(table_index, new, old, text);
                     if (!rule.instead) continue;
                     const word = R.firstWordOf(text);
@@ -22774,6 +22778,7 @@ pub fn Database(comptime config: Config) type {
                     try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
                 }
             }
+            try self.notifyRuleActions(insert.table, '3', snap);
             return count.total;
         }
 
@@ -22799,7 +22804,27 @@ pub fn Database(comptime config: Config) type {
                     try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap);
                 } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap);
             }
+            try self.notifyRuleActions(table_index, event, snap);
             return count.total;
+        }
+
+        /// NOTIFY rule actions (B11 wave 6): once per statement, whatever
+        /// rows it changed, as PostgreSQL runs a utility action
+        /// unconditionally; rules in name order.
+        fn notifyRuleActions(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!void {
+            var list: [config.rules]u8 = undefined;
+            const rules = self.ruleActionList(table_index, event, snap, &list);
+            for (list[0..rules]) |position| {
+                var text_copy: RC.Text = self.objects.rules[position].action;
+                const action = text_copy.slice();
+                var statements: R.Statements = .{ .source = action };
+                while (try statements.next()) |span| {
+                    const text = action[span.start..span.end];
+                    if (!types.keyword(R.firstWordOf(text), "notify")) continue;
+                    try self.session.checkpoint();
+                    _ = try self.ruleStatement(table_index, null, null, text);
+                }
+            }
         }
 
         /// DROP TABLE takes the table's triggers and rules along (their
