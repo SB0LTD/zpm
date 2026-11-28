@@ -111,11 +111,26 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// ALTER DEFAULT PRIVILEGES on tables, sequences, types and schemas
     /// (pg_default_acl): see `default_objtypes`.
     default_acl = 104,
+    // Domains lane (B11 wave 6): kinds 106-110 match the lane's change-log
+    // range.
+    /// A domain's CHECK or NOT NULL constraint (pg_constraint contypid):
+    /// `oid` the constraint OID, `target` the domain, `name` its name,
+    /// `flags` domain_constraint_* bits, text the CHECK expression (empty
+    /// for NOT NULL).
+    domain_constraint = 106,
     // Collations lane (B11 wave 6): kind 111 matches the lane's op range.
     /// A user collation (pg_collation row): oid, namespace (`target`),
     /// owner, name, flags and locale segments (collation.sig).
     collation = 111,
     _ };
+
+/// Kind numbers of the domains lane (B11 wave 6).
+pub const first_domain_kind: u8 = @intFromEnum(Kind.domain_constraint);
+pub const last_domain_kind: u8 = @intFromEnum(Kind.domain_constraint);
+/// domain_constraint flags: a NOT NULL constraint (contype 'n'; else
+/// CHECK), and NOT VALID (convalidated false).
+pub const domain_constraint_not_null: u32 = 1;
+pub const domain_constraint_not_valid: u32 = 2;
 
 /// Lowest and highest kind numbers of the privileges lane.
 pub const first_lane_kind: u8 = @intFromEnum(Kind.column_acl);
@@ -273,6 +288,65 @@ pub const EnumLabels = struct {
 
 pub const EncodedEnumLabels = struct { bytes: usize, count: u16 };
 
+/// One enum label with its pg_enum OID, immutable sort key (enum values
+/// carry it; domains lane, B11 wave 6) and enumsortorder.
+pub const EnumLabel = struct { label: []const u8, oid: u32, key: u64, order: f32 };
+
+/// Version-2 enum labels (after ALTER TYPE ... ADD / RENAME VALUE) follow
+/// each label with its OID u32, sort key u64 and enumsortorder bits u32
+/// (little-endian); version 1 derives them from the label's rank.
+pub const enum_label_extra: usize = 16;
+
+/// The sort key of a version-1 label (rank from 1).
+pub fn enumRankKey(rank: u32) u64 {
+    return @as(u64, rank) << 32;
+}
+
+fn littleWord(comptime T: type, raw: []const u8) T {
+    var value: T = 0;
+    for (raw[0..@sizeOf(T)], 0..) |byte, index| value |= @as(T, byte) << @intCast(index * 8);
+    return value;
+}
+
+/// Iterates the labels of an enum version that passed validation, in sort
+/// order.
+pub const EnumEntries = struct {
+    bytes: []const u8,
+    version: u8,
+    type_oid: u32,
+    rank: u32 = 0,
+
+    pub fn next(self: *EnumEntries) ?EnumLabel {
+        if (self.bytes.len == 0) return null;
+        const len: usize = self.bytes[0];
+        const label = self.bytes[1..][0..len];
+        self.rank += 1;
+        if (self.version == 1) {
+            self.bytes = self.bytes[len + 1 ..];
+            return .{ .label = label, .oid = self.type_oid + 1 + self.rank, .key = enumRankKey(self.rank), .order = @floatFromInt(self.rank) };
+        }
+        const tail = self.bytes[1 + len ..];
+        self.bytes = tail[enum_label_extra..];
+        return .{ .label = label, .oid = littleWord(u32, tail[0..4]), .key = littleWord(u64, tail[4..12]), .order = @bitCast(littleWord(u32, tail[12..16])) };
+    }
+};
+
+/// Appends one version-2 label entry.
+pub fn appendEnumEntry(output: []u8, used: *usize, entry: EnumLabel) Error!void {
+    const length = 1 + entry.label.len + enum_label_extra;
+    if (entry.label.len > enum_label_bytes) return error.InvalidName;
+    if (length > output.len - used.*) return error.TextCapacity;
+    const out = output[used.*..][0..length];
+    out[0] = @intCast(entry.label.len);
+    @memcpy(out[1..][0..entry.label.len], entry.label);
+    const tail = out[1 + entry.label.len ..];
+    for (0..4) |index| tail[index] = @truncate(entry.oid >> @intCast(index * 8));
+    for (0..8) |index| tail[4 + index] = @truncate(entry.key >> @intCast(index * 8));
+    const order: u32 = @bitCast(entry.order);
+    for (0..4) |index| tail[12 + index] = @truncate(order >> @intCast(index * 8));
+    used.* += length;
+}
+
 pub const CompositeField = struct { name: []const u8, oid: u32, typmod: i32 };
 
 const composite_field_header = 1 + @sizeOf(u32) + @sizeOf(i32);
@@ -361,14 +435,46 @@ pub const DomainComparison = enum(u8) {
 };
 
 pub const Domain = struct {
+    /// The values' type: int2/int4/int8 in version 1; any value type in
+    /// version 2 (through base domains).
     base: types.Type = .unknown,
     not_null: bool = false,
+    /// Version 1's single integer CHECK (VALUE op bound).
     comparison: DomainComparison = .none,
     bound: i64 = 0,
+    // Version 2 (domains lane, B11 wave 6): constraints are
+    // domain_constraint objects; the text holds the array name, then
+    // (from `split`) the DEFAULT expression.
+    version: u8 = 1,
+    /// typbasetype: a built-in type, an enum or composite type, or another
+    /// domain.
+    base_oid: u32 = 0,
+    /// typtypmod: the declared typmod of `base_oid` (-1 none).
+    base_typmod: i32 = -1,
+    /// The values' typmod: the base's through base domains (an enum or
+    /// composite base: its type OID).
+    typmod: i32 = -1,
+    /// typcollation set by COLLATE (0: the base type's).
+    collation: u32 = 0,
+
+    /// typbasetype of either version.
+    pub fn baseOid(self: *const Domain) u32 {
+        if (self.version == 1) return types.typeOid(types.dataTypeOf(self.base));
+        return self.base_oid;
+    }
 };
 
 pub fn domainBase(base: types.Type) bool {
     return base == .int2 or base == .int4 or base == .int8;
+}
+
+/// A version-2 domain's value type and typmod: a built-in scalar or array
+/// type with a valid typmod, or a composite type (record with its OID).
+pub fn domainValueType(comptime config: types.Config, ty: types.Type, typmod: i32) bool {
+    const data_type = types.dataTypeOf(ty);
+    if (types.typeOfData(data_type) != ty or ty == .unknown or ty == .void or ty == .mysql_bigint_unsigned) return false;
+    if (types.pseudoColumn(ty, typmod)) return false;
+    return types.validTypeTypmod(config, data_type, typmod);
 }
 
 /// Role attributes (pg_authid booleans).
@@ -647,7 +753,27 @@ pub const Statistics = struct {
     if_not_exists: bool,
 };
 pub const AlterStatistics = struct { name: Qualified, if_exists: bool, target: i32 };
-pub const CreateDomain = struct { name: Qualified, spec: Domain };
+/// CREATE DOMAIN: `body` spans what follows the name (the main parser's
+/// parseDomainAt reads it; domains lane, B11 wave 6).
+pub const CreateDomain = struct { name: Qualified, body: Span };
+/// ALTER DOMAIN (domains lane, B11 wave 6).
+pub const AlterDomain = struct {
+    name: Qualified,
+    action: union(enum) {
+        set_default: Span,
+        drop_default,
+        set_not_null,
+        drop_not_null,
+        /// ADD [CONSTRAINT name] CHECK (expression) | NOT NULL [NOT VALID].
+        add_constraint: struct { name: ?Ident = null, check: ?Span = null, not_valid: bool = false },
+        drop_constraint: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
+        validate_constraint: Ident,
+        rename_constraint: struct { from: Ident, to: Ident },
+        rename: Ident,
+        owner: Grantee,
+        set_schema: Ident,
+    },
+};
 pub const LargeObjectDefaults = struct {
     owners: [list_capacity]Grantee = @splat(.{}),
     count: usize = 0,
@@ -679,14 +805,21 @@ pub const AttributeAction = struct {
     if_exists: bool = false,
 };
 /// ALTER TYPE name { action [, ...] | RENAME TO | OWNER TO | SET SCHEMA }
-/// (records lane; enum ADD / RENAME VALUE stay 0A000).
+/// (records lane), and an enum's ADD VALUE [IF NOT EXISTS] 'v' [BEFORE |
+/// AFTER 'w'] and RENAME VALUE 'v' TO 'w' (domains lane: `label`,
+/// `new_label`, `neighbor`; string literals decoded at execution).
 pub const AlterType = struct {
     name: Qualified = .{},
-    form: enum { attributes, rename, owner, schema } = .attributes,
+    form: enum { attributes, rename, owner, schema, add_value, rename_value } = .attributes,
     actions: [list_capacity]AttributeAction = @splat(.{}),
     count: usize = 0,
     new_name: Ident = .{},
     owner: Grantee = .{},
+    label: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    new_label: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    neighbor: ?lexer.Quoted = null,
+    before: bool = false,
+    if_not_exists: bool = false,
 };
 pub const DropTypes = struct { names: [list_capacity]Qualified = @splat(.{}), count: usize = 0, if_exists: bool = false,
     /// DROP TYPE ... CASCADE (composite lane: dependents decide).
@@ -747,6 +880,7 @@ pub const Statement = union(enum) {
     create_extension: Named,
     create_domain: CreateDomain,
     drop_domain: DropTypes,
+    alter_domain: AlterDomain,
     create_enum: CreateEnum,
     create_composite: CreateComposite,
     drop_type: DropTypes,
@@ -834,6 +968,13 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         if (dialect == .postgres and try p.take("statistics")) return .{ .alter_statistics = try p.alterStatistics() };
         if (dialect == .postgres and try p.take("collation")) return .{ .alter_collation = try p.alterCollation() };
         if (dialect == .postgres and try p.take("type")) return .{ .alter_type = try p.alterType() };
+        if (dialect == .postgres and try p.take("domain")) return .{ .alter_domain = try p.alterDomain() };
+        if (dialect == .postgres and try p.take("type")) {
+            // Enum values and type identity (domains lane); other ALTER
+            // TYPE forms stay 0A000.
+            p.tokens.text_limit = source.len;
+            return .{ .alter_type = try p.alterType() };
+        }
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
@@ -1012,39 +1153,99 @@ const Parser = struct {
         return op;
     }
 
+    /// CREATE DOMAIN name: the rest of the statement is its body.
     fn createDomain(self: *Parser) Error!CreateDomain {
         const name = try self.qualified();
-        _ = try self.take("as");
-        var spec: Domain = .{};
-        if (try self.take("smallint") or try self.take("int2")) {
-            spec.base = .int2;
-        } else if (try self.take("integer") or try self.take("int") or try self.take("int4")) {
-            spec.base = .int4;
-        } else if (try self.take("bigint") or try self.take("int8")) {
-            spec.base = .int8;
-        } else return error.UnsupportedStatement;
-        var null_seen = false;
+        const start = self.current.start - self.current.prefix;
+        var end = start;
         while (!self.atEnd()) {
-            if (!null_seen and (self.word("null") or self.word("not"))) {
-                spec.not_null = try self.take("not");
-                try self.expect("null");
-                null_seen = true;
-            } else if (spec.comparison == .none and try self.take("check")) {
-                try self.expectSymbol(.lparen);
-                const value_first = try self.take("value");
-                if (!value_first) spec.bound = try self.domainInteger();
-                spec.comparison = try self.domainComparison();
-                if (value_first) {
-                    spec.bound = try self.domainInteger();
-                } else {
-                    try self.expect("value");
-                    spec.comparison = spec.comparison.reverse();
-                }
-                if (!try self.takeSymbol(.rparen)) return error.UnsupportedStatement;
-            } else return error.UnsupportedStatement;
+            end = self.current.end + self.current.suffix;
+            try self.advance();
         }
         try self.finish();
-        return .{ .name = name, .spec = spec };
+        if (end == start) return error.Syntax;
+        return .{ .name = name, .body = .{ .start = start, .len = end - start } };
+    }
+
+    /// The rest of the statement as a span (SET DEFAULT's expression).
+    fn rest(self: *Parser) Error!Span {
+        const start = self.current.start - self.current.prefix;
+        var end = start;
+        while (!self.atEnd()) {
+            end = self.current.end + self.current.suffix;
+            try self.advance();
+        }
+        try self.finish();
+        if (end == start) return error.Syntax;
+        return .{ .start = start, .len = end - start };
+    }
+
+    /// ALTER DOMAIN name action (PostgreSQL's AlterDomainStmt forms).
+    fn alterDomain(self: *Parser) Error!AlterDomain {
+        var out: AlterDomain = .{ .name = try self.qualified(), .action = .drop_default };
+        if (try self.take("set")) {
+            if (try self.take("default")) {
+                out.action = .{ .set_default = try self.rest() };
+                return out;
+            }
+            if (try self.take("not")) {
+                try self.expect("null");
+                out.action = .set_not_null;
+            } else if (try self.take("schema")) {
+                out.action = .{ .set_schema = try self.ident() };
+            } else return error.Syntax;
+        } else if (try self.take("drop")) {
+            if (try self.take("default")) {
+                out.action = .drop_default;
+            } else if (try self.take("not")) {
+                try self.expect("null");
+                out.action = .drop_not_null;
+            } else if (try self.take("constraint")) {
+                const conditional = try self.ifExists();
+                out.action = .{ .drop_constraint = .{ .name = try self.ident(), .if_exists = conditional, .cascade = try self.dropBehavior() } };
+            } else return error.Syntax;
+        } else if (try self.take("add")) {
+            var name: ?Ident = null;
+            if (try self.take("constraint")) name = try self.ident();
+            if (try self.take("check")) {
+                const check = try self.parenthesized();
+                var not_valid = false;
+                if (try self.take("not")) {
+                    try self.expect("valid");
+                    not_valid = true;
+                } else if (self.word("no")) return error.InvalidObjectDefinition;
+                out.action = .{ .add_constraint = .{ .name = name, .check = check, .not_valid = not_valid } };
+            } else if (try self.take("not")) {
+                try self.expect("null");
+                var not_valid = false;
+                if (try self.take("not")) {
+                    try self.expect("valid");
+                    not_valid = true;
+                }
+                out.action = .{ .add_constraint = .{ .name = name, .not_valid = not_valid } };
+            } else if (self.word("unique") or self.word("primary") or self.word("exclude") or self.word("foreign") or self.word("references")) {
+                return error.Syntax;
+            } else return error.Syntax;
+        } else if (try self.take("validate")) {
+            try self.expect("constraint");
+            out.action = .{ .validate_constraint = try self.ident() };
+        } else if (try self.take("rename")) {
+            if (try self.take("constraint")) {
+                const from = try self.ident();
+                try self.expect("to");
+                out.action = .{ .rename_constraint = .{ .from = from, .to = try self.ident() } };
+            } else {
+                try self.expect("to");
+                out.action = .{ .rename = try self.ident() };
+            }
+        } else if (try self.take("owner")) {
+            try self.expect("to");
+            const owner = try self.grantee();
+            if (owner.kind == .public) return error.Syntax;
+            out.action = .{ .owner = owner };
+        } else return error.Syntax;
+        try self.finish();
+        return out;
     }
 
     /// CREATE COLLATION [IF NOT EXISTS] name (option [= value] [, ...]) |
@@ -1166,7 +1367,16 @@ const Parser = struct {
                 try self.finish();
                 return out;
             }
-            if (!try self.take("attribute")) return if (self.word("value")) error.UnsupportedStatement else error.Syntax;
+            // RENAME VALUE 'v' TO 'w' (domains lane: enums).
+            if (try self.take("value")) {
+                out.form = .rename_value;
+                out.label = try self.string();
+                try self.expect("to");
+                out.new_label = try self.string();
+                try self.finish();
+                return out;
+            }
+            if (!try self.take("attribute")) return error.Syntax;
             out.actions[0] = .{ .kind = .rename, .name = try self.ident() };
             try self.expect("to");
             out.actions[0].new_name = try self.ident();
@@ -1195,7 +1405,18 @@ const Parser = struct {
             if (out.count == list_capacity) return error.ProgramLimitExceeded;
             var action: AttributeAction = .{};
             if (try self.take("add")) {
-                if (self.word("value")) return error.UnsupportedStatement;
+                // ADD VALUE (domains lane: enums) stands alone.
+                if (out.count == 0 and try self.take("value")) {
+                    out.form = .add_value;
+                    out.if_not_exists = try self.ifNotExists();
+                    out.label = try self.string();
+                    if (try self.take("before")) {
+                        out.before = true;
+                        out.neighbor = try self.string();
+                    } else if (try self.take("after")) out.neighbor = try self.string();
+                    try self.finish();
+                    return out;
+                }
                 try self.expect("attribute");
                 const start = self.current.start;
                 action.name = try self.ident();
@@ -2106,7 +2327,8 @@ pub const Cursor = struct {
 
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
-    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation;
+    return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
+        kind == .domain_constraint;
 }
 
 /// Kinds whose objects carry a unique name.
@@ -2156,6 +2378,11 @@ pub fn Objects(comptime config: types.Config) type {
             domain: Domain = .{},
             enum_label_count: u16 = 0,
             composite_field_count: u16 = 0,
+            /// Enum layout version (2: explicit label OIDs, keys and sort
+            /// orders) and, in version 2, the OID range the type took at
+            /// CREATE (type, array, original labels; domains lane).
+            enum_version: u8 = 1,
+            enum_width: u32 = 0,
 
             pub fn largeObjectLength(self: *const Object) u64 {
                 if (comptime text_capacity < 8) return 0;
@@ -2172,6 +2399,7 @@ pub fn Objects(comptime config: types.Config) type {
 
             pub fn oidWidth(self: *const Object) u32 {
                 if (self.kind == .composite_type) return 3;
+                if (self.kind == .enum_type and self.enum_version != 1) return self.enum_width;
                 if (userType(self.kind)) return 2 + @as(u32, self.enum_label_count);
                 if (defaultAcl(self.kind)) return @intFromBool(self.oid != 0);
                 if (self.kind == .default_acl) return @intFromBool(self.oid >= first_oid);
@@ -2179,11 +2407,21 @@ pub fn Objects(comptime config: types.Config) type {
             }
 
             pub fn arrayName(self: *const Object) []const u8 {
-                return if (self.kind == .domain) self.textSlice() else self.text[0..self.split];
+                return if (self.kind == .domain and self.domain.version == 1) self.textSlice() else self.text[0..self.split];
+            }
+
+            /// A version-2 domain's DEFAULT expression text (empty: none).
+            pub fn domainDefault(self: *const Object) []const u8 {
+                return if (self.kind == .domain and self.domain.version != 1) self.text[self.split..self.text_len] else "";
             }
 
             pub fn enumLabels(self: *const Object) EnumLabels {
                 return .{ .bytes = self.text[self.split..self.text_len] };
+            }
+
+            /// An enum's labels with OIDs, sort keys and sort orders.
+            pub fn enumEntries(self: *const Object) EnumEntries {
+                return .{ .bytes = self.text[self.split..self.text_len], .version = self.enum_version, .type_oid = self.oid };
             }
 
             pub fn compositeFields(self: *const Object) CompositeFields {
@@ -2248,7 +2486,7 @@ pub fn Objects(comptime config: types.Config) type {
             return switch (a.kind) {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
-                .domain, .enum_type, .composite_type, .collation => a.oid == b.oid and a.target == b.target,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint => a.oid == b.oid and a.target == b.target,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -2721,12 +2959,26 @@ pub fn Objects(comptime config: types.Config) type {
             try writer.int(u16, o.text_len);
             try writer.bytes(o.textSlice());
             try writer.int(u16, o.split);
-            if (o.kind == .domain) {
+            if (o.kind == .domain and o.domain.version != 1) {
+                // Version 2 (domains lane, B11 wave 6).
+                try writer.int(u8, 2);
+                try writer.int(u32, o.domain.base_oid);
+                try writer.int(i32, o.domain.base_typmod);
+                try writer.int(u8, @intFromEnum(o.domain.base));
+                try writer.int(i32, o.domain.typmod);
+                try writer.int(u8, @intFromBool(o.domain.not_null));
+                try writer.int(u32, o.domain.collation);
+            } else if (o.kind == .domain) {
                 try writer.int(u8, 1);
                 try writer.int(u8, @intFromEnum(o.domain.base));
                 try writer.int(u8, @intFromBool(o.domain.not_null));
                 try writer.int(u8, @intFromEnum(o.domain.comparison));
                 try writer.int(i64, o.domain.bound);
+            } else if (o.kind == .enum_type and o.enum_version != 1) {
+                // Version 2 (domains lane): the creation OID width.
+                try writer.int(u8, 2);
+                try writer.int(u16, o.enum_label_count);
+                try writer.int(u32, o.enum_width);
             } else if (o.kind == .enum_type) {
                 try writer.int(u8, 1);
                 try writer.int(u16, o.enum_label_count);
@@ -2747,7 +2999,7 @@ pub fn Objects(comptime config: types.Config) type {
         fn decodeKind(cursor: Cursor) Error!Kind {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
-                raw == @intFromEnum(Kind.collation);
+                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -2768,7 +3020,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
-                .domain, .enum_type, .composite_type, .collation => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -2889,8 +3141,13 @@ pub fn Objects(comptime config: types.Config) type {
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
                 .publication_table, .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
-                .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
-                    o.text_len != 0 and o.text_len <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.textSlice()),
+                // Version 1 keeps only the array name (split 0); version 2
+                // splits it from the DEFAULT text (checked with the version).
+                .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and
+                    o.text[0] == '_' and if (o.split == 0) o.text_len <= config.name_bytes and !types.same(o.name.slice(), o.textSlice()) else
+                    o.split <= config.name_bytes and !types.same(o.name.slice(), o.text[0..o.split]),
+                .domain_constraint => has_name and o.owner == 0 and o.flags & ~(domain_constraint_not_null | domain_constraint_not_valid) == 0 and
+                    o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and (o.flags & domain_constraint_not_null != 0) == (o.text_len == 0),
                 .enum_type, .composite_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()),
                 // Collations (wave 6): the payload a CREATE COLLATION stores.
@@ -2901,7 +3158,31 @@ pub fn Objects(comptime config: types.Config) type {
             if (!valid) return error.InvalidChangeRecord;
             if (o.kind == .domain) {
                 for (o.textSlice()) |byte| if (byte == 0) return error.InvalidChangeRecord;
-                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
+                const version = try cursor.int(u8);
+                if (version == 2) {
+                    // Version 2 (domains lane, B11 wave 6): the array name,
+                    // then the DEFAULT text.
+                    if (o.split == 0) return error.InvalidChangeRecord;
+                    var domain: Domain = .{ .version = 2 };
+                    domain.base_oid = try cursor.int(u32);
+                    domain.base_typmod = try cursor.int(i32);
+                    domain.base = @enumFromInt(try cursor.int(u8));
+                    domain.typmod = try cursor.int(i32);
+                    const not_null = try cursor.int(u8);
+                    domain.collation = try cursor.int(u32);
+                    if (not_null > 1 or !domainValueType(config, domain.base, domain.typmod) or domain.base_typmod < -1 or
+                        (domain.collation != 0 and !@import("collation.sig").storedOid(domain.collation))) return error.InvalidChangeRecord;
+                    // A built-in base is the value type itself.
+                    if (domain.base_oid < first_oid) {
+                        const data_type = types.typeFromOid(domain.base_oid) orelse return error.InvalidChangeRecord;
+                        if (types.typeOfData(data_type) != domain.base or domain.base_typmod != domain.typmod) return error.InvalidChangeRecord;
+                    }
+                    domain.not_null = not_null != 0;
+                    o.domain = domain;
+                    return o;
+                }
+                if (version != 1) return error.UnsupportedLogVersion;
+                if (o.split != 0) return error.InvalidChangeRecord;
                 const base: types.Type = @enumFromInt(try cursor.int(u8));
                 const not_null = try cursor.int(u8);
                 const comparison = try cursor.int(u8);
@@ -2910,7 +3191,15 @@ pub fn Objects(comptime config: types.Config) type {
                 o.domain = .{ .base = base, .not_null = not_null != 0, .comparison = @enumFromInt(comparison), .bound = bound };
             } else if (o.kind == .enum_type) {
                 for (o.arrayName()) |byte| if (byte == 0) return error.InvalidChangeRecord;
-                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
+                const version = try cursor.int(u8);
+                if (version == 2) {
+                    o.enum_version = 2;
+                    o.enum_label_count = try cursor.int(u16);
+                    o.enum_width = try cursor.int(u32);
+                    try validateEnumEntries(&o);
+                    return o;
+                }
+                if (version != 1) return error.UnsupportedLogVersion;
                 o.enum_label_count = try cursor.int(u16);
                 try validateEnumLabels(o.text[o.split..o.text_len], o.enum_label_count);
             } else if (o.kind == .composite_type) {
@@ -2992,6 +3281,42 @@ pub fn Objects(comptime config: types.Config) type {
             if (count != expected) return error.InvalidChangeRecord;
         }
 
+        /// Version-2 enum labels: distinct labels within the name limits,
+        /// strictly increasing sort keys and sort orders, distinct OIDs that
+        /// lie inside the creation range [oid + 2, oid + width) or after it.
+        fn validateEnumEntries(o: *const Object) Error!void {
+            if (o.enum_width < 2 or o.oid > 0xffffffff - o.enum_width) return error.InvalidChangeRecord;
+            const bytes = o.text[o.split..o.text_len];
+            var offset: usize = 0;
+            var count: usize = 0;
+            while (offset < bytes.len) {
+                const length: usize = bytes[offset];
+                if (length > bytes.len - offset - 1 or length > enum_label_bytes or length > config.name_bytes or length > config.text_bytes or
+                    bytes.len - offset - 1 - length < enum_label_extra) return error.InvalidChangeRecord;
+                for (bytes[offset + 1 ..][0..length]) |byte| if (byte == 0) return error.InvalidChangeRecord;
+                offset += 1 + length + enum_label_extra;
+                count += 1;
+            }
+            if (count != o.enum_label_count) return error.InvalidChangeRecord;
+            var entries = o.enumEntries();
+            var index: usize = 0;
+            var last_key: u64 = 0;
+            var last_order: f32 = 0;
+            while (entries.next()) |entry| : (index += 1) {
+                if (entry.order != entry.order) return error.InvalidChangeRecord;
+                if (index != 0 and (entry.key <= last_key or !(entry.order > last_order))) return error.InvalidChangeRecord;
+                const inside = entry.oid >= o.oid + 2 and entry.oid < o.oid + o.enum_width;
+                if (!inside and (entry.oid < o.oid + o.enum_width or entry.oid < first_oid)) return error.InvalidChangeRecord;
+                var earlier = o.enumEntries();
+                for (0..index) |_| {
+                    const prior = earlier.next().?;
+                    if (prior.oid == entry.oid or types.same(prior.label, entry.label)) return error.InvalidChangeRecord;
+                }
+                last_key = entry.key;
+                last_order = entry.order;
+            }
+        }
+
         fn validateCompositeFields(bytes: []const u8, expected: u16) Error!void {
             if (expected > config.columns) return error.ChangeRecordConflict;
             var fields: CompositeFields = .{ .bytes = bytes };
@@ -3063,6 +3388,9 @@ pub fn Objects(comptime config: types.Config) type {
             acl_columns: u16 = 0,
             /// A default_acl row's objtype (privileges lane, wave 6).
             default_objtype: u8 = 0,
+            /// A version-2 domain's base type and collation (domains lane).
+            base_oid: u32 = 0,
+            collation: u32 = 0,
         };
 
         pub const Overlay = struct {
@@ -3081,6 +3409,10 @@ pub fn Objects(comptime config: types.Config) type {
                 if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
                 if (o.kind == .default_acl) out.default_objtype = if (o.oid >= first_oid) o.text[0] else @intCast(o.oid);
+                if (o.kind == .domain and o.domain.version != 1) {
+                    out.base_oid = o.domain.base_oid;
+                    out.collation = o.domain.collation;
+                }
                 if (userType(o.kind)) {
                     const name = o.arrayName();
                     out.array_name.len = name.len;
@@ -3166,6 +3498,17 @@ pub fn Objects(comptime config: types.Config) type {
                 return false;
             }
 
+            /// A live enum type (domains lane: enum table columns).
+            pub fn enumLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.enum_type, oid);
+            }
+
+            /// A live domain, or a live domain's array type (domains lane:
+            /// domain table columns).
+            pub fn domainTypeLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.domain, oid) or (oid > first_oid and self.liveOid(.domain, oid - 1));
+            }
+
             /// Op 70 against the overlay. `ctx` answers objectTableLive,
             /// objectTableColumns, objectSequenceLive, objectSchemaLive and
             /// objectOidTaken for the record so far, and notes allocated OIDs
@@ -3197,6 +3540,9 @@ pub fn Objects(comptime config: types.Config) type {
                         v.target == o.target and v.sub == o.sub and v.default_objtype == o.text[0]) return error.ChangeRecordConflict;
                     if (!userType(o.kind) and named(o.kind) and v.kind == o.kind and (!scoped(o.kind) or v.target == o.target) and
                         types.same(v.name.slice(), o.name.slice())) return error.ChangeRecordConflict;
+                    // A domain's constraint names are unique (domains lane).
+                    if (o.kind == .domain_constraint and v.kind == .domain_constraint and v.target == o.target and
+                        types.same(v.name.slice(), o.name.slice())) return error.ChangeRecordConflict;
                 }
                 if (o.kind == .role and (types.same(o.name.slice(), bootstrap_name) or reservedRoleName(o.name.slice()))) return error.ChangeRecordConflict;
                 const projected = project(o, true);
@@ -3206,6 +3552,11 @@ pub fn Objects(comptime config: types.Config) type {
                     // A decoded version is not yet an entry: mark it taken.
                     v.used = true;
                     if (width != 0) ctx.noteObjectOid(o.oid + width - 1);
+                    // Labels ALTER TYPE ... ADD VALUE took later (domains lane).
+                    if (o.kind == .enum_type and o.enum_version != 1) {
+                        var entries = o.enumEntries();
+                        while (entries.next()) |entry| ctx.noteObjectOid(entry.oid);
+                    }
                     if (o.kind == .large_object and o.grant_flags & large_object_generated_oid != 0) ctx.noteObjectOid(o.target);
                     return;
                 };
@@ -3341,7 +3692,13 @@ pub fn Objects(comptime config: types.Config) type {
                     },
                     .domain, .enum_type, .composite_type, .collation => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
+                        // A version-2 domain's user base type (domains lane).
+                        if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or
+                            (!self.typeLive(v.base_oid) and !(v.base_oid > first_oid and self.typeLive(v.base_oid - 1))))) return error.ChangeRecordConflict;
+                        // Its user collation (wave 6 collations).
+                        if (v.kind == .domain and v.collation >= first_oid and !self.collationLive(v.collation)) return error.ChangeRecordConflict;
                     },
+                    .domain_constraint => if (!self.liveOid(.domain, target)) return error.ChangeRecordConflict,
                     .comment => {
                         const exists = switch (grantee) {
                             class_relation => if (ctx.objectTableColumns(target)) |columns| v.sub <= columns else v.sub == 0 and ctx.objectSequenceLive(target),

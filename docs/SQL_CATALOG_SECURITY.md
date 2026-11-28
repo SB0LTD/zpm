@@ -183,14 +183,10 @@ The driver runs every program on a fresh ZPM database whose counter starts
 at 16384, and ZPM allocates two OIDs per keyed table where PostgreSQL
 allocates five. The only way to report 18673 would be to seed the counter
 with the oracle's value, which is special-casing an expected value; the
-program therefore stays incomplete. Real support would also need a type
-catalog (versioned pg_type / pg_enum / pg_attribute rows), a dynamic type
-identity whose OID reaches result metadata (`sql.typeOid` maps the u8
-DataType statically; widening DataType or adding per-column OIDs to Result
-touches every lane), type-name resolution in the parser and binder,
-domain constraint checks (23514 / 23502), composite row values and their
-I/O, and table definition format 4 for columns of user-defined types. The
-lane's reserved value tags 36-41 and definition format 4 stay unused.
+program therefore stays incomplete. The types themselves are implemented
+since: composite values (wave 5, composite lane), and domains, enum
+columns and arrays of them (wave 6, domains lane; docs/SQL_DOMAINS.md).
+The lane's reserved value tags 36-41 and definition format 4 stay unused.
 
 ## Errors (SQLSTATE)
 

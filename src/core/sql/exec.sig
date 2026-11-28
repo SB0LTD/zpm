@@ -5983,6 +5983,17 @@ pub fn Exec(comptime config: types.Config) type {
                 result.column_types[column] = types.dataTypeOf(p.tys[column]);
                 result.column_typmods[column] = p.typmods[column];
             }
+            // Domain arrays report their array type (domains lane).
+            for (0..p.count) |column| {
+                if (p.targets[column] == none or p.targets[column] >= pool.len) continue;
+                const target = &pool.nodes[p.targets[column]];
+                if (!target.nominal_array) continue;
+                if (!result.has_nominal_types) {
+                    @memset(result.nominal_types[0..p.count], .{});
+                    result.has_nominal_types = true;
+                }
+                result.nominal_types[column] = .{ .oid = target.nominal, .len = -1 };
+            }
             for (work.refs[list.start..][0..list.count], 0..) |offset, index| {
                 const output = result.rows[index].cells[0..p.count];
                 const input = work.cells[offset..][0..p.count];

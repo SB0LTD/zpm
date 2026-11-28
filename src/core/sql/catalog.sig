@@ -113,6 +113,8 @@ const pg_type_columns = [_]ViewColumn{
     col("typarray", .oid), col("typdelim", .pg_internal_char), col("typinput", .text), col("typbasetype", .oid), col("typelem", .oid),
     col("typowner", .oid), col("typtypmod", .int4), col("typnotnull", .boolean), col("typrelid", .oid), col("typcollation", .oid),
     col("typacl", types.arrayType(.aclitem).?), col("typisdefined", .boolean), col("typstorage", .pg_internal_char),
+    // A domain's DEFAULT expression (domains lane, B11 wave 6).
+    col("typdefault", .text),
 };
 const pg_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("nspname", .name), col("nspowner", .oid), col("nspacl", types.arrayType(.aclitem).?) };
 pub const pg_namespace_acl_column = pg_namespace_columns.len - 1;

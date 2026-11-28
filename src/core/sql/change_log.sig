@@ -193,6 +193,13 @@ pub const not_valid_format_version: u16 = 7;
 /// u32 as flagged. Written only when some column has one of them: older
 /// definitions stay byte-identical.
 pub const column_extension_format_version: u16 = 8;
+/// Domains lane (B11 wave 6): version 8 whose columns may be enum values:
+/// an enum column's type code is anyenum (3500), an enum array column's
+/// enum_array_type, and the typmod is the enum type's OID. The version-8
+/// column entries are always present (all flags may be 0). Written only
+/// for a table with such a column: older definitions stay byte-identical.
+pub const enum_column_format_version: u16 = 9;
+const enum_array_type: u32 = 0xffff_fffc;
 
 pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update = 4, delete = 5, catalog_counters = 6, create_sequence = 7, drop_sequence = 8, sequence = 9, truncate = 11, alter_table = 12, create_sequence_cached = 13, alter_sequence = 14, create_schema = 15, drop_schema = 16, catalog_counters_with_constraints = 17, create_owned_schema = 18, create_private_schema = 19, catalog_counters_with_defaults = 20, create_scoped_identity_sequence = 21, create_scoped_sequence = 22, alter_sequence_ownership = 23, create_scoped_serial_sequence = 24, create_routine = 60, drop_routine = 61, create_trigger = 62, drop_trigger = 63, create_rule = 64, drop_rule = 65, object_create = 70, object_drop = 71, large_object_page = 72, create_routine_extended = 80, create_rule_action = 85, alter_table_rewrite = 105, view_check_option = 115, create_trigger_extended = 120,
     // B11 wave 5 (composite lane): user casts.
@@ -518,6 +525,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (!value.empty and !value.lower.infinite) try encodeValue(writer, &value.lower.value);
                     if (!value.empty and !value.upper.infinite) try encodeValue(writer, &value.upper.value);
                 },
+                // B11 wave 6 (domains lane): value tag 47, an enum value:
+                // its enum type's OID u32 and its label's sort key u64.
+                .enum_value => |label| {
+                    try writer.int(u8, 47);
+                    try writer.int(u32, label.type_oid);
+                    try writer.int(u64, label.key);
+                },
                 // B11 wave 5 (composite lane): value tag 57, a record: its
                 // type OID u32 (2249 anonymous), field count u8, then per
                 // field its type OID u32, typmod i32 and value (no records).
@@ -575,7 +589,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Name, format version, columns and (version 2) namespace and
         /// constraints of a table definition.
         pub fn encodeDefinition(writer: *Writer, table: *const S.Table) Error!void {
-            var v8 = false;
+            var v9 = false;
+            for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type);
+            var v8 = v9;
             for (table.columns[0..table.column_count]) |*column| v8 = v8 or columnExtended(column);
             var v7 = v8;
             for (table.constraints[0..table.constraint_count]) |*constraint| v7 = v7 or constraint.not_valid or constraint.not_enforced;
@@ -586,11 +602,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const v3 = v4 or S.extended(table);
             const extended = v3 or table.namespace != public_namespace or table.constraint_count != 0;
             try writer.name(table.name.slice());
-            try writer.int(u16, if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
+            try writer.int(u16, if (v9) enum_column_format_version else if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
             try writer.int(u8, @intCast(table.column_count));
             for (table.columns[0..table.column_count]) |*column| {
                 try writer.name(column.name.slice());
-                try writer.int(u32, if (column.data_type == .mysql_bigint_unsigned) mysql_unsigned_type else types.typeOid(column.data_type));
+                try writer.int(u32, if (column.data_type == .mysql_bigint_unsigned) mysql_unsigned_type else if (types.elementData(column.data_type) == .enum_value) enum_array_type else types.typeOid(column.data_type));
                 try writer.int(i32, column.typmod);
                 try writer.int(u8, @as(u8, @intFromBool(column.not_null)) | (@as(u8, @intFromBool(column.primary_key)) << 1) | (@as(u8, @intFromEnum(column.default_kind)) << 2) | (@as(u8, @intFromBool(column.virtual)) << 5));
                 const text = column.expression.slice();
@@ -666,6 +682,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (column.not_null_name.len != 0) try writer.name(column.not_null_name.slice());
                 if (column.domain != 0) try writer.int(u32, column.domain);
             };
+        }
+
+        /// An enum or enum-array column (definition format 9).
+        fn enumColumn(data_type: types.DataType) bool {
+            return data_type == .enum_value or types.elementData(data_type) == .enum_value;
         }
 
         /// A column with a format-8 attribute (collation, constraint name, domain).
@@ -1102,11 +1123,28 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (definition.columns[0..definition.count]) |*column| {
                 // A user collation of a column is live (B11 wave 6).
                 if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                // An enum column's type (its typmod) is a live enum.
+                if (enumColumn(column.data_type) and (column.typmod <= 0 or !scratch.object_overlay.enumLive(@intCast(column.typmod)))) return error.ChangeRecordConflict;
+                // A domain column's domain (or domain array type) is live
+                // (domains lane, B11 wave 6).
+                if (column.domain != 0 and !scratch.object_overlay.domainTypeLive(column.domain)) return error.ChangeRecordConflict;
                 if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                 if (column.typmod <= 0 or !rowTypeLive(scratch, @intCast(column.typmod))) return error.ChangeRecordConflict;
             }
         }
 
+        /// Whether a live table has a column of domain `oid` or of its array
+        /// type (domains lane).
+        fn domainInUse(scratch: *const Scratch, oid: u32) bool {
+            for (&scratch.tables) |*vt| {
+                if (!vt.live) continue;
+                for (vt.columns[0..vt.column_count]) |*column| {
+                    if (column.domain != 0 and (column.domain == oid or column.domain == oid +% 1)) return true;
+                    if (enumColumn(column.data_type) and column.typmod == @as(i64, oid)) return true;
+                }
+            }
+            return false;
+        }
 
         /// A live composite type, or the row type of a live table or view
         /// (B11 wave 6, records lane).
@@ -1505,6 +1543,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 40 => try decodeMultirange(reader),
                 57 => try decodeRecord(reader),
                 49 => try decodeNestedRecord(reader),
+                47 => blk: {
+                    const type_oid = try reader.int(u32);
+                    if (type_oid < first_oid) return error.InvalidChangeRecord;
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try reader.int(u64) } };
+                },
                 41 => blk: {
                     const len = try reader.int(u32);
                     if (len > config.text_bytes) return error.ChangeRecordConflict;
@@ -1980,7 +2023,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             out.name.len = table_name.len;
             @memcpy(out.name.bytes[0..table_name.len], table_name);
             const version = try reader.int(u16);
-            if (version < expr_format_version or version > column_extension_format_version) return error.UnsupportedLogVersion;
+            if (version < expr_format_version or version > enum_column_format_version) return error.UnsupportedLogVersion;
             out.count = try reader.int(u8);
             if (out.count == 0) return error.InvalidChangeRecord;
             if (out.count > config.columns) return error.ChangeRecordConflict;
@@ -1993,8 +2036,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 for (out.columns[0..index]) |*previous|
                     if (types.same(previous.name.slice(), column.name.slice())) return error.InvalidChangeRecord;
                 const type_code = try reader.int(u32);
-                column.data_type = if (type_code == mysql_unsigned_type) .mysql_bigint_unsigned else
+                column.data_type = if (type_code == mysql_unsigned_type) .mysql_bigint_unsigned else if (type_code == enum_array_type and version >= enum_column_format_version)
+                    types.arrayData(.enum_value).?
+                else
                     types.typeFromOid(type_code) orelse return error.UnsupportedLogVersion;
+                // Enum columns need format 9 (domains lane).
+                if (enumColumn(column.data_type) and version < enum_column_format_version) return error.InvalidChangeRecord;
                 column.typmod = try reader.int(i32);
                 if (!types.validTypeTypmod(config, column.data_type, column.typmod)) return error.InvalidChangeRecord;
                 var flags = try reader.int(u8);
@@ -2078,7 +2125,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (column.domain < first_oid) return error.InvalidChangeRecord;
                     }
                 }
-                if (!any) return error.InvalidChangeRecord;
+                if (!any and version == column_extension_format_version) return error.InvalidChangeRecord;
             }
         }
 
@@ -2405,6 +2452,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var dropped_composites: [16]u32 = undefined;
             var dropped_composite_count: usize = 0;
             var check_routine_references = false;
+            // A dropped domain version: every live domain column still
+            // names a live domain at the end (domains lane).
+            var check_domain_columns = false;
             var check_large_object_grants = false;
             // A collation dropped (or replaced: ALTER COLLATION) by the
             // record: no live column may name it afterwards (B11 wave 6).
@@ -2813,6 +2863,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             dropped_composite_count += 1;
                         }
                         check_collations = check_collations or key.kind == .collation;
+                        // A domain a live column uses stays, unless a later
+                        // version of it follows in this record (domains lane).
+                        if ((key.kind == .domain or key.kind == .enum_type) and domainInUse(scratch, key.oid)) check_domain_columns = true;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;
                         check_large_object_grants = check_large_object_grants or key.kind == .large_object_acl or key.kind == .builtin_routine_acl;
@@ -2845,6 +2898,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (!vt.live) continue;
                 for (vt.columns[0..vt.column_count]) |*column| {
                     if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                }
+            };
+            if (check_domain_columns) for (&scratch.tables) |*vt| {
+                if (!vt.live) continue;
+                for (vt.columns[0..vt.column_count]) |*column| {
+                    if (column.domain != 0 and !scratch.object_overlay.domainTypeLive(column.domain)) return error.ChangeRecordConflict;
+                    if (enumColumn(column.data_type) and !scratch.object_overlay.enumLive(@intCast(column.typmod))) return error.ChangeRecordConflict;
                 }
             };
             if (!base_image and check_large_object_grants) try scratch.object_overlay.verifyLargeObjectGrants();

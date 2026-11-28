@@ -84,8 +84,10 @@ fn sqlContracts() !void {
         try expectError(db, "SELECT (-1)::checked.positive", error.CheckViolation);
         try expectError(db, "SELECT '2147483648'::checked.positive", error.IntegerOverflow);
         try expectError(db, "SELECT 'invalid'::checked.positive", error.InvalidTextRepresentation);
-        try expectError(db, "CREATE TABLE incompatible (i checked.positive)", error.UnsupportedStatement);
-        try expectError(db, "CREATE DOMAIN nested AS checked.positive", error.UnsupportedStatement);
+        // Domain columns and domains over domains (domains lane, B11 wave
+        // 6; tests/test_sql_domains.sig): an unknown type is 42704.
+        try expectError(db, "CREATE TABLE incompatible (i checked.missing)", error.UndefinedObject);
+        try expectError(db, "CREATE DOMAIN nested AS checked.missing", error.UndefinedObject);
         // A domain value takes its base type's operators: 3, integer
         // (checked against native PostgreSQL 18.7; S071 type resolution,
         // B11 wave 5).
@@ -100,13 +102,15 @@ fn sqlContracts() !void {
     var record: [1024]u8 = undefined;
     var used: usize = 0;
     try source.executeChanges("CREATE DOMAIN short_only AS SMALLINT NOT NULL CHECK (-2 <= VALUE)", &result, &record, &used, null, null);
-    try check(used > 12);
-    const version_index = used - 12;
-    try check(record[version_index] == 1);
-    record[version_index] = 2;
+    // Version 2 (domains lane): the version byte follows the array name
+    // and the u16 split; version 3 is unknown.
+    const array_name = std.mem.indexOf(u8, record[0..used], "_short_only") orelse return error.MissingArrayName;
+    const version_index = array_name + "_short_only".len + 2;
+    try check(record[version_index] == 2);
+    record[version_index] = 3;
     if (restored.applyChangeRecord(record[0..used], &scratch)) |_| return error.AcceptedUnknownDomainVersion else |err| try check(err == error.UnsupportedLogVersion);
     try expectError(&restored, "SELECT 1::short_only", error.UndefinedObject);
-    record[version_index] = 1;
+    record[version_index] = 2;
     try restored.applyChangeRecord(record[0..used], &scratch);
     for ([_]*DB{ &source, &restored }) |db| {
         try db.execute("SELECT (-2)::short_only", &result);
