@@ -53,6 +53,12 @@ const Probe = struct { id: []const u8, ordered: bool, closed: bool, statements: 
 
 var store: Store = .{};
 var conn: Store.Connection = undefined;
+/// A fixed wall clock (2024-06-15 12:34:56.789012 UTC, PostgreSQL-epoch
+/// microseconds): CURRENT_DATE, LOCALTIME and friends run, deterministically;
+/// the probes compare only clock-independent results.
+fn probeClock() ?i64 {
+    return 771770096789012;
+}
 var wire: Session = .{};
 var output: [Session.responseCapacity()]u8 = undefined;
 var packet: [16384]u8 = undefined;
@@ -355,7 +361,7 @@ fn rowsMatch(expected: []const []const u8, ordered: bool) bool {
 }
 
 fn runProbe(probe: *const Probe, failure: *Failure) !bool {
-    store = .{};
+    store = .{ .wall_clock = &probeClock };
     conn = .{ .store = &store, .id = 1 };
     wire = .{};
     try startup();
