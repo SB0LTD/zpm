@@ -6994,6 +6994,11 @@ pub fn Binder(comptime config: types.Config) type {
             const x = context.node(a);
             const y = context.node(b);
             if (x.kind != y.kind or x.op != y.op or x.ty != y.ty or x.negated != y.negated) return false;
+            // An explicit or derived collation is part of the expression
+            // (wave 6 planner): an index element bound without one never
+            // stands for a COLLATE-qualified expression (collations lane:
+            // collation-aware index order hooks in here).
+            if (x.collation != y.collation or x.collate_clause != y.collate_clause) return false;
             switch (x.kind) {
                 .column => return x.column == y.column and x.relation == y.relation and x.level == y.level,
                 .null_literal => return true,

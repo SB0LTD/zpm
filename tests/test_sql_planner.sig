@@ -451,6 +451,8 @@ fn expressionIndexes() !void {
         "SELECT id FROM x WHERE lower(email) LIKE 'user1%'",
         "SELECT id FROM x WHERE a * 2 = 8",
         "SELECT id FROM x ORDER BY lower(email) DESC NULLS LAST LIMIT 3",
+        // An explicit collation is part of the expression (collations lane).
+        "SELECT id, email FROM x ORDER BY lower(email) COLLATE \"C\" LIMIT 3",
     }) |source| try agreeIndexed(source, false);
     // Parameters bind as bounds.
     try both("PREPARE xp(text) AS SELECT id FROM x WHERE lower(email) = $1");
