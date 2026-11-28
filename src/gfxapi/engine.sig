@@ -2603,7 +2603,7 @@ pub const Engine = struct {
         c.prog = result catch |err| {
             e.why_pipe = err;
             c.refused_by = e;
-            report.say(.pipeline, "a compute kernel does not compile or load for the GPU ({s}): its dispatches run on the CPU", .{@errorName(err)});
+            report.say(.pipeline, "a compute kernel does not compile or load for the GPU ({s}{s}{s}): its dispatches run on the CPU", .{ @errorName(err), if (badWhy(err).len != 0) ": " else "", badWhy(err) });
             return false;
         };
         c.prog.?.label = c.name;
@@ -3022,10 +3022,15 @@ pub const Engine = struct {
         result catch |err| {
             e.why_pipe = err;
             p.gfx_refused_by = e;
-            report.say(.pipeline, "a program does not compile or load for the GPU's 3D engine ({s}): its draws stay on the compute kernels", .{@errorName(err)});
+            report.say(.pipeline, "a program does not compile or load for the GPU's 3D engine ({s}{s}{s}): its draws stay on the compute kernels", .{ @errorName(err), if (badWhy(err).len != 0) ": " else "", badWhy(err) });
             return false;
         };
         return true;
+    }
+
+    /// A BadProgram's reason (the NVIDIA loader's), or "".
+    fn badWhy(err: anyerror) []const u8 {
+        return if (err == error.BadProgram) gpu.nvidia_device.Adapter.bad_why else "";
     }
 
     fn uniBank(e: *const Engine) u8 {
@@ -3745,12 +3750,15 @@ pub const Engine = struct {
         // (made at the first draw: an engine that never draws has none)
         if (e.zero.buf.cpu.len == 0) e.zero = e.newBuffer(256) orelse return false;
         if (e.graphicsDraw(d)) |done| return done;
-        // (a float colour target: the compute raster writes 8-bit pixels,
-        // so the draw is not made, said and counted)
-        if (floatTargetIn(d)) {
+        // (a float colour target: the compute raster keeps its channels in
+        // floats (Variant.floats), single-sampled; a multisampled one is
+        // not made, said and counted. Final Fantasy XIV's lighting passes,
+        // float targets of mipmapped or layered textures the 3D engine
+        // cannot take beside depth, were dropped so)
+        if (floatTargetIn(d) and d.samples() > 1) {
             e.stats.float_not_drawn += 1;
             e.sayFloat(d);
-            e.sayCompute("a float colour target off the 3D engine: not drawn (the compute raster writes 8-bit pixels)");
+            e.sayCompute("a multisampled float colour target off the 3D engine: not drawn (the compute raster keeps a sample's pixel packed in 8 bits)");
             return true;
         }
         const p = d.pipe;

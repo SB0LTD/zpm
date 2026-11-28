@@ -525,15 +525,24 @@ pub const Adapter = struct {
         a.rawFor(s).fromDevice(s.raw, @intCast(off), @intCast(len));
     }
 
+    /// Why the last program load was refused as BadProgram (said with the
+    /// error by the engine).
+    pub var bad_why: []const u8 = "";
+
+    fn bad(why: []const u8) gpu.Error {
+        bad_why = why;
+        return error.BadProgram;
+    }
+
     fn load(ctx: *anyopaque, bin: *const gpu.Binary) gpu.Error!gpu.Program {
         const a = self(ctx);
         // (the card's own generation's code only: sm_120 words are not
         // sm_75's)
-        if (bin.target != a.caps.target or kir_sm120.genOf(bin.target) == null) return error.BadProgram;
-        if (bin.code.len == 0 or bin.code.len % 16 != 0) return error.BadProgram;
-        if (bin.regs == 0 or bin.regs > 255) return error.BadProgram;
+        if (bin.target != a.caps.target or kir_sm120.genOf(bin.target) == null) return bad("code for another GPU generation");
+        if (bin.code.len == 0 or bin.code.len % 16 != 0) return bad("no code, or code not in whole instructions");
+        if (bin.regs == 0 or bin.regs > 255) return bad("its registers 0 or past 255");
         if (bin.extra[kir_sm120.EXTRA_STACK] != 0) return error.Unsupported;
-        if (8 * @as(u32, bin.bindings) + 4 * @as(u32, bin.param_words) > qmd.MAX_BIG_PARAMS) return error.BadProgram;
+        if (8 * @as(u32, bin.bindings) + 4 * @as(u32, bin.param_words) > qmd.MAX_BIG_PARAMS) return bad("its bindings and parameters past the launch's constant buffer");
         const bytes = bin.code.len + CODE_GAP;
         const code = a.codeAlloc(bytes) orelse alloc(ctx, bytes, .upload) orelse return error.OutOfMemory;
         @memcpy(code.cpu[0..bin.code.len], bin.code);
@@ -541,7 +550,7 @@ pub const Adapter = struct {
         a.codeToDevice(code);
         if (code.gpu & 0xff != 0) {
             a.codeFree(ctx, code);
-            return error.BadProgram;
+            return bad("its code not on 256 bytes");
         }
         // (its code the copy loaded, as amd_device's and emu_device's: the
         // caller's bytes may be a compiler buffer it reuses, as

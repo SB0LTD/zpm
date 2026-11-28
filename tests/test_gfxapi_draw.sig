@@ -2606,7 +2606,7 @@ test "draw: colour targets of both layouts (a block-linear target 0, targets of 
     }
 }
 
-test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) beside a depth image go to the RTX's 3D engine, made block linear, cleared word by word, written unclamped and blended in floats; off the 3D engine they are not drawn" {
+test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) beside a depth image go to the RTX's 3D engine, made block linear, cleared word by word, written unclamped and blended in floats; off the 3D engine the compute raster draws them alike, block linear or rows" {
     Rtx3d.engine3d = .{};
     Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
     Rtx.dev.withEngine(&Rtx3d.engine3d);
@@ -2661,15 +2661,47 @@ test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) besid
         try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[at * 4 ..][0..4]);
         try std.testing.expectEqual(@as(f32, 3) + (@as(f32, @floatFromInt(x)) + 0.5) / 64, p1[at]);
     };
-    // off the 3D engine: not drawn (the compute raster writes 8-bit
-    // pixels), counted, the target as it was
+    // off the 3D engine: the compute raster, its float targets' channels
+    // in floats (Variant.floats): the same sums, into the block-linear
+    // targets filled again, then into targets of rows (Final Fantasy
+    // XIV's: views and mipmapped textures the 3D engine cannot take
+    // beside depth)
     e.compute_only = true;
     defer e.compute_only = false;
-    const not_drawn = e.stats.float_not_drawn;
-    try featDraw(e, d, &ab, &q);
-    try std.testing.expectEqual(not_drawn + 1, e.stats.float_not_drawn);
-    e.read(&t0, 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
-    try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[0..4]);
+    var r0 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&r0);
+    var r1 = e.newImage(W, H, .r32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&r1);
+    for ([_][2]*engine.Image{ .{ &t0, &t1 }, .{ &r0, &r1 } }) |pair| {
+        e.fillWords(pair[0], pair[0].bounds(), .{ f(0.5), f(-1), f(2), f(1) });
+        e.fillWords(pair[1], pair[1].bounds(), .{ f(3), 0, 0, 0 });
+        e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+        const not_drawn = e.stats.float_not_drawn;
+        const on_compute = e.stats.compute_draws;
+        var dc = d;
+        dc.color = pair[0];
+        dc.targets[1] = .{ .img = pair[1] };
+        try featDraw(e, dc, &ab, &q);
+        try std.testing.expectEqual(not_drawn, e.stats.float_not_drawn);
+        try std.testing.expect(e.stats.compute_draws > on_compute);
+        e.read(pair[0], 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
+        e.read(pair[1], 0, 0, W, H, std.mem.sliceAsBytes(&p1), W * 4, .r32f);
+        for (0..H) |y| for (0..W) |x| {
+            const at = y * W + x;
+            try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[at * 4 ..][0..4]);
+            try std.testing.expectEqual(@as(f32, 3) + (@as(f32, @floatFromInt(x)) + 0.5) / 64, p1[at]);
+        };
+    }
+    // a colour mask on the compute raster: green and alpha kept
+    e.fillWords(&r0, r0.bounds(), .{ f(0.5), f(-1), f(2), f(1) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    var dm = d;
+    dm.color = &r0;
+    dm.targets[1] = null;
+    dm.keep = 0xff00_ff00;
+    try featDraw(e, dm, &ab, &q);
+    e.read(&r0, 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
+    try std.testing.expectEqualSlices(f32, &.{ 4.5, -1, 2.5, 1 }, p0[0..4]);
 }
 
 /// The RTX's compiler, but a tile kernel (gl_raster...) too big for it, as

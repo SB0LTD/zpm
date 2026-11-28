@@ -328,6 +328,29 @@ test "Direct3D: sample, the immediate constant buffer in a loop, frc, discard" {
     try near(px2, .{ 0, 0, 0, 0 }, 0);
 }
 
+test "Direct3D: a vertex shader reads an input by a relative index (v[r0.x])" {
+    var uni: [CB_WORDS]u32 = undefined;
+    uniforms(.{ 1, 1, 1, 1 }, &uni);
+    // (z above 0.25: v[1], the colour; ps40 draws it times the tint)
+    const px = try drawOne(&fx.vs_rel, &fx.ps40, coverAll(.{ 0.25, 0.5, 0.75, 1 }), &uni, null);
+    try near(px, .{ 64, 128, 191, 255 }, 1);
+    // (z 0.1: v[0], the position itself: its z in blue)
+    var tri = coverAll(.{ 0.25, 0.5, 0.75, 1 });
+    for (&tri) |*v| v.pos[2] = 0.1;
+    const px0 = try drawOne(&fx.vs_rel, &fx.ps40, tri, &uni, null);
+    try std.testing.expect(@abs(@as(i32, px0[2]) - 26) <= 1);
+    try std.testing.expectEqual(@as(u8, 255), px0[3]);
+}
+
+test "Direct3D: an immediate constant buffer of 100 entries read by a relative index" {
+    var uni: [CB_WORDS]u32 = undefined;
+    uniforms(.{ 1, 1, 1, 1 }, &uni);
+    // (red 0.5: entry 50, 50/99 in red and 49/99 in green)
+    try near(try drawOne(&fx.vs40, &fx.ps_icb, coverAll(.{ 0.5, 0, 0, 1 }), &uni, null), .{ 129, 126, 0, 255 }, 1);
+    // (red 1: entry 99, the last)
+    try near(try drawOne(&fx.vs40, &fx.ps_icb, coverAll(.{ 1, 0, 0, 1 }), &uni, null), .{ 255, 0, 0, 255 }, 0);
+}
+
 /// A 2x2 texture of format `format`, each texel the bytes `stored` (as the
 /// format keeps them), and its descriptor.
 fn textureStored(e: *engine.Engine, format: engine.Format, stored: [4]u8, no_alpha: bool, img: *engine.Image, desc: []u32) void {

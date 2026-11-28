@@ -67,6 +67,9 @@ const no = kir.no;
 pub const MAX_TEMPS = 128;
 pub const MAX_REGS = 32;
 pub const MAX_ICB = 1024;
+/// An immediate constant buffer read by a relative index: a select over
+/// its entries, up to this many.
+pub const MAX_ICB_SELECT = 256;
 
 /// A constant buffer's place in the uniform binding.
 pub const CBuffer = struct {
@@ -426,6 +429,9 @@ const Gen = struct {
     outs: [MAX_REGS][4]V,
     /// inputs' components, as u32 operands (read at the start)
     ins: [MAX_REGS][4]Arg,
+    /// the components of each input register declared (a relative read
+    /// selects among those)
+    in_comps: [MAX_REGS]u4,
     /// the immediate constant buffer's words
     icb: []align(1) const u32,
     /// each t#'s declared dimension (D3D10_SB_RESOURCE_DIMENSION; 0:
@@ -480,6 +486,7 @@ const Gen = struct {
             .ntemps = 0,
             .outs = undefined,
             .ins = undefined,
+            .in_comps = @splat(0),
             .icb = &.{},
             .res_dim = [_]u8{0} ** 128,
             .res_kind = [_]texture.Kind{.float} ** 128,
@@ -716,6 +723,7 @@ const Gen = struct {
             _ = g.fail("input v{d}", .{n});
             return;
         }
+        g.in_comps[n] |= o.mask;
         for (0..4) |c_| {
             const c: u2 = @intCast(c_);
             if (o.mask & (@as(u4, 1) << c) == 0) continue;
@@ -766,12 +774,26 @@ const Gen = struct {
                 return r(g.outs[n][sc]);
             },
             .input => {
-                const n = o.index[0].imm;
-                if (o.index[0].rel or n >= MAX_REGS) {
-                    _ = g.fail("an input read by a relative index", .{});
-                    return u(0);
+                const ix = o.index[0];
+                if (!ix.rel) {
+                    if (ix.imm >= MAX_REGS) {
+                        _ = g.fail("input v{d}", .{ix.imm});
+                        return u(0);
+                    }
+                    return g.ins[ix.imm][sc];
                 }
-                return g.ins[n][sc];
+                // (v[r + n], over a dcl_indexrange: a select among the
+                // declared inputs' component; an index past them reads 0.
+                // Final Fantasy XIV's vertex shaders pick a skinning
+                // input so)
+                const at = g.k.op2(.iadd, .u32, g.relValue(ix), u(ix.imm));
+                var acc: Arg = u(0);
+                for (0..MAX_REGS) |e| {
+                    if (g.in_comps[e] & (@as(u4, 1) << sc) == 0) continue;
+                    const hit = g.k.cmp(.u32, .eq, r(at), u(@intCast(e)));
+                    acc = r(g.k.sel(.u32, r(hit), g.ins[e][sc], acc));
+                }
+                return acc;
             },
             .input_thread_id, .input_thread_group_id, .input_thread_id_in_group, .input_thread_id_in_group_flattened => return g.threadId(o.reg, sc),
             .immediate32 => return u(if (o.comps == 1) o.imm[0] else o.imm[c]),
@@ -835,8 +857,10 @@ const Gen = struct {
             return u(g.icb[ix.imm * 4 + comp]);
         }
         if (entries == 0) return u(0);
-        if (entries > 64) {
-            _ = g.fail("an immediate constant buffer of {d} entries read by a relative index (at most 64 yet)", .{entries});
+        // (a select chain: its code grows with the entries; Final Fantasy
+        // XIV's pixel shaders index 157)
+        if (entries > MAX_ICB_SELECT) {
+            _ = g.fail("an immediate constant buffer of {d} entries read by a relative index (at most {d} yet)", .{ entries, MAX_ICB_SELECT });
             return u(0);
         }
         // a select chain over the entries (an index past them reads 0)
