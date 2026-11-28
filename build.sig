@@ -272,6 +272,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("page_region", "src/platform/page_region.sig"),
         });
     }
+    // Server lane (B12 wave 7): group commit, row-lock capacity, detached
+    // session-function routing, gate yield and durable-log torn tails.
+    _ = try addContract(ctx, test_db, "contract-sql-server", "tests/test_sql_server.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("durable_log", "src/db/durable_log.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-tx-session", "tests/test_sql_tx_session.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
