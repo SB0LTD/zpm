@@ -5913,7 +5913,12 @@ pub fn Database(comptime config: Config) type {
                 },
                 .table_security => |*security| blk: {
                     try self.tableSecurity(slot, source, security, snap);
-                    break :blk .alter_table;
+                    break :blk switch (security.relkind) {
+                        'S' => .alter_sequence,
+                        'v' => .alter_view,
+                        'm' => .alter_materialized_view,
+                        else => .alter_table,
+                    };
                 },
                 .alter_schema_owner => |change| blk: {
                     try self.alterSchemaOwner(slot, source, change.name, change.owner, snap);
@@ -7885,7 +7890,9 @@ pub fn Database(comptime config: Config) type {
         /// The owner of a sequence: its owning table's, else the bootstrap role.
         fn sequenceOwner(self: *const Self, seq_slot: usize, snap: Snapshot) u32 {
             const seq = &self.seqs[seq_slot];
-            return if (seq.owner == 0) CO.bootstrap_role else self.catalog_objects.owner(seq.owner, snap);
+            // A standalone sequence's own relation entry (privileges lane,
+            // wave 6), else its owning table's owner.
+            return self.catalog_objects.owner(if (seq.owner == 0) seq.oid else seq.owner, snap);
         }
 
         /// ExecGrant_Relation for a sequence. Through GRANT ... ON TABLE,
@@ -8138,14 +8145,33 @@ pub fn Database(comptime config: Config) type {
         /// ALTER TABLE ... ENABLE / DISABLE / [NO] FORCE ROW LEVEL SECURITY
         /// (the owner) and OWNER TO (superusers): the table's relation entry.
         fn tableSecurity(self: *Self, slot: u16, source: []const u8, security: *const CO.TableSecurity, snap: Snapshot) Error!void {
+            if (security.action == .owner) {
+                // OWNER TO names any relation kind (a sequence too).
+                const name = security.table;
+                const schema_name = if (name.has_schema) objectName(source, name.schema) else Name{};
+                const relation_name = objectName(source, name.name);
+                const namespace = (try self.relationNamespace(self.session.role, if (name.has_schema) schema_name.slice() else null, relation_name.slice(), snap)) orelse {
+                    if (security.if_exists) return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{relation_name.slice()});
+                    return error.TableNotFound;
+                };
+                const found = self.catalog.findIn(namespace, relation_name.slice(), snap) orelse {
+                    if (security.if_exists) return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{relation_name.slice()});
+                    return error.TableNotFound;
+                };
+                if (found.kind == 'S') return self.sequenceOwnerChange(slot, source, found.slot, security, snap);
+            }
             const table_slot = self.objectTable(slot, source, security.table, .access_exclusive, snap) catch |err| {
-                if (err == error.TableNotFound and security.if_exists) return;
+                if (err == error.TableNotFound and security.if_exists)
+                    return self.privilegeNotice("relation \"{s}\" does not exist, skipping", .{objectName(source, security.table.name).slice()});
                 return err;
             };
             const table = &self.tables[table_slot];
             const oid = table.oid;
             if (security.action != .owner and table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
+            // RangeVarCallbackForAlterRelation: ownership, then the kind
+            // the statement names (ALTER TABLE takes any relation).
             if (!self.catalog_objects.ownsTable(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+            if (security.relkind == 'S' or (security.relkind != 0 and security.relkind != table.relkind)) return error.WrongObjectType;
             const key: O.Object = .{ .kind = .relation, .target = oid };
             if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
             const existing = self.catalog_objects.relation(oid, snap);
@@ -8158,8 +8184,8 @@ pub fn Database(comptime config: Config) type {
                 .force => flags |= CO.rls_forced,
                 .no_force => flags &= ~CO.rls_forced,
                 .owner => {
-                    if (!self.privilegedRole(snap)) return error.InsufficientPrivilege;
                     owner = try self.objectRole(source, security.owner, snap);
+                    if (owner != old_owner) try self.ownerChangeAllowed(owner, table.namespace, snap);
                 },
             }
             if (owner == old_owner and flags == self.catalog_objects.securityFlags(oid, snap)) return;
@@ -8177,6 +8203,47 @@ pub fn Database(comptime config: Config) type {
             for (&self.seqs) |*seq| {
                 if (seq.live and seq.owner == oid) try self.changeAclOwner(slot, .sequence_acl, seq.oid, old_owner, owner, snap);
             }
+        }
+
+        /// ATExecChangeOwner's checks for a changed owner: a superuser, or a
+        /// role able to become the new owner, which needs CREATE on the
+        /// relation's schema (42501).
+        fn ownerChangeAllowed(self: *const Self, new_owner: u32, namespace: u32, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.privilegedRole(latest)) return;
+            if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest)) return error.InsufficientPrivilege;
+            bindNamespaceCreate(self, new_owner, namespace, latest, true) catch return error.InsufficientPrivilege;
+        }
+
+        /// ALTER SEQUENCE / TABLE ... OWNER TO on a sequence: its owner; a
+        /// sequence linked to a table follows the table (0A000 for another
+        /// owner). A standalone sequence's owner is its relation entry (the
+        /// bootstrap superuser without one); its ACL moves (aclnewowner).
+        fn sequenceOwnerChange(self: *Self, slot: u16, source: []const u8, seq_slot: usize, security: *const CO.TableSecurity, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const seq = &self.seqs[seq_slot];
+            const oid = seq.oid;
+            if (seq.pending_drop and seq.creator != slot) return self.objectPark(slot, seq.creator);
+            const old_owner = self.sequenceOwner(seq_slot, snap);
+            if (!self.catalog_objects.ownsTable(self.session.role, if (seq.owner == 0) oid else seq.owner, snap)) return error.InsufficientPrivilege;
+            if (security.relkind == 'v' or security.relkind == 'm') return error.WrongObjectType;
+            const owner = try self.objectRole(source, security.owner, snap);
+            if (owner == old_owner) return;
+            if (seq.owner != 0) return error.UnsupportedStatement;
+            try self.ownerChangeAllowed(owner, seq.namespace, snap);
+            const key: O.Object = .{ .kind = .relation, .target = oid };
+            if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
+            if (self.sequenceOwner(seq_slot, latest) != old_owner) return error.SerializationFailure;
+            const existing = self.catalog_objects.relation(oid, latest);
+            try self.reserveWrites(slot, 2);
+            if (existing) |index| self.objectDelete(slot, index, snap);
+            if (owner != CO.bootstrap_role) {
+                var next: O.Object = .{ .kind = .relation, .target = oid, .owner = owner };
+                _ = try self.objectInsert(slot, &next, false, snap);
+            }
+            try self.changeAclOwner(slot, .sequence_acl, oid, old_owner, owner, snap);
         }
 
         /// aclnewowner: the old owner becomes the new one as grantee and
@@ -8617,6 +8684,12 @@ pub fn Database(comptime config: Config) type {
             if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) return error.InsufficientPrivilege;
         }
 
+        /// The current role has the privileges of a sequence's owner.
+        fn ownsSequence(self: *const Self, seq_slot: usize, snap: Snapshot) bool {
+            const seq = &self.seqs[seq_slot];
+            return self.catalog_objects.ownsTable(self.session.role, if (seq.owner == 0) seq.oid else seq.owner, snap);
+        }
+
         /// Every column of `table_slot` the statement reads needs SELECT on
         /// the table or on the column (42501).
         fn needColumnReads(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
@@ -8761,7 +8834,14 @@ pub fn Database(comptime config: Config) type {
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
                 },
-                .create_sequence, .drop_sequence, .alter_sequence => return error.InsufficientPrivilege,
+                // Sequences (privileges lane, wave 6): CREATE on the schema
+                // was checked at bind time; DROP needs the sequence's or
+                // the schema's owner, ALTER the sequence's.
+                .create_sequence => if (self.dialect != .postgres) return error.InsufficientPrivilege,
+                .drop_sequence => |seq_slot| {
+                    if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return error.InsufficientPrivilege;
+                },
+                .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return error.InsufficientPrivilege,
                 else => {},
             }
         }
@@ -9738,6 +9818,13 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.createSequence(index, seq, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
+            // A standalone sequence belongs to its creator (an owned one
+            // follows its table): the relation entry records it.
+            if (owner == 0 and self.dialect == .postgres and self.session.role != CO.bootstrap_role) {
+                try self.reserveWrites(slot, 1);
+                var ownership: O.Object = .{ .kind = .relation, .target = seq.oid, .owner = self.session.role };
+                _ = try self.objectInsert(slot, &ownership, false, snap);
+            }
         }
 
         fn dropSequence(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
@@ -9796,7 +9883,8 @@ pub fn Database(comptime config: Config) type {
                 var latest = snap;
                 latest.csn = self.csn;
                 if (seq.dead_csn != 0) return error.SerializationFailure;
-                var role: u32 = CO.bootstrap_role;
+                // A standalone sequence's own owner (privileges lane).
+                var role: u32 = self.catalog_objects.owner(seq.oid, latest);
                 if (seq.owner != 0) {
                     const origin = self.visibleTableSlot(seq.owner, snap) orelse return error.TableNotFound;
                     try self.lockTable(slot, origin, .access_share);
@@ -9820,7 +9908,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
-            try self.reserveWrites(slot, 5);
+            try self.reserveWrites(slot, 6);
             var destination: ?usize = null;
             for (0..2) |attempt| {
                 for (&self.seqs, 0..) |*candidate, position| if (!candidate.live) {
@@ -9861,6 +9949,21 @@ pub fn Database(comptime config: Config) type {
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             const session = self.sequence_session orelse &self.default_sequences;
             session.forget(copy.oid);
+            // The owner entry of a standalone sequence: a sequence linked to
+            // a table follows the table; unlinked, it keeps the owner it had.
+            if (ownership != null and copy.owner != seq.owner) {
+                var latest = snap;
+                latest.csn = self.csn;
+                if (copy.owner != 0) {
+                    if (self.catalog_objects.relation(copy.oid, latest)) |entry| self.objectDelete(slot, entry, snap);
+                } else {
+                    const owner = self.catalog_objects.owner(seq.owner, latest);
+                    if (owner != CO.bootstrap_role and self.catalog_objects.relation(copy.oid, latest) == null) {
+                        var ownership_entry: O.Object = .{ .kind = .relation, .target = copy.oid, .owner = owner };
+                        _ = try self.objectInsert(slot, &ownership_entry, false, snap);
+                    }
+                }
+            }
         }
 
         fn sequenceByName(self: *const Self, text: []const u8) Error!usize {

@@ -11788,9 +11788,13 @@ pub fn Binder(comptime config: types.Config) type {
                 create.partition_by != .none or create.partition_of != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
-            // checked after binding); owned sequences still do.
+            // checked after binding); owned sequences (SERIAL, identity)
+            // follow the table's owner (wave 6).
             for (create.columns[0..create.count]) |*column| {
-                if (column.serial != 0 or (column.default_kind != .none and column.default_kind != .default and column.default_kind != .generated)) return false;
+                switch (column.default_kind) {
+                    .none, .default, .generated, .identity_always, .identity_by_default => {},
+                    else => return false,
+                }
             }
             for (create.constraints[0..create.constraint_count]) |*constraint| {
                 if (constraint.kind != .primary and constraint.kind != .unique and constraint.kind != .foreign and constraint.kind != .check) return false;
@@ -11996,6 +12000,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const create = &statement.create_sequence;
                     const namespace = try specifiedNamespace(context, create.name.schema);
                     const name = toName(context, create.name.name);
+                    // CREATE on the schema (privileges lane, wave 6), before
+                    // IF NOT EXISTS (RangeVarGetAndCheckCreationNamespace).
+                    if (context.dialect == .postgres) if (context.namespace_create) |privilege| {
+                        try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true);
+                    };
                     if (context.catalog.findIn(namespace, name.slice(), context.snapshot) != null or
                         indexNameTaken(context, namespace, name.slice())) {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);

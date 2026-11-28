@@ -1836,8 +1836,7 @@ pub fn Rows(comptime config: types.Config) type {
                 // ---- sequences ----------------------------------------------
 
                 fn sequenceOwner(self: *const Self, seq: anytype) u32 {
-                    if (seq.owner == 0) return CO.bootstrap_role;
-                    return self.objects().owner(seq.owner, self.snap);
+                    return self.objects().owner(if (seq.owner == 0) seq.oid else seq.owner, self.snap);
                 }
 
                 /// An identity column's sequence (pg_depend deptype 'i').

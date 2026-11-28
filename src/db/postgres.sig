@@ -2492,6 +2492,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .alter_statistics => "ALTER STATISTICS",
                 .alter_schema => "ALTER SCHEMA",
                 .alter_large_object => "ALTER LARGE OBJECT",
+                .alter_view => "ALTER VIEW",
+                .alter_materialized_view => "ALTER MATERIALIZED VIEW",
                 .drop_statistics => "DROP STATISTICS",
                 .create_extension => "CREATE EXTENSION",
                 .create_domain => "CREATE DOMAIN",

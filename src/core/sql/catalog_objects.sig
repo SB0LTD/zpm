@@ -574,6 +574,10 @@ pub const TableSecurity = struct {
     if_exists: bool = false,
     action: SecurityAction = .enable,
     owner: Grantee = .{},
+    /// The statement's relation kind for OWNER TO (privileges lane, wave
+    /// 6): 0 ALTER TABLE (any relation), 'S' ALTER SEQUENCE, 'v' ALTER
+    /// VIEW, 'm' ALTER MATERIALIZED VIEW.
+    relkind: u8 = 0,
 };
 
 pub const CommentTarget = enum { table, view, materialized_view, sequence, index, foreign_table, column, schema, role, policy, fdw, server, publication, extension, large_object,
@@ -783,6 +787,15 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
         if (try p.take("table")) return p.tableSecurity();
+        // ALTER SEQUENCE / VIEW / MATERIALIZED VIEW ... OWNER TO (other
+        // forms belong to the main parser).
+        if (dialect == .postgres) {
+            const relkind: u8 = if (try p.take("sequence")) 'S' else if (try p.take("view")) 'v' else if (try p.take("materialized")) blk: {
+                if (!try p.take("view")) return null;
+                break :blk 'm';
+            } else return null;
+            return p.relationOwner(relkind);
+        }
         return null;
     }
     if (try p.take("drop")) {
@@ -1384,6 +1397,19 @@ const Parser = struct {
 
     /// ALTER TABLE ... {ENABLE|DISABLE|FORCE|NO FORCE} ROW LEVEL SECURITY
     /// or OWNER TO; null for every other ALTER TABLE.
+    /// `[IF EXISTS] name OWNER TO role`; null for any other form.
+    fn relationOwner(self: *Parser, relkind: u8) Error!?Statement {
+        var out: TableSecurity = .{ .action = .owner, .relkind = relkind };
+        out.if_exists = self.ifExists() catch return null;
+        out.table = self.qualified() catch return null;
+        if (!(self.take("owner") catch return null)) return null;
+        try self.expect("to");
+        out.owner = try self.grantee();
+        if (out.owner.kind == .public) return error.Syntax;
+        try self.finish();
+        return .{ .table_security = out };
+    }
+
     fn tableSecurity(self: *Parser) Error!?Statement {
         var out: TableSecurity = .{ .if_exists = try self.ifExists() };
         _ = try self.take("only");
@@ -2854,7 +2880,7 @@ pub fn Objects(comptime config: types.Config) type {
                 out.publication_all_tables = o.kind == .publication and o.flags & pub_all_tables != 0;
                 out.large_object_explicit_acl = o.kind == .large_object and o.flags & large_object_explicit_acl != 0;
                 if (o.kind == .large_object) out.large_object_length = o.largeObjectLength();
-                if (o.kind == .large_object_acl or o.kind == .builtin_routine_acl) {
+                if (o.kind == .large_object_acl or o.kind == .builtin_routine_acl or o.kind == .relation) {
                     out.acl_flags = o.flags;
                     out.acl_options = o.grant_flags;
                 }
@@ -3083,8 +3109,10 @@ pub fn Objects(comptime config: types.Config) type {
                     },
                     .schema_owner => if (ctx.objectPrivateSchemaOwner(target) == null) return error.ChangeRecordConflict,
                     .role_settings => if (!self.roleExists(target)) return error.ChangeRecordConflict,
+                    // A table's owner and RLS flags, or a standalone
+                    // sequence's owner (privileges lane, wave 6).
                     .relation => {
-                        if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict;
+                        if (!ctx.objectTableLive(target) and (v.acl_flags != 0 or !ctx.objectSequenceLive(target))) return error.ChangeRecordConflict;
                     },
                     .policy => {
                         if (!ctx.objectTableLive(target)) return error.ChangeRecordConflict;
