@@ -1176,25 +1176,27 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Every queued notice, in the order raised, with its fields.
         fn writeNotice(db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                while (db.takeNotice()) |notice| {
-                    const p = try w.begin('N');
-                    try w.byte('S');
-                    try w.string(notice.level.label());
-                    try w.byte('V');
-                    try w.string(notice.level.label());
-                    try w.byte('C');
-                    try w.string(notice.state);
-                    try w.byte('M');
-                    try w.string(notice.message);
-                    if (@hasField(@TypeOf(notice), "detail")) {
-                        try optionalField(w, 'D', notice.detail);
-                        try optionalField(w, 'H', notice.hint);
-                        try optionalField(w, 'W', notice.context);
-                    }
-                    try w.byte(0);
-                    w.end(p);
-                }
+                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
             }
+        }
+
+        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+            const p = try w.begin('N');
+            try w.byte('S');
+            try w.string(notice.level.label());
+            try w.byte('V');
+            try w.string(notice.level.label());
+            try w.byte('C');
+            try w.string(notice.state);
+            try w.byte('M');
+            try w.string(notice.message);
+            if (@hasField(@TypeOf(notice), "detail")) {
+                try optionalField(w, 'D', notice.detail);
+                try optionalField(w, 'H', notice.hint);
+                try optionalField(w, 'W', notice.context);
+            }
+            try w.byte(0);
+            w.end(p);
         }
 
         fn messageQuery(self: *Self, query: []const u8, offset: usize) void {
@@ -1417,6 +1419,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
             if (self.result.column_count == 0) return writeNotice(db, w);
+            // Parse-time notices (identifier truncation) come first.
+            if (comptime @hasDecl(DB, "takeParseNotice")) {
+                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+            }
             try self.description(w, null);
             try writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);

@@ -345,4 +345,9 @@ pub const programs = [_]Program{
         .{ .source = "COMMIT;", .head = "C:COMMIT;Z:I", .rows = &.{} },
         .{ .source = "COMMIT;", .session = 2, .skip = true, .head = "E:SERROR,VERROR,C40001,Mcould not serialize access due to read\\/write dependencies among transactions,DReason code: Canceled on identification as a pivot\\, during commit attempt.,HThe transaction might succeed if retried.;Z:I", .rows = &.{} },
     } },
+    .{ .name = "identifiers", .statements = &.{
+        .{ .source = "SELECT 1 AS abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz;", .head = "N:SNOTICE,VNOTICE,C42622,Midentifier \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\" will be truncated to \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk\";T;C:SELECT 1;Z:I", .rows = &.{"1"} },
+        .{ .source = "CREATE TABLE ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOP (a int);", .head = "N:SNOTICE,VNOTICE,C42622,Midentifier \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop\" will be truncated to \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk\";C:CREATE TABLE;Z:I", .rows = &.{} },
+        .{ .source = "SELECT \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\"y\" FROM (SELECT 1 AS \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\") s;", .head = "N:SNOTICE,VNOTICE,C42622,Midentifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"y\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";T;C:SELECT 1;Z:I", .rows = &.{"1"} },
+    } },
 };

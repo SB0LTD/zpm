@@ -349,6 +349,9 @@ pub const Notice = struct {
     detail: []const u8 = "",
     hint: []const u8 = "",
     context: []const u8 = "",
+    /// Raised while the statement was parsed (before a query's rows are
+    /// described: PostgreSQL sends it ahead of RowDescription).
+    parse_time: bool = false,
 };
 
 /// Notices a statement's binding decided on (IF [NOT] EXISTS skips), sent

@@ -150,6 +150,8 @@ pub const ClientNotice = struct {
     detail: []const u8 = "",
     hint: []const u8 = "",
     context: []const u8 = "",
+    /// Raised while the statement was parsed: it precedes RowDescription.
+    parse_time: bool = false,
 };
 
 /// The notices one session queues while a statement runs (messages lane,
@@ -167,6 +169,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             state: [5]u8 = "00000".*,
             /// message, detail, hint, context
             spans: [4]Span = @splat(.{}),
+            parse_time: bool = false,
         };
         items: [entries]Entry = undefined,
         head: usize = 0,
@@ -183,11 +186,15 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         }
 
         pub fn push(self: *Self, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8) void {
+            self.pushAt(level, state, fields, false);
+        }
+
+        pub fn pushAt(self: *Self, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8, parse_time: bool) void {
             if (self.head + self.len == entries or self.used == capacity or state.len != 5) {
                 self.dropped += 1;
                 return;
             }
-            var entry: Entry = .{ .level = level };
+            var entry: Entry = .{ .level = level, .parse_time = parse_time };
             @memcpy(&entry.state, state[0..5]);
             for (fields, 0..) |value, index| {
                 var length = @min(value.len, capacity - self.used);
@@ -200,6 +207,11 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             }
             self.items[self.head + self.len] = entry;
             self.len += 1;
+        }
+
+        /// Whether the oldest queued notice was raised at parse time.
+        pub fn parseTimeNext(self: *const Self) bool {
+            return self.len != 0 and self.items[self.head].parse_time;
         }
 
         /// The oldest queued notice; its texts stay valid until `clear`.
@@ -215,6 +227,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
                 .detail = self.slice(entry.spans[1]),
                 .hint = self.slice(entry.spans[2]),
                 .context = self.slice(entry.spans[3]),
+                .parse_time = entry.parse_time,
             };
         }
 
@@ -1297,12 +1310,21 @@ pub fn Store(comptime Raw: type) type {
                 return self.notices.pop();
             }
 
+            /// The next notice only when it was raised at parse time.
+            pub fn takeParseNotice(self: *Connection) ?ClientNotice {
+                return if (self.notices.parseTimeNext()) self.notices.pop() else null;
+            }
+
             /// Queue a notice the session shows at client_min_messages (as
             /// PostgreSQL's elog decides when the message is raised).
             fn queueNotice(self: *Connection, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8) void {
+                self.queueNoticeAt(level, state, fields, false);
+            }
+
+            fn queueNoticeAt(self: *Connection, level: ClientMessageLevel, state: []const u8, fields: [4][]const u8, parse_time: bool) void {
                 if (self.dialect != .postgres) return;
                 if (!level.visibleAt(self.settings.client_min_messages)) return;
-                self.notices.push(level, state, fields);
+                self.notices.pushAt(level, state, fields, parse_time);
             }
 
             fn warn(self: *Connection, state: []const u8, message: []const u8) void {
@@ -1328,7 +1350,7 @@ pub fn Store(comptime Raw: type) type {
                     .notice => .notice,
                     .warning => .warning,
                 };
-                self.queueNotice(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context });
+                self.queueNoticeAt(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context }, notice.parse_time);
             }
 
             /// The engine's description of `err` for the client (messages
