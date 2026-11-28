@@ -12,7 +12,7 @@ const std = @import("std");
 const sql = @import("sql");
 const pg = @import("postgres");
 const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 512,
-    .expr_nodes = 2048, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .ctes = 8,
+    .expr_nodes = 2048, .work_rows = 8192, .result_rows = 1024, .relations = 16, .subqueries = 32, .ctes = 8,
     .schemas = 8, .transactions = 8, .predicates = 32, .routines = 16, .catalog_objects = 64, .cursors = 8, .sequences = 8 });
 const Store = @import("db_store").Store(DB);
 const Session = pg.Session(Store.Connection);
@@ -603,6 +603,208 @@ fn suspendedPortals() !void {
     close();
 }
 
+/// Npgsql 8's LoadBackendTypes query (PostgresDatabaseInfo.cs), verbatim.
+const npgsql_types =
+    \\SELECT ns.nspname, t.oid, t.typname, t.typtype, t.typnotnull, t.elemtypoid
+    \\FROM (
+    \\    -- Arrays have typtype=b - this subquery identifies them by their typreceive and converts their typtype to a
+    \\    -- We first do this for the type (innerest-most subquery), and then for its element type
+    \\    -- This also returns the array element, range subtype and domain base type as elemtypoid
+    \\    SELECT
+    \\        typ.oid, typ.typnamespace, typ.typname, typ.typtype, typ.typrelid, typ.typnotnull, typ.relkind,
+    \\        elemtyp.oid AS elemtypoid, elemtyp.typname AS elemtypname, elemcls.relkind AS elemrelkind,
+    \\        CASE WHEN elemproc.proname='array_recv' THEN 'a' ELSE elemtyp.typtype END AS elemtyptype
+    \\    FROM (
+    \\        SELECT typ.oid, typnamespace, typname, typrelid, typnotnull, relkind, typelem AS elemoid,
+    \\            CASE WHEN proc.proname='array_recv' THEN 'a' ELSE typ.typtype END AS typtype,
+    \\            CASE
+    \\                WHEN proc.proname='array_recv' THEN typ.typelem
+    \\                WHEN typ.typtype='r' THEN rngsubtype
+    \\                WHEN typ.typtype='m' THEN (SELECT rngtypid FROM pg_range WHERE rngmultitypid = typ.oid)
+    \\                WHEN typ.typtype='d' THEN typ.typbasetype
+    \\            END AS elemtypoid
+    \\        FROM pg_type AS typ
+    \\        LEFT JOIN pg_class AS cls ON (cls.oid = typ.typrelid)
+    \\        LEFT JOIN pg_proc AS proc ON proc.oid = typ.typreceive
+    \\        LEFT JOIN pg_range ON (pg_range.rngtypid = typ.oid)
+    \\    ) AS typ
+    \\    LEFT JOIN pg_type AS elemtyp ON elemtyp.oid = elemtypoid
+    \\    LEFT JOIN pg_class AS elemcls ON (elemcls.oid = elemtyp.typrelid)
+    \\    LEFT JOIN pg_proc AS elemproc ON elemproc.oid = elemtyp.typreceive
+    \\) AS t
+    \\JOIN pg_namespace AS ns ON (ns.oid = typnamespace)
+    \\WHERE
+    \\    typtype IN ('b', 'r', 'm', 'e', 'd') OR -- Base, range, multirange, enum, domain
+    \\    (typtype = 'c' AND relkind='c') OR -- User-defined free-standing composites (not table composites) by default
+    \\    (typtype = 'p' AND typname IN ('record', 'void', 'unknown')) OR -- Some special supported pseudo-types
+    \\    (typtype = 'a' AND (  -- Array of...
+    \\        elemtyptype IN ('b', 'r', 'm', 'e', 'd') OR -- Array of base, range, multirange, enum, domain
+    \\        (elemtyptype = 'p' AND elemtypname IN ('record', 'void')) OR -- Arrays of special supported pseudo-types
+    \\        (elemtyptype = 'c' AND elemrelkind='c') -- Array of user-defined free-standing composites (not table composites) by default
+    \\    ))
+    \\ORDER BY CASE
+    \\       WHEN typtype IN ('b', 'e', 'p') THEN 0           -- First base types, enums, pseudo-types
+    \\       WHEN typtype = 'c' THEN 1                        -- Composites after (fields loaded later in 2nd pass)
+    \\       WHEN typtype = 'r' THEN 2                        -- Ranges after
+    \\       WHEN typtype = 'm' THEN 3                        -- Multiranges after
+    \\       WHEN typtype = 'd' AND elemtyptype <> 'a' THEN 4 -- Domains over non-arrays after
+    \\       WHEN typtype = 'a' THEN 5                        -- Arrays after
+    \\       WHEN typtype = 'd' AND elemtyptype = 'a' THEN 6  -- Domains over arrays last
+    \\END
+;
+
+/// U-06: the pg_type columns Npgsql's type load reads.
+fn npgsqlTypes() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("SELECT typname, typreceive::oid, typsend::oid, typoutput::oid, typalign, typbyval FROM pg_type WHERE oid IN (23, 1007) ORDER BY oid"),
+        "T:typname/19,typreceive/26,typsend/26,typoutput/26,typalign/18,typbyval/16 ;int4|2406|2407|43|i|t ;_int4|2400|2401|751|i|f C:SELECT 2 Z:I");
+    try expect(try query("SELECT proname FROM pg_proc WHERE oid = 2400"), "T:proname/19 ;array_recv C:SELECT 1 Z:I");
+    const line = try query(npgsql_types);
+    if (!std.mem.startsWith(u8, line, "T:nspname") or std.mem.indexOf(u8, line, "E:") != null) std.debug.print("npgsql: {s}\n", .{line[0..@min(line.len, 600)]});
+    try check(std.mem.startsWith(u8, line, "T:nspname/19,oid/26,typname/19,typtype/18,typnotnull/16,elemtypoid/26 ;") and std.mem.endsWith(u8, line, " Z:I") and
+        std.mem.indexOf(u8, line, "E:") == null);
+    try check(std.mem.indexOf(u8, line, ";pg_catalog|1007|_int4|a|f|23 ") != null);
+    try check(std.mem.indexOf(u8, line, ";pg_catalog|23|int4|b|f|\\N ") != null);
+    try check(std.mem.indexOf(u8, line, ";pg_catalog|3904|int4range|r|f|23 ") != null);
+    close();
+}
+
+fn bindBinary(b: *Builder, statement: []const u8, value: []const u8) void {
+    b.begin('B');
+    b.string("");
+    b.string(statement);
+    b.int16(1);
+    b.int16(1);
+    b.int16(1);
+    b.int32(@intCast(value.len));
+    b.bytes(value);
+    b.int16(0);
+    b.end();
+}
+
+/// RB-16 / RB-19 / RB-24 / RB-28 / RB-29 / RB-30: malformed client input
+/// gets PostgreSQL's error and the session stays usable.
+fn clientInput() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("SELECT 'ok\xff'"), "E:ERROR:22021:invalid byte sequence for encoding \"UTF8\": 0xff Z:I");
+    try expect(try query("SELECT length('\xc3\x28\xc3\x28')"), "E:ERROR:22021:invalid byte sequence for encoding \"UTF8\": 0xc3 0x28 Z:I");
+    try expect(try run("SELECT $1::text", &.{25}, &.{"a\x00b"}), "1 E:ERROR:22021:invalid byte sequence for encoding \"UTF8\": 0x00 Z:I");
+    try expect(try run("SELECT $1::text", &.{0}, &.{"caf\xc3\xa9"}), "1 2 ;caf\xc3\xa9 C:SELECT 1 Z:I");
+    // timestamp_recv's range (22008), not signed overflow.
+    var b: Builder = .{};
+    b.parse("", "SELECT $1::timestamp", &.{1114});
+    bindBinary(&b, "", "\x80\x00\x00\x00\x00\x00\x00\x01");
+    b.sync();
+    try expect(try send(b.at), "1 E:ERROR:22008:timestamp out of range Z:I");
+    // A binary value short of its width is 08P01, a longer one 22P03.
+    b = .{};
+    b.parse("", "SELECT $1::int4", &.{23});
+    bindBinary(&b, "", "\x00\x01");
+    b.sync();
+    try expect(try send(b.at), "1 E:ERROR:08P01:insufficient data left in message Z:I");
+    b = .{};
+    b.parse("", "SELECT $1::int4", &.{23});
+    bindBinary(&b, "", "\x00\x00\x00\x00\x01\x02");
+    b.sync();
+    try expect(try send(b.at), "1 E:ERROR:22P03:incorrect binary data format in bind parameter 1 Z:I");
+    b = .{};
+    b.parse("", "SELECT $1", &.{16});
+    bindBinary(&b, "", "\x02");
+    b.execute("", 0);
+    b.sync();
+    try expect(try send(b.at), "1 2 ;t C:SELECT 1 Z:I");
+    // max_rows past 2^31 is every row (pq_getmsgint is signed).
+    b = .{};
+    b.parse("", "SELECT generate_series(1, 3)", &.{});
+    b.bind("", "", &.{});
+    b.execute("", 0x80000000);
+    b.sync();
+    try expect(try send(b.at), "1 2 ;1 ;2 ;3 C:SELECT 3 Z:I");
+    // A failed simple-query COPY answers a following Sync.
+    try expect(try query("CREATE TABLE copied (id int)"), "C:CREATE TABLE Z:I");
+    try expect(try query("COPY copied FROM STDIN"), "G");
+    b = .{};
+    b.begin('d');
+    b.bytes("not a number\n");
+    b.end();
+    b.begin('c');
+    b.end();
+    b.sync();
+    const failed = try send(b.at);
+    try check(std.mem.startsWith(u8, failed, "E:ERROR:22P02:") and std.mem.endsWith(u8, failed, "Z:I Z:I"));
+    // A CopyData longer than 1 GB is FATAL 08P01.
+    try expect(try query("COPY copied FROM STDIN"), "G");
+    b = .{};
+    packet[0] = 'd';
+    put32(packet[1..5], 0x7ffffff0);
+    try expect(try send(5), "E:FATAL:08P01:invalid message length");
+    close();
+    // A FunctionCall beyond the frame limit is drained: 54000, still in sync.
+    _ = try startup(&.{ "user", "app" });
+    const size = pg.max_packet + 100;
+    packet[0] = 'F';
+    put32(packet[1..5], @intCast(size));
+    @memset(packet[5 .. 1 + size], 0);
+    b = .{ .at = 1 + size };
+    b.query("SELECT 1");
+    try expect(try send(b.at), "E:ERROR:54000:SQL message exceeds the configured packet capacity Z:I T:?column?/23 ;1 C:SELECT 1 Z:I");
+    close();
+}
+
+/// U-16 / LIM-19: every PostgreSQL parameter clients and poolers set, and
+/// long values (JWT claims, long search paths).
+fn parameters() !void {
+    _ = try startup(&.{ "user", "app", "options", "-c work_mem=64MB -c statement_timeout=5min" });
+    try expect(try query("SHOW work_mem"), "T:work_mem/25 ;64MB C:SHOW Z:I");
+    try expect(try query("SHOW max_identifier_length"), "T:max_identifier_length/25 ;63 C:SHOW Z:I");
+    try expect(try query("SHOW maintenance_work_mem"), "T:maintenance_work_mem/25 ;64MB C:SHOW Z:I");
+    try expect(try query("SET work_mem = 262144"), "C:SET Z:I");
+    try expect(try query("SHOW work_mem"), "T:work_mem/25 ;256MB C:SHOW Z:I");
+    try expect(try query("SET work_mem = '1GB'"), "C:SET Z:I");
+    try expect(try query("SELECT current_setting('work_mem')"), "T:current_setting/25 ;1GB C:SELECT 1 Z:I");
+    try expect(try query("SET work_mem = 1"), "E:ERROR:22023:1 kB is outside the valid range for parameter \"work_mem\" (64 kB .. 2147483647 kB) Z:I");
+    try expect(try query("SET work_mem = 'lots'"), "E:ERROR:22023:invalid value for parameter \"work_mem\": \"lots\" Z:I");
+    try expect(try query("RESET work_mem"), "C:RESET Z:I");
+    try expect(try query("SHOW work_mem"), "T:work_mem/25 ;64MB C:SHOW Z:I");
+    try expect(try query("BEGIN"), "C:BEGIN Z:T");
+    try expect(try query("SET LOCAL synchronous_commit = OFF"), "C:SET Z:T");
+    try expect(try query("SHOW synchronous_commit"), "T:synchronous_commit/25 ;off C:SHOW Z:T");
+    try expect(try query("COMMIT"), "C:COMMIT Z:I");
+    try expect(try query("SHOW synchronous_commit"), "T:synchronous_commit/25 ;on C:SHOW Z:I");
+    try expect(try query("SET jit = off; SET random_page_cost = 1.10; SET session_replication_role = replica; SET idle_session_timeout = '90s'"), "C:SET C:SET C:SET C:SET Z:I");
+    try expect(try query("SELECT current_setting('jit'), current_setting('random_page_cost'), current_setting('session_replication_role'), current_setting('idle_session_timeout')"),
+        "T:current_setting/25,current_setting/25,current_setting/25,current_setting/25 ;off|1.1|replica|90s C:SELECT 1 Z:I");
+    try expect(try query("SET max_connections = 5"), "E:ERROR:55P02:parameter \"max_connections\" cannot be changed without restarting the server Z:I");
+    try expect(try query("SET block_size = 1"), "E:ERROR:55P02:parameter \"block_size\" cannot be changed Z:I");
+    try expect(try query("SET bytea_output = escape"), "E:ERROR:0A000:bytea_output = escape is not supported Z:I");
+    try expect(try query("SET bytea_output = hex"), "C:SET Z:I");
+    try expect(try query("SET no_such_parameter = 1"), "E:ERROR:42704:unrecognized configuration parameter \"no_such_parameter\" Z:I");
+    // search_path longer than 64 bytes.
+    try expect(try query("SET search_path = tenant_with_a_rather_long_schema_name, another_long_schema_name_here, public"), "C:SET Z:I");
+    try expect(try query("SHOW search_path"), "T:search_path/25 ;tenant_with_a_rather_long_schema_name, another_long_schema_name_here, public C:SHOW Z:I");
+    // PostgREST: JWT claims as a transaction-local placeholder.
+    var claims: [400]u8 = undefined;
+    @memcpy(claims[0..9], "{\"role\":\"");
+    @memset(claims[9 .. claims.len - 2], 'a');
+    @memcpy(claims[claims.len - 2 ..], "\"}");
+    var text: [2200]u8 = undefined;
+    for (0..3) |_| {
+        try expect(try query("BEGIN"), "C:BEGIN Z:T");
+        const sent = try std.fmt.bufPrint(&text, "SELECT length(set_config('request.jwt.claims', '{s}', true))", .{claims});
+        try expect(try query(sent), "T:length/23 ;400 C:SELECT 1 Z:T");
+        try expect(try query("SELECT length(current_setting('request.jwt.claims'))"), "T:length/23 ;400 C:SELECT 1 Z:T");
+        try expect(try query("COMMIT"), "C:COMMIT Z:I");
+    }
+    try expect(try query("SELECT current_setting('request.jwt.claims')"), "T:current_setting/25 ; C:SELECT 1 Z:I");
+    // Many application settings at once.
+    for (0..20) |index| {
+        const sent = try std.fmt.bufPrint(&text, "SET app.key{d} = 'value {d}'", .{ index, index });
+        try expect(try query(sent), "C:SET Z:I");
+    }
+    try expect(try query("SELECT current_setting('app.key0'), current_setting('app.key19')"), "T:current_setting/25,current_setting/25 ;value 0|value 19 C:SELECT 1 Z:I");
+    close();
+}
+
 pub fn main(init: std.process.Init) !void {
     store.wall_clock = null;
     try startupSettings();
@@ -611,6 +813,9 @@ pub fn main(init: std.process.Init) !void {
     try parameterTypes();
     try statementCaches();
     try suspendedPortals();
+    try npgsqlTypes();
+    try clientInput();
+    try parameters();
     if (failures != 0) {
         std.debug.print("{d} wire mismatches\n", .{failures});
         return error.WireContractFailed;

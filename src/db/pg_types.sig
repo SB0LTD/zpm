@@ -25,7 +25,14 @@
 
 const std = @import("std");
 
-pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType };
+pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow };
+
+/// IS_VALID_TIMESTAMP: 4714-11-24 BC .. 294276 AD, or +-infinity.
+fn validTimestamp(us: i64) Error!i64 {
+    if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return us;
+    if (us < -211813488000000000 or us >= 9223371331200000000) return error.DatetimeFieldOverflow;
+    return us;
+}
 
 fn put(out: []u8, at: *usize, bytes: []const u8) Error!void {
     if (bytes.len > out.len - at.*) return error.BufferTooSmall;
@@ -601,8 +608,8 @@ pub fn Types(comptime Result: type) type {
                 .real => .{ .float4 = @bitCast(getInt(u32, bytes)) },
                 .double => .{ .float8 = @bitCast(getInt(u64, bytes)) },
                 .date => .{ .date = getInt(i32, bytes) },
-                .timestamp => .{ .timestamp = getInt(i64, bytes) },
-                .timestamptz => .{ .timestamptz = getInt(i64, bytes) },
+                .timestamp => .{ .timestamp = try validTimestamp(getInt(i64, bytes)) },
+                .timestamptz => .{ .timestamptz = try validTimestamp(getInt(i64, bytes)) },
                 .interval => .{ .interval = .{ .us = getInt(i64, bytes[0..8]), .days = getInt(i32, bytes[8..12]), .months = getInt(i32, bytes[12..16]) } },
                 .uuid => .{ .uuid = bytes[0..16].* },
                 .money => .{ .money = getInt(i64, bytes) },

@@ -777,6 +777,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         startup: bool = false,
         /// The statement or portal name a failed lookup asked for.
         missing: Name = .{},
+        /// The client bytes an invalid-encoding error names (RB-16).
+        bad_text: [4]u8 = undefined,
+        bad_text_len: u8 = 0,
+        /// The Bind parameter (1-based) whose binary value was refused.
+        bad_parameter: u32 = 0,
         /// Bytes of a SCRAM client's startup packet kept in copy.sql until
         /// it authenticates (its settings then apply; RB-30).
         deferred_startup: usize = 0,
@@ -1048,8 +1053,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const name = try r.string();
             const limit = try r.u32be();
             try r.done();
-            if (limit > 0x7fffffff) return error.ProtocolViolation;
-            return .{ .portal = try self.portal(name), .limit = limit };
+            // pq_getmsgint reads a signed count: not positive is every row.
+            return .{ .portal = try self.portal(name), .limit = if (limit > 0x7fffffff) 0 else limit };
         }
         fn detachedFrame(self:*Self,input:[]const u8) !?DetachedCandidate {
             if(input.len<5) return null;
@@ -1117,7 +1122,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var writer: Writer = .{ .bytes = output };
             try failure(&writer, "54000", "SQL message exceeds the configured packet capacity");
             if (@hasDecl(DB, "failTransaction")) db.failTransaction();
-            if (self.oversize_tag == 'Q') {
+            // Query and FunctionCall are simple-protocol messages.
+            if (self.oversize_tag == 'Q' or self.oversize_tag == 'F') {
                 if (comptime @hasDecl(DB, "abortExtended")) db.abortExtended();
                 try self.ready(db, &writer);
             } else self.failed = true;
@@ -1188,6 +1194,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn dispatchFrame(self: *Self, db: *DB, tag: u8, body: []const u8, output: []u8, total: usize) error{BufferTooSmall}!Reply {
             self.waiting_for_command = false;
+            self.bad_text_len = 0;
+            self.bad_parameter = 0;
             self.messageQuery("", 0);
             // Every frame starts with no error description (messages lane).
             if (comptime @hasDecl(DB, "clearMessages")) db.clearMessages();
@@ -1542,6 +1550,23 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
             }
+            // pq_getmsgint / pq_getmsgbyte short of bytes (protocol violation).
+            if (err == error.NoDataLeftInMessage) return failure(w, "08P01", "no data left in message");
+            if (err == error.InsufficientDataLeftInMessage) return failure(w, "08P01", "insufficient data left in message");
+            // A Bind value its type's receive function refused (exec_bind_message).
+            if (self.bad_parameter != 0 and (err == error.InvalidBinaryRepresentation or err == error.DatetimeFieldOverflow)) {
+                var text: [96]u8 = undefined;
+                const message = if (err == error.DatetimeFieldOverflow) "timestamp out of range" else
+                    std.fmt.bufPrint(&text, "incorrect binary data format in bind parameter {d}", .{self.bad_parameter}) catch unreachable;
+                return failure(w, sqlstate(err), message);
+            }
+            // Invalid client text (RB-16): the bytes, as report_invalid_encoding.
+            if (err == error.CharacterNotInRepertoire and self.bad_text_len != 0) {
+                var text: [96]u8 = undefined;
+                var at = (std.fmt.bufPrint(&text, "invalid byte sequence for encoding \"UTF8\":", .{}) catch unreachable).len;
+                for (self.bad_text[0..self.bad_text_len]) |byte| at += (std.fmt.bufPrint(text[at..], " 0x{x:0>2}", .{byte}) catch unreachable).len;
+                return failure(w, "22021", text[0..at]);
+            }
             // Extended-protocol capacities (U-03): what ran out, and how much.
             if (err == error.StatementCapacity or err == error.PortalCapacity or err == error.ParameterCapacity or err == error.StatementMemoryCapacity) {
                 var text: [160]u8 = undefined;
@@ -1626,6 +1651,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var w: Writer = .{ .bytes = output };
             writeNotifications(db, &w) catch return error.BufferTooSmall;
             return w.at;
+        }
+
+        /// RB-16: client text is UTF-8 without NUL (pg_verify_mbstr):
+        /// 22021 naming the offending bytes, as PostgreSQL does.
+        fn validText(self: *Self, bytes: []const u8) !void {
+            const at = invalidText(bytes) orelse return;
+            const lead = bytes[at];
+            const expected: usize = if (lead & 0x80 == 0) 1 else if (lead & 0xe0 == 0xc0) 2 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xf8 == 0xf0) 4 else 1;
+            const length = @min(expected, bytes.len - at);
+            @memcpy(self.bad_text[0..length], bytes[at..][0..length]);
+            self.bad_text_len = @intCast(length);
+            return error.CharacterNotInRepertoire;
         }
 
         /// A simple Query drops the unnamed statement and portal; a
@@ -1821,6 +1858,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             switch (tag) {
                 'Q' => {
                     var source = try r.string();
+                    try self.validText(source);
                     try r.done();
                     if (comptime has_simple_batch) if (self.continuingSimpleQuery()) {
                         try self.simpleBatchStep(db, source, w);
@@ -2298,6 +2336,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return .{ .consumed = input.len, .written = w.at, .close = true };
             }
             if (tag == 'd') {
+                // PQ_LARGE_MESSAGE_LIMIT: a longer CopyData is FATAL 08P01.
+                if (size - 4 > 0x3fffffff) {
+                    if (self.copy.mode == .in) db.copyFail();
+                    self.copy.mode = .none;
+                    try fatal(&w, "08P01", "invalid message length");
+                    return .{ .consumed = input.len, .written = w.at, .close = true };
+                }
                 self.copy.remaining = size - 4;
                 if (self.copy.remaining == 0) return .{ .consumed = 5 };
                 return self.copyBody(db, input, 5, &w);
@@ -2341,10 +2386,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try self.copyErrorBoundary(db, &w);
                     return .{ .consumed = total, .written = w.at };
                 },
-                // Flush and Sync are ignored in copy-in mode.
-                'H' => return .{ .consumed = total },
+                // Flush and Sync are ignored in copy-in mode. After a failed
+                // COPY only copy messages are dropped: a Sync is answered
+                // (the extended group's end, or ReadyForQuery again).
+                'H' => {
+                    if (discarding) self.copy.mode = .none;
+                    return .{ .consumed = total };
+                },
                 'S' => {
-                    if (discarding and self.copy.portal != null) {
+                    if (discarding) {
                         self.copy.mode = .none;
                         return self.handle(db, input, output);
                     }
@@ -2429,6 +2479,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var used: usize = 0;
             while (rest.len != 0) {
                 if (self.copy.ended) {
+                    // CopyReadBinaryTuple: bytes after the trailer (22P04).
+                    if (self.copyOptions().format == .binary) return error.BadCopyFormat;
                     used += rest.len;
                     break;
                 }
@@ -2508,6 +2560,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
                 return self.copyInsert(db, fields[0..count]);
             }
+            try self.validText(row);
             const line = try pg_copy.stripLine(row, &self.copy.eol, terminated);
             if (options.format == .text and equal(line, "\\.")) {
                 self.copy.ended = true;
@@ -2655,6 +2708,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn parse(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const source = try r.string();
+            try self.validText(source);
             const count = try r.u16be();
             const declared = try r.take(@as(usize, count) * 4);
             try r.done();
@@ -2732,6 +2786,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 }
             }
             const values = r.bytes[values_start..r.at];
+            const formats: ParameterFormats = .{ .bytes = parameter_formats, .count = nf };
+            // Text values (and binary character values) are client text:
+            // valid UTF-8 without NUL, as pg_client_to_server verifies.
+            {
+                const oids = self.statementOids(s);
+                var at: usize = 0;
+                for (0..count) |index| {
+                    const size = read32(values[at..][0..4]);
+                    at += 4;
+                    if (size == 0xffffffff) continue;
+                    const oid = oids[index];
+                    if (formats.at(index) == 0 or oid == 25 or oid == 1043 or oid == 1042 or oid == 19) try self.validText(values[at..][0..size]);
+                    at += size;
+                }
+            }
             var next: Portal = .{};
             try next.name.set(name);
             next.format_count = try r.u16be();
@@ -2752,7 +2821,6 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 for (list[1..]) |*p| if (!p.live) break :free p;
                 return self.capacityError(.portals);
             };
-            const formats: ParameterFormats = .{ .bytes = parameter_formats, .count = nf };
             var key: ?i64 = null;
             const first_oid: u32 = if (count != 0) self.statementOids(s)[0] else 0;
             var key_candidate = has_primary_key and count == 1 and integralParameter(first_oid) and s.len <= primary_key_sql_capacity;
@@ -2811,7 +2879,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const oids = self.statementOids(s);
             if (s.single_parameter) |span| {
                 try out.append(source[0..span.start]);
-                try renderValue(T, out, values, offsets[0], oids[0], formats.at(0), source[span.end..]);
+                renderValue(T, out, values, offsets[0], oids[0], formats.at(0), source[span.end..]) catch |err| {
+                    if (err == error.InvalidBinaryRepresentation or err == error.DatetimeFieldOverflow) self.bad_parameter = 1;
+                    return err;
+                };
                 return out.append(source[span.end..]);
             }
             var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
@@ -2823,7 +2894,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 const n: usize = @intCast(token.integer);
                 if (n == 0 or n > offsets.len) return error.ProtocolViolation;
                 try out.append(source[copied..token.start]);
-                try renderValue(T, out, values, offsets[n - 1], oids[n - 1], formats.at(n - 1), source[token.end..]);
+                renderValue(T, out, values, offsets[n - 1], oids[n - 1], formats.at(n - 1), source[token.end..]) catch |err| {
+                    if (err == error.InvalidBinaryRepresentation or err == error.DatetimeFieldOverflow) self.bad_parameter = @intCast(n);
+                    return err;
+                };
                 copied = token.end;
             }
             try out.append(source[copied..]);
@@ -3585,6 +3659,24 @@ fn interpolateNulls(source: []const u8, w: *Writer, limit: usize) !void {
     try w.append(source[copied..]);
 }
 
+/// The first byte of an invalid UTF-8 sequence or NUL in client text.
+fn invalidText(bytes: []const u8) ?usize {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const byte = bytes[at];
+        if (byte >= 0x01 and byte < 0x80) {
+            at += 1;
+            continue;
+        }
+        if (byte == 0) return at;
+        const length = std.unicode.utf8ByteSequenceLength(byte) catch return at;
+        if (length > bytes.len - at) return at;
+        _ = std.unicode.utf8Decode(bytes[at..][0..length]) catch return at;
+        at += length;
+    }
+    return null;
+}
+
 /// A u32 view of 4-byte aligned heap bytes (native order).
 fn oidView(bytes: []u8) []u32 {
     return @as([*]u32, @ptrCast(@alignCast(bytes.ptr)))[0 .. bytes.len / 4];
@@ -3673,7 +3765,9 @@ fn renderValue(comptime T: type, w: *Writer, values: []const u8, at: u32, oid: u
     w.at += 1;
     const literal_start = w.at;
     if (T.handles(oid)) {
-        w.at += try T.literal(bytes, oid, format, w.bytes[w.at..]);
+        // A receive function short of bytes is 08P01 (pq_getmsg*); one
+        // that leaves bytes over, or rejects them, is 22P03.
+        w.at += T.literal(bytes, oid, format, w.bytes[w.at..]) catch |err| return if (err == error.ProtocolViolation) widthError(bytes.len, oid) else err;
     } else try literal(w, bytes, oid, format);
     const length = w.at - literal_start;
     if (length == 0) {
@@ -3700,7 +3794,7 @@ fn integerText(bytes: []const u8) bool {
 fn quoted(w: *Writer, bytes: []const u8) !void {
     try w.byte('\'');
     for (bytes) |c| {
-        if (c == 0) return error.ProtocolViolation;
+        if (c == 0) return error.CharacterNotInRepertoire;
         try w.byte(c);
         if (c == '\'') try w.byte(c);
     }
@@ -3710,9 +3804,25 @@ fn integralParameter(oid: u32) bool {
     return oid == 20 or oid == 21 or oid == 23;
 }
 
+/// A binary value of the wrong width, as PostgreSQL's receive functions
+/// report it: fewer bytes than the type reads are 08P01, more are 22P03.
+fn widthError(length: usize, oid: u32) anyerror {
+    const width: usize = switch (oid) {
+        16, 18 => 1,
+        21 => 2,
+        23, 26, 28, 700, 1082 => 4,
+        20, 701, 790, 1083, 1114, 1184, 3220, 5069 => 8,
+        1186, 2950 => 16,
+        else => return error.InvalidBinaryRepresentation,
+    };
+    if (length == 0) return error.NoDataLeftInMessage;
+    if (length < width) return error.InsufficientDataLeftInMessage;
+    return error.InvalidBinaryRepresentation;
+}
+
 fn binaryInteger(bytes: []const u8, oid: u32) !i64 {
     const count: usize = if (oid == 20) 8 else if (oid == 21) 2 else 4;
-    if (bytes.len != count) return error.ProtocolViolation;
+    if (bytes.len != count) return widthError(bytes.len, oid);
     var bits: u64 = if (bytes[0] & 128 != 0) 0xffffffffffffffff else 0;
     for (bytes) |b| bits = (bits << 8) | b;
     return @bitCast(bits);
@@ -3731,8 +3841,9 @@ fn primaryKeyNumber(bytes: []const u8, oid: u32, format: u16) ?i64 {
 fn literal(w: *Writer, bytes: []const u8, oid: u32, format: u16) !void {
     if (format == 1) {
         if (oid == 16) {
-            if (bytes.len != 1 or bytes[0] > 1) return error.ProtocolViolation;
-            try w.append(if (bytes[0] == 1) "TRUE" else "FALSE");
+            // boolrecv: one byte, any nonzero value is true.
+            if (bytes.len != 1) return widthError(bytes.len, oid);
+            try w.append(if (bytes[0] != 0) "TRUE" else "FALSE");
         } else if (integralParameter(oid)) {
             const value = try binaryInteger(bytes, oid);
             // NET-01: a negative is `(-5)`, so `x-$1` never becomes `x--5`

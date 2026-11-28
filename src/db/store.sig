@@ -226,7 +226,8 @@ pub const ClientNotice = struct {
 /// B11 wave 6), sent in order before its CommandComplete: at most
 /// `entries` notices with `capacity` bytes of text in all. A notice past
 /// either is dropped and a long one is cut at a UTF-8 boundary: a
-/// diagnostic never fails a statement.
+/// diagnostic never fails a statement. Dropped notices are reported by a
+/// final WARNING (LIM-20, wave 7 wire lane), never silently.
 pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
     if (entries == 0 or capacity == 0 or capacity > std.math.maxInt(u32)) @compileError("notice queue capacities must be non-zero");
     return struct {
@@ -245,6 +246,8 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         used: usize = 0,
         dropped: usize = 0,
         bytes: [capacity]u8 = undefined,
+        /// The WARNING that counts dropped notices.
+        overflow: [96]u8 = undefined,
 
         pub fn clear(self: *Self) void {
             self.head = 0;
@@ -283,8 +286,15 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         }
 
         /// The oldest queued notice; its texts stay valid until `clear`.
+        /// After the last one, a WARNING when notices were dropped.
         pub fn pop(self: *Self) ?ClientNotice {
-            if (self.len == 0) return null;
+            if (self.len == 0) {
+                if (self.dropped == 0) return null;
+                const count = self.dropped;
+                self.dropped = 0;
+                const text = std.fmt.bufPrint(&self.overflow, "{d} more notices were not sent: the session's notice queue holds {d}", .{ count, entries }) catch "notices were not sent";
+                return .{ .level = .warning, .state = "01000", .message = text };
+            }
             const entry = &self.items[self.head];
             self.head += 1;
             self.len -= 1;
@@ -671,7 +681,8 @@ pub fn Store(comptime Raw: type) type {
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
     const MessageNotice = if (@hasDecl(Raw, "MessageNotice")) Raw.MessageNotice else void;
-    const Notices = NoticeQueue(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity);
+    // A session's notices per statement (LIM-20): at least 128 and 16 KiB.
+    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 128), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 16384));
     const PreparedWal = if (@hasDecl(Raw, "PreparedWal")) Raw.PreparedWal else void;
     return struct {
         const Self = @This();

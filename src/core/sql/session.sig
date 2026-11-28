@@ -52,6 +52,34 @@ pub fn Sessions(comptime config: types.Config) type {
         pub const Row = V.Row;
         pub const cursor_row_capacity = cursor_rows;
 
+        fn spanText(text: []const u8, span: Span) []const u8 {
+            if (span.start > text.len or span.len > text.len - span.start) return "";
+            return text[span.start..][0..span.len];
+        }
+
+        /// search_path (LIM-19: longer than other setting texts).
+        pub const PathText = struct {
+            bytes: [config.search_path_bytes]u8 = @splat(0),
+            len: u16 = 0,
+
+            pub fn slice(self: *const PathText) []const u8 {
+                return self.bytes[0..self.len];
+            }
+
+            pub fn set(self: *PathText, text: []const u8) Error!void {
+                if (text.len > config.search_path_bytes) return error.SessionCapacity;
+                @memcpy(self.bytes[0..text.len], text);
+                self.len = @intCast(text.len);
+            }
+
+            fn literal(comptime text: []const u8) PathText {
+                var out: PathText = .{};
+                for (text, 0..) |byte, index| out.bytes[index] = byte;
+                out.len = text.len;
+                return out;
+            }
+        };
+
         /// A bounded setting name or value.
         pub const SettingText = struct {
             bytes: [config.setting_bytes]u8 = @splat(0),
@@ -75,7 +103,13 @@ pub fn Sessions(comptime config: types.Config) type {
             }
         };
 
-        pub const Custom = struct { used: bool = false, name: SettingText = .{}, value: SettingText = .{} };
+        /// Bytes in State.custom_text (LIM-19): spans are copied with the
+        /// Values that hold them; the bytes are only appended, so every
+        /// saved copy stays valid until compactCustom.
+        pub const Span = struct { start: u32 = 0, len: u32 = 0 };
+        /// A placeholder (`prefix.name`) or an accepted PostgreSQL
+        /// parameter without behaviour here (U-16): name and value text.
+        pub const Custom = struct { used: bool = false, name: Span = .{}, value: Span = .{} };
 
         /// The engine settings of a session.
         pub const Values = struct {
@@ -88,7 +122,7 @@ pub fn Sessions(comptime config: types.Config) type {
             quote_all_identifiers: bool = false,
             restricted_relation_kinds: RelationKinds = .{},
             restriction_text: SettingText = .{},
-            search_path: SettingText = SettingText.literal("\"$user\", public"),
+            search_path: PathText = PathText.literal("\"$user\", public"),
             /// default_text_search_config, canonical (wave 4 text-json).
             text_search_config: SettingText = SettingText.literal("pg_catalog.english"),
             /// createrole_self_grant (PostgreSQL 16+, privileges lane): the
@@ -143,9 +177,9 @@ pub fn Sessions(comptime config: types.Config) type {
                 return text.len;
             }
 
-            pub fn findCustom(self: *const Values, name: []const u8) ?usize {
+            pub fn findCustom(self: *const Values, text: []const u8, name: []const u8) ?usize {
                 for (&self.custom, 0..) |*entry, index| {
-                    if (entry.used and sameInsensitive(entry.name.slice(), name)) return index;
+                    if (entry.used and sameInsensitive(spanText(text, entry.name), name)) return index;
                 }
                 return null;
             }
@@ -155,18 +189,15 @@ pub fn Sessions(comptime config: types.Config) type {
         /// before the first change made at that level; guc.c's stack).
         const Saved = struct { level: usize = 0, values: Values = .{}, base: Values = .{} };
 
+        /// A SQL prepared statement: its text is in State.prepared_text
+        /// (LIM-21, wave 7 wire lane).
         pub const Prepared = struct {
             used: bool = false,
             name: Name = .{},
-            text: [config.prepared_bytes]u8 = undefined,
-            len: usize = 0,
+            text: Span = .{},
             count: usize = 0,
             types: [config.statement_parameters]types.Type = undefined,
             typmods: [config.statement_parameters]i32 = undefined,
-
-            pub fn source(self: *const Prepared) []const u8 {
-                return self.text[0..self.len];
-            }
         };
 
         pub const ListenKind = enum(u8) { listen, unlisten, unlisten_all };
@@ -206,9 +237,122 @@ pub fn Sessions(comptime config: types.Config) type {
             /// PL/pgSQL portals named "<unnamed portal N>" so far (B11 wave
             /// 6; PostgreSQL's per-backend CreateNewPortal counter).
             unnamed_portals: u32 = 0,
+            /// Custom setting names and values (LIM-19), shared by every
+            /// Values copy through spans; reclaimed outside transactions.
+            custom_text: [config.setting_text_bytes]u8 = undefined,
+            custom_used: u32 = 0,
+            /// SQL prepared statements' texts (LIM-21).
+            prepared_text: [config.prepared_text_bytes]u8 = undefined,
+            prepared_used: u32 = 0,
+            /// tx_start (and base) were taken for the open transaction:
+            /// a transaction that changes no setting copies none (lazy).
+            tx_snapshot: bool = false,
+
+            pub fn customName(self: *const State, entry: *const Custom) []const u8 {
+                return spanText(&self.custom_text, entry.name);
+            }
+
+            pub fn customValue(self: *const State, entry: *const Custom) []const u8 {
+                return spanText(&self.custom_text, entry.value);
+            }
+
+            /// `bytes` in the custom text; outside a transaction a full
+            /// arena is compacted first. SessionCapacity (54000) when even
+            /// that cannot hold them.
+            pub fn appendCustom(self: *State, bytes: []const u8) Error!Span {
+                if (bytes.len > config.setting_text_bytes - self.custom_used) {
+                    if (self.tx_epoch == 0) self.compactCustom();
+                    if (bytes.len > config.setting_text_bytes - self.custom_used) return error.SessionCapacity;
+                }
+                const start = self.custom_used;
+                @memcpy(self.custom_text[start..][0..bytes.len], bytes);
+                self.custom_used += @intCast(bytes.len);
+                return .{ .start = start, .len = @intCast(bytes.len) };
+            }
+
+            /// Slides the texts `values`, `base` and `startup` use to the
+            /// front, in their order (no transaction holds other copies).
+            fn compactCustom(self: *State) void {
+                const lists = [_]*Values{ &self.values, &self.base, &self.startup };
+                var write: u32 = 0;
+                var done_below: u32 = 0;
+                var first = true;
+                while (true) {
+                    // The lowest span start not yet moved.
+                    var lowest: ?u32 = null;
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        for ([_]Span{ entry.name, entry.value }) |span| {
+                            if (span.len == 0 or (!first and span.start <= done_below)) continue;
+                            if (lowest == null or span.start < lowest.?) lowest = span.start;
+                        }
+                    };
+                    const start = lowest orelse break;
+                    var length: u32 = 0;
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        if (entry.name.len != 0 and entry.name.start == start) length = @max(length, entry.name.len);
+                        if (entry.value.len != 0 and entry.value.start == start) length = @max(length, entry.value.len);
+                    };
+                    std.mem.copyForwards(u8, self.custom_text[write..][0..length], self.custom_text[start..][0..length]);
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        if (entry.name.len != 0 and entry.name.start == start) entry.name.start = write;
+                        if (entry.value.len != 0 and entry.value.start == start) entry.value.start = write;
+                    };
+                    done_below = start;
+                    first = false;
+                    write += length;
+                }
+                self.custom_used = write;
+            }
+
+            /// Before the open transaction's first setting change: keep the
+            /// values ROLLBACK restores (beginTransaction no longer copies).
+            pub fn touch(self: *State) void {
+                if (self.tx_epoch == 0 or self.tx_snapshot) return;
+                self.tx_start = self.values;
+                self.base = self.values;
+                self.tx_snapshot = true;
+            }
 
             pub fn sessionUser(self: *const State) u32 {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
+            }
+
+            pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
+                return spanText(&self.prepared_text, entry.text);
+            }
+
+            /// Room for `bytes` in prepared_text (compacting the texts of
+            /// live statements first when needed); SessionCapacity beyond.
+            pub fn appendPrepared(self: *State, bytes: []const u8) Error!Span {
+                if (bytes.len > config.prepared_text_bytes - self.prepared_used) {
+                    // Slide live texts down in their order (PREPARE is not
+                    // transactional: no other copy refers to them).
+                    var write: u32 = 0;
+                    var floor: u32 = 0;
+                    var first = true;
+                    while (true) {
+                        var next: ?*Prepared = null;
+                        for (&self.prepared) |*entry| {
+                            if (!entry.used or entry.text.len == 0 or (!first and entry.text.start <= floor)) continue;
+                            if (next == null or entry.text.start < next.?.text.start) next = entry;
+                        }
+                        const entry = next orelse break;
+                        floor = entry.text.start;
+                        first = false;
+                        std.mem.copyForwards(u8, self.prepared_text[write..][0..entry.text.len], self.prepared_text[entry.text.start..][0..entry.text.len]);
+                        entry.text.start = write;
+                        write += entry.text.len;
+                    }
+                    self.prepared_used = write;
+                    if (bytes.len > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
+                }
+                const start = self.prepared_used;
+                @memcpy(self.prepared_text[start..][0..bytes.len], bytes);
+                self.prepared_used += @intCast(bytes.len);
+                return .{ .start = start, .len = @intCast(bytes.len) };
             }
 
             pub fn findPrepared(self: *const State, name: []const u8) ?usize {
@@ -218,10 +362,10 @@ pub fn Sessions(comptime config: types.Config) type {
                 return null;
             }
 
-            /// Transaction start: settings snapshot, empty savepoint stack.
+            /// Transaction start: empty savepoint stack; the settings
+            /// snapshot is taken by the first change (touch).
             pub fn beginTransaction(self: *State, epoch: u32) void {
-                self.tx_start = self.values;
-                self.base = self.values;
+                self.tx_snapshot = false;
                 self.level = 0;
                 self.saved_len = 0;
                 self.tx_epoch = epoch;
@@ -229,17 +373,23 @@ pub fn Sessions(comptime config: types.Config) type {
             }
 
             pub fn endTransaction(self: *State, committed: bool) void {
-                self.values = if (committed) self.base else self.tx_start;
-                self.base = self.values;
+                if (self.tx_snapshot) {
+                    self.values = if (committed) self.base else self.tx_start;
+                    self.base = self.values;
+                }
+                self.tx_snapshot = false;
                 self.level = 0;
                 self.saved_len = 0;
                 self.tx_epoch = 0;
                 self.listen_action_count = 0;
+                // Old copies are gone: reclaim custom text past half.
+                if (self.custom_used > config.setting_text_bytes / 2) self.compactCustom();
             }
 
             /// Before changing settings inside a savepoint: keep the level's
             /// starting values once (SessionCapacity when the stack is full).
             pub fn preserve(self: *State) Error!void {
+                self.touch();
                 if (self.tx_epoch == 0 or self.level == 0) return;
                 if (self.saved_len != 0 and self.saved[self.saved_len - 1].level == self.level) return;
                 if (self.saved_len == config.setting_snapshots) return error.SessionCapacity;
@@ -297,7 +447,7 @@ pub fn Sessions(comptime config: types.Config) type {
             pub fn failScope(self: *State) void {
                 if (self.level > 0) {
                     self.restoreFrom(self.level);
-                } else {
+                } else if (self.tx_snapshot) {
                     self.values = self.tx_start;
                     self.base = self.tx_start;
                 }

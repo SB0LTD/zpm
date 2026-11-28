@@ -185,10 +185,13 @@ pub const Config = struct {
     /// Tx-session lane (session.sig). Every limit below is SessionCapacity
     /// (54000) when exceeded, with nothing changed.
     /// Declared parameters of one SQL prepared statement (PREPARE).
-    statement_parameters: usize = 16,
-    /// SQL prepared statements per session and the text bytes of each.
-    prepared_statements: usize = 8,
-    prepared_bytes: usize = 1024,
+    statement_parameters: usize = 100,
+    /// SQL prepared statements per session and the text bytes of each
+    /// (LIM-21, B12 wave 7 wire lane: the protocol's default frame), and
+    /// the bytes all of one session's texts share.
+    prepared_statements: usize = 64,
+    prepared_bytes: usize = 65536,
+    prepared_text_bytes: usize = 65536,
     /// Open cursors of all sessions, and the materialized rows they share
     /// (inline in the Database; 0 selects result_rows).
     cursors: usize = 4,
@@ -201,8 +204,14 @@ pub const Config = struct {
     external_cursors: bool = false,
     /// Placeholder (`prefix.name`) settings per session, and the bytes of
     /// an engine setting name or value (search_path, placeholders).
-    custom_settings: usize = 4,
+    custom_settings: usize = 32,
     setting_bytes: usize = 64,
+    /// Bytes of one session's placeholder and no-op parameter names and
+    /// values (LIM-19, B12 wave 7 wire lane; JWT claims GUCs): shared by
+    /// its saved settings, reclaimed between transactions.
+    setting_text_bytes: usize = 8192,
+    /// Bytes of search_path's text (LIM-19).
+    search_path_bytes: usize = 512,
     /// Savepoint levels of one transaction that can change engine
     /// settings (each keeps the level's starting values).
     setting_snapshots: usize = 4,

@@ -384,11 +384,13 @@ fn internalCharWire() !void {
     const examples = [_]struct { format: u16, input: []const u8, output: []const u8 }{
         .{ .format = 0, .input = "", .output = "" },
         .{ .format = 0, .input = "abc", .output = "a" },
-        .{ .format = 0, .input = "a\x00\xff", .output = "a" },
         .{ .format = 0, .input = "é", .output = "\\303" },
         .{ .format = 1, .input = "\x00", .output = "\x00" },
         .{ .format = 1, .input = "\xff", .output = "\xff" },
     };
+    // Text values are client text: NUL and invalid UTF-8 are 22021 (RB-16).
+    try state(try bind(&session, &db, "", "internal_char", &.{"a\x00\xff"}, 0, 0), "22021");
+    try sync(&session, &db);
     for (examples) |example| {
         try tags(try bind(&session, &db, "", "internal_char", &.{example.input}, example.format, example.format), "2");
         const bytes = try execute(&session, &db, "", 0);
@@ -1018,7 +1020,9 @@ fn malformed() !void {
     try state(try bind(&s, &db, "", "p", &.{"1; DROP TABLE t"}, 0, 0), "42804");
     try sync(&s, &db);
     try tags(try bind(&s, &db, "", "p", &.{"1"}, 0, 0), "2");
-    try state(try execute(&s, &db, "", 0xffffffff), "08P01");
+    // pq_getmsgint reads max_rows as signed: -1 fetches every row (RB-30).
+    const every = try execute(&s, &db, "", 0xffffffff);
+    try check(every.len != 0 and every[0] != 'E');
     try sync(&s, &db);
     try tags(try query(&s, &db, "SELECT * FROM t"), "TCZ");
     var invalid: [5]u8 = .{ 'Q', 0, 0, 0, 3 };
