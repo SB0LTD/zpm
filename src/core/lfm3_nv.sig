@@ -887,6 +887,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// What the kernels can run; the FFN's width as the GPU runs it.
         fn supported(plan: *const lfm3.Plan, index: *const gguf.Index(tensor_capacity), options: Options) Error!u32 {
             const h = plan.hidden_size;
+            // (every layer: a plan that leaves some out is lfm3_any's and the executor's)
+            if (plan.skip != 0) return error.Unsupported;
             // (the residual's widths in 1024s, the norm's rows of 1 to 32
             // blocks a power of two: 1024, 2048, 4096, 8192)
             if (h == 0 or h % 1024 != 0 or h > ops.residual.MAX_WIDTH or !std.math.isPowerOfTwo(h / quantized.QK_K)) return error.Unsupported;

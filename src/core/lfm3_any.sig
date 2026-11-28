@@ -161,7 +161,57 @@ pub const Options = struct {
     /// are the caller's to lend to another backend's call (a voice's step
     /// that should not wait for the whole pass).
     yield: ?*const fn () void = null,
+    /// Each call's Block Influence added here (see Influence): the call
+    /// runs a layer at a time, each layer's rows read back (a measurement:
+    /// slower). null: calls as they are. Diagnose mode does without it.
+    influence: ?*Influence = null,
 };
+
+/// Block Influence (ShortGPT, arXiv 2403.03853): BI_l = 1 - the mean over
+/// rows of cos(h_in, h_out), layer l's input and output rows of the
+/// residual stream: how little the layer changes the stream's direction,
+/// the layer least missed first. Sums over every row a backend with
+/// Options.influence ran (prompt positions and decode steps alike); layers
+/// the plan leaves out add nothing.
+pub const Influence = struct {
+    cos_sum: [lfm3.MAX_LAYERS]f64 = @splat(0),
+    rows: [lfm3.MAX_LAYERS]u64 = @splat(0),
+
+    /// BI of layer `li` (null: no rows yet).
+    pub fn of(self: *const Influence, li: usize) ?f64 {
+        if (self.rows[li] == 0) return null;
+        return 1 - self.cos_sum[li] / @as(f64, @floatFromInt(self.rows[li]));
+    }
+
+    /// Rows `before` and `after` (n rows of `width`) of layer `li` added.
+    pub fn add(self: *Influence, li: usize, before: []const f32, after: []const f32, width: usize) void {
+        const n = @min(before.len, after.len) / width;
+        for (0..n) |r| self.cos_sum[li] += cosine(before[r * width ..][0..width], after[r * width ..][0..width]);
+        self.rows[li] += n;
+    }
+};
+
+fn sameLayer(a: ?u8, b: ?u8) bool {
+    if (a) |x| return if (b) |y| x == y else false;
+    return b == null;
+}
+
+/// cos(a, b) in f64 (1 for two zero rows, 0 for one).
+pub fn cosine(a: []const f32, b: []const f32) f64 {
+    var ab: f64 = 0;
+    var aa: f64 = 0;
+    var bb: f64 = 0;
+    for (a, b) |x, y| {
+        const xf: f64 = x;
+        const yf: f64 = y;
+        ab += xf * yf;
+        aa += xf * xf;
+        bb += yf * yf;
+    }
+    if (aa == 0 and bb == 0) return 1;
+    if (aa == 0 or bb == 0) return 0;
+    return ab / @sqrt(aa * bb);
+}
 
 /// One kind of dispatch in a profiled call: a kernel, or for a matrix the
 /// tensor's role across layers ("matrix q4k ffn_gate.weight").
@@ -552,6 +602,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// (host) The KV rows' stage for caches whose rows the caller holds
         /// (Cache.kv_cpu): made the first time one crosses.
         kv_stage: Buffer = .{},
+        /// (host) Options.influence's rows: a layer's input rows and its
+        /// output rows, side by side; made the first time they are read.
+        bi_rows: Buffer = .{},
         /// The pass under way is forwardSees': who reads whom on the
         /// full-attention layers.
         sees: ?*const executor.Sees = null,
@@ -614,6 +667,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             for (bufs) |b| self.release(b);
             self.release(&self.out_rows);
             self.release(&self.kv_stage);
+            self.release(&self.bi_rows);
             if (!self.imported) self.release(&self.weights) else self.weights = .{};
             const k = &self.k;
             for (&k.q4k) |*p| self.unload(p);
@@ -1077,6 +1131,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 }
                 var b3: [128]u8 = undefined;
                 log(std.fmt.bufPrint(&b3, "lfm3-any: forward of {d} tokens at position {d}: all {d} dispatches done", .{ count, cache.position, l.n }) catch "lfm3-any: forward done");
+            } else if (self.options.influence) |inf| {
+                ns = try self.runMeasured(c, l, @intCast(count), inf);
             } else {
                 var at: usize = 0;
                 const most = @max(1, @min(self.options.max_run, self.dev.caps.max_run));
@@ -1163,22 +1219,49 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             defer self.sees = null;
             var sent: usize = 0;
             var ns: u64 = 0;
-            for (plan.layers[0..plan.layer_count], 0..) |*ly, li| {
-                l.what = .{ .layer = @intCast(li) };
-                // (the last layer's residual stays as it is: the rows the
-                // caller reads are before the output norm)
-                const next: ?NextNorm = if (li + 1 < plan.layer_count)
-                    .{ .norm = plan.layers[li + 1].attn_norm, .rows = n, .out = self.s.normalized }
-                else
-                    null;
-                try self.layer(&l, ly, c, n, li == 0 or !self.fused(), next);
+            // (Options.influence: the rows before the first layer, then
+            // after each)
+            const inf = if (self.options.diagnose == null) self.options.influence else null;
+            var half: u1 = 0;
+            var before: []const f32 = &.{};
+            if (inf != null) {
                 ns += try self.runList(c, &l);
                 sent += l.n;
                 l = List{ .work = self.work };
+                before = try self.rowsBack(c, &l, n, half);
+            }
+            // (the layers the plan runs: one it leaves out is the identity)
+            var ran = false;
+            var li = plan.nextRun(null);
+            while (li < plan.layer_count) : (li = plan.nextRun(li)) {
+                l.what = .{ .layer = @intCast(li) };
+                // (the last layer's residual stays as it is: the rows the
+                // caller reads are before the output norm)
+                const after = plan.nextRun(li);
+                const next: ?NextNorm = if (after < plan.layer_count)
+                    .{ .norm = plan.layers[after].attn_norm, .rows = n, .out = self.s.normalized }
+                else
+                    null;
+                try self.layer(&l, &plan.layers[li], c, n, !ran or !self.fused(), next);
+                ran = true;
+                ns += try self.runList(c, &l);
+                sent += l.n;
+                l = List{ .work = self.work };
+                if (inf) |m| {
+                    half ^= 1;
+                    const rows = try self.rowsBack(c, &l, n, half);
+                    m.add(li, before, rows, h);
+                    before = rows;
+                }
                 // (nothing of the pass is in the Work now)
-                if (li + 1 < plan.layer_count) {
+                if (after < plan.layer_count) {
                     if (self.options.yield) |yield| yield();
                 }
+            }
+            // (no layer ran: the inputs' copies still)
+            if (!ran) {
+                ns += try self.runList(c, &l);
+                sent += l.n;
             }
             self.dispatches = @intCast(sent);
             self.total_dispatches += sent;
@@ -1191,17 +1274,75 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// A list's dispatches run in parts of max_run; a failure is the
         /// call's (failed).
         fn runList(self: *Self, c: *Cache, l: *const List) Error!u64 {
+            return self.runSlice(c, l.slice());
+        }
+
+        fn runSlice(self: *Self, c: *Cache, ds: []const gpu.Dispatch) Error!u64 {
             var at: usize = 0;
             var ns: u64 = 0;
             const most = @max(1, @min(self.options.max_run, self.dev.caps.max_run));
-            while (at < l.n) {
-                const part = l.slice()[at..@min(l.n, at + most)];
+            while (at < ds.len) {
+                const part = ds[at..@min(ds.len, at + most)];
                 const fence = self.dev.run(part) catch |e| return self.failed(c, e);
                 self.finish(fence) catch |e| return self.failed(c, e);
                 ns += self.dev.lastRunNs();
                 at += part.len;
             }
             return ns;
+        }
+
+        /// A call's list run a layer at a time (Options.influence): the
+        /// residual rows read back before the first layer and after each,
+        /// each layer's input and output rows added to `inf`.
+        fn runMeasured(self: *Self, c: *Cache, l: *const List, n: u32, inf: *Influence) Error!u64 {
+            const descs = self.work.descs[0..l.n];
+            const h: usize = self.plan.hidden_size;
+            var ns: u64 = 0;
+            var at: usize = 0;
+            // (the inputs' copies first, then the rows the first layer reads)
+            while (at < l.n and descs[at].layer == null) at += 1;
+            ns += try self.runSlice(c, l.slice()[0..at]);
+            var half: u1 = 0;
+            var before = try self.rowsBack(c, l, n, half);
+            while (at < l.n) {
+                const of = descs[at].layer;
+                var end = at + 1;
+                while (end < l.n and sameLayer(descs[end].layer, of)) end += 1;
+                ns += try self.runSlice(c, l.slice()[at..end]);
+                if (of) |li| {
+                    half ^= 1;
+                    const after = try self.rowsBack(c, l, n, half);
+                    inf.add(li, before, after, h);
+                    before = after;
+                }
+                at = end;
+            }
+            return ns;
+        }
+
+        /// The residual rows (`n` of them) as they are now, into half
+        /// `half` of bi_rows: read back (through the copy kernel where
+        /// `hidden` has no CPU view, its dispatch after `after`'s in the
+        /// Work).
+        fn rowsBack(self: *Self, c: *Cache, after: *const List, n: u32, half: u1) Error![]const f32 {
+            const h: usize = self.plan.hidden_size;
+            const bytes = @as(usize, n) * h * 4;
+            if (self.bi_rows.bytes < 2 * bytes) {
+                self.release(&self.bi_rows);
+                const rows: usize = @max(n, @min(self.options.max_batch, WHOLE_TOKENS));
+                self.bi_rows = try self.dev.alloc(@intCast(2 * rows * h * 4), .host);
+            }
+            const off: usize = @as(usize, half) * @as(usize, @intCast(self.bi_rows.bytes / 2));
+            if (self.s.hidden.cpu.len != 0) {
+                self.dev.fromDevice(self.s.hidden, 0, bytes);
+                @memcpy(self.bi_rows.cpu[off..][0..bytes], self.s.hidden.cpu[0..bytes]);
+            } else {
+                var l = List{ .work = self.work, .n = after.n, .nb = after.nb, .nw = after.nw };
+                try self.copyInto(&l, self.s.hidden, 0, self.bi_rows, @intCast(off), @intCast(bytes / 16));
+                _ = try self.runSlice(c, l.slice()[after.n..]);
+                self.dev.fromDevice(self.bi_rows, off, bytes);
+            }
+            return @alignCast(std.mem.bytesAsSlice(f32, self.bi_rows.cpu[off..][0..bytes]));
         }
 
         /// After forwardSees: the final residual rows (before the output
@@ -1335,22 +1476,28 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             }
 
             const n: u32 = @intCast(count);
-            for (plan.layers[0..plan.layer_count], 0..) |*ly, li| {
+            // (the layers the plan runs: one it leaves out is the identity)
+            var ran = false;
+            var li = plan.nextRun(null);
+            while (li < plan.layer_count) : (li = plan.nextRun(li)) {
                 l.what = .{ .layer = @intCast(li) };
                 // (the norm after the layer's last residual: the next
-                // layer's, or for one row the output's, fused with it)
-                const next: ?NextNorm = if (li + 1 < plan.layer_count)
-                    .{ .norm = plan.layers[li + 1].attn_norm, .rows = n, .out = self.s.normalized }
+                // layer's that runs, or for one row the output's, fused
+                // with it)
+                const after = plan.nextRun(li);
+                const next: ?NextNorm = if (after < plan.layer_count)
+                    .{ .norm = plan.layers[after].attn_norm, .rows = n, .out = self.s.normalized }
                 else if (output != .none and count == 1)
                     .{ .norm = plan.output_norm, .rows = 1, .out = self.out_hidden }
                 else
                     null;
-                try self.layer(&l, ly, c, n, li == 0 or !self.fused(), next);
+                try self.layer(&l, &plan.layers[li], c, n, !ran or !self.fused(), next);
+                ran = true;
             }
             l.what = .{};
             if (output != .none) {
                 // the last position's output norm (and its quantization)
-                if (!(count == 1 and self.fused())) try self.normQuant(&l, @intCast((count - 1) * h * 4), plan.output_norm, 1, self.out_hidden);
+                if (!(ran and count == 1 and self.fused())) try self.normQuant(&l, @intCast((count - 1) * h * 4), plan.output_norm, 1, self.out_hidden);
                 if (output == .logits) try self.linear(&l, try self.matrixOf(plan.output), 1, self.out_logits, plan.vocabulary_size * 4);
             }
             self.dispatches = @intCast(l.n);

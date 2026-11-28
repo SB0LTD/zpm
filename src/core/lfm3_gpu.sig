@@ -692,6 +692,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// What the kernels can run.
         fn supported(plan: *const lfm3.Plan, index: *const gguf.Index(tensor_capacity), options: Options) Error!void {
             const h = plan.hidden_size;
+            // (every layer: a plan that leaves some out is lfm3_any's and the executor's)
+            if (plan.skip != 0) return error.Unsupported;
             // (hidden widths of 1, 2, 4, 8 or 16 blocks: the row kernels' variants)
             if (h == 0 or h % kernels.QK_K != 0 or !std.math.isPowerOfTwo(h / kernels.QK_K) or h / kernels.QK_K > 16) return error.Unsupported;
             if (plan.feed_forward_size % kernels.QK_K != 0) return error.Unsupported;

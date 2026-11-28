@@ -99,9 +99,32 @@ pub const Plan = struct {
     sliding_window: u32 = 0,
     conv_kernel: u16 = 0,
     sandwich_norms: bool = false,
+    /// Layers a forward pass leaves out (bit i: layer i; ShortGPT's layer
+    /// removal, chosen by Block Influence): each is the identity on the
+    /// residual stream, its norms, mixer and FFN not run and its KV rows or
+    /// convolution state not written. In the plan, not a backend's options,
+    /// so every path that reads it (lfm3_executor, lfm3_any) leaves out the
+    /// same layers: a cache filled with one mask is read on with the same
+    /// one, whichever path takes the next call. A cache is used with one
+    /// mask: a layer left out leaves its rows in the cache as they were.
+    /// Paths that do not leave layers out refuse a plan that asks it.
+    skip: u64 = 0,
 
     pub fn queryWidth(self: *const Plan) usize {
         return @as(usize, self.head_count) * self.head_size;
+    }
+
+    /// Whether a forward pass runs layer `li` (skip).
+    pub fn runs(self: *const Plan, li: usize) bool {
+        return li >= 64 or (self.skip >> @intCast(li)) & 1 == 0;
+    }
+
+    /// The first layer after `li` (null: from the first) that runs
+    /// (layer_count: none).
+    pub fn nextRun(self: *const Plan, li: ?usize) usize {
+        var n: usize = if (li) |x| x + 1 else 0;
+        while (n < self.layer_count and !self.runs(n)) n += 1;
+        return n;
     }
 };
 

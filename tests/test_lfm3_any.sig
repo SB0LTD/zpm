@@ -442,6 +442,212 @@ test "...on the emulated Adreno as the Surface runs it: its Caps, f32 subnormals
     _ = try followTheCpu(.adreno_hw, 1e-4, false);
 }
 
+// ── Layers left out (Plan.skip) and Block Influence ─────────────────────────
+
+/// The cache rows a layer owns: its KV block (attention) or its conv
+/// state's rows (short conv) are all zero.
+fn layerRowsZero(plan: *const lfm3.Plan, c: *const executor.Cache, li: usize) bool {
+    const ly = &plan.layers[li];
+    if (ly.kind == .attention) {
+        const block = 2 * @as(usize, plan.max_kv_head_count) * c.context * plan.head_size;
+        for (c.kv[@as(usize, ly.slot) * block ..][0..block]) |v| if (v != 0) return false;
+    } else {
+        const rows = (@as(usize, plan.conv_kernel) - 1) * plan.hidden_size;
+        for (c.conv[@as(usize, ly.slot) * rows ..][0..rows]) |v| if (v != 0) return false;
+    }
+    return true;
+}
+
+/// With `mask` left out: a prompt of 11 and decode steps on the GPU and the
+/// CPU executor, logits compared at every step (within `tolerance`); the
+/// rows of the layers left out unwritten on both sides; the CPU then takes
+/// over from the GPU's state and agrees; and the mask changes the logits.
+fn skipFollows(which: Device, mask: u64, tolerance: f64) !f64 {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const src = fixture.source();
+    const gpu_src = if (which == .discrete) fixture.readOnly() else src;
+    const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
+    // (the whole model's logits for the prompt, to see the mask matter)
+    var whole: [VOCAB]f32 = undefined;
+    {
+        var cc = cpuCache(CONTEXT);
+        _ = try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &cc, .{ .tokens = &prompt }, .logits, .{});
+        @memcpy(&whole, cpu_work.logits[0..VOCAB]);
+    }
+    plan.skip = mask;
+    defer plan.skip = 0;
+    const d = makeDevice(which);
+    var backend = Backend.init(d, plan, &fixture.index, gpu_src, .{ .max_batch = 16, .attention_tokens = 8 }, &work) catch |e| {
+        std.debug.print("init on {s}: {s}\n", .{ @tagName(which), @errorName(e) });
+        return e;
+    };
+    defer backend.deinit();
+    var gc = try backend.newCache(CONTEXT);
+    defer backend.freeCache(&gc);
+    var ccache = cpuCache(CONTEXT);
+    var token = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &prompt }, .logits, .{})).?;
+    const gtok = (backend.forward(&gc, .{ .tokens = &prompt }, .logits) catch |e| return failure(&backend, e)).?;
+    var differs = false;
+    for (whole, cpu_work.logits[0..VOCAB]) |a, b| differs = differs or a != b;
+    try std.testing.expect(differs);
+    var worst = try compare(0, cpu_work.logits[0..VOCAB], backend.logits(), tolerance);
+    try std.testing.expectEqual(token, gtok);
+    for (1..6) |step| {
+        const next = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{token} }, .logits, .{})).?;
+        const gnext = (backend.forward(&gc, .{ .tokens = &.{token} }, .logits) catch |e| return failure(&backend, e)).?;
+        worst = @max(worst, try compare(step, cpu_work.logits[0..VOCAB], backend.logits(), tolerance));
+        try std.testing.expectEqual(next, gnext);
+        token = next;
+    }
+    // The rows of the layers left out: never written, on either side.
+    backend.toCpu(&gc);
+    for (0..plan.layer_count) |li| {
+        const left_out = !plan.runs(li);
+        try std.testing.expectEqual(left_out, layerRowsZero(plan, &ccache, li));
+        try std.testing.expectEqual(left_out, layerRowsZero(plan, &gc.cpu, li));
+    }
+    // The CPU on the GPU's state, and the GPU again after it.
+    const model = if (which == .discrete) src else backend.source();
+    const cpu_on_gpu_state = (try executor.forwardInput(CAPACITY, LIMITS, model, &fixture.index, plan, &unpacked, &cpu_work, &gc.cpu, .{ .tokens = &.{token} }, .logits, .{})).?;
+    var logits_a: [VOCAB]f32 = undefined;
+    @memcpy(&logits_a, cpu_work.logits[0..VOCAB]);
+    const cpu_alone = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{token} }, .logits, .{})).?;
+    try std.testing.expectEqual(cpu_alone, cpu_on_gpu_state);
+    worst = @max(worst, try compare(99, cpu_work.logits[0..VOCAB], &logits_a, tolerance));
+    const gagain = (backend.forward(&gc, .{ .tokens = &.{cpu_alone} }, .logits) catch |e| return failure(&backend, e)).?;
+    const cagain = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{cpu_alone} }, .logits, .{})).?;
+    try std.testing.expectEqual(cagain, gagain);
+    worst = @max(worst, try compare(100, cpu_work.logits[0..VOCAB], backend.logits(), tolerance));
+    return worst;
+}
+
+test "layers left out (Plan.skip): the GPU follows the CPU executor bit for bit through a prompt and decode steps, each kind left out, their cache rows unwritten" {
+    // (a conv layer, the full attention one, the sliding one, two side by
+    // side, all but one, all four: the output norm of the embeddings; the
+    // CPU's bits, as with every layer)
+    const masks = [_]u64{ 0b0001, 0b0010, 0b1000, 0b0110, 0b1011, 0b1111 };
+    for (masks) |mask| {
+        for ([_]Device{ .ideal, .discrete, .unfused }) |which| _ = try skipFollows(which, mask, 0);
+    }
+}
+
+test "the executor and a plan that leaves layers out: a seen pass (d1's) too, and the other GPU paths refuse it" {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    plan.skip = 0b0010;
+    defer plan.skip = 0;
+    try std.testing.expect(plan.runs(0) and !plan.runs(1) and plan.runs(2));
+    try std.testing.expectEqual(@as(usize, 0), plan.nextRun(null));
+    try std.testing.expectEqual(@as(usize, 2), plan.nextRun(0));
+    plan.skip = 0b1111;
+    try std.testing.expectEqual(@as(usize, LAYERS), plan.nextRun(null));
+    plan.skip = 0b0010;
+    // A seen pass on the GPU with layer 1 (the full attention) left out:
+    // the CPU's forwardSees rows.
+    const src = fixture.source();
+    const tokens = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 };
+    const groups = [_]u8{ 0, 0, 0, 1, 1, 1, 2, 2, 2, 2 };
+    const sees = executor.Sees{ .state = 3, .group = &groups };
+    var cc = cpuCache(CONTEXT);
+    _ = try executor.forwardSees(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &cc, &tokens, .none, &sees, .{});
+    var backend = try Backend.init(makeDevice(.ideal), plan, &fixture.index, src, .{ .max_batch = 16, .attention_tokens = 8 }, &work);
+    defer backend.deinit();
+    var gc = try backend.newCache(CONTEXT);
+    defer backend.freeCache(&gc);
+    backend.forwardSees(&gc, &tokens, &sees) catch |e| return failure(&backend, e);
+    var rows: [2 * HIDDEN]f32 = undefined;
+    try backend.residualRows(&gc, &.{ 2, 9 }, &rows);
+    _ = try compare(0, cpu_work.hidden[2 * HIDDEN ..][0..HIDDEN], rows[0..HIDDEN], 1e-4);
+    _ = try compare(1, cpu_work.hidden[9 * HIDDEN ..][0..HIDDEN], rows[HIDDEN..], 1e-4);
+    backend.toCpu(&gc);
+    try std.testing.expect(layerRowsZero(plan, &gc.cpu, 1));
+    try std.testing.expect(!layerRowsZero(plan, &gc.cpu, 3));
+}
+
+/// The CPU executor's residual rows after the layers up to `last` that
+/// `mask` runs (null: none, the embeddings), for `prompt` from a fresh
+/// cache, into `out`.
+fn cpuRowsAfter(mask: u64, last: ?usize, prompt: []const u32, out: []f32) !void {
+    const plan = &fixture.plan;
+    const keep = plan.skip;
+    defer plan.skip = keep;
+    var later: u64 = 0;
+    for ((if (last) |l| l + 1 else 0)..LAYERS) |li| later |= @as(u64, 1) << @intCast(li);
+    plan.skip = mask | later;
+    var cc = cpuCache(CONTEXT);
+    _ = try executor.forwardInput(CAPACITY, LIMITS, fixture.source(), &fixture.index, plan, &unpacked, &cpu_work, &cc, .{ .tokens = prompt }, .none, .{});
+    @memcpy(out, cpu_work.hidden[0..out.len]);
+}
+
+/// Options.influence through a prompt (against cos of the CPU's rows before
+/// and after each layer, the layers up to it run from a fresh cache) and
+/// decode steps (a row each), with `mask` left out: the logits unchanged by
+/// the measuring.
+fn influenceFollows(which: Device, mask: u64) !void {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const src = fixture.source();
+    const gpu_src = if (which == .discrete) fixture.readOnly() else src;
+    const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6 };
+    const n = prompt.len;
+    // The CPU's rows before and after each layer that runs.
+    var want: [LAYERS]f64 = @splat(0);
+    var before: [n * HIDDEN]f32 = undefined;
+    var after: [n * HIDDEN]f32 = undefined;
+    try cpuRowsAfter(mask, null, &prompt, &before);
+    for (0..LAYERS) |li| {
+        if ((mask >> @intCast(li)) & 1 != 0) continue;
+        try cpuRowsAfter(mask, li, &prompt, &after);
+        for (0..n) |r| want[li] += any.cosine(before[r * HIDDEN ..][0..HIDDEN], after[r * HIDDEN ..][0..HIDDEN]);
+        before = after;
+    }
+    plan.skip = mask;
+    defer plan.skip = 0;
+    var inf = any.Influence{};
+    var backend = try Backend.init(makeDevice(which), plan, &fixture.index, gpu_src, .{ .max_batch = 16, .attention_tokens = 8, .influence = &inf }, &work);
+    defer backend.deinit();
+    var gc = try backend.newCache(CONTEXT);
+    defer backend.freeCache(&gc);
+    var ccache = cpuCache(CONTEXT);
+    var token = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &prompt }, .logits, .{})).?;
+    const gtok = (backend.forward(&gc, .{ .tokens = &prompt }, .logits) catch |e| return failure(&backend, e)).?;
+    try std.testing.expectEqual(token, gtok);
+    _ = try compare(0, cpu_work.logits[0..VOCAB], backend.logits(), 1e-4);
+    for (0..LAYERS) |li| {
+        const runs = plan.runs(li);
+        try std.testing.expectEqual(@as(u64, if (runs) n else 0), inf.rows[li]);
+        if (!runs) continue;
+        if (!(@abs(inf.cos_sum[li] - want[li]) <= 1e-6 * @as(f64, @floatFromInt(n)))) {
+            std.debug.print("{s}, mask {b}: layer {d}: GPU cos sum {d}, the CPU's rows {d}\n", .{ @tagName(which), mask, li, inf.cos_sum[li], want[li] });
+            return error.TestUnexpectedResult;
+        }
+        const bi = inf.of(li).?;
+        try std.testing.expect(bi >= 0 and bi <= 2);
+    }
+    // Decode steps: a row each, the logits as the CPU's.
+    for (1..4) |step| {
+        const next = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{token} }, .logits, .{})).?;
+        const gnext = (backend.forward(&gc, .{ .tokens = &.{token} }, .logits) catch |e| return failure(&backend, e)).?;
+        _ = try compare(step, cpu_work.logits[0..VOCAB], backend.logits(), 1e-4);
+        try std.testing.expectEqual(next, gnext);
+        token = next;
+    }
+    for (0..LAYERS) |li| try std.testing.expectEqual(@as(u64, if (plan.runs(li)) n + 3 else 0), inf.rows[li]);
+    std.debug.print("{s}, mask {b}: BI", .{ @tagName(which), mask });
+    for (0..LAYERS) |li| if (inf.of(li)) |b| std.debug.print(" {d}:{d:.5}", .{ li, b });
+    std.debug.print("\n", .{});
+}
+
+test "Block Influence (Options.influence): each layer's cos(h_in, h_out) as the CPU's rows give it, a row a position; layers left out add none" {
+    for ([_]Device{ .ideal, .discrete }) |which| {
+        try influenceFollows(which, 0);
+        try influenceFollows(which, 0b0100);
+    }
+    try std.testing.expectEqual(@as(f64, 1), any.cosine(&.{ 1, 2 }, &.{ 2, 4 }));
+    try std.testing.expectEqual(@as(f64, 0), any.cosine(&.{ 1, 0 }, &.{ 0, 3 }));
+}
+
 // ── A pass with a visibility rule (d1's sets) ───────────────────────────────
 
 const SEEN_TOKENS = 80;

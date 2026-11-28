@@ -383,7 +383,9 @@ fn forwardMasked(
         },
     }
 
-    for (plan.layers[0..plan.layer_count]) |*layer| {
+    for (plan.layers[0..plan.layer_count], 0..) |*layer, li| {
+        // (a layer the plan leaves out: the identity, nothing of the cache written)
+        if (!plan.runs(li)) continue;
         const operator_norm = NormQuantizeTask{
             .input = work.hidden[0 .. count * hidden],
             .weight = try vectorView(source, index, layer.attn_norm, hidden),
