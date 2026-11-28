@@ -2216,6 +2216,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (c.is("record")) {
                         try c.advance();
                         typed = .{ .spec = .{ .ty = .record, .typmod = -1 }, .end = c.start() };
+                    } else if (try self.host.routinePercentType(self.source, c.start())) |copied| {
+                        // %ROWTYPE / %TYPE (B11 wave 6, records lane).
+                        typed = copied;
                     } else if (self.host.routineType(self.source, c.start())) |builtin| {
                         typed = builtin;
                     } else |err| {

@@ -640,6 +640,9 @@ pub const Error = error{
     /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
     /// DATABASE, has_database_privilege; privileges lane, wave 6).
     DatabaseNotFound,
+    /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
+    /// wave 6, records lane).
+    AmbiguousAlias,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent

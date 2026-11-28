@@ -110,6 +110,7 @@ const information_schema_rows = @import("sql/information_schema_rows.sig");
 const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
+const row_types = @import("sql/row_types.sig");
 const numeric_module = @import("sql/numeric.sig");
 const temporal_module = @import("sql/temporal.sig");
 const tzif_module = @import("sql/tzif.sig");
@@ -317,6 +318,9 @@ pub fn Database(comptime config: Config) type {
         pub const index_node_words = S.node_words;
         pub const integralRowWords = S.integralRowWords;
         pub const ReplayScratch = C.Scratch;
+        /// Table row type layouts held at once (records lane, B11 wave 6).
+        const row_layout_ring = 4;
+        const row_layout_bytes = config.columns * (1 + config.name_bytes + 8);
         pub const BaseSnapshot = base_snapshot.Image(config, Self);
         pub const PreparedWal = two_phase;
         pub const Snapshot = storage.Snapshot;
@@ -2101,6 +2105,11 @@ pub fn Database(comptime config: Config) type {
         locks: L = .{},
         /// Table OIDs are first_oid + counter; never reused while committed.
         oid_counter: u32 = 0,
+        /// Table row type layouts the composite layout hook writes (B11
+        /// wave 6, records lane): a small ring, rebuilt on every lookup.
+        row_layouts: [row_layout_ring][row_layout_bytes]u8 = undefined,
+        row_layout_oids: [row_layout_ring]u32 = @splat(0),
+        row_layout_next: u8 = 0,
         /// Constraint OIDs have their own catalog namespace.
         next_constraint_oid: u32 = change_log.first_oid,
         next_default_oid: u32 = change_log.first_oid,
@@ -2719,6 +2728,8 @@ pub fn Database(comptime config: Config) type {
         fn copyState(self: *Self, source: *const Self) void {
             if (self == source) return;
             self.oid_counter = source.oid_counter;
+            self.row_layout_oids = @splat(0);
+            self.row_layout_next = 0;
             self.next_constraint_oid = source.next_constraint_oid;
             self.next_default_oid = source.next_default_oid;
             self.csn = source.csn;
@@ -4479,7 +4490,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
             const schema = &self.schemas[index];
             schema.* = .{ .live = true, .pending_create = true, .creator = slot, .oid = change_log.first_oid + self.oid_counter, .owner = owner, .private_usage = self.dialect == .postgres, .name = name };
             self.oid_counter += 1;
@@ -4788,7 +4799,7 @@ pub fn Database(comptime config: Config) type {
         fn objectInsert(self: *Self, slot: u16, value: *O.Object, fresh_oid: bool, snap: Snapshot) Error!usize {
             const index = try self.catalog_objects.allocate(self.horizon());
             if (fresh_oid) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
                 value.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             }
@@ -6391,7 +6402,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
-            if (self.oid_counter > 0xffffffff - change_log.first_oid - width) return error.TableCapacity;
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
@@ -6537,6 +6548,74 @@ pub fn Database(comptime config: Config) type {
             };
             if (!self.privilegedRole(snap) and !self.ownsType(source, snap) and !self.ownsType(destination, snap)) return error.InsufficientPrivilege;
             try self.dropObject(slot, .cast, index, snap);
+        }
+
+        /// Whether a live table other than `except` (and none this
+        /// transaction is dropping) has a column of row type `oid` (B11
+        /// wave 6, records lane).
+        fn rowTypeColumnUsed(self: *const Self, slot: u16, oid: u32, except: usize) bool {
+            const tx = &self.txs[slot];
+            for (&self.tables, 0..) |*table, index| {
+                if (!table.live or index == except) continue;
+                if (table.pending_drop) {
+                    const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
+                        if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;
+                    } else false;
+                    if (dropped_here) continue;
+                }
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.data_type == .record and column.typmod == @as(i64, oid)) return true;
+                }
+            }
+            return false;
+        }
+
+        /// ALTER TABLE and the table's row type (B11 wave 6, records lane):
+        /// a column of another table storing it keeps its fields, so adding,
+        /// dropping or retyping a column is 0A000 then (PostgreSQL refuses
+        /// ALTER COLUMN TYPE and reshapes the stored values for the others);
+        /// a new column may not contain the row type itself (42P16).
+        noinline fn checkRowTypeAlter(self: *const Self, slot: u16, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            if (!row_types.hasRowType(source.relkind)) return;
+            const row_type = row_types.rowTypeOf(source.oid);
+            for (alter.columns[0..alter.count]) |*column| {
+                if (column.data_type != .record or column.typmod <= 0) continue;
+                if (try self.rowTypeReaches(@intCast(column.typmod), row_type, snap)) return error.InvalidTableDefinition;
+            }
+            var reshaped = alter.count != source.column_count;
+            if (!reshaped) for (alter.columns[0..alter.count], source.columns[0..source.column_count]) |*new, *old| {
+                if (new.data_type != old.data_type or new.typmod != old.typmod) reshaped = true;
+            };
+            if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) return error.UnsupportedStatement;
+        }
+
+        /// Whether row type `from` is `target` or holds a field that
+        /// (transitively) is: a bounded walk over composite and table row
+        /// types (54001 beyond its queue).
+        fn rowTypeReaches(self: *const Self, from: u32, wanted: u32, snap: Snapshot) Error!bool {
+            var queue: [32]u32 = undefined;
+            var count: usize = 1;
+            var next: usize = 0;
+            queue[0] = from;
+            while (next < count) : (next += 1) {
+                const oid = queue[next];
+                if (oid == wanted) return true;
+                var fields: row_types.Fields(V.Column) = undefined;
+                if (self.rowTypeTable(oid, snap)) |table_slot| {
+                    const table = &self.tables[table_slot];
+                    fields = .ofColumns(table.columns[0..table.column_count]);
+                } else if (self.catalog_objects.byOid(.composite_type, oid, snap)) |index| {
+                    fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
+                } else continue;
+                while (fields.next()) |field| {
+                    if (types.typeFromOid(field.oid) != null) continue;
+                    if (std.mem.indexOfScalar(u32, queue[0..count], field.oid) != null) continue;
+                    if (count == queue.len) return error.StatementTooComplex;
+                    queue[count] = field.oid;
+                    count += 1;
+                }
+            }
+            return false;
         }
 
         /// Whether a live table has a column of composite type `oid` (B11
@@ -10904,7 +10983,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
             const seq = &self.seqs[index];
             Q.init(seq, change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
             seq.namespace = namespace;
@@ -11299,20 +11378,63 @@ pub fn Database(comptime config: Config) type {
         /// lane), under the latest committed catalog and the statement's
         /// own changes.
         fn compositeLayoutHook(ptr: *anyopaque, oid: u32) ?[]const u8 {
-            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const self: *Self = @ptrCast(@alignCast(ptr));
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
+            if (row_types.relationOfRowType(oid)) |relation| return self.tableRowLayout(relation, snap);
             const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
             return self.catalog_objects.items[index].compositeFields().bytes;
+        }
+
+        /// A table's row type fields (B11 wave 6, records lane), written
+        /// into the layout ring: the slot already holding this type, else
+        /// the next one.
+        fn tableRowLayout(self: *Self, relation: u32, snap: Snapshot) ?[]const u8 {
+            const slot = self.visibleTableSlot(relation, snap) orelse return null;
+            const table = &self.tables[slot];
+            if (!row_types.hasRowType(table.relkind)) return null;
+            const oid = row_types.rowTypeOf(relation);
+            const ring = for (self.row_layout_oids, 0..) |held, index| {
+                if (held == oid) break index;
+            } else blk: {
+                const index = self.row_layout_next;
+                self.row_layout_next = @intCast((index + 1) % row_layout_ring);
+                break :blk index;
+            };
+            self.row_layout_oids[ring] = oid;
+            return row_types.writeLayout(table.columns[0..table.column_count], &self.row_layouts[ring]) catch null;
         }
 
         /// regtype input of a user type (domain, enum, composite type):
         /// `name` searches the path, `schema.name` that schema.
         fn postgresTypeOid(ptr: *anyopaque, input: []const u8) Error!?u32 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, input, " \t\r\n");
+            // `name[]`: the array type over a user type or a table's row
+            // type (B11 wave 6, records lane).
+            if (trimmed.len > 2 and std.mem.endsWith(u8, trimmed, "[]")) {
+                const element = (try postgresTypeOid(ptr, trimmed[0 .. trimmed.len - 2])) orelse return null;
+                return arrayTypeOid(element);
+            }
+            if (try self.namedTypeOid(trimmed)) |oid| return oid;
+            // `_name`: an array type's own name.
+            if (trimmed.len > 1 and trimmed[0] == '_') {
+                const element = (try self.namedTypeOid(trimmed[1..])) orelse return null;
+                return arrayTypeOid(element);
+            }
+            return null;
+        }
+
+        /// The array type over user type or row type `element`.
+        fn arrayTypeOid(element: u32) ?u32 {
+            if (row_types.relationOfRowType(element)) |relation| return row_types.arrayTypeOf(relation);
+            if (row_types.relationOfArrayType(element) != null) return null;
+            return element + 1;
+        }
+
+        fn namedTypeOid(self: *const Self, raw: []const u8) Error!?u32 {
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
-            const raw = std.mem.trim(u8, input, " \t\r\n");
             var dot: ?usize = null;
             var quoted = false;
             for (raw, 0..) |byte, index| {
@@ -11332,8 +11454,30 @@ pub fn Database(comptime config: Config) type {
                 for (kinds) |kind| {
                     if (self.catalog_objects.byName(kind, namespace, name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
                 }
+                if (self.tableRowTypeSlot(namespace, name.slice(), snap)) |slot| return row_types.rowTypeOf(self.tables[slot].oid);
             }
             return null;
+        }
+
+        /// The table or view slot named `name` in `namespace` whose row
+        /// type a type name denotes (B11 wave 6, records lane).
+        fn tableRowTypeSlot(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) ?usize {
+            const found = self.catalog.findIn(namespace, name, snap) orelse return null;
+            if (found.kind == 'S' or !row_types.hasRowType(self.tables[found.slot].relkind)) return null;
+            return found.slot;
+        }
+
+        /// A type of that name in `namespace`: a user type or a table's row type.
+        fn typeNameTaken(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) bool {
+            return self.catalog_objects.userTypeNameTaken(namespace, name, snap) or self.tableRowTypeSlot(namespace, name, snap) != null;
+        }
+
+        /// The visible table or view whose row type `oid` is.
+        fn rowTypeTable(self: *const Self, oid: u32, snap: Snapshot) ?usize {
+            const relation = row_types.relationOfRowType(oid) orelse return null;
+            const slot = self.visibleTableSlot(relation, snap) orelse return null;
+            if (!row_types.hasRowType(self.tables[slot].relkind)) return null;
+            return slot;
         }
 
         fn postgresTypeName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
@@ -11343,22 +11487,36 @@ pub fn Database(comptime config: Config) type {
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
             const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type };
+            var name: []const u8 = undefined;
+            var home: u32 = undefined;
+            var array = false;
             const found = for (kinds) |kind| {
                 if (self.catalog_objects.byOid(kind, oid, snap)) |index| break index;
-            } else return null;
-            const object = &self.catalog_objects.items[found];
-            const name = object.name.slice();
+            } else null;
+            if (found) |index| {
+                const object = &self.catalog_objects.items[index];
+                name = object.name.slice();
+                home = object.target;
+            } else {
+                // A table's row type or its array (B11 wave 6, records lane).
+                const row_oid = if (row_types.relationOfArrayType(oid)) |relation| row_types.rowTypeOf(relation) else oid;
+                const slot = self.rowTypeTable(row_oid, snap) orelse return null;
+                name = self.tables[slot].name.slice();
+                home = self.tables[slot].namespace;
+                array = row_oid != oid;
+            }
             var path: [routine_path_capacity]u32 = undefined;
             const count = self.routinePath(snap, &path);
             const first = for (path[0..count]) |namespace| {
-                if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) break namespace;
+                if (self.typeNameTaken(namespace, name, snap)) break namespace;
             } else null;
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
-            if (first == null or first.? != object.target) {
-                writer.ident(self.namespaceName(object.target));
+            if (first == null or first.? != home) {
+                writer.ident(self.namespaceName(home));
                 writer.add(".");
             }
             writer.ident(name);
+            if (array) writer.add("[]");
             if (writer.shortened) return error.TextCapacity;
             return writer.len;
         }
@@ -11781,6 +11939,8 @@ pub fn Database(comptime config: Config) type {
                 .populated = table.populated,
                 .owner = self.catalog_objects.owner(table.oid, snapshot),
                 .acl = if (include_acl) try self.relationAcl(table.oid, snapshot) else .null_value,
+                // Every table and view has a row type (records lane).
+                .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
@@ -12317,6 +12477,27 @@ pub fn Database(comptime config: Config) type {
                     else => unreachable,
                 }
                 try sink.add(&.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+            }
+            try self.tableRowTypeRows(snapshot, sink);
+        }
+
+        /// The row type and its array type of every visible table and view
+        /// (B11 wave 6, records lane; OIDs derived as row_types.sig says).
+        noinline fn tableRowTypeRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (!row_types.hasRowType(table.relkind)) continue;
+                const row_type = row_types.rowTypeOf(table.oid);
+                const owner = self.catalog_objects.owner(table.oid, snapshot);
+                try sink.add(&.{ intCell(row_type), nameCell(table.name.slice()), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(row_types.arrayTypeOf(table.oid)), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(owner), intCell(-1), boolCell(false), intCell(table.oid), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+                var array_name: [64]u8 = undefined;
+                array_name[0] = '_';
+                const kept = @min(table.name.len, 62);
+                @memcpy(array_name[1..][0..kept], table.name.slice()[0..kept]);
+                try sink.add(&.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(array_name[0 .. kept + 1]), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
             }
         }
 
@@ -13528,7 +13709,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
@@ -13575,7 +13756,7 @@ pub fn Database(comptime config: Config) type {
             }
             // Indexes copied by LIKE ... INCLUDING INDEXES take their OIDs.
             for (table.indexes[0..table.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -13690,6 +13871,12 @@ pub fn Database(comptime config: Config) type {
                     alter.constraint_count = kept;
                     try self.alterTable(slot, &alter, snap);
                 }
+            }
+            // Its row type outlives no column, routine or cast (B11 wave 6,
+            // records lane); CASCADE over them is not provided (0A000).
+            if (row_types.hasRowType(table.relkind)) {
+                const row_type = row_types.rowTypeOf(table.oid);
+                if (self.rowTypeColumnUsed(slot, row_type, index) or self.routineUsesType(row_type, snap)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             // Owned identity sequences go with the table (DROP ... CASCADE of
             // the dependency), encoded before the table.
@@ -13806,6 +13993,7 @@ pub fn Database(comptime config: Config) type {
             if (!types.same(alter.name.slice(), source.name.slice())) {
                 try self.checkRelationTypeName(slot, source.namespace, alter.name.slice(), snap);
             }
+            try self.checkRowTypeAlter(slot, source, alter, snap);
             // ATTACH / DETACH PARTITION lock the partitioned table first (ddl-dml).
             if (alter.partition_parent) |parent| try self.lockTable(slot, parent, if (alter.attach) .share_update_exclusive else .access_exclusive);
             try self.lockTable(slot, alter.table, .access_exclusive);
@@ -13897,7 +14085,7 @@ pub fn Database(comptime config: Config) type {
             // CREATE INDEX: OIDs are taken last, so a failed statement
             // leaves the counter as it was (abort restores a tail OID).
             for (copy.indexes[0..copy.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -17664,6 +17852,47 @@ pub fn Database(comptime config: Config) type {
             return .{ .oid = oid, .end = cursor.start() };
         }
 
+        /// A PL/pgSQL DECLARE type copied from the catalog (B11 wave 6,
+        /// records lane): `name%ROWTYPE` (a table's, view's or composite
+        /// type's row type; 42P01 when there is none) and
+        /// `table.column%TYPE` (42703 without the column), either schema
+        /// qualified. Null for anything else.
+        pub fn routinePercentType(self: *Self, source: []const u8, start: usize) Error!?P.TypeAt {
+            var cursor = try R.Cursor.init(source, start);
+            var names: [3]Name = undefined;
+            names[0] = cursor.identifier() catch return null;
+            var count: usize = 1;
+            while (cursor.symbol(.dot)) {
+                if (count == names.len) return null;
+                try cursor.advance();
+                names[count] = cursor.identifier() catch return null;
+                count += 1;
+            }
+            if (!try cursor.takeSymbol(.percent)) return null;
+            const snap = self.routine_snap;
+            if (try cursor.take("rowtype")) {
+                if (count > 2) return error.Syntax;
+                var user: R.UserType = .{ .name = names[count - 1] };
+                if (count == 2) {
+                    user.has_schema = true;
+                    user.schema = names[0];
+                }
+                const oid = (try self.userCompositeOid(&user, snap)) orelse return error.TableNotFound;
+                return .{ .spec = .{ .ty = .record, .typmod = @intCast(oid) }, .end = cursor.start() };
+            }
+            if (!try cursor.take("type") or count < 2) return null;
+            const column_name = names[count - 1];
+            var table_name: R.TableName = .{ .name = names[count - 2] };
+            if (count == 3) table_name.schema = names[0];
+            const table_index = try self.namedTable(&table_name, snap);
+            const table = &self.tables[table_index];
+            for (table.columns[0..table.column_count]) |*column| {
+                if (!types.same(column.name.slice(), column_name.slice())) continue;
+                return .{ .spec = .{ .ty = types.typeOfData(column.data_type), .typmod = column.typmod }, .end = cursor.start() };
+            }
+            return error.ColumnNotFound;
+        }
+
         pub fn routineType(self: *Self, source: []const u8, start: usize) Error!P.TypeAt {
             return P.parseTypeAt(source, start, &self.workspace.nodes);
         }
@@ -18330,7 +18559,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn takeOid(self: *Self) Error!u32 {
-            if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
             const oid = change_log.first_oid + self.oid_counter;
             self.oid_counter += 1;
             return oid;
@@ -18521,7 +18750,13 @@ pub fn Database(comptime config: Config) type {
             var path: [routine_path_capacity]u32 = undefined;
             const count = try self.routineSearch(user.has_schema, user.schema, snap, &path);
             for (path[0..count]) |namespace| {
-                if (!self.catalog_objects.userTypeNameTaken(namespace, name, snap)) continue;
+                if (!self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
+                    // A table's or view's row type (B11 wave 6, records lane).
+                    const slot = self.tableRowTypeSlot(namespace, name, snap) orelse continue;
+                    const table = &self.tables[slot];
+                    if (depended and table.pending_drop) return error.SerializationFailure;
+                    return row_types.rowTypeOf(table.oid);
+                }
                 const index = self.catalog_objects.byName(.composite_type, namespace, name, snap) orelse return error.UnsupportedStatement;
                 const object = &self.catalog_objects.items[index];
                 if (depended and object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;

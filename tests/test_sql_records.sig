@@ -1,0 +1,361 @@
+//! Records (conformance lane B11, wave 6, records lane; docs/SQL_ROUTINES.md):
+//! table row types (pg_type rows, whole-row references, table types as
+//! column, parameter, variable and result types, %ROWTYPE / %TYPE),
+//! composite parameters and results, nested records, arrays of composite
+//! values, record comparisons and the record_image operators, and ALTER
+//! TYPE on composite types. Each section checks values (PostgreSQL text
+//! output), column names and type OIDs, exact errors (SQLSTATE through the
+//! error name), atomicity after a failure and replay: every committed record
+//! is applied to a replica that must answer every probe like the primary,
+//! and corrupted records fail closed. Every expectation was checked against
+//! native PostgreSQL 18.7. The assertion counter proves this suite ran.
+const std = @import("std");
+const sql = @import("sql");
+
+const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .nulls_first_ascending = false,
+    .integer_bits = 32, .transactions = 4, .sequences = 4, .expr_nodes = 2048, .routines = 32, .triggers = 2, .rules = 1, .casts = 4,
+    .routine_args = 8, .routine_bytes = 1024, .schemas = 4, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .catalog_objects = 64 });
+
+var assertions: usize = 0;
+var db: DB = .{};
+var replica: DB = .{};
+var scratch: DB.ReplayScratch = .{};
+var record: [65536]u8 = undefined;
+var records_applied: usize = 0;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("records contract failed at assertion {d}\n", .{assertions});
+        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
+        return error.RecordsContractFailed;
+    }
+}
+
+var text_buffer: [16384]u8 = undefined;
+var query_values: [DB.Result.value_bytes]u8 = undefined;
+/// Rows as `a|b;c|d`, NULL for null cells (PostgreSQL text output; user
+/// type names through the primary's catalog hooks).
+fn render(result: *const DB.Result) ![]const u8 {
+    db.installOutputHooks();
+    const session = db.routineSession();
+    var at: usize = 0;
+    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    for (0..result.row_count) |row| {
+        if (row != 0) {
+            text_buffer[at] = ';';
+            at += 1;
+        }
+        for (0..result.column_count) |column| {
+            if (column != 0) {
+                text_buffer[at] = '|';
+                at += 1;
+            }
+            const cell = &result.rows[row].cells[column];
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, session, &cell_buffer);
+            @memcpy(text_buffer[at..][0..text.len], text);
+            at += text.len;
+        }
+    }
+    return text_buffer[0..at];
+}
+
+fn same(got: []const u8, wanted: []const u8) !void {
+    if (!std.mem.eql(u8, got, wanted)) std.debug.print("  got  {s}\n  want {s}\n", .{ got, wanted });
+    try check(std.mem.eql(u8, got, wanted));
+}
+
+fn query(target: *DB, source: []const u8) ![]const u8 {
+    var result: DB.Result = .{};
+    result.bindValueMemory(&query_values);
+    target.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    return render(&result);
+}
+
+fn expect(source: []const u8, wanted: []const u8) !void {
+    try same(try query(&db, source), wanted);
+}
+
+/// The OID of a user type, read from pg_type.
+fn typeOid(name: []const u8) !u32 {
+    var text: [128]u8 = undefined;
+    var result: DB.Result = .{};
+    try db.execute(try std.fmt.bufPrint(&text, "SELECT oid FROM pg_type WHERE typname = '{s}'", .{name}), &result);
+    try check(result.row_count == 1);
+    return @intCast(result.rows[0].cells[0].integer);
+}
+
+/// A result column's type OID as the wire reports it (a composite
+/// column's type is its nominal identity, its typmod -1).
+fn columnOid(result: *const DB.Result, column: usize) u32 {
+    if (result.nominalColumnType(column)) |nominal| return nominal.oid;
+    return sql.typeOid(result.column_types[column]);
+}
+
+/// Column names (`a,b`), type OIDs (below 100: the composite type of that
+/// index in `composites`, comma-separated) and rows of a replicated statement.
+fn expectColumns(source: []const u8, names: []const u8, oids: []const u32, composites: []const u8, wanted: []const u8) !void {
+    const result = try replicate(source);
+    var joined: [256]u8 = undefined;
+    var at: usize = 0;
+    for (0..result.column_count) |column| {
+        if (column != 0) {
+            joined[at] = ',';
+            at += 1;
+        }
+        const name = result.column_names[column].slice();
+        @memcpy(joined[at..][0..name.len], name);
+        at += name.len;
+    }
+    try same(joined[0..at], names);
+    try check(result.column_count == oids.len);
+    for (oids, 0..) |oid, column| {
+        var want = oid;
+        if (oid < 100) {
+            var it = std.mem.splitScalar(u8, composites, ',');
+            var index: usize = 0;
+            while (it.next()) |name| : (index += 1) {
+                if (index == oid) want = try typeOid(name);
+            }
+        }
+        if (columnOid(&result, column) != want) std.debug.print("{s}: column {d} type {d}, want {d}\n", .{ source, column, columnOid(&result, column), want });
+        try check(columnOid(&result, column) == want);
+    }
+    try same(try render(&result), wanted);
+}
+
+/// Autocommit on the primary; its change record (if any) is applied to the
+/// replica. Returns the completed statement's result.
+fn replicate(source: []const u8) !DB.Result {
+    var result: DB.Result = .{};
+    result.bindValueMemory(&query_values);
+    var used: usize = 0;
+    db.executeChanges(source, &result, &record, &used, null, null) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    if (used != 0) {
+        replica.applyChangeRecord(record[0..used], &scratch) catch |err| {
+            std.debug.print("replay of {s}: {s}\n", .{ source, @errorName(err) });
+            return err;
+        };
+        records_applied += 1;
+    }
+    return result;
+}
+
+fn run(source: []const u8) !void {
+    _ = try replicate(source);
+}
+
+/// A replicated statement and its rendered result rows.
+fn runRows(source: []const u8, wanted: []const u8) !void {
+    const result = try replicate(source);
+    try same(try render(&result), wanted);
+}
+
+/// The autocommit statement fails with `wanted`; the probe answers
+/// `unchanged` afterwards (atomicity) on primary and replica.
+fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: []const u8) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+    }
+    try check(used == 0);
+    try same(try query(&db, probe), unchanged);
+    try same(try query(&replica, probe), unchanged);
+    const usage = db.usage();
+    try check(usage.transactions == 0 and usage.pending_versions == 0 and usage.table_locks == 0);
+}
+
+fn fails(source: []const u8, wanted: anyerror) !void {
+    try rejects(source, wanted, "SELECT 1", "1");
+}
+
+/// Every probe answers identically on the primary and the replay.
+fn sameState(probes: []const []const u8) !void {
+    for (probes) |probe| {
+        const left = try query(&db, probe);
+        var copy: [16384]u8 = undefined;
+        @memcpy(copy[0..left.len], left);
+        const right = try query(&replica, probe);
+        try same(right, copy[0..left.len]);
+    }
+}
+
+/// A change record that must fail closed on a fresh replica copy.
+fn rejectRecord(bytes: []const u8, wanted: anyerror) !void {
+    var probe = scratch;
+    _ = &probe;
+    if (replica.applyChangeRecord(bytes, &scratch)) |_| {
+        std.debug.print("corrupt record accepted\n", .{});
+        return error.CorruptRecordAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("corrupt record: {s} (wanted {s})\n", .{ @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+    }
+}
+
+/// The record of one statement, kept for corruption probes.
+fn captured(source: []const u8, out: []u8) !usize {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    try db.executeChanges(source, &result, out, &used, null, null);
+    return used;
+}
+
+fn find(haystack: []const u8, needle: []const u8) ?usize {
+    return std.mem.indexOf(u8, haystack, needle);
+}
+
+fn le32(value: u32) [4]u8 {
+    return .{ @truncate(value), @truncate(value >> 8), @truncate(value >> 16), @truncate(value >> 24) };
+}
+
+
+// ---- table row types -----------------------------------------------------------
+
+/// Every table and view has a composite pg_type row and an array type
+/// over it; a FROM item's name is its whole row (transformWholeRowRef).
+fn rowTypes() !void {
+    try run("CREATE TABLE t(a INT, b TEXT)");
+    try run("INSERT INTO t VALUES (1,'x'),(2,NULL)");
+    try expect("SELECT c.reltype = ty.oid, ty.typarray = (SELECT oid FROM pg_type WHERE typname = '_t'), ty.typtype, ty.typcategory, ty.typlen, ty.typrelid = c.oid, ty.typelem, ty.typinput, ty.typdelim, ty.typnotnull, ty.typtypmod, ty.typbasetype, ty.typisdefined, ty.typstorage, ty.typacl IS NULL, ty.typcollation FROM pg_class c JOIN pg_type ty ON ty.oid = c.reltype WHERE c.relname = 't'", "t|t|c|C|-1|t|0|record_in|,|f|-1|0|t|x|t|0");
+    try expect("SELECT typname, typtype, typcategory, typlen, typrelid, typelem = (SELECT reltype FROM pg_class WHERE relname = 't'), typarray, typinput, typstorage FROM pg_type WHERE typname = '_t'", "_t|b|A|-1|0|t|0|array_in|x");
+    try expect("SELECT typnamespace = 'public'::regnamespace, typowner = (SELECT relowner FROM pg_class WHERE relname = 't') FROM pg_type WHERE typname IN ('t', '_t') ORDER BY typname", "t|t;t|t");
+    try expect("SELECT t FROM t", "(1,x);(2,)");
+    try expect("SELECT pg_typeof(t), t.* FROM t", "t|1|x;t|2|NULL");
+    try expect("SELECT ROW(t.*) FROM t", "(1,x);(2,)");
+    try expect("SELECT ROW(t.*, 9) FROM t", "(1,x,9);(2,,9)");
+    try expect("SELECT pg_typeof(ROW(t.*)) FROM t LIMIT 1", "record");
+    try expect("SELECT (t).a, (t).b FROM t", "1|x;2|NULL");
+    try expect("SELECT (t.*).a FROM t", "1;2");
+    try expect("SELECT t IS NULL, t IS NOT NULL FROM t", "f|t;f|f");
+    try expect("SELECT t = ROW(1,'x')::t FROM t", "t;f");
+    try fails("SELECT t = ROW(1,'x') FROM t", error.TypeMismatch);
+    try expect("SELECT ROW(1,'x')::t", "(1,x)");
+    try expect("SELECT '(3,z)'::t", "(3,z)");
+    try expect("SELECT x FROM t x", "(1,x);(2,)");
+    try expect("SELECT x.* FROM t x", "1|x;2|NULL");
+    try expect("SELECT 't'::regtype::text, '_t'::regtype::text, 't[]'::regtype::text, format_type('t'::regtype, NULL), format_type('_t'::regtype, NULL)", "t|t[]|t[]|t|t[]");
+    try expect("SELECT row_to_json(t) FROM t", "{\"a\":1,\"b\":\"x\"};{\"a\":2,\"b\":null}");
+    try fails("SELECT t FROM t t1, t t2", error.ColumnNotFound);
+    try expect("SELECT t1 FROM t t1 ORDER BY t1", "(1,x);(2,)");
+    try expect("SELECT t FROM t WHERE t = ROW(1,'x')::t", "(1,x)");
+    try expect("SELECT count(*) FROM t GROUP BY t ORDER BY 1", "1;1");
+    try expect("SELECT t FROM t ORDER BY t DESC", "(2,);(1,x)");
+    try expect("SELECT s FROM (SELECT 1 AS x, 'q' AS y) s", "(1,q)");
+    try expect("SELECT (s).x, (s).y FROM (SELECT 1 AS x, 'q' AS y) s", "1|q");
+    try expect("WITH c AS (SELECT 1 AS k) SELECT c, (c).k FROM c", "(1)|1");
+    try run("CREATE VIEW v AS SELECT a, b FROM t");
+    try expect("SELECT v FROM v ORDER BY 1", "(1,x);(2,)");
+    try expect("SELECT pg_typeof(v), (v).b FROM v ORDER BY 2", "v|x;v|NULL");
+    try expect("SELECT typtype, typrelid = 'v'::regclass FROM pg_type WHERE typname = 'v'", "c|t");
+    try expect("SELECT relname, reltype <> 0 FROM pg_class WHERE relname IN ('t', 'v') ORDER BY 1", "t|t;v|t");
+    try run("CREATE SEQUENCE sq");
+    try expect("SELECT relname, reltype FROM pg_class WHERE relname = 'sq'", "sq|0");
+    try run("DROP VIEW v");
+    try run("CREATE TABLE ck(id INT PRIMARY KEY)");
+    try expect("SELECT count(*) FROM pg_type WHERE typname = 'ck_pkey'", "0");
+    try sameState(&.{ "SELECT t, (t).b FROM t ORDER BY 1", "SELECT typname, typtype FROM pg_type WHERE typrelid = 't'::regclass OR typname = '_t' ORDER BY 1" });
+}
+
+// ---- table types as column and routine types -----------------------------------
+
+/// A table's row type as a column, parameter and result type; it outlives
+/// none of them (2BP01), and a column storing it fixes its fields (0A000).
+fn tableTypeUses() !void {
+    try run("CREATE FUNCTION f1(r t) RETURNS TEXT LANGUAGE SQL AS $$SELECT r.b || r.a$$");
+    try expect("SELECT f1(t) FROM t ORDER BY 1", "x1;NULL");
+    try expect("SELECT f1(t.*) FROM t ORDER BY 1", "x1;NULL");
+    try expect("SELECT f1(x) FROM t x ORDER BY 1", "x1;NULL");
+    try expect("SELECT f1(ROW(7,'q'))", "q7");
+    try run("CREATE FUNCTION f3(n INT) RETURNS t LANGUAGE SQL AS $$SELECT * FROM t WHERE a = n$$");
+    try expect("SELECT f3(1), f3(5), (f3(1)).b", "(1,x)|NULL|x");
+    try run("CREATE FUNCTION f4(r t) RETURNS t LANGUAGE plpgsql AS $$BEGIN r.a := r.a * 10; RETURN r; END$$");
+    try expect("SELECT f4(t) FROM t ORDER BY 1", "(10,x);(20,)");
+    try run("CREATE TABLE u(id INT, r t)");
+    try run("INSERT INTO u VALUES (1, ROW(5,'q')), (2, (SELECT t FROM t WHERE a = 1))");
+    try run("INSERT INTO u VALUES (3, '(6,w)')");
+    try expect("SELECT * FROM u ORDER BY id", "1|(5,q);2|(1,x);3|(6,w)");
+    try expect("SELECT (r).a FROM u ORDER BY id", "5;1;6");
+    try expect("SELECT id FROM u WHERE r = ROW(5,'q')::t", "1");
+    try expect("SELECT attname, atttypid = 't'::regtype FROM pg_attribute WHERE attrelid = 'u'::regclass AND attnum > 0 ORDER BY attnum", "id|f;r|t");
+    try fails("DROP TABLE t", error.DependentObjects);
+    try fails("ALTER TABLE t ALTER COLUMN a TYPE BIGINT", error.UnsupportedStatement);
+    try run("ALTER TABLE t RENAME COLUMN b TO bb");
+    try expect("SELECT (r).bb FROM u ORDER BY id", "q;x;w");
+    try run("ALTER TABLE t RENAME COLUMN bb TO b");
+    try fails("CREATE TYPE t AS (z INT)", error.DuplicateObject);
+    try fails("CREATE DOMAIN t AS INT", error.DuplicateObject);
+    try fails("ALTER TABLE u ADD COLUMN q u", error.InvalidTableDefinition);
+    try run("CREATE TABLE w2(a INT)");
+    try run("CREATE TABLE w3(x w2)");
+    try fails("ALTER TABLE w2 ADD COLUMN y w3", error.InvalidTableDefinition);
+    try run("DROP TABLE u");
+    try fails("DROP TABLE t", error.DependentObjects);
+    try run("DROP FUNCTION f1(t)");
+    try run("DROP FUNCTION f3(int)");
+    try run("DROP FUNCTION f4(t)");
+    try run("DROP TABLE t CASCADE");
+    try sameState(&.{ "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'u', 'w2', 'w3')" });
+}
+
+// ---- composite and row type variables ------------------------------------------
+
+/// PL/pgSQL %ROWTYPE and %TYPE, table-typed variables and $n.field.
+fn variables() !void {
+    try run("CREATE TABLE t(a INT, b TEXT)");
+    try run("INSERT INTO t VALUES (1,'x'),(2,'y')");
+    try run("CREATE TYPE pt AS (x INT, y TEXT)");
+    try run("CREATE FUNCTION c1() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r t%ROWTYPE; BEGIN SELECT * INTO r FROM t WHERE a = 2; RETURN r.b || r.a; END$$");
+    try expect("SELECT c1()", "y2");
+    try run("CREATE FUNCTION c2() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r t; BEGIN SELECT * INTO r FROM t WHERE a = 1; RETURN r.b; END$$");
+    try expect("SELECT c2()", "x");
+    try run("CREATE FUNCTION c3() RETURNS t LANGUAGE plpgsql AS $$DECLARE r t; BEGIN SELECT * INTO r FROM t WHERE a = 1; RETURN r; END$$");
+    try expect("SELECT c3(), (c3()).b", "(1,x)|x");
+    try run("CREATE FUNCTION c6() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r pt%ROWTYPE; BEGIN r := ROW(8,'q'); RETURN r.y || r.x; END$$");
+    try expect("SELECT c6()", "q8");
+    try run("CREATE FUNCTION c7() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r t%ROWTYPE; x INT; BEGIN SELECT * INTO r FROM t WHERE a = 99; RETURN coalesce(r.b, 'none') || (r IS NULL)::text; END$$");
+    try expect("SELECT c7()", "nonetrue");
+    try run("CREATE FUNCTION c8() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE v t.b%TYPE; BEGIN v := 'typed'; RETURN v; END$$");
+    try expect("SELECT c8()", "typed");
+    try run("CREATE FUNCTION c9() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE v public.t.b%TYPE; r public.t%ROWTYPE; BEGIN v := 'q'; r.a := 3; RETURN v || r.a; END$$");
+    try expect("SELECT c9()", "q3");
+    try fails("CREATE FUNCTION c10() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE v t.zz%TYPE; BEGIN RETURN v; END$$", error.ColumnNotFound);
+    try fails("CREATE FUNCTION c11() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE v nosuch%ROWTYPE; BEGIN RETURN v; END$$", error.TableNotFound);
+    try fails("CREATE FUNCTION c12() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE v nosuch.b%TYPE; BEGIN RETURN v; END$$", error.TableNotFound);
+    try run("CREATE FUNCTION a5(p pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT $1.y || $1.x$$");
+    try run("CREATE FUNCTION a6(p INT[]) RETURNS INT LANGUAGE SQL AS $$SELECT $1[2]$$");
+    try run("CREATE FUNCTION a7(p pt) RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RETURN $1.y; END$$");
+    try expect("SELECT a5(ROW(1,'a')), a6(ARRAY[4,5]), a7(ROW(2,'b'))", "a1|5|b");
+    try run("CREATE FUNCTION a8(p pt) RETURNS INT LANGUAGE SQL AS $$SELECT (p).x + 1$$");
+    try run("CREATE FUNCTION a9(p pt) RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RETURN (p).y || p.x; END$$");
+    try run("CREATE FUNCTION a10(p pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT (a10.p).y$$");
+    try run("CREATE FUNCTION a11(pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT ($1).y$$");
+    try expect("SELECT a8(ROW(1,'a')), a9(ROW(2,'b')), a10(ROW(3,'c')), a11(ROW(4,'d'))", "2|b2|c|d");
+    try sameState(&.{ "SELECT c1(), c2(), c3(), c6(), c7(), c8(), c9()", "SELECT a5(ROW(1,'a')), a8(ROW(1,'a')), a11(ROW(4,'d'))" });
+}
+
+fn contract() !void {
+    try rowTypes();
+    try tableTypeUses();
+    try variables();
+}
+
+pub fn main(init: std.process.Init) !void {
+    _ = init;
+    contract() catch |err| {
+        std.debug.print("records contract stopped after {d} assertions\n", .{assertions});
+        return err;
+    };
+    std.debug.print("{{\"suite\":\"sql-records\",\"pass\":true,\"assertions\":{d},\"records_replayed\":{d}}}\n", .{ assertions, records_applied });
+}

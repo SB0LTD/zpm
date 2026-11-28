@@ -1077,7 +1077,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
                 /// A live composite type (B11 wave 5, composite lane).
                 pub fn compositeLive(self: @This(), oid: u32) bool {
-                    return self.scratch.object_overlay.compositeLive(oid);
+                    return rowTypeLive(self.scratch, oid);
                 }
             };
         }
@@ -1089,11 +1089,19 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // A user collation of a column is live (B11 wave 6).
                 if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
                 if (column.data_type != .record) continue;
-                if (column.typmod <= 0 or !scratch.object_overlay.compositeLive(@intCast(column.typmod))) return error.ChangeRecordConflict;
+                if (column.typmod <= 0 or !rowTypeLive(scratch, @intCast(column.typmod))) return error.ChangeRecordConflict;
             }
         }
 
 
+        /// A live composite type, or the row type of a live table or view
+        /// (B11 wave 6, records lane).
+        fn rowTypeLive(scratch: *const Scratch, oid: u32) bool {
+            if (scratch.object_overlay.compositeLive(oid)) return true;
+            const relation = @import("row_types.sig").relationOfRowType(oid) orelse return false;
+            for (&scratch.tables) |*vt| if (vt.live and vt.oid == relation) return @import("row_types.sig").hasRowType(vt.relkind);
+            return false;
+        }
 
         /// Whether a live table has a column of composite type `oid`.
         fn compositeInUse(scratch: *const Scratch, oid: u32) bool {
@@ -1270,6 +1278,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         fn oidTakenIn(db: anytype, scratch: *const Scratch, oid: u32, width: u32) bool {
+            // Table row types own the OIDs from table_type_base (B11 wave
+            // 6, records lane): no record may allocate there.
+            if (!@import("row_types.sig").allocatable(oid, width)) return true;
             for (&scratch.tables) |*vt| if (vt.live) {
                 if (overlaps(vt.oid, 1, oid, width) or overlaps(S.primaryIndexAlias(vt.oid, vt.keyed, vt.primary_index_oid), 1, oid, width)) return true;
                 for (vt.index_oids[0..vt.index_count]) |index_oid| if (overlaps(index_oid, 1, oid, width)) return true;
@@ -2344,6 +2355,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         scratch.tables[index].live = false;
                         scratch.tables[index].base = false;
                         purge(scratch, index);
+                        // Its row type outlives no column or routine (B11
+                        // wave 6, records lane).
+                        const row_type = @import("row_types.sig").rowTypeOf(scratch.tables[index].oid);
+                        if (compositeInUse(scratch, row_type) or RC.overlayUsesType(&scratch.objects, row_type)) return error.ChangeRecordConflict;
                     },
                     @intFromEnum(Op.alter_table), @intFromEnum(Op.alter_table_rewrite) => {
                         const index = try findVTable(scratch, try reader.int(u32));

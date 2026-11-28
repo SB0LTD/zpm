@@ -31,6 +31,7 @@ const collation = @import("collation.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const flat_record = @import("flat_record.sig");
 const record_module = @import("record.sig");
+const row_types = @import("row_types.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -591,6 +592,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// A row-security expansion of this table: column reads of the
             /// derived table are reads of the table (privileges lane).
             read_table: ?usize = null,
+            /// An expanded view's row type (whole-row references; records lane).
+            row_type: u32 = 0,
         };
 
         /// USING column merged from the relations joined before `right`.
@@ -5802,7 +5805,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .function => try typeFunction(context, scope, n),
                 .when_arm => unreachable,
                 .column => {
-                    if (n.star) return error.Syntax;
+                    // `t.*` as a value: t's whole row (records lane).
+                    if (n.star) return if (context.dialect == .postgres and n.qualifier.len != 0) bindStarRow(context, scope, n) else error.Syntax;
                     try resolveColumn(context, scope, n);
                 },
                 .catalog_tableoid => n.constant = false,
@@ -6881,7 +6885,11 @@ pub fn Binder(comptime config: types.Config) type {
                     break :blk .{ .name = "case", .strength = 1 };
                 },
                 // A row constructor is `row`; a field selection its field.
-                .row_constructor => .{ .name = "row", .strength = 2 },
+                // A whole-row reference keeps the name it was written as.
+                .row_constructor => if (n.star and n.name.len != 0) blk: {
+                    buffer.* = toName(context, n.name);
+                    break :blk .{ .name = buffer.slice(), .strength = 2 };
+                } else .{ .name = "row", .strength = 2 },
                 .field_select => blk: {
                     if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 };
                     buffer.* = toName(context, n.name);
@@ -7409,6 +7417,50 @@ pub fn Binder(comptime config: types.Config) type {
             return user_types.items[index].compositeFields().bytes;
         }
 
+        /// The fields of a composite type or a table's row type (B11 wave
+        /// 6, records lane).
+        const RowFields = row_types.Fields(V.Column);
+
+        fn rowFields(context: *const Context, oid: u32) ?RowFields {
+            if (row_types.relationOfRowType(oid)) |relation| {
+                const slot = findTableOid(context, relation) orelse return null;
+                const table = &context.tables[slot];
+                if (!row_types.hasRowType(table.relkind)) return null;
+                return RowFields.ofColumns(table.columns[0..table.column_count]);
+            }
+            return RowFields.ofBytes(compositeLayout(context, oid) orelse return null);
+        }
+
+        /// A row type's fields in catalog_objects layout: a composite
+        /// type's catalog bytes, or a table's written into `buffer`.
+        fn rowLayout(context: *const Context, oid: u32, buffer: []u8) Error!?[]const u8 {
+            if (row_types.relationOfRowType(oid)) |relation| {
+                const slot = findTableOid(context, relation) orelse return null;
+                const table = &context.tables[slot];
+                if (!row_types.hasRowType(table.relkind)) return null;
+                return try row_types.writeLayout(table.columns[0..table.column_count], buffer);
+            }
+            return compositeLayout(context, oid);
+        }
+
+        /// record_in of an untyped literal cast to row type `oid`, validated
+        /// at bind time (its own frame holds a table's layout).
+        noinline fn checkRecordLiteral(context: *const Context, id: u16, oid: u32) Error!void {
+            var buffer: [config.columns * (1 + config.name_bytes + 8)]u8 = undefined;
+            const layout = (try rowLayout(context, oid, &buffer)) orelse return error.UndefinedObject;
+            const text = E.literalText(context.source, context.node(id).text);
+            _ = try Io.parseRecord(text.slice(), oid, layout, context.session);
+        }
+
+        /// The row type of the table or view named `name` in `namespace`.
+        fn tableRowTypeIn(context: *const Context, namespace: u32, name: []const u8) ?u32 {
+            const found = context.catalog.findIn(namespace, name, context.snapshot) orelse return null;
+            if (found.kind == 'S') return null;
+            const table = &context.tables[found.slot];
+            if (!row_types.hasRowType(table.relkind)) return null;
+            return row_types.rowTypeOf(table.oid);
+        }
+
         /// The composite type a type name denotes (an unqualified name: the
         /// search path's first schema with a user type of that name).
         fn compositeNamed(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident) Error!?u32 {
@@ -7424,10 +7476,12 @@ pub fn Binder(comptime config: types.Config) type {
             const namespace = if (qualifier.len == 0) blk: {
                 if (!context.routine_path_known) break :blk catalog.public_namespace;
                 for (context.routine_path) |candidate| {
-                    if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot)) break :blk candidate;
+                    if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot) or tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 return null;
             } else try qualifierNamespace(context, qualifier);
+            // A table's or view's row type (B11 wave 6, records lane).
+            if (!user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return tableRowTypeIn(context, namespace, name.slice());
             const index = user_types.byName(.composite_type, namespace, name.slice(), context.snapshot) orelse return null;
             const object = &user_types.items[index];
             if (depended and object.xmax.epoch != 0 and !context.snapshot.own(object.xmax)) return error.SerializationFailure;
@@ -7450,9 +7504,34 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(id);
             var count: usize = 0;
             var constant = true;
+            // `t.*` among the fields stands for t's columns (records lane).
+            if (context.dialect == .postgres) {
+                var link: *u16 = &n.b;
+                while (link.* != none) {
+                    const current = context.node(link.*);
+                    if (current.kind == .column and current.star and current.qualifier.len != 0) {
+                        const next = current.next;
+                        try bindStarRow(context, scope, current);
+                        const first = current.b;
+                        if (first == none) {
+                            link.* = next;
+                            continue;
+                        }
+                        link.* = first;
+                        var tail = first;
+                        while (context.node(tail).next != none) tail = context.node(tail).next;
+                        context.node(tail).next = next;
+                        link = &context.node(tail).next;
+                        continue;
+                    }
+                    link = &current.next;
+                }
+            }
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
-                try typeExpr(context, scope, item);
+                // Columns a `t.*` field expanded to are bound already.
+                const pending = context.node(item);
+                if (!(pending.kind == .column and pending.name.len == 0 and !pending.star)) try typeExpr(context, scope, item);
                 const field = context.node(item);
                 // Records of records are not representable (no nesting).
                 if (field.ty == .record) return error.UnsupportedStatement;
@@ -7489,8 +7568,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// field in `mode` (coerce_record_to_complex): a different field
         /// count is 42846.
         fn coerceRowTo(context: *const Context, id: u16, oid: u32, mode: value.Context) Error!void {
-            const layout = compositeLayout(context, oid) orelse return error.UndefinedObject;
-            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            var fields = rowFields(context, oid) orelse return error.UndefinedObject;
             const row = context.node(id);
             var link: *u16 = &row.b;
             var constant = true;
@@ -7573,9 +7651,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (n.kind == .text_literal) {
                         // record_in, validated now and again when evaluated.
                         if (typmod <= 0) return error.UnsupportedStatement;
-                        const layout = compositeLayout(context, @intCast(typmod)) orelse return error.UndefinedObject;
-                        const text = E.literalText(context.source, n.text);
-                        _ = try Io.parseRecord(text.slice(), @intCast(typmod), layout, context.session);
+                        try checkRecordLiteral(context, id, @intCast(typmod));
                     }
                     n.ty = .record;
                     n.typmod = typmod;
@@ -7721,8 +7797,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// Two composite types with the same field types (record_eq's
         /// column check; 42804 otherwise).
         fn sameLayouts(context: *const Context, left: u32, right: u32) Error!void {
-            var a: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, left) orelse return error.UndefinedObject };
-            var b: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, right) orelse return error.UndefinedObject };
+            var a = rowFields(context, left) orelse return error.UndefinedObject;
+            var b = rowFields(context, right) orelse return error.UndefinedObject;
             while (a.next()) |x| {
                 const y = b.next() orelse return error.TypeMismatch;
                 if (x.oid != y.oid) return error.TypeMismatch;
@@ -7734,8 +7810,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// must have the field types (record_eq's 42804 otherwise; an
         /// untyped field is `unknown`). The row then takes the type.
         fn sameFieldTypes(context: *const Context, id: u16, oid: u32) Error!void {
-            const layout = compositeLayout(context, oid) orelse return error.UndefinedObject;
-            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            var fields = rowFields(context, oid) orelse return error.UndefinedObject;
             const row = context.node(id);
             var item = row.b;
             while (fields.next()) |field| {
@@ -7779,8 +7854,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
             }
             if (n.typmod > 0) {
-                const layout = compositeLayout(context, @intCast(n.typmod)) orelse return error.UndefinedObject;
-                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                var fields = rowFields(context, @intCast(n.typmod)) orelse return error.UndefinedObject;
                 var index: usize = 0;
                 while (fields.next()) |field| : (index += 1) {
                     const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
@@ -7791,18 +7865,20 @@ pub fn Binder(comptime config: types.Config) type {
                 return null;
             }
             if (n.kind == .row_constructor) {
-                // A row constructor's fields are f1, f2, ... (RowExpr).
+                // A row constructor's fields are f1, f2, ... (RowExpr); a
+                // whole-row reference's are its columns (records lane).
                 var item = n.b;
                 var index: usize = 0;
                 while (item != none) : ({
                     item = context.node(item).next;
                     index += 1;
                 }) {
-                    const hit = if (name) |wanted| anonymousFieldIndex(wanted) == index else index == want;
+                    const column_name = if (n.star) wholeRowFieldName(context, scope, item) else null;
+                    const hit = if (name) |wanted| (if (column_name) |own| types.same(own, wanted) else anonymousFieldIndex(wanted) == index) else index == want;
                     if (!hit) continue;
                     const field = context.node(item);
                     // An empty name: fN, formatted by its user.
-                    return .{ .index = index, .ty = if (field.ty == .unknown) .text else field.ty, .typmod = if (field.kind == .cast or field.kind == .column) field.typmod else -1, .name = "" };
+                    return .{ .index = index, .ty = if (field.ty == .unknown) .text else field.ty, .typmod = if (field.kind == .cast or field.kind == .column) field.typmod else -1, .name = column_name orelse "" };
                 }
                 return null;
             }
@@ -7835,6 +7911,20 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             return null;
+        }
+
+        /// The column name of a whole-row reference's field `item` (a bound
+        /// column node), or null without the scope it was bound in.
+        fn wholeRowFieldName(context: *const Context, scope: ?*const Scope, item: u16) ?[]const u8 {
+            const field = context.node(item);
+            if (field.kind != .column) return null;
+            var owner = scope orelse return null;
+            var level = field.level;
+            while (level > 0) : (level -= 1) owner = owner.parent orelse return null;
+            if (field.relation >= owner.rel_count) return null;
+            const rel = &owner.rels[field.relation];
+            if (field.column >= relationWidth(context, rel)) return null;
+            return relationColumnName(context, rel, field.column);
         }
 
         /// The 0-based index a row constructor field name `fN` denotes.
@@ -7942,7 +8032,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.routine_path) |candidate| {
                     if (user_types.byName(.domain, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.enum_type, candidate, name.slice(), context.snapshot) != null or
-                        user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null) break :blk candidate;
+                        user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
+                        tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 break :blk catalog.public_namespace;
             } else try qualifierNamespace(context, if (n.qualifier.len == 0) null else n.qualifier);
@@ -8009,7 +8100,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.routine_path) |candidate| {
                     if (user_types.byName(.domain, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.enum_type, candidate, name.slice(), context.snapshot) != null or
-                        user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null) break :blk candidate;
+                        user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
+                        tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 break :blk catalog.public_namespace;
             } else try qualifierNamespace(context, if (n.qualifier.len == 0) null else n.qualifier);
@@ -8042,6 +8134,8 @@ pub fn Binder(comptime config: types.Config) type {
             // Composite casts bind in any expression (composite lane).
             if (user_types.byName(.composite_type, namespace, name.slice(), context.snapshot) != null) return null;
             if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
+            // A table's row type (B11 wave 6, records lane).
+            if (tableRowTypeIn(context, namespace, name.slice()) != null) return null;
             return error.UndefinedObject;
         }
 
@@ -8695,7 +8789,93 @@ pub fn Binder(comptime config: types.Config) type {
                     return bindColumn(context, scope, n, s, level, hit[0], hit[1]);
                 }
             }
+            if (qualifier == null) if (try wholeRowReference(context, scope, n, wanted.slice())) return;
             return if (qualifier != null) error.TableNotFound else error.ColumnNotFound;
+        }
+
+        // ---- whole-row references (B11 wave 6, records lane) ---------------
+
+        /// A name no column binds that names a FROM item: its whole row, as
+        /// PostgreSQL's transformWholeRowRef (innermost query block first).
+        fn wholeRowReference(context: *const Context, scope: *const Scope, n: *ast.Node, wanted: []const u8) Error!bool {
+            var current: ?*const Scope = scope;
+            var level: u8 = 0;
+            while (current) |s| : ({
+                current = s.parent;
+                level += 1;
+            }) {
+                var found: ?usize = null;
+                for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                    if (rel.using_alias.len != 0 or !types.same(rel.name.slice(), wanted)) continue;
+                    if (found != null) return error.AmbiguousAlias;
+                    found = index;
+                }
+                if (found) |index| {
+                    try bindWholeRow(context, scope, n, s, level, index);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// `t.*` outside a select list's top level: the whole row of `t`.
+        fn bindStarRow(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            const wanted = toName(context, n.qualifier);
+            var current: ?*const Scope = scope;
+            var level: u8 = 0;
+            while (current) |s| : ({
+                current = s.parent;
+                level += 1;
+            }) {
+                for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                    if (!types.same(rel.name.slice(), wanted.slice())) continue;
+                    return bindWholeRow(context, scope, n, s, level, index);
+                }
+            }
+            return error.TableNotFound;
+        }
+
+        /// The row type of a FROM item's whole row: a table's (or a view's
+        /// table entry's) row type, else an anonymous record.
+        fn relationRowType(context: *const Context, rel: *const Relation) i32 {
+            if (rel.row_type != 0) return @intCast(rel.row_type);
+            const index = rel.table orelse return -1;
+            const table = &context.tables[index];
+            if (!row_types.hasRowType(table.relkind)) return -1;
+            return @intCast(row_types.rowTypeOf(table.oid));
+        }
+
+        /// Rewrites `n` into a row constructor over every column of FROM
+        /// item `index` (`level` query blocks up), typed as its row type.
+        fn bindWholeRow(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, index: usize) Error!void {
+            const rel = &owner.rels[index];
+            const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            var head: u16 = none;
+            var last: u16 = none;
+            var count: usize = 0;
+            for (0..relationWidth(context, rel)) |column| {
+                const column_name = relationColumnName(context, rel, column);
+                if (column_name.len != 0 and column_name[0] == 0) continue;
+                try opaqueColumn(context, scope, rel, column);
+                const item = try context.pool.add(.{ .kind = .column });
+                bindColumn(context, scope, context.node(item), owner, level, index, column);
+                try deriveCollation(context, item);
+                if (context.node(item).ty == .record and context.node(item).typmod <= 0) return error.UnsupportedStatement;
+                if (last == none) head = item else context.node(last).next = item;
+                last = item;
+                try context.pool.raise(id, item);
+                count += 1;
+                if (count > record_module.max_fields) return error.ColumnCapacity;
+            }
+            const node = context.node(id);
+            node.kind = .row_constructor;
+            node.a = none;
+            node.b = head;
+            node.star = true;
+            node.ty = .record;
+            node.typmod = relationRowType(context, rel);
+            node.constant = false;
+            node.collation = collation.none;
         }
 
         /// SEARCH sequence and CYCLE path columns are record / record[]
@@ -10969,6 +11149,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (item.secured_table != none) rel.read_table = item.secured_table;
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
+                        if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);
                         const child_plan = &plans.items[child];
                         if (child_plan.count != view.column_count) return error.InvalidColumnReference;
                         // The stored names belong to the outward relation.

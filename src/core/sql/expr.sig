@@ -458,6 +458,15 @@ pub fn Eval(comptime config: types.Config) type {
             return textCell(buffer[index..]);
         }
 
+        /// A user type's name through the catalog hook (its own frame).
+        noinline fn userTypeName(ctx: *const Context, oid: u32) Error!?V.Cell {
+            const hook = ctx.session.sequences orelse return null;
+            const name = hook.type_name orelse return null;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try name(hook.ptr, oid, &buffer)) orelse return null;
+            return try textCell(buffer[0..length]);
+        }
+
         /// format_type(oid, typmod): the SQL spelling with NUMERIC(p,s) and
         /// TIMESTAMP[TZ](p) modifiers; `???` for an unknown OID.
         fn formatType(oid: i64, modifier: ?i64, quote_all: bool) Error!V.Cell {
@@ -724,6 +733,11 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .format_type => {
                     const second = try eval(ctx, ctx.pool.nodes[n.b].next);
+                    // A user type or a table's row type: its regtype name
+                    // (B11 wave 6, records lane).
+                    if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
+                        if (try userTypeName(ctx, @intCast(first.integer))) |cell| return cell;
+                    }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },
                 .pg_get_expr => return first,

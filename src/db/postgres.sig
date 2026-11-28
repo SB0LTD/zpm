@@ -2779,6 +2779,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "SequenceLimit")) return "2200H";
     if (equal(name, "SequenceNotReady")) return "55000";
     if (equal(name, "WrongObjectType")) return "42809";
+    if (equal(name, "AmbiguousAlias")) return "42P09";
     if (equal(name, "DependentObjects")) return "2BP01";
     if (equal(name, "UndefinedObject")) return "42704";
     if (equal(name, "UndefinedFile")) return "58P01";
