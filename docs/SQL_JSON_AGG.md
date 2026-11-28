@@ -1,5 +1,14 @@
 # SQL JSON and aggregates (conformance lane B11, wave 3: json-agg)
 
+> Wave 5 (`w5/text-json-time`, checked against native PostgreSQL 18.7):
+> JSON_TABLE NESTED [PATH] with PostgreSQL's default plan (parent rows
+> outer-joined with their nested levels, sibling levels a UNION), the
+> jsonpath datetime methods (.datetime([template]), .date(), .time([p]),
+> .time_tz([p]), .timestamp([p]), .timestamp_tz([p])) with typed datetime
+> items, jsonb subscripting and subscript assignment, and JSON_ARRAYAGG /
+> JSON_OBJECTAGG RETURNING text, varchar(n), char(n) and bytea. A repeated
+> JSON_TABLE column or path name is now 42712 (native), not 42701.
+
 > Wave 4 (`w4/text-json`) closes much of what the tables below list as
 > not covered (back references, BREs, the regexp_* functions, english text
 > search, SQL/JSON query functions, constructors, like_regex, keyvalue(),

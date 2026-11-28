@@ -1,5 +1,18 @@
 # SQL text features (conformance lane B11, wave 3)
 
+> Wave 5 (`w5/text-json-time`, contract `contract-sql-text-json-time`,
+> checked against native PostgreSQL 18.7) adds the lexical forms
+> (compound string literals, NAMEDATALEN truncation with NOTICE 42622,
+> U&"" identifiers, 0x / 0o / 0b and underscore literals), width_bucket,
+> the hyperbolic and degree trigonometric functions, glibc's cbrt,
+> factorial, ANY_VALUE, NCHAR / N'' literals, PostgreSQL's interval_in with
+> interval qualifiers and typmods, LOCALTIME / LOCALTIMESTAMP /
+> CURRENT_TIME precision, AT LOCAL / timezone() / AT TIME ZONE over time,
+> timetz and intervals, and querytree(). Still open from this table:
+> tsvector / tsquery ordering and the other tsquery operators,
+> websearch_to_tsquery, ts_rank, ts_rank_cd, ts_headline, ts_rewrite and
+> the binary send / receive of tsvector and tsquery.
+>
 > Wave 4 (`w4/text-json`) closes much of what the tables below list as
 > not covered (back references, BREs, the regexp_* functions, english text
 > search, SQL/JSON query functions, constructors, like_regex, keyvalue(),
