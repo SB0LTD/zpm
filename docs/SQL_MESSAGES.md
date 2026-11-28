@@ -163,9 +163,10 @@ EXCEPTION texts keep failing with 54000, as before).
   notices with CONTEXT, filtered by `client_min_messages`; an uncaught error
   in a routine statement carries its CONTEXT; SQLERRM and GET STACKED
   DIAGNOSTICS see the described message and fields.
-- The privileges lane's 01006 / 01007 warnings and role NOTICEs, and the
-  text lane's 42622 identifier truncation NOTICE, go through the same
-  queue. A parse-time notice (`NoticeBuilder.parseTime()`, the 42622 one)
+- The privileges lane's 01006 / 01007 warnings and role NOTICEs, the
+  text lane's 42622 identifier truncation NOTICE and the collations lane's
+  NOTICEs (42710 IF NOT EXISTS skips, REFRESH VERSION, DROP ... IF EXISTS)
+  and version-mismatch WARNING go through the same queue. A parse-time notice (`NoticeBuilder.parseTime()`, the 42622 one)
   is sent before a query's RowDescription, as PostgreSQL sends it while
   parsing.
 
