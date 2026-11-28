@@ -1197,12 +1197,19 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// The cache moves on a position. null: the device keeps no
         /// dispatch times, or the call failed.
         pub fn profileStep(self: *Self, c: *Cache, token: u32) ?*const Profile {
+            return self.profileCall(c, .{ .tokens = &.{token} }, .logits);
+        }
+
+        /// Any call (forward's: up to WHOLE_TOKENS tokens, e.g. a part of a
+        /// prompt read with Output.none) timed as profileStep times a step.
+        /// The cache moves on. null: no dispatch times, or the call failed.
+        pub fn profileCall(self: *Self, c: *Cache, input: executor.Input, output: executor.Output) ?*const Profile {
             if (!self.dev.profile(true)) return null;
             defer _ = self.dev.profile(false);
             self.prof = .{};
             self.profiling = true;
             defer self.profiling = false;
-            _ = self.forward(c, .{ .tokens = &.{token} }, .logits) catch return null;
+            _ = self.forward(c, input, output) catch return null;
             if (self.prof.runs == 0) return null;
             return &self.prof;
         }
