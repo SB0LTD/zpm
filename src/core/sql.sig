@@ -1318,6 +1318,7 @@ pub fn Database(comptime config: Config) type {
                         if (secured != ast.none) {
                             item.query = secured;
                             item.view = true;
+                            item.secured_table = @intCast(found.slot);
                             if (item.alias == null) item.alias = item.name;
                             q.from = null;
                             pool.complex = true;
@@ -9730,8 +9731,8 @@ pub fn Database(comptime config: Config) type {
             const role = self.session.role;
             if (self.privilegedRole(snap)) return source;
             const goal: struct { schema: ?ast.Ident, table: ast.Ident, where: *u16, command: CO.Command, reads: bool, only: bool } = switch (statement_copy.*) {
-                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.where, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
-                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.where, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
+                .update => |*update| .{ .schema = update.schema, .table = update.table, .where = &update.security, .command = .update, .reads = update.where != ast.none or update.returning.count != 0, .only = update.only },
+                .delete => |*delete| .{ .schema = delete.schema, .table = delete.table, .where = &delete.security, .command = .delete, .reads = delete.where != ast.none or delete.returning.count != 0, .only = delete.only },
                 else => return source,
             };
             const schema_name = if (goal.schema) |qualifier| identName(source, qualifier) else Name{};

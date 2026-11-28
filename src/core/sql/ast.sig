@@ -1086,6 +1086,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// A derived table expanded from a stored view definition.
             view: bool = false,
             view_table: u16 = none,
+            /// The table a row-security expansion reads (privileges lane,
+            /// wave 6): the statement's column reads of the item are that
+            /// table's, its policy quals' are not checked.
+            secured_table: u16 = none,
             // Query composition (B11). NATURAL join: USING over every common
             // column name of the two operands.
             natural: bool = false,
@@ -1221,6 +1225,9 @@ pub fn Ast(comptime config: types.Config) type {
             from: u16 = none,
             /// WHERE CURRENT OF cursor (E121-06, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave
+            /// 6): their columns need no SELECT.
+            security: u16 = none,
         };
 
         pub const Delete = struct {
@@ -1234,6 +1241,8 @@ pub fn Ast(comptime config: types.Config) type {
             using: u16 = none,
             /// WHERE CURRENT OF cursor (E121-07, B11 wave 5).
             current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
+            security: u16 = none,
         };
 
         /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO

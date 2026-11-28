@@ -1418,3 +1418,41 @@ SELECT relacl FROM pg_class WHERE relname = 'base';
 SELECT polname FROM pg_policy ORDER BY 1;
 DROP TABLE base;
 DROP ROLE w6p_b, w6p_c;
+
+-- program column_grants_narrowed
+-- # Row security quals and the policy's columns, and an UPDATE's FROM
+-- # items, need SELECT only on the columns the statement itself reads.
+CREATE ROLE w6p_a;
+CREATE TABLE t(a INT, b INT, secret INT);
+INSERT INTO t VALUES (1, 10, 5), (2, 20, -5);
+CREATE TABLE s(x INT, y INT, hidden INT);
+INSERT INTO s VALUES (100, 1, 0), (200, 2, 0);
+GRANT SELECT (a, b), UPDATE (b) ON t TO w6p_a;
+GRANT SELECT (x, y) ON s TO w6p_a;
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON t USING (secret > 0);
+SET ROLE w6p_a;
+SELECT a, b FROM t;
+SELECT * FROM t;
+SELECT a FROM t WHERE secret = 5;
+SELECT count(*) FROM t;
+SELECT x.a FROM t AS x ORDER BY x.b;
+SELECT a FROM (SELECT a, b FROM t) AS d;
+SELECT a FROM t WHERE a IN (SELECT y FROM s);
+UPDATE t SET b = 11 WHERE a = 1;
+UPDATE t SET b = 12;
+UPDATE t SET b = 13 RETURNING a, b;
+UPDATE t SET b = s.x FROM s WHERE t.a = s.y;
+UPDATE t SET b = s.hidden FROM s WHERE t.a = s.y;
+UPDATE t SET b = 14 FROM s;
+UPDATE t SET b = 15 FROM s WHERE s.hidden = 0;
+UPDATE t SET b = 16 FROM s WHERE s.y = t.a RETURNING t.a;
+DELETE FROM t USING s WHERE s.hidden = t.a;
+DELETE FROM t;
+SELECT t.a, s.x FROM t JOIN s ON s.y = t.a;
+SELECT s.* FROM t JOIN s ON s.y = t.a;
+RESET ROLE;
+SELECT a, b FROM t ORDER BY a;
+DROP TABLE t;
+DROP TABLE s;
+DROP ROLE w6p_a;
