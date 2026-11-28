@@ -3498,6 +3498,11 @@ pub fn Objects(comptime config: types.Config) type {
                 return false;
             }
 
+            /// A live domain's array type (domain-routines lane: VARIADIC).
+            pub fn domainArrayLive(self: *const Overlay, oid: u32) bool {
+                return oid > first_oid and !self.liveOid(.domain, oid) and self.liveOid(.domain, oid - 1);
+            }
+
             /// A live enum type (domains lane: enum table columns).
             pub fn enumLive(self: *const Overlay, oid: u32) bool {
                 return self.liveOid(.enum_type, oid);

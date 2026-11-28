@@ -1776,9 +1776,10 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 // Arrays from text by array_in (array -> array is above); a
-                // record[]'s typmod is its element's composite type.
+                // record[]'s typmod is its element's composite type, an enum
+                // array's its enum type (domain-routines lane).
                 _ => switch (cell) {
-                    .text => |*value| try parse(to, if (types.recordArray(to)) typmod else -1, value.slice(), session),
+                    .text => |*value| try parse(to, if (types.recordArray(to) or types.enumType(to)) typmod else -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .bit, .varbit => switch (cell) {

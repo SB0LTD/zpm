@@ -108,6 +108,68 @@ record on a replica.
   RENAME VALUE on a composite type or a domain is 42809.
 - Domains over enums and arrays of enums and domains (S092).
 
+## Routines (domain-routines lane, B11 wave 6; S211)
+
+`contract-sql-domain-routines` (`tests/test_sql_domain_routines.sig`)
+records this section; every expectation was checked against native
+PostgreSQL 18.7 and every committed record replays on a replica.
+
+- **Signatures.** CREATE FUNCTION and CREATE PROCEDURE take domains, enums
+  and arrays of them (`name[]`, `_name`) as argument types, RETURNS types,
+  OUT / INOUT parameters, `RETURNS SETOF` and `RETURNS TABLE` columns and
+  `VARIADIC` (an array type; another is 42P13). pg_proc's proargtypes / prorettype keep the type's OID (typmod -1), so
+  `f(posint)` and `f(int)` are different routines (42723 for the same
+  one), DROP / ALTER / GRANT name them by type, and pg_get_function_*,
+  format_procedure and information_schema (`USER-DEFINED` with the type as
+  udt; `ARRAY` with the array type) name the type. One OUT parameter makes
+  the result its type (RETURNS another is 42P13), several make it record.
+  A SQL body's final column must convert by assignment to the value type
+  (an untyped literal is text: 42P13, as PostgreSQL 18). USAGE on the
+  type (an array's element type) is checked at CREATE (42501); calls and
+  PL/pgSQL variables need none. `src/core/sql/routine_types.sig` resolves a
+  signature OID to the value a call carries.
+- **Calls.** An argument converts implicitly to the domain's value type
+  (an untyped literal is read as it, an enum's label 22P02) and then passes
+  CoerceToDomain: typmod coercion, NOT NULL (23502) and CHECK (23514); a
+  DEFAULT does the same when used. A result passes the domain on return
+  (SQL bodies, PL/pgSQL RETURN / RETURN NEXT / OUT parameters, FROM and
+  SETOF rows); a STRICT call with a NULL argument and a SQL body without a
+  row return NULL unchecked, as in PostgreSQL. RowDescription reports a
+  domain result's base type and the domain's typmod (getBaseTypeAndTypmod),
+  a domain array result its own array type, an enum (array) its type, also
+  for a CALL's enum OUT parameter; pg_typeof names the domain (also for an
+  OUT field and a FROM column). Overloads resolve as func_get_detail: a
+  candidate whose types equal the arguments' exactly (a domain value
+  counts as the domain) wins, otherwise a domain parameter never counts as
+  an exact type (func_select_candidate reduces inputs to base types), so
+  `f(int)` / `f(posint)` with `1::smallint` or `'1'` is 42725 and an
+  untyped literal prefers `text` over a text domain or an enum.
+- **PL/pgSQL.** `DECLARE v domain`, `v enum`, `v domain[]`, `%TYPE` of a
+  domain column or variable and ALIAS keep the domain: every assignment
+  (`:=`, SELECT INTO, FOR loops, FETCH, DEFAULT, OUT parameters, CALL
+  results) passes it, also for a domain over a composite type. A
+  domain variable without a default starts as NULL assigned through the
+  domain (a NOT NULL domain is 23502 at block entry; the domain's DEFAULT
+  is not used). Enum variables read labels from text, also through another
+  enum type's text (PL/pgSQL's I/O coercion). RETURN QUERY rows must have
+  exactly the declared domain or enum type (42804, as
+  convert_tuples_by_position); a SQL body's rows convert.
+- **Dependencies.** DROP DOMAIN / DROP TYPE without CASCADE is 2BP01 while
+  a routine names the type, its array type or a domain over it (DETAIL
+  `function f(posint) depends on type posint`, procedures too, in
+  findDependentObjects' order); CASCADE drops those routines with their
+  triggers and casts (`drop cascades to function f(posint)`), also under
+  DROP SCHEMA ... CASCADE (other schemas' routines) and DROP OWNED ...
+  CASCADE. A routine naming a type another transaction is dropping is
+  40001; RESTRICT counts a routine another transaction is creating (2BP01)
+  and CASCADE cannot drop it (40001). RENAME, SET SCHEMA, REASSIGN OWNED, ADD
+  VALUE and ALTER DOMAIN constraints apply to existing routines.
+- **Durability.** No new change-record format: routine records carry the
+  type OIDs as before. Replay checks that a routine's argument, OUT and
+  result types are live (composite and row types, domains, enums and their
+  array types) and that a record dropping a domain or enum leaves no live
+  routine naming it (ChangeRecordConflict).
+
 ## Durability
 
 - Domain payload version 2 in catalog_objects (base type OID and typmod,
@@ -126,9 +188,13 @@ record on a replica.
 
 ## Open
 
-- Routine arguments and results and PL/pgSQL variables of domain or enum
-  type stay 0A000 (routine signatures map user OIDs to composite types);
-  S211's probe stops there (`RETURNS money2`).
+- PL/pgSQL `RETURN expr` converts by assignment, not by PL/pgSQL's I/O
+  coercion: `RETURN 'ok'::text` in a function returning an enum (or `RETURN
+  '5'::text` returning integer) is 42804 where PostgreSQL converts.
+- `CALL p(v)` from PL/pgSQL with a variable of the base type for a domain
+  INOUT parameter runs; PostgreSQL rejects it (42601, the argument is a
+  coercion, not a writable variable).
+- `'f(posint)'::regprocedure` does not resolve user types (42704).
 - A domain over a table's row type is 0A000 (PostgreSQL accepts it).
 - `information_schema.check_constraints.check_clause` shows the CHECK text
   as written (as for table CHECKs), not PostgreSQL's deparsed form with

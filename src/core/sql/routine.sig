@@ -621,8 +621,8 @@ pub fn Routines(comptime config: types.Config) type {
             for (params, 0..) |arg, index| {
                 if (arg.mode != 'v') continue;
                 if (index != last_input) return error.InvalidFunctionDefinition;
-                // VARIADIC over a user array type stays open (domain-routines lane).
-                if (arg.user_type.named()) return error.UnsupportedStatement;
+                // A user array type is checked at CREATE (domain-routines lane).
+                if (arg.user_type.named()) continue;
                 const data = types.typeFromOid(arg.oid) orelse return error.InvalidFunctionDefinition;
                 if (types.elementData(data) == null) return error.InvalidFunctionDefinition;
             }
@@ -2335,7 +2335,9 @@ pub fn Routines(comptime config: types.Config) type {
                         typed = builtin;
                     } else |err| {
                         const user = (try self.host.routineUserType(self.source, c.start())) orelse return err;
-                        typed = .{ .spec = .{ .ty = user.ty, .typmod = if (user.ty == .record) @intCast(user.oid) else user.typmod }, .end = user.end, .domain = user.domain };
+                        // A composite type's typmod is its OID; a domain's
+                        // (over a composite type too) is its value typmod.
+                        typed = .{ .spec = .{ .ty = user.ty, .typmod = if (user.ty == .record and user.domain == 0) @intCast(user.oid) else user.typmod }, .end = user.end, .domain = user.domain };
                     }
                     self.cursor = try Cursor.init(self.source, typed.end);
                     if (self.cursor.symbol(.percent)) return error.UnsupportedStatement;

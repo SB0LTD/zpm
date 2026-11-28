@@ -3155,6 +3155,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 const oid: u32 = @intCast(typmod);
                 result.nominal_types[column] = if (data_type == .enum_value) .{ .oid = oid, .len = 4 } else .{ .oid = oid + 1, .len = -1 };
+                result.column_typmods[column] = -1;
             }
         }
 
@@ -7410,12 +7411,12 @@ pub fn Database(comptime config: Config) type {
                         var signature: [2 * type_text_bytes]u8 = undefined;
                         var writer: ContextWriter = .{ .out = &signature };
                         self.writeRoutineSignature(&writer, at);
-                        const label = if (self.objects.routines[at].kind == 'p') "procedure" else "function";
+                        // getObjectDescription says "function" for procedures too.
                         switch (mode) {
-                            .cascade => self.noteCascade("{s} {s}", .{ label, signature[0..writer.len] }),
+                            .cascade => self.noteCascade("function {s}", .{signature[0..writer.len]}),
                             .restrict => {
                                 if (lines.* != 0) self.messages.append(.detail, "\n");
-                                self.messages.appendPrint(.detail, "{s} {s} depends on type {s}", .{ label, signature[0..writer.len], type_name });
+                                self.messages.appendPrint(.detail, "function {s} depends on type {s}", .{ signature[0..writer.len], type_name });
                             },
                         }
                         lines.* += 1;
@@ -22761,7 +22762,10 @@ pub fn Database(comptime config: Config) type {
             }
             const work = &self.workspace.query;
             const list = try X.queryRows(&self.tables, source, &self.workspace.nodes, plans, root, snap, &self.session, work);
-            if (staging) |out| try self.stageRows(.{ .list = list }, plans.items[root].count, plans.items[root].tys[0..plans.items[root].count], out);
+            if (staging) |out| {
+                try self.stageRows(.{ .list = list }, plans.items[root].count, plans.items[root].tys[0..plans.items[root].count], out);
+                stageIdentities(&self.workspace.nodes, &plans.items[root], out);
+            }
             if (portal) |out| {
                 const plan = &plans.items[root];
                 try self.stagePortal(.{ .list = list }, plan.count, plan.tys[0..plan.count], plan.typmods[0..plan.count], plan.names[0..plan.count], out, null);
@@ -23167,6 +23171,11 @@ pub fn Database(comptime config: Config) type {
                 arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse return error.UndefinedObject;
                 // interpret_function_parameter_list: USAGE on the type.
                 try self.needTypeUsage(self.usageTypeOid(arg.oid), snap);
+                // VARIADIC takes an array type (42P13).
+                if (arg.mode == 'v') {
+                    const typed = self.signatureType(arg.oid, -1) orelse return error.InvalidFunctionDefinition;
+                    if (typed.kind != .enum_array and typed.kind != .domain_array) return error.InvalidFunctionDefinition;
+                }
                 arg.typmod = -1;
                 arg.user_type = .{};
             }
@@ -26746,6 +26755,11 @@ pub fn Database(comptime config: Config) type {
             rows: usize = 0,
             width: usize = 0,
             tys: [config.columns]types.Type = @splat(.unknown),
+            /// The columns' type identities (domain-routines lane): a
+            /// domain's OID, an enum's, else 0; `typed` when known (a
+            /// planned query's targets).
+            identities: [config.columns]u32 = @splat(0),
+            typed: bool = false,
         };
 
         const StagedSource = union(enum) { list: X.List, returned: struct { base: usize, rows: usize }, result: *const Result };
@@ -26805,6 +26819,13 @@ pub fn Database(comptime config: Config) type {
         /// one by one as rows of the function, each column of the result
         /// type (PostgreSQL: 42804 when the query's structure differs).
         pub fn routineReturnQuery(self: *Self, frame: *R.Frame, text: []const u8, sink: R.Emit, columns: []const V.Column) Error!usize {
+            return self.returnQueryRows(frame, text, sink, columns, true);
+        }
+
+        /// The rows of a routine statement as rows of `columns`; `exact`
+        /// (PL/pgSQL RETURN QUERY): domain and enum columns take exactly
+        /// their types (a SQL body's final query converts instead).
+        fn returnQueryRows(self: *Self, frame: *R.Frame, text: []const u8, sink: R.Emit, columns: []const V.Column, exact: bool) Error!usize {
             var staged: RowStaging = .{};
             const saved = self.row_staging;
             defer self.row_staging = saved;
@@ -26816,10 +26837,36 @@ pub fn Database(comptime config: Config) type {
             if (columns.len == 1 and columns[0].data_type == .record and columns[0].typmod > 0 and (staged.width != 1 or staged.tys[0] != .record))
                 return self.emitStagedRecords(&staged, sink, &columns[0]);
             if (staged.width != columns.len) return error.TypeMismatch;
-            for (columns, staged.tys[0..staged.width]) |column, from| {
+            for (columns, staged.tys[0..staged.width], 0..) |column, from, position| {
                 if (from != .unknown and from != types.typeOfData(column.data_type)) return error.TypeMismatch;
+                // A domain or enum column takes exactly its type, as
+                // convert_tuples_by_position (domain-routines lane).
+                if (exact and staged.typed and from != .unknown and staged.identities[position] != columnIdentity(&column)) return error.TypeMismatch;
             }
             return self.emitStaged(&staged, sink, columns);
+        }
+
+        /// A result column's type identity for RETURN QUERY: its domain, an
+        /// enum's type (or array type), else 0.
+        fn columnIdentity(column: *const V.Column) u32 {
+            if (column.domain != 0) return column.domain;
+            if (types.enumType(types.typeOfData(column.data_type)) and column.typmod > 0) return @as(u32, @intCast(column.typmod)) + @intFromBool(column.data_type != .enum_value);
+            return 0;
+        }
+
+        /// The type identities of a planned query's columns (a plain select:
+        /// set operations keep none).
+        fn stageIdentities(pool: *const A.Pool, plan: *const B.Plan, out: *RowStaging) void {
+            if (plan.set_op != .none or plan.count > out.identities.len) return;
+            for (0..plan.count) |column| {
+                if (plan.targets[column] == ast.none) return;
+                const n = &pool.nodes[plan.targets[column]];
+                out.identities[column] = if (n.nominal != 0) n.nominal else if (types.enumType(plan.tys[column]) and plan.typmods[column] > 0)
+                    @as(u32, @intCast(plan.typmods[column])) + @intFromBool(plan.tys[column] != .enum_value)
+                else
+                    0;
+            }
+            out.typed = true;
         }
 
         /// Kept rows as records of composite column `column`'s type, one per
@@ -27082,7 +27129,7 @@ pub fn Database(comptime config: Config) type {
             try self.routineContextEnter(.{ .kind = .sql_function, .routine = routine, .number = number });
             defer self.routineContextLeave();
             if (retset) {
-                _ = self.routineReturnQuery(frame, text, sink, columns) catch |err| {
+                _ = self.returnQueryRows(frame, text, sink, columns, false) catch |err| {
                     self.routineContextCapture(err);
                     return err;
                 };

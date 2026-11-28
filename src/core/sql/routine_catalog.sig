@@ -872,7 +872,12 @@ pub fn Catalog(comptime config: types.Config) type {
                 if (slot == expanded_slot or suppliedOid(supplied[slot]) != param.oid) out.identical = false;
                 // A domain or enum parameter (domain-routines lane).
                 if (param.value) |typed| {
-                    if (slot == expanded_slot) return false;
+                    if (slot == expanded_slot) {
+                        // VARIADIC elements of an enum or domain array.
+                        const element = types.elementType(typed.ty) orelse return false;
+                        for (supplied[out.expand_from..]) |arg| if (!acceptsElement(arg, element, &typed, &out.exact)) return false;
+                        continue;
+                    }
                     if (!acceptsUser(supplied[slot], param.oid, &typed, &out.exact)) return false;
                     continue;
                 }
@@ -914,6 +919,19 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.ty == .record) return types.recordTypeOid(arg.typmod);
             if (types.enumType(arg.ty)) return if (arg.typmod > 0) @as(u32, @intCast(arg.typmod)) + @intFromBool(arg.ty != .enum_value) else 0;
             return types.typeOid(types.dataTypeOf(arg.ty));
+        }
+
+        /// A VARIADIC element for an enum array (that enum: exact) or a
+        /// domain array (its value type's element, implicitly).
+        fn acceptsElement(arg: Supplied, element: types.Type, typed: *const routine_types.ValueType, exact: *usize) bool {
+            if (arg.unknown or arg.ty == .unknown) return true;
+            if (typed.kind == .enum_array) {
+                if (arg.ty != .enum_value or arg.typmod != typed.typmod) return false;
+                exact.* += 2;
+                return true;
+            }
+            if (types.enumType(element) or element == .record) return arg.ty == element and arg.typmod == typed.typmod;
+            return arg.ty == element or value_module.castable(arg.ty, element, .implicit);
         }
 
         /// A domain or enum parameter (B11 wave 6, domain-routines lane): an
@@ -1335,7 +1353,11 @@ pub fn Catalog(comptime config: types.Config) type {
             // VARIADIC: only the last input, an array.
             for (out.arg_modes[0..out.arg_count], 0..) |mode, index| {
                 if (mode != 'v') continue;
-                if (index + 1 != out.arg_count or types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
+                if (index + 1 != out.arg_count) return error.InvalidChangeRecord;
+                // A domain's or enum's array type (domain-routines lane):
+                // validateOp checks it against the catalog.
+                if (userTypeOid(out.arg_oids[index])) continue;
+                if (types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
             }
             for (out.param_modes[0..count]) |mode| if (mode == 't' and !out.retset) return error.InvalidChangeRecord;
             out.default_count = try ext.int(u8);
@@ -1587,6 +1609,8 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (item.oid < 16384 or item.oid == 0xffffffff or overlayHas(overlay, item.oid) or context.oidTaken(item.oid)) return error.ChangeRecordConflict;
                     if (!context.namespaceKnown(item.namespace)) return error.ChangeRecordConflict;
                     if (!compositeTypesLive(&item, context)) return error.ChangeRecordConflict;
+                    // A VARIADIC user type is a live domain or enum array type.
+                    if (item.variadic() and userTypeOid(item.arg_oids[item.arg_count - 1]) and !context.userArrayTypeLive(item.arg_oids[item.arg_count - 1])) return error.ChangeRecordConflict;
                     for (&overlay.objects) |*object| {
                         if (object.live and object.class == .routine and object.namespace == item.namespace and types.same(object.name.slice(), item.name.slice()) and
                             sameArgs(object.arg_oids[0..object.arg_count], item.args())) return error.ChangeRecordConflict;

@@ -1143,6 +1143,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 pub fn userTypeLive(self: @This(), oid: u32) bool {
                     return rowTypeLive(self.scratch, oid) or scalarTypeLive(self.scratch, oid);
                 }
+
+                /// A live domain or enum array type (VARIADIC).
+                pub fn userArrayTypeLive(self: @This(), oid: u32) bool {
+                    const overlay = &self.scratch.object_overlay;
+                    return overlay.domainArrayLive(oid) or (oid > first_oid and overlay.enumLive(oid - 1));
+                }
             };
         }
 

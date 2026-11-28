@@ -9641,14 +9641,19 @@ pub fn Binder(comptime config: types.Config) type {
                     try userArgument(context, values[slot], &typed)
                 else if (slot == RC.expanded_slot) blk: {
                     const element = types.elementType(to) orelse return error.UndefinedFunction;
-                    const array = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = to, .constant = false });
+                    // An enum array's elements read labels with its type
+                    // (domain-routines lane).
+                    const identity: i32 = if (types.enumType(to)) typed.typmod else -1;
+                    const array = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = to, .typmod = identity, .constant = false });
                     var element_tail: u16 = none;
                     for (values[best_match.expand_from..count]) |value_id| {
-                        const converted = try convert(context, value_id, element, -1, .implicit);
+                        const converted = try convert(context, value_id, element, identity, .implicit);
                         context.node(converted).next = none;
                         if (element_tail == none) context.node(array).b = converted else context.node(element_tail).next = converted;
                         element_tail = converted;
                     }
+                    // A domain array passes the domain, element by element.
+                    if (typed.domain != 0) break :blk try domainCoercion(context, array, &typed);
                     break :blk array;
                 } else try convert(context, values[slot], to, if (to == .record) typed.typmod else -1, .implicit);
                 context.node(bound).next = none;
