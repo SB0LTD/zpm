@@ -9,6 +9,7 @@ const Win = struct {
 const Darwin = struct {
     extern "c" fn mmap(?*anyopaque, usize, c_int, c_int, c_int, i64) ?*anyopaque;
     extern "c" fn munmap(*anyopaque, usize) c_int;
+    extern "c" fn madvise(*anyopaque, usize, c_int) c_int;
 };
 pub const Error = error{ InvalidCapacity, UnsupportedPlatform, MemoryReservationFailed, MemoryReleaseFailed };
 pub const Region = struct {
@@ -33,6 +34,30 @@ pub const Region = struct {
         self.bytes = &.{};
     }
     pub fn close(self:*Region) void { self.tryClose() catch @panic("cannot discard live OS page ownership"); }
+
+    /// Return the whole pages inside [offset, offset + len) to the OS while
+    /// keeping the reservation. Their contents become undefined (Linux reads
+    /// zeros): callers discard only bytes they will rewrite before reading.
+    /// Partial pages at either end are kept. A refused hint changes nothing.
+    pub fn discard(self: *const Region, offset: usize, len: usize) Error!void {
+        if (offset > self.bytes.len or len > self.bytes.len - offset) return error.InvalidCapacity;
+        const page = pageSize();
+        if (page == 0) return error.InvalidCapacity;
+        const start = (offset + page - 1) / page * page;
+        const end = (offset + len) / page * page;
+        if (end <= start) return;
+        const ptr = self.bytes.ptr + start;
+        if (builtin.os.tag == .windows) {
+            // MEM_RESET: the pages' contents are no longer of interest.
+            if (Win.VirtualAlloc(ptr, end - start, 0x80000, 4) == null) return error.MemoryReleaseFailed;
+        } else if (builtin.os.tag == .linux) {
+            const rc = std.os.linux.madvise(ptr, end - start, std.os.linux.MADV.DONTNEED);
+            if (std.os.linux.errno(rc) != .SUCCESS) return error.MemoryReleaseFailed;
+        } else if (builtin.os.tag == .macos) {
+            // MADV_FREE (5): reclaimable without a write fault on reuse.
+            if (Darwin.madvise(@ptrCast(ptr), end - start, 5) != 0) return error.MemoryReleaseFailed;
+        } else return error.UnsupportedPlatform;
+    }
 };
 
 /// Reads the native page size; this standard-library query does not allocate.
