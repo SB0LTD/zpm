@@ -7748,7 +7748,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = @intCast(oid);
             n.ty = array_type;
             n.constant = isConstant(context, n.a);
-            n.collation = collation.none;
+            n.collation = collation.none_oid;
         }
 
         /// `x::composite` (typmod: its OID, -1 for `record`): a row
@@ -9069,7 +9069,7 @@ pub fn Binder(comptime config: types.Config) type {
             node.ty = .record;
             node.typmod = relationRowType(context, rel);
             node.constant = false;
-            node.collation = collation.none;
+            node.collation = collation.none_oid;
         }
 
         /// SEARCH sequence and CYCLE path columns are record / record[]
