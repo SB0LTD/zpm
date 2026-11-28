@@ -277,15 +277,16 @@ behaviour below was checked against native PostgreSQL 18.7.
 Both need the privileges of every named role (42501) and refuse the
 bootstrap superuser and the predefined roles (2BP01). REASSIGN OWNED
 (shdepReassignOwned) gives the new owner every relation, standalone
-sequence, schema, type, routine, large object, statistics object, wrapper,
-server and publication the roles own, moving their ACLs; privileges
+sequence, schema, type, collation, routine, large object, statistics object,
+wrapper, server and publication the roles own, moving their ACLs; privileges
 granted to the roles and default privileges stay. DROP OWNED
 (shdepDropOwned) first revokes what was granted to the roles, as REVOKE ALL
 ... CASCADE by the current role on every object whose ACL names them
 (tables and columns, sequences, schemas, types, the database, languages,
 routines, built-in routines, large objects, default privileges), removes
 their own default privileges entries and takes them out of policies (a
-policy left without roles is dropped), then drops what they own. RESTRICT
+policy left without roles is dropped), then drops what they own
+(collations after the relations, with DROP COLLATION's dependency rules). RESTRICT
 refuses (2BP01) when an object of another role depends on one being dropped:
 a view reading it, a foreign key to it, a column of its type, a member of
 its schema, a trigger or routine using it, a server of its wrapper; CASCADE
