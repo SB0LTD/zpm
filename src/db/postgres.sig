@@ -3517,6 +3517,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidXmlComment")) return "2200S";
     if (equal(name, "InvalidArgumentForXquery")) return "10608";
     if (equal(name, "InternalError")) return "XX000";
+    if (equal(name, "UnreplayableValue")) return "XX000";
     if (equal(name, "CollationMismatch")) return "42P21";
     if (equal(name, "IndeterminateCollation")) return "42P22";
     if (equal(name, "InvalidRegularExpression")) return "2201B";

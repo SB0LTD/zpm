@@ -22,6 +22,7 @@
 //! value)*}. `size` counts the bytes after the header.
 const types = @import("types.sig");
 const numeric = @import("numeric.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 
 pub const Tag = enum(u8) { null_value = 0, false_value = 1, true_value = 2, number = 3, string = 4, array = 5, object = 6 };
@@ -319,6 +320,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             }
 
             fn parseValue(self: *Parser, jsonb: bool) Error!void {
+                try stack_guard.check();
                 if (self.control) |control| try control.checkpoint();
                 self.skip();
                 switch (self.peek()) {

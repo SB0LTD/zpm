@@ -372,7 +372,42 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.bytes(payload);
         }
 
+        /// A value as replay reads it (decodeValue). The write path checks
+        /// every value it logs against that decoder (B12 wave 7, RB-02): a
+        /// value replay would reject, or read back as different bytes, fails
+        /// the statement with UnreplayableValue (XX000) instead of making the
+        /// change log unreplayable after the commit was acknowledged.
         pub fn encodeValue(writer: *Writer, cell: *const V.Cell) Error!void {
+            const start = writer.used;
+            try encodeValueRaw(writer, cell);
+            try checkEncoded(writer, start);
+        }
+
+        /// The replay decoder accepts the value written at `start` and, when
+        /// the record has room for a second copy, encodes what it decoded to
+        /// the same bytes. Fixed-width scalars decode every bit pattern as
+        /// written; text-like values check only their length.
+        noinline fn checkEncoded(writer: *Writer, start: usize) Error!void {
+            const bytes = writer.buffer[start..writer.used];
+            switch (bytes[0]) {
+                0, 1, 2, 4, 5, 10, 13, 18, 19, 20, 24, 25, 30, 31, 32, 46 => return,
+                3, 12, 14, 27 => {
+                    if (bytes.len < 5 or get(u32, bytes[1..5]) > config.text_bytes) return error.UnreplayableValue;
+                    return;
+                },
+                else => {},
+            }
+            var reader = Reader{ .bytes = bytes, .position = 0 };
+            const decoded = decodeValue(&reader) catch return error.UnreplayableValue;
+            if (reader.position != bytes.len) return error.UnreplayableValue;
+            if (writer.buffer.len - writer.used < bytes.len) return;
+            var again = Writer{ .buffer = writer.buffer[writer.used..], .base = 0, .used = 0 };
+            encodeValueRaw(&again, &decoded.cell) catch return;
+            if (again.used != bytes.len) return error.UnreplayableValue;
+            for (again.buffer[0..again.used], bytes) |left, right| if (left != right) return error.UnreplayableValue;
+        }
+
+        fn encodeValueRaw(writer: *Writer, cell: *const V.Cell) Error!void {
             switch (cell.*) {
                 .null_value => try writer.int(u8, 0),
                 .integer => |value| {
@@ -485,7 +520,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     var it = MR.iterate(set.slice());
                     while (it.nextBytes()) |raw| {
                         const range_cell: V.Cell = .{ .range = V.Text.fromValueBytes(raw) };
-                        try encodeValue(writer, &range_cell);
+                        try encodeValueRaw(writer, &range_cell);
                     }
                 },
                 // B11 wave 4 (types-ext): value tag 41, validated on replay.
@@ -535,8 +570,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     try writer.int(u8, 22);
                     try writer.int(u32, types.typeOid(value.subtype));
                     try writer.int(u8, span.bytes[1]);
-                    if (!value.empty and !value.lower.infinite) try encodeValue(writer, &value.lower.value);
-                    if (!value.empty and !value.upper.infinite) try encodeValue(writer, &value.upper.value);
+                    if (!value.empty and !value.lower.infinite) try encodeValueRaw(writer, &value.lower.value);
+                    if (!value.empty and !value.upper.infinite) try encodeValueRaw(writer, &value.upper.value);
                 },
                 // B11 wave 6 (domains lane): value tag 47, an enum value:
                 // its enum type's OID u32 and its label's sort key u64.
@@ -565,7 +600,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     while (reader.next(&item)) {
                         try writer.int(u32, if (item.data_type == .record) types.recordTypeOid(item.typmod) else types.typeOid(item.data_type));
                         try writer.int(i32, item.typmod);
-                        try encodeValue(writer, &item.cell);
+                        try encodeValueRaw(writer, &item.cell);
                     }
                 },
                 .array => |*items| {
@@ -579,7 +614,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     }
                     var reader = V.Arrays.Reader.init(items.slice());
                     var element: V.Cell = undefined;
-                    while (reader.next(&element)) try encodeValue(writer, &element);
+                    while (reader.next(&element)) try encodeValueRaw(writer, &element);
                 },
             }
         }
@@ -1603,7 +1638,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 8, 9 => blk: {
                     const us = try reader.int(i64);
-                    if (temporal.finiteTimestamp(us) and !temporal.validTimestamp(us)) return error.InvalidChangeRecord;
+                    // AdjustTimestampForTypmod may round up to the end of the
+                    // range, as PostgreSQL stores it (B12 wave 7, RB-02).
+                    if (temporal.finiteTimestamp(us) and !temporal.validTimestamp(us) and us != temporal.end_timestamp) return error.InvalidChangeRecord;
                     break :blk if (tag == 8) V.Cell{ .timestamp = us } else V.Cell{ .timestamptz = us };
                 },
                 10 => .{ .interval = .{ .months = try reader.int(i32), .days = try reader.int(i32), .us = try reader.int(i64) } },
@@ -1692,7 +1729,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 16 => blk: {
                     const us = try reader.int(i64);
                     const zone = try reader.int(i32);
-                    if (!time_of_day.validTime(us) or !time_of_day.validZone(zone)) return error.InvalidChangeRecord;
+                    // Any int zone: AT TIME ZONE keeps displacements past
+                    // +-15:59:59 (B12 wave 7, RB-02).
+                    if (!time_of_day.validTime(us)) return error.InvalidChangeRecord;
                     break :blk .{ .timetz = .{ .us = us, .zone = zone } };
                 },
                 else => return error.InvalidChangeRecord,

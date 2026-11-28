@@ -321,7 +321,21 @@ pub fn formatTz(value: TimeTz, buffer: []u8) []const u8 {
     const east: i64 = -@as(i64, value.zone);
     put(buffer, &at, if (east >= 0) '+' else '-');
     const magnitude: i64 = @intCast(@abs(east));
-    two(buffer, &at, @divTrunc(magnitude, 3600));
+    // pg_ultostr_zeropad(hour, 2): AT TIME ZONE may leave 100 hours or more.
+    const hours = @divTrunc(magnitude, 3600);
+    if (hours >= 100) {
+        var digits: [12]u8 = undefined;
+        var count: usize = 0;
+        var rest = hours;
+        while (rest != 0) : (rest = @divTrunc(rest, 10)) {
+            digits[count] = @intCast('0' + @mod(rest, 10));
+            count += 1;
+        }
+        while (count != 0) {
+            count -= 1;
+            put(buffer, &at, digits[count]);
+        }
+    } else two(buffer, &at, hours);
     const minutes = @divTrunc(@mod(magnitude, 3600), 60);
     const seconds = @mod(magnitude, 60);
     if (minutes != 0 or seconds != 0) {

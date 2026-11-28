@@ -161,53 +161,8 @@ pub fn Sequences(comptime config: types.Config) type {
         /// PostgreSQL nextval_internal with CACHE 1: returns the value and
         /// whether a new log-ahead value was recorded (seq.logged_*).
         pub fn next(seq: *Seq) Error!struct { value: i64, logged: bool } {
-            var fetch: i64 = 1;
-            var log = seq.log_cnt;
-            var logit = false;
-            if (log < fetch or !seq.is_called) {
-                fetch = fetch + log_values;
-                log = fetch;
-                logit = true;
-            }
-            var current = seq.last_value;
-            var result = current;
-            var produced: i64 = 0;
-            if (!seq.is_called) {
-                produced += 1;
-                fetch -= 1;
-            }
-            const spec = seq.spec;
-            while (fetch != 0) {
-                var candidate: i64 = undefined;
-                if (spec.increment > 0) {
-                    if ((spec.max >= 0 and current > spec.max - spec.increment) or (spec.max < 0 and current + spec.increment > spec.max)) {
-                        if (produced > 0) break;
-                        if (!spec.cycle) return error.SequenceLimit;
-                        candidate = spec.min;
-                    } else candidate = current + spec.increment;
-                } else {
-                    if ((spec.min < 0 and current < spec.min - spec.increment) or (spec.min >= 0 and current + spec.increment < spec.min)) {
-                        if (produced > 0) break;
-                        if (!spec.cycle) return error.SequenceLimit;
-                        candidate = spec.max;
-                    } else candidate = current + spec.increment;
-                }
-                current = candidate;
-                fetch -= 1;
-                if (produced < 1) {
-                    produced += 1;
-                    result = current;
-                }
-            }
-            log -= produced;
-            if (logit) {
-                seq.logged_value = current;
-                seq.logged_called = true;
-            }
-            seq.last_value = result;
-            seq.is_called = true;
-            seq.log_cnt = log;
-            return .{ .value = result, .logged = logit };
+            const batch = try fetch(seq, 1);
+            return .{ .value = batch.value, .logged = batch.logged };
         }
 
         pub const Batch = struct { value: i64, last: i64, logged: bool };
@@ -217,55 +172,71 @@ pub fn Sequences(comptime config: types.Config) type {
         /// last fetched; the caller's session hands out the rest. Logs
         /// SEQ_LOG_VALS beyond them when the logged range is used up.
         pub fn nextCached(seq: *Seq) Error!Batch {
-            const cache = seq.spec.cache;
-            var fetch = cache;
-            var log = seq.log_cnt;
+            return fetch(seq, seq.spec.cache);
+        }
+
+        /// The number of whole increments from `value` that stay within the
+        /// sequence's bounds (nextval_internal's MAXVALUE / MINVALUE test).
+        fn stepsToBound(value: i128, spec: Spec) i128 {
+            if (spec.increment > 0) return @divTrunc(@as(i128, spec.max) - value, spec.increment);
+            return @divTrunc(value - @as(i128, spec.min), -@as(i128, spec.increment));
+        }
+
+        /// nextval_internal (sequence.c) in closed form (B12 wave 7, RB-04):
+        /// PostgreSQL's loop takes up to `cache` (+ SEQ_LOG_VALS) steps one
+        /// at a time, which with a huge CACHE neither ends nor fits int64.
+        /// The loop only ever wraps (CYCLE) on its first step, so its result
+        /// is one optional wrap followed by a run of plain increments up to
+        /// the bound; that run is computed with 128-bit arithmetic. Every
+        /// value returned and stored lies within the sequence's bounds.
+        fn fetch(seq: *Seq, cache: i64) Error!Batch {
+            const spec = seq.spec;
+            const increment: i128 = spec.increment;
+            var position: i128 = seq.last_value;
+            var result: i128 = position;
+            var last: i128 = position;
+            var produced: i128 = 0;
+            var count: i128 = cache;
+            var log: i128 = seq.log_cnt;
             var logit = false;
-            if (log < fetch or !seq.is_called) {
-                fetch += log_values;
-                log = fetch;
-                logit = true;
-            }
-            var candidate = seq.last_value;
-            var result = candidate;
-            var last = candidate;
-            var produced: i64 = 0;
             if (!seq.is_called) {
                 produced += 1;
-                fetch -= 1;
+                count -= 1;
             }
-            const spec = seq.spec;
-            while (fetch != 0) {
-                if (spec.increment > 0) {
-                    if ((spec.max >= 0 and candidate > spec.max - spec.increment) or (spec.max < 0 and candidate + spec.increment > spec.max)) {
-                        if (produced > 0) break;
-                        if (!spec.cycle) return error.SequenceLimit;
-                        candidate = spec.min;
-                    } else candidate += spec.increment;
-                } else {
-                    if ((spec.min < 0 and candidate < spec.min - spec.increment) or (spec.min >= 0 and candidate + spec.increment < spec.min)) {
-                        if (produced > 0) break;
-                        if (!spec.cycle) return error.SequenceLimit;
-                        candidate = spec.max;
-                    } else candidate += spec.increment;
-                }
-                fetch -= 1;
-                if (produced < cache) {
-                    log -= 1;
-                    produced += 1;
-                    last = candidate;
-                    if (produced == 1) result = candidate;
-                }
+            if (log < count or !seq.is_called) {
+                count += log_values;
+                log = count;
+                logit = true;
             }
-            log -= fetch;
+            if (count > 0 and produced == 0 and stepsToBound(position, spec) <= 0) {
+                // The first step crosses the bound: 2200H, or CYCLE wraps.
+                if (!spec.cycle) return error.SequenceLimit;
+                position = if (spec.increment > 0) spec.min else spec.max;
+                count -= 1;
+                log -= 1;
+                produced = 1;
+                result = position;
+                last = position;
+            }
+            const steps = @max(@min(count, stepsToBound(position, spec)), 0);
+            const fresh = @min(steps, @as(i128, cache) - produced);
+            if (fresh > 0) {
+                if (produced == 0) result = position + increment;
+                last = position + fresh * increment;
+                log -= fresh;
+                produced += fresh;
+            }
+            position += steps * increment;
+            // Steps not taken (the bound stopped the run) are not logged.
+            log -= count - steps;
             if (logit) {
-                seq.logged_value = candidate;
+                seq.logged_value = @intCast(position);
                 seq.logged_called = true;
             }
-            seq.last_value = last;
+            seq.last_value = @intCast(last);
             seq.is_called = true;
-            seq.log_cnt = log;
-            return .{ .value = result, .last = last, .logged = logit };
+            seq.log_cnt = @intCast(@max(log, 0));
+            return .{ .value = @intCast(result), .last = @intCast(last), .logged = logit };
         }
 
         /// setval: bounds are checked (22003); always logged.

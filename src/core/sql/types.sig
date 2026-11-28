@@ -215,8 +215,9 @@ pub const Config = struct {
     /// Savepoint levels of one transaction that can change engine
     /// settings (each keeps the level's starting values).
     setting_snapshots: usize = 4,
-    /// Schemas the search path resolves (ddl-dml, wave 4): existing schemas
-    /// of search_path beyond this many are not searched.
+    /// Schemas the search path resolves (ddl-dml, wave 4). The resolver
+    /// holds at least `schemas + 1` (every user schema and public), so every
+    /// existing schema search_path lists is searched (B12 wave 7, LIM-40).
     search_path_schemas: usize = 8,
     /// Elements of one CREATE SCHEMA statement (ddl-alter, wave 5; more
     /// is 54000).
@@ -714,6 +715,10 @@ pub const Error = error{
     /// SQLSTATE 42P11: a statement that cannot be opened as a cursor (an
     /// INSERT / UPDATE / DELETE without RETURNING; B11 wave 6).
     InvalidCursorDefinition,
+    /// SQLSTATE XX000: a value the change-log replay decoder would reject
+    /// or read back differently; the statement fails instead of writing an
+    /// unreplayable record (B12 wave 7, safety lane, RB-02).
+    UnreplayableValue,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent

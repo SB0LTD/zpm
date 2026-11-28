@@ -34,6 +34,7 @@ const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -896,6 +897,7 @@ pub fn Io(comptime config: types.Config) type {
         /// unquoted into it and parsed from there with the rest of it, so
         /// the recursion (at most record_depth levels) keeps no buffer.
         fn parseRecordIn(input: []const u8, oid: u32, layout: []const u8, session: *const Session, scratch: []u8, level: usize) Error!V.Cell {
+            try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
@@ -2036,13 +2038,20 @@ pub fn Io(comptime config: types.Config) type {
 
         fn atZoneResolved(cell: *const V.Cell, zone: *const temporal.Zone, session: *const Session) Error!V.Cell {
             return switch (cell.*) {
-                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(zone, value) else value },
-                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(zone, value) else value },
+                // timestamptz_zone / timestamp_zone: a finite result must be
+                // a valid timestamp (22008, B12 wave 7, RB-02).
+                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) try validShift(temporal.toLocal(zone, value)) else value },
+                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try validShift(try temporal.toUtc(zone, value)) else value },
                 // timetz_zone: the zone's offset now (transaction start).
                 .time => |value| timetzAt(.{ .us = value, .zone = try sessionZoneWest(&session.zone, session, value) }, try zoneWestNow(zone, session)),
                 .timetz => |value| timetzAt(value, try zoneWestNow(zone, session)),
                 else => error.UndefinedFunction,
             };
+        }
+
+        fn validShift(us: i64) Error!i64 {
+            if (!temporal.validTimestamp(us)) return error.DatetimeFieldOverflow;
+            return us;
         }
 
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
@@ -2083,8 +2092,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// timetz moved to the zone `west` seconds west of UTC.
         fn timetzAt(value: time_of_day.TimeTz, west: i64) Error!V.Cell {
-            // The displacement is shown as at most two hour digits.
-            if (west <= -100 * 3600 or west >= 100 * 3600) return error.DatetimeFieldOverflow;
+            // timetz_zone / timetz_izone keep any displacement (the output
+            // widens past two hour digits); it must fit the int zone field
+            // (B12 wave 7, RB-02: change-record replay accepts it too).
+            if (west < -2147483648 or west > 2147483647) return error.DatetimeFieldOverflow;
             var us = value.us + (@as(i64, value.zone) - west) * temporal.usecs_per_second;
             us = @mod(us, temporal.usecs_per_day);
             return .{ .timetz = .{ .us = us, .zone = @intCast(west) } };

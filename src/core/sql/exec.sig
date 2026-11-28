@@ -10,6 +10,7 @@ const expr = @import("expr.sig");
 const binder = @import("binder.sig");
 const value_module = @import("value.sig");
 const sort_module = @import("sort.sig");
+const stack_guard = @import("stack_guard.sig");
 const catalog = @import("catalog.sig");
 const aggregate_stats = @import("aggregates_stat.sig");
 const numeric_module = @import("numeric.sig");
@@ -4099,7 +4100,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var tuple_rows: TupleRows = undefined;
                 const at = self.mark();
                 defer self.release(at);
-                var members: [28]u16 = undefined;
+                // Up to 24 values (a hypothetical-set aggregate's direct
+                // arguments) and 24 keys (the binder's bounds; RB-31).
+                var members: [48]u16 = undefined;
                 var layout: ast.AggregateInput = .{};
                 if (self.inputNode(agg.arg)) {
                     const input = &self.pool.nodes[agg.arg];
@@ -5905,6 +5908,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
+                try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
                 const n = &self.pool.nodes[id];
                 const plan_id: u16 = @intCast(n.integer);
@@ -6907,32 +6911,30 @@ pub fn Exec(comptime config: types.Config) type {
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
             if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[0..rows]);
-            if (!plain) {
-                // Validation pass: projections may fail; the result is untouched.
-                for (indices[0..rows]) |version| {
+            if (comptime observing) {
+                // Targets run once per output row, as they would publish.
+                if (!plain) for (indices[0..rows]) |version| {
                     ctx.row = S.borrowVersionRow(table, version, &row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
-                }
-            }
-            if (comptime observing) {
+                };
                 if (query.limit < 0xffffffffffffffff) observation.operation = .limit;
                 observation.rows = rows;
                 return;
             }
-            // Validation accounted for every expression and may fail/cancel.
-            // Publishing the validated result must remain infallible.
-            var publishing = session.*;
-            publishing.control = null;
-            ctx.session = &publishing;
+            // Each target is evaluated exactly once (B12 wave 7, RB-03):
+            // volatile calls (set_config, lo_create, advisory locks) run once
+            // per row, and an error or cancel fails the statement with no
+            // rows published.
             writeHeader(query, result);
-            result.row_count = rows;
+            errdefer result.row_count = 0;
             for (0..rows) |row_index| {
                 const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
                 ctx.row = cells;
                 for (query.targets[0..query.count], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else E.eval(&ctx, id) catch unreachable;
+                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
+                result.row_count = row_index + 1;
             }
         }
 

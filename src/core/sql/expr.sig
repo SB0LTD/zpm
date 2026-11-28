@@ -13,6 +13,7 @@ const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
 const ast = @import("ast.sig");
 const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
 const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
@@ -364,6 +365,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// A user function call through the session's routine hook; every
         /// argument is evaluated once, left to right.
         fn routineCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            try stack_guard.check();
             const hook = ctx.session.routines orelse return error.UnsupportedStatement;
             var args: [config.routine_args]V.Cell = undefined;
             var count: usize = 0;
@@ -2148,6 +2150,7 @@ pub fn Eval(comptime config: types.Config) type {
         // Thin dispatch keeps common values, arithmetic and routine calls
         // out of unrelated wide-cell branches, including in Debug builds.
         pub fn eval(ctx: *const Context, id: u16) Error!V.Cell {
+            try stack_guard.check();
             try ctx.session.checkpoint();
             const n = node(ctx, id);
             return switch (n.kind) {

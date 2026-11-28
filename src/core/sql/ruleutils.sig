@@ -368,7 +368,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
                 if (item.query != none) {
                     const sub = &self.pool.queries[item.query];
-                    rte.kind = if (sub.values != none and sub.set_op == .none and sub.count == 0) .values else .query;
+                    // A VALUES block (the parser sets `count` to its width but
+                    // no targets; B12 wave 7, RB-09).
+                    rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
                     rte.query = item.query;
                     if (item.alias == null) return error.UnsupportedStatement;
                 } else {
@@ -986,7 +988,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.query(cte.query, &scope);
             }
             if (block.set_op != .none) return self.setOperation(index, &scope);
-            if (block.values != none and block.count == 0) return self.valuesBlock(index, &scope);
+            if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
                 if (item.query != none) try self.query(item.query, parent);
             }
@@ -1755,7 +1757,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 printer.indent += indent_std;
                 try printer.out.byte(' ');
             }
-            if (block.values != none and block.count == 0) return self.valuesText(printer, index);
+            if (block.values != none and block.set_op == .none) return self.valuesText(printer, index);
             try printer.add("SELECT");
             if (block.distinct) try printer.add(" DISTINCT");
             try self.targetList(printer, block, scope, result_names, col_names_visible);
@@ -1932,7 +1934,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     print_alias = true;
                 },
                 .values => {
+                    // A subquery that is a VALUES list: get_basic_select_query
+                    // starts it with the pretty indent's space.
                     try printer.out.byte('(');
+                    if (printer.flags.indent) try printer.out.byte(' ');
                     try self.valuesText(printer, rte.query);
                     try printer.out.byte(')');
                     print_alias = true;

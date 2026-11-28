@@ -33,6 +33,7 @@ const interval_text = @import("interval_text.sig");
 const bit_string = @import("bit_string.sig");
 const array_module = @import("array.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 const Symbol = lexer.Symbol;
@@ -396,6 +397,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
             if (self.recursion > config.expr_depth) return error.StatementTooComplex;
+            try stack_guard.check();
         }
 
         fn leave(self: *Self) void {

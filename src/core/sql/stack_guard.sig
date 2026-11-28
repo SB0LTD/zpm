@@ -1,0 +1,177 @@
+//! PostgreSQL's check_stack_depth (tcop/postgres.c) for every thread that
+//! runs statements (B12 wave 7, safety lane, RB-01). Recursive engine code
+//! (expression evaluation, routine calls, nested statements, binding,
+//! parsing, view expansion, subqueries, nested records, JSON and regular
+//! expressions) compares its frame address with the calling thread's stack
+//! floor and fails with 54001 "stack depth limit exceeded" instead of
+//! overflowing the native stack, whatever the Config depth limits allow.
+//!
+//! The floor is the lowest address of the thread's stack plus `margin`
+//! (PostgreSQL's STACK_DEPTH_SLOP): room for the deepest call chain between
+//! two checks. A thread finds its bounds once, on its first check:
+//! - Windows: GetCurrentThreadStackLimits, for any thread (the main thread,
+//!   RAMSQL's reactors and workers).
+//! - Linux, the main thread: the top of the stack (the page holding the
+//!   AT_EXECFN string the kernel copies there) minus RLIMIT_STACK.
+//! - Linux, other threads: the /proc/self/maps mapping that holds the stack
+//!   pointer (it starts above the thread's guard page).
+//! - Elsewhere, or when the bounds cannot be read: no floor (the Config
+//!   depth limits still apply). An embedder that runs statements on a stack
+//!   of its own sets the bounds with `setThreadStack`.
+//! After that a check is one thread-local load and a pointer compare.
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// Bytes kept free below the deepest check: the largest chain of frames
+/// between two checks (one nested function call with its arguments, a
+/// statement's binder or executor entry) and the operating system's own
+/// guard pages. Debug frames are several times larger, but the 4 MiB Debug
+/// stack gate leaves about 128 KiB of headroom, so Debug keeps the margin
+/// below it (Debug workers run on 16 MiB stacks).
+pub const margin: usize = if (builtin.mode == .debug) 96 * 1024 else 256 * 1024;
+
+const unknown: usize = std.math.maxInt(usize);
+const thread_local = switch (builtin.os.tag) {
+    .windows, .linux => true,
+    else => false,
+};
+
+const State = if (thread_local) struct {
+    /// Lowest frame address checks accept; `unknown` until the thread's
+    /// first check, 0 when the bounds are unknown (no check).
+    threadlocal var floor: usize = unknown;
+    /// The usable depth in KiB (the HINT's "currently").
+    threadlocal var depth_kib: usize = 0;
+} else struct {
+    var floor: usize = 0;
+    var depth_kib: usize = 0;
+};
+
+/// check_stack_depth: StackDepthExceeded (54001) when the caller's frame
+/// lies below the thread's floor.
+pub inline fn check() error{StackDepthExceeded}!void {
+    if (@frameAddress() < State.floor) return slow(@frameAddress());
+}
+
+noinline fn slow(frame: usize) error{StackDepthExceeded}!void {
+    if (State.floor == unknown) {
+        discover(frame);
+        if (frame >= State.floor) return;
+    }
+    return error.StackDepthExceeded;
+}
+
+/// The usable stack depth of the calling thread in KiB (0: unknown).
+pub fn depthKib() usize {
+    if (State.floor == unknown) discover(@frameAddress());
+    return State.depth_kib;
+}
+
+/// Sets the calling thread's stack bounds (`low` its lowest usable
+/// address, `high` its top); low 0 turns the check off for the thread.
+pub fn setThreadStack(low: usize, high: usize) void {
+    if (low == 0 or high <= low + margin) {
+        State.floor = 0;
+        State.depth_kib = 0;
+        return;
+    }
+    State.floor = low + margin;
+    State.depth_kib = (high - State.floor) / 1024;
+}
+
+fn discover(frame: usize) void {
+    const bounds = threadStack(frame) orelse return setThreadStack(0, 0);
+    // The frame must lie inside the bounds read; otherwise they are wrong.
+    if (frame < bounds[0] or frame > bounds[1]) return setThreadStack(0, 0);
+    setThreadStack(bounds[0], bounds[1]);
+}
+
+const Windows = struct {
+    extern "kernel32" fn GetCurrentThreadStackLimits(low: *usize, high: *usize) callconv(.winapi) void;
+};
+
+fn threadStack(frame: usize) ?[2]usize {
+    switch (builtin.os.tag) {
+        .windows => {
+            var low: usize = 0;
+            var high: usize = 0;
+            Windows.GetCurrentThreadStackLimits(&low, &high);
+            if (low == 0 or high <= low) return null;
+            return .{ low, high };
+        },
+        .linux => {
+            const linux = std.os.linux;
+            if (linux.gettid() == linux.getpid()) return mainStack();
+            return mappingAt(frame);
+        },
+        else => return null,
+    }
+}
+
+/// The main thread's stack grows down from the top of its mapping to
+/// RLIMIT_STACK below it (the kernel's acct_stack_growth).
+fn mainStack() ?[2]usize {
+    const linux = std.os.linux;
+    const page: usize = 4096;
+    const execfn = linux.getauxval(std.elf.AT.EXECFN);
+    if (execfn == 0) return null;
+    const top = std.mem.alignForward(usize, execfn + 1, page);
+    var limits: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.STACK, &limits)) != .SUCCESS) return null;
+    // An unlimited stack still meets other mappings; assume the default.
+    const size: usize = if (limits.cur == linux.RLIM.INFINITY or limits.cur > top) 8 * 1024 * 1024 else @intCast(limits.cur);
+    if (size <= page) return null;
+    return .{ top - size + page, top };
+}
+
+/// The /proc/self/maps entry holding `address` (a thread's stack mapping).
+fn mappingAt(address: usize) ?[2]usize {
+    const linux = std.os.linux;
+    const opened = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var buffer: [512]u8 = undefined;
+    // Per line: the start address, '-', the end address, then the rest.
+    var field: u2 = 0;
+    var start: usize = 0;
+    var end: usize = 0;
+    var digits: usize = 0;
+    while (true) {
+        const count = linux.read(fd, &buffer, buffer.len);
+        if (linux.errno(count) != .SUCCESS or count == 0) return null;
+        for (buffer[0..count]) |byte| {
+            if (byte == '\n') {
+                field = 0;
+                start = 0;
+                end = 0;
+                digits = 0;
+                continue;
+            }
+            switch (field) {
+                0, 1 => {
+                    const value: ?usize = switch (byte) {
+                        '0'...'9' => byte - '0',
+                        'a'...'f' => byte - 'a' + 10,
+                        else => null,
+                    };
+                    if (value) |nibble| {
+                        if (digits == @sizeOf(usize) * 2) {
+                            field = 3;
+                            continue;
+                        }
+                        digits += 1;
+                        if (field == 0) start = start << 4 | nibble else end = end << 4 | nibble;
+                    } else if (field == 0 and byte == '-') {
+                        field = 1;
+                        digits = 0;
+                    } else {
+                        if (field == 1 and start <= address and address < end) return .{ start, end };
+                        field = 3;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}

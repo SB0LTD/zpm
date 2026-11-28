@@ -149,6 +149,7 @@ pub const HashLoad = storage.HashLoad;
 pub const large_object_pages = @import("sql/large_object_pages.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
 const large_object_file = @import("sql/large_object_file.sig");
+pub const stack_guard = @import("sql/stack_guard.sig");
 pub const LargeObjectFiles = large_object_file.Access;
 /// Per-statement session values (TimeZone, zone resolver, clocks).
 pub const Session = value_module.Session;
@@ -271,6 +272,8 @@ pub fn Database(comptime config: Config) type {
         config.expr_nodes == 0 or config.expr_depth == 0 or config.transactions == 0)
         @compileError("SQL capacities must be non-zero");
     if (config.tables > 255 or config.columns > 255 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records");
+    // Node ids are u16 and 0xffff means none (B12 wave 7, LIM-36).
+    if (config.expr_nodes > ast.none) @compileError("expr_nodes must be at most 65535: expression node ids are 16-bit");
 
     const V = types.Values(config);
     const S = storage.Storage(config);
@@ -14519,7 +14522,7 @@ pub fn Database(comptime config: Config) type {
                 .nextval, .identity => {
                     if (seq.spec.cache > 1) {
                         if (session.cachedNext(seq.oid)) |value| return value;
-                        const batch = try Q.nextCached(seq);
+                        const batch = Q.nextCached(seq) catch |err| return self.sequenceFailure(seq, err);
                         if (batch.logged and !temporary) {
                             tx.seq_dirty.add(index);
                             self.seq_carried.add(index);
@@ -14527,7 +14530,7 @@ pub fn Database(comptime config: Config) type {
                         session.recordBatch(seq.oid, batch.value, batch.last, seq.spec.increment, LiveOids{ .db = self });
                         return batch.value;
                     }
-                    const out = try Q.next(seq);
+                    const out = Q.next(seq) catch |err| return self.sequenceFailure(seq, err);
                     if (out.logged and !temporary) {
                         tx.seq_dirty.add(index);
                         self.seq_carried.add(index);
@@ -14554,6 +14557,13 @@ pub fn Database(comptime config: Config) type {
                 },
                 .lastval, .regclass => unreachable,
             }
+        }
+
+        /// nextval_internal's 2200H message (B12 wave 7, RB-33).
+        noinline fn sequenceFailure(self: *Self, seq: *const Q.Seq, err: Error) Error {
+            if (err != error.SequenceLimit) return err;
+            const ascending = seq.spec.increment > 0;
+            return self.raiseWith(err).message("nextval: reached {s} value of sequence \"{s}\" ({d})", .{ if (ascending) "maximum" else "minimum", seq.name.slice(), if (ascending) seq.spec.max else seq.spec.min }).raise();
         }
 
         // ---- system views (design §4.10) ---------------------------------
@@ -22822,7 +22832,10 @@ pub fn Database(comptime config: Config) type {
         /// binder matches pg_catalog's built-ins before user routines.
         /// The shared search-path resolver (ddl-dml, wave 4): relations,
         /// sequences, types and routines resolve through it.
-        pub const routine_path_capacity = config.search_path_schemas;
+        /// At least every schema that can exist (the user schemas and
+        /// public), so a long search_path is never cut short: listed schemas
+        /// past the capacity were silently not searched (B12 wave 7, LIM-40).
+        pub const routine_path_capacity = @max(config.search_path_schemas, config.schemas + 1);
 
         fn routinePath(self: *const Self, snap: Snapshot, out: *[routine_path_capacity]u32) usize {
             return self.schemaSearchPath(snap, 0, out);
@@ -23162,6 +23175,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn enterRoutine(self: *Self) Error!void {
+            try stack_guard.check();
             if (self.routine_depth >= config.routine_depth) return error.StackDepthExceeded;
             self.routine_depth += 1;
         }
@@ -23429,6 +23443,11 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.read_stats = .{};
             try self.session.checkpoint();
             var statement_value: R.Statement = undefined;
+            // A routine statement starts with an empty node pool, as
+            // parseTopWithOptions does for every other statement: a statement
+            // that filled the pool and failed must not leave it full for the
+            // next DO, CALL or CREATE FUNCTION (B12 wave 7, LIM-01).
+            self.workspace.nodes.reset();
             try R.parse(source, &self.workspace.nodes, &statement_value);
             const kind: R.Kind = statement_value;
             if (self.txs[slot].read_only and kind != .call and kind != .do_block) return error.ReadOnlyTransaction;
@@ -26779,6 +26798,12 @@ pub fn Database(comptime config: Config) type {
         /// The routine context (CONTEXT, W) an error had where it was
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
+            // check_stack_depth's message and HINT (B12 wave 7, RB-01).
+            if (err == error.StackDepthExceeded and !(self.messages.active and self.messages.err == err)) {
+                const depth = stack_guard.depthKib();
+                const builder = self.raiseWith(err).message("stack depth limit exceeded", .{});
+                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
+            }
             if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
                 self.messages.put(.schema, self.namespaceName(self.messages.namespace));
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
@@ -28003,6 +28028,7 @@ pub fn Database(comptime config: Config) type {
         /// statement the free middle (floors and tops). Returns the cell
         /// where the state was saved.
         fn nestedEnter(self: *Self, slot: u16) Error!usize {
+            try stack_guard.check();
             if (self.nested_depth >= config.nested_statements) return error.StackDepthExceeded;
             try self.session.checkpoint();
             var measure: nested_module.Stream = .{ .mode = .measure };
@@ -28708,6 +28734,7 @@ pub fn Database(comptime config: Config) type {
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;
+                self.workspace.nodes.reset();
                 try R.parse(source, &self.workspace.nodes, &routine);
                 result.clear(0);
                 result.command = R.command(kind);

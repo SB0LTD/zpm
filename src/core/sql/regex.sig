@@ -45,6 +45,7 @@
 //! the caller's workspace are 54000.
 const types = @import("types.sig");
 const unicode_case = @import("unicode_case.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 
 /// Compilation flags: regcomp's cflags. `ere` clears REG_ADVF (no ARE
@@ -1436,6 +1437,7 @@ pub fn Regex(comptime states: usize) type {
             /// group's closing token (`group`) or the end.
             fn alternation(self: *Compiler, in_group: bool, depth: usize) Error!u16 {
                 if (depth > self.depth_limit) return error.StatementTooComplex;
+                try stack_guard.check();
                 const re = self.re;
                 const tree = self.look_depth == 0;
                 const begin = re.len;

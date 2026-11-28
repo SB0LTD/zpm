@@ -2634,7 +2634,9 @@ pub fn Store(comptime Raw: type) type {
                 self.notices.clear();
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
                 if (self.id == 0) return error.InvalidConnection;
-                if (source.len == 0 or source.len > max_statement_bytes) return error.Syntax;
+                if (source.len == 0) return error.Syntax;
+                // A program limit, not a syntax error (54000; B12 wave 7, LIM-35).
+                if (source.len > max_statement_bytes) return self.described(error.ProgramLimitExceeded, "statement is too long: {d} bytes, maximum is {d}", .{ source.len, max_statement_bytes });
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
                     if(!self.detachedIdentity() or self.failed or self.in_transaction or self.tx!=null or !self.autocommit or self.pending.active or self.settings.transaction_timeout_ms != 0 or
                         context.database==null or context.database.?!=&self.store.database or !same(source,context.source)) return error.InvalidParameterValue;

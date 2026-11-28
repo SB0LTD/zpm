@@ -19,6 +19,7 @@ const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
 const storage = @import("storage.sig");
+const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const value = @import("value.sig");
@@ -2659,6 +2660,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// Wraps the `next`-linked members from n.b in an aggregate_input
         /// node with `layout`; it becomes n.b.
         fn linkAggregateInput(context: *const Context, n: *ast.Node, layout: ast.AggregateInput) Error!void {
+            // The layout's fields hold at most 31 values and 24 keys.
+            if (layout.values > 31 or layout.keys > 24) return error.StatementTooComplex;
             const input = try context.pool.add(.{ .kind = .function, .func = .aggregate_input, .b = n.b, .ty = .text, .name = n.name, .integer = layout.encode() });
             var item = n.b;
             while (item != none) : (item = context.node(item).next) try context.pool.raise(input, item);
@@ -6072,6 +6075,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            try stack_guard.check();
             typeExprKind(context, scope, id) catch |err| return unresolvedCall(context, id, err);
             try deriveCollation(context, id);
         }
@@ -11283,8 +11287,13 @@ pub fn Binder(comptime config: types.Config) type {
             // The grouped value keeps its collation (B11 wave 6).
             const derived = n.collation;
             const state = n.collation_state;
+            // reg* output and domain type names survive grouping too (B12
+            // wave 7, RB-08).
+            const reg = n.reg;
+            const nominal = n.nominal;
+            const nominal_array = n.nominal_array;
             n.* = .{ .kind = .column, .relation = group_relation, .column = @intCast(column), .ty = ty, .typmod = typmod, .next = next, .name = name,
-                .collation = derived, .collation_state = if (state == .conflict) .none else state };
+                .collation = derived, .collation_state = if (state == .conflict) .none else state, .reg = reg, .nominal = nominal, .nominal_array = nominal_array };
             if (state == .conflict) n.collation = collation.no_collation;
         }
 
