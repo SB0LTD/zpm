@@ -112,6 +112,9 @@ pub const Session = struct {
     /// Client messages (B11 wave 6): where evaluation describes the error
     /// it raises (set by the Database for each statement; null drops it).
     report: ?*messages.Report = null,
+    /// Domain coercion (domains lane, B11 wave 6; set by the Database for
+    /// each statement); null rejects version-2 domains (0A000).
+    domains: ?*const DomainHook = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -122,6 +125,34 @@ pub const Session = struct {
 };
 
 pub const SequenceCall = enum { nextval, currval, setval, lastval, identity, regclass };
+
+/// CoerceToDomain (domains lane, B11 wave 6): the Database checks a value
+/// becoming a value of domain `oid` (or of a domain's array type, element
+/// by element) against its NOT NULL (23502) and CHECK (23514) constraints
+/// through every base domain, and evaluates a domain's DEFAULT.
+pub const DomainHook = struct {
+    ptr: *anyopaque,
+    /// `cell` is a Values(config).Cell of the domain's value type.
+    check: *const fn (ptr: *anyopaque, oid: u32, cell: *const anyopaque) Error!void,
+    /// The DEFAULT of domain `oid` (or its base domains') into `out` (a
+    /// Values(config).Cell); false when it has none.
+    default: *const fn (ptr: *anyopaque, oid: u32, out: *anyopaque) Error!bool,
+};
+
+/// A value becoming a value of user type `oid` (a domain or a domain's
+/// array type; 0 or another type: nothing to check).
+pub fn checkDomain(session: *const Session, oid: u32, cell: *const anyopaque) Error!void {
+    if (oid == 0) return;
+    const hook = session.domains orelse return error.UnsupportedStatement;
+    return hook.check(hook.ptr, oid, cell);
+}
+
+/// The DEFAULT of domain `oid` into `out`; false when it has none.
+pub fn domainDefault(session: *const Session, oid: u32, out: *anyopaque) Error!bool {
+    if (oid == 0) return false;
+    const hook = session.domains orelse return error.UnsupportedStatement;
+    return hook.default(hook.ptr, oid, out);
+}
 
 /// `name` is the regclass text (nextval/currval/setval; or `oid` when the
 /// argument is a regclass); identity passes the table slot in `oid` and the

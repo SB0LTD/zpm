@@ -2621,6 +2621,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_extension => "CREATE EXTENSION",
                 .create_domain => "CREATE DOMAIN",
                 .drop_domain => "DROP DOMAIN",
+                .alter_domain => "ALTER DOMAIN",
+                .alter_type => "ALTER TYPE",
                 .create_type => "CREATE TYPE",
                 .drop_type => "DROP TYPE",
                 .create_collation => "CREATE COLLATION",

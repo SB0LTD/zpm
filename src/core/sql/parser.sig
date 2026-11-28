@@ -542,6 +542,112 @@ pub fn Parser(comptime config: types.Config) type {
             } else out.spec = try self.typeName();
         }
 
+        /// `[]`, `[n]` (repeated) or ARRAY [ `[n]` ] after a user type name:
+        /// its array type (domains lane, B11 wave 6).
+        fn userArraySuffix(self: *Self) Error!bool {
+            var array = false;
+            while (self.isSymbol(.lbracket)) {
+                try self.advance();
+                if (self.current.kind == .integer) try self.advance();
+                try self.expectSymbol(.rbracket);
+                array = true;
+            }
+            if (!array and self.rawWord("array")) {
+                try self.advance();
+                if (try self.takeSymbol(.lbracket)) {
+                    if (self.current.kind != .integer) return error.Syntax;
+                    try self.advance();
+                    try self.expectSymbol(.rbracket);
+                }
+                array = true;
+            }
+            return array;
+        }
+
+        /// A CREATE DOMAIN constraint (domains lane, B11 wave 6).
+        pub const DomainConstraintAt = struct {
+            name: ?ast.Ident = null,
+            kind: enum(u8) { not_null, nullable, check } = .check,
+            /// The CHECK expression's text.
+            expression: ast.Span = .{},
+        };
+
+        /// CREATE DOMAIN's body after the name: [AS] type [COLLATE c]
+        /// [DEFAULT b_expr] { [CONSTRAINT name] NOT NULL | NULL | CHECK (e) }.
+        pub const DomainAt = struct {
+            spec: TypeSpec = .{ .ty = .unknown },
+            /// A user base type (spec.ty unknown): its name, and `[]`.
+            user_type: ast.Ident = .{},
+            user_type_schema: ast.Ident = .{},
+            user_array: bool = false,
+            collation: u8 = 0,
+            default: ?ast.Span = null,
+            constraints: [ast.domain_constraints]DomainConstraintAt = undefined,
+            count: usize = 0,
+        };
+
+        /// CREATE DOMAIN's body spanning source[start..end] (the catalog
+        /// object parser delimits it); expressions are checked for syntax
+        /// in `pool` and kept as spans.
+        pub fn parseDomainAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool) Error!DomainAt {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            var out: DomainAt = .{};
+            _ = try self.takeWord("AS");
+            if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                out.spec = try self.typeName();
+                // regclass and the other OID aliases stay outside domains.
+                if (out.spec.typmod < -1) return error.UnsupportedStatement;
+            } else {
+                const named = try self.qualifiedName();
+                out.user_type = named.name;
+                out.user_type_schema = named.schema orelse .{};
+                if (self.isSymbol(.lparen)) return error.Syntax;
+                out.user_array = try self.userArraySuffix();
+            }
+            while (self.current.kind != .end) {
+                var name: ?ast.Ident = null;
+                if (try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                if (name == null and try self.takeRaw("collate")) {
+                    if (out.collation != 0) return error.Syntax;
+                    const value = try self.collationName();
+                    if (value == collation_module.unknown) return error.UndefinedObject;
+                    if (value == collation_module.unsupported) return error.UnsupportedStatement;
+                    out.collation = value;
+                    continue;
+                }
+                if (try self.takeWord("DEFAULT")) {
+                    // PostgreSQL: multiple default expressions (42601).
+                    if (out.default != null) return error.Syntax;
+                    const first = self.tokenStart();
+                    self.b_expr = true;
+                    defer self.b_expr = false;
+                    _ = try self.other();
+                    out.default = try self.storedSpan(first);
+                    continue;
+                }
+                var constraint: DomainConstraintAt = .{ .name = name };
+                if (try self.takeWord("NOT")) {
+                    try self.expectWord("NULL");
+                    constraint.kind = .not_null;
+                } else if (try self.takeWord("NULL")) {
+                    constraint.kind = .nullable;
+                } else if (try self.takeRaw("check")) {
+                    try self.expectSymbol(.lparen);
+                    const first = self.tokenStart();
+                    _ = try self.expression();
+                    constraint.expression = try self.storedSpan(first);
+                    try self.expectSymbol(.rparen);
+                    // PostgreSQL: NO INHERIT on a domain CHECK is 42P17.
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) return error.InvalidObjectDefinition;
+                } else return error.Syntax;
+                if (out.count == out.constraints.len) return error.StatementTooComplex;
+                out.constraints[out.count] = constraint;
+                out.count += 1;
+            }
+            return out;
+        }
+
         fn statement(self: *Self) Error!Ast.Statement {
             if (self.mode == .standard) if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| return .{ .catalog_object = object };
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
@@ -1289,7 +1395,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const named = try self.qualifiedName();
                 const array_of = try self.userArraySuffix();
                 if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = if (array_of) types.arrayType(.record).? else .record, .user_type = named.name, .user_type_schema = named.schema orelse .{} } };
+                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = if (array_of) types.arrayType(.record).? else .record, .user_type = named.name, .user_type_schema = named.schema orelse .{}, .user_array = array_of } };
                 if (try self.takeRaw("using")) {
                     const start = self.tokenStart();
                     _ = try self.expression();
@@ -2919,9 +3025,11 @@ pub fn Parser(comptime config: types.Config) type {
                     // (composite lane); arrays of user types stay open.
                     if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
                     const named = try self.qualifiedName();
-                    // `name[]`: an array of a composite type (records lane).
+                    // `name[]`: an array of a user type (records lane:
+                    // composite; domains lane: domain or enum).
                     const array_of = try self.userArraySuffix();
                     if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
+                    column.user_array = array_of;
                     column.type_name = if (array_of) types.arrayType(.record).? else .record;
                     column.user_type = named.name;
                     column.user_type_schema = named.schema orelse .{};
@@ -5055,24 +5163,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             const named = try self.qualifiedName();
-            // `name[]` (records lane): `star` marks an array of the user
-            // type; the binder accepts composite types.
+            // `name[]` (records and domains lanes): `star` marks an array
+            // of the user type.
             const array_of = self.tokens.dialect == .postgres and try self.userArraySuffix();
             if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
             return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = named.name, .qualifier = named.schema orelse .{}, .star = array_of });
-        }
-
-        /// `[]` / `[n]` after a user type name, repeated (PostgreSQL ignores
-        /// the sizes); whether any was there.
-        fn userArraySuffix(self: *Self) Error!bool {
-            var found = false;
-            while (self.isSymbol(.lbracket)) {
-                try self.advance();
-                if (self.current.kind == .integer) try self.advance();
-                try self.expectSymbol(.rbracket);
-                found = true;
-            }
-            return found;
         }
 
         /// Parses `( expr, ... )` arguments into a list; returns its head.

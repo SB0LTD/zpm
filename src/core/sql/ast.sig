@@ -629,6 +629,13 @@ pub const Node = struct {
     /// inputcollid): what upper / lower / initcap, ILIKE and regular
     /// expressions follow, or indeterminate (42P22 when one runs).
     input_ctype: collation.Ctype = .utf8,
+    /// The user type naming this expression's value (domains lane, B11
+    /// wave 6): a domain or a domain's array type, for a column of one or
+    /// a cast to one (0: the value type's own). pg_typeof reports it.
+    nominal: u32 = 0,
+    /// `nominal` is a domain's array type (`domain[]`): results report
+    /// it as the column type (a domain itself reports its base type).
+    nominal_array: bool = false,
 };
 
 /// A COLLATE clause of a column definition or ALTER COLUMN TYPE (wave 6
@@ -699,6 +706,9 @@ pub fn columnSchema(node: *const Node) ?Ident {
     if (node.kind != .column or node.text.end <= node.text.start) return null;
     return .{ .span = .{ .start = node.text.start, .len = node.text.end - node.text.start }, .quoted = node.text.len & schema_quoted_bit != 0, .len = node.text.len & ~schema_quoted_bit };
 }
+/// Constraints one CREATE DOMAIN may declare (domains lane, B11 wave 6;
+/// 54001 beyond).
+pub const domain_constraints: usize = 16;
 
 pub fn Ast(comptime config: types.Config) type {
     return struct {
@@ -817,6 +827,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// it to a composite type; B11 wave 5, composite lane).
             user_type: Ident = .{},
             user_type_schema: Ident = .{},
+            /// `user_type[]`: an array of the user type (domains lane).
+            user_array: bool = false,
             /// COLLATE clause (ddl-alter, wave 5; user collations wave 6).
             collation: CollateClause = .{},
             /// CONSTRAINT name NOT NULL (ddl-alter): the constraint's name.
@@ -1349,7 +1361,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
             /// (ddl-alter, wave 5). `collation` is the COLLATE clause;
             /// `using` is the expression's source span.
-            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{} },
+            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{}, user_array: bool = false },
             /// ALTER [COLUMN] c SET STATISTICS n / SET STORAGE s / SET
             /// COMPRESSION m (ddl-alter): checked, nothing is stored.
             column_option: struct { column: Ident, option: ColumnOption, value: i64 = 0 },

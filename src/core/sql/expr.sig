@@ -2215,7 +2215,15 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.typmod == ast.mysql_integer_cast_typmod) return Io.mysqlIntegerCast(value, n.cast_type);
                     const converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
                     if (n.domain_cast) {
-                        if (converted == .null_value) {
+                        // CoerceToDomain through the Database (domains
+                        // lane). Without it, only a version-1 domain
+                        // (`boolean`: its fields hold its constraint) checks
+                        // inline.
+                        if (ctx.session.domains != null and n.nominal != 0) {
+                            try value_module.checkDomain(ctx.session, n.nominal, &converted);
+                        } else if (!n.boolean) {
+                            return error.UnsupportedStatement;
+                        } else if (converted == .null_value) {
                             if (n.domain_not_null) return error.NotNullViolation;
                         } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
                     }

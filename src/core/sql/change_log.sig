@@ -1102,11 +1102,25 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (definition.columns[0..definition.count]) |*column| {
                 // A user collation of a column is live (B11 wave 6).
                 if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                // A domain column's domain (or domain array type) is live
+                // (domains lane, B11 wave 6).
+                if (column.domain != 0 and !scratch.object_overlay.domainTypeLive(column.domain)) return error.ChangeRecordConflict;
                 if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                 if (column.typmod <= 0 or !rowTypeLive(scratch, @intCast(column.typmod))) return error.ChangeRecordConflict;
             }
         }
 
+        /// Whether a live table has a column of domain `oid` or of its array
+        /// type (domains lane).
+        fn domainInUse(scratch: *const Scratch, oid: u32) bool {
+            for (&scratch.tables) |*vt| {
+                if (!vt.live) continue;
+                for (vt.columns[0..vt.column_count]) |*column| {
+                    if (column.domain != 0 and (column.domain == oid or column.domain == oid +% 1)) return true;
+                }
+            }
+            return false;
+        }
 
         /// A live composite type, or the row type of a live table or view
         /// (B11 wave 6, records lane).
@@ -2405,6 +2419,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var dropped_composites: [16]u32 = undefined;
             var dropped_composite_count: usize = 0;
             var check_routine_references = false;
+            // A dropped domain version: every live domain column still
+            // names a live domain at the end (domains lane).
+            var check_domain_columns = false;
             var check_large_object_grants = false;
             // A collation dropped (or replaced: ALTER COLLATION) by the
             // record: no live column may name it afterwards (B11 wave 6).
@@ -2813,6 +2830,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             dropped_composite_count += 1;
                         }
                         check_collations = check_collations or key.kind == .collation;
+                        // A domain a live column uses stays, unless a later
+                        // version of it follows in this record (domains lane).
+                        if (key.kind == .domain and domainInUse(scratch, key.oid)) check_domain_columns = true;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;
                         check_large_object_grants = check_large_object_grants or key.kind == .large_object_acl or key.kind == .builtin_routine_acl;
@@ -2845,6 +2865,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (!vt.live) continue;
                 for (vt.columns[0..vt.column_count]) |*column| {
                     if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                }
+            };
+            if (check_domain_columns) for (&scratch.tables) |*vt| {
+                if (!vt.live) continue;
+                for (vt.columns[0..vt.column_count]) |*column| {
+                    if (column.domain != 0 and !scratch.object_overlay.domainTypeLive(column.domain)) return error.ChangeRecordConflict;
                 }
             };
             if (!base_image and check_large_object_grants) try scratch.object_overlay.verifyLargeObjectGrants();

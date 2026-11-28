@@ -476,6 +476,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// NOTICEs the statement sends when it runs (IF [NOT] EXISTS
             /// skips); null drops them.
             notices: ?*PendingNotices = null,
+            /// A domain CHECK expression (domains lane, B11 wave 6): VALUE
+            /// is the value being checked, frame cell 0 of its evaluation.
+            domain_value: ?DomainValue = null,
 
             fn node(self: *const Context, id: u16) *ast.Node {
                 return &self.pool.nodes[id];
@@ -485,6 +488,9 @@ pub fn Binder(comptime config: types.Config) type {
                 return self.legacy or self.dialect != .postgres;
             }
         };
+
+        /// The type of VALUE in a domain CHECK expression.
+        pub const DomainValue = struct { ty: ast.Type, typmod: i32 = -1, nominal: u32 = 0 };
 
         /// Columns read per table slot; `checked` marks the FROM items the
         /// role reads only through column grants (the Database checks those
@@ -3637,10 +3643,9 @@ pub fn Binder(comptime config: types.Config) type {
                         .regnamespace => 4089,
                         .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
-                    // A domain cast's type is the domain (S071).
-                    if (argument.kind == .cast and argument.domain_cast) {
-                        if (try domainIndex(context, argument)) |index| n.integer = context.user_type_catalog.?.items[index].oid;
-                    }
+                    // A domain value's type is the domain (S071; columns
+                    // too, domains lane).
+                    if (argument.nominal != 0) n.integer = argument.nominal;
                     n.ty = .regtype;
                     n.constant = false;
                 },
@@ -4467,6 +4472,15 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = if (layout.slice()) base_ty else element;
                     n.typmod = if (base_ty == .name) -1 else outputTypmod(context, n.b);
                     n.constant = listConstant(context, n.b);
+                    // An element of a domain array is a domain value; a
+                    // slice keeps the array type (domains lane).
+                    const array = context.node(n.b);
+                    n.nominal = 0;
+                    n.nominal_array = false;
+                    if (array.nominal_array) {
+                        n.nominal = if (layout.slice()) array.nominal else array.nominal - 1;
+                        n.nominal_array = layout.slice();
+                    }
                 },
                 .array_any => {
                     var left = n.b;
@@ -5572,11 +5586,14 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// COLLATE and a named NOT NULL constraint of a column definition
-        /// (ddl-alter, wave 5; definition format 8).
+        /// (ddl-alter, wave 5; definition format 8). A user type's column
+        /// is resolved first: a domain's collation is the column's unless
+        /// COLLATE names another (domains lane).
         fn columnAttributes(context: *const Context, table: V.Name, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
             if (definition.collation.state != .none) {
-                // A user type (composite) has no collation (42804).
-                const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else .record;
+                // A composite or enum type has no collation (42804); a
+                // domain has its value type's.
+                const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else types.typeOfData(column.data_type);
                 if (!collation.collatable(declared)) return error.TypeMismatch;
                 const oid = try clauseCollation(context, definition.collation);
                 column.collation = if (oid == collation.default_oid) 0 else oid;
@@ -6547,6 +6564,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // `x::name[]` (records lane): an array of a composite type.
                     if (n.cast_type == .unknown and n.star) return bindCompositeArrayCast(context, scope, id);
                     if (n.cast_type == .unknown and !try bindDomainCast(context, n)) {
+                        // Arrays of composite types: records lane (0A000).
+                        if (n.star) return error.UnsupportedStatement;
                         if (try bindCompositeCast(context, scope, id)) return;
                         return error.UnsupportedStatement;
                     }
@@ -6603,7 +6622,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = target;
                     n.constant = !n.domain_cast and isConstant(context, n.a);
                     const bound=context.node(n.a);
-                    if(target==.date and bound.kind==.text_literal and bound.ty==.date and bound.date_bound) {
+                    if(target==.date and !n.domain_cast and bound.kind==.text_literal and bound.ty==.date and bound.date_bound) {
                         n.date_bound=true;n.integer=bound.integer;
                     }
                 },
@@ -8488,6 +8507,52 @@ pub fn Binder(comptime config: types.Config) type {
             n.constant = isConstant(context, n.a);
         }
 
+        /// A column of a user type (domains lane, B11 wave 6): a domain's
+        /// column has the domain's value type, typmod and collation and the
+        /// domain (for `domain[]` its array type) in `domain`; a composite
+        /// type's is `record` with its OID as typmod (composite lane).
+        fn userColumnType(context: *const Context, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
+            if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .domain, true)) |index| {
+                const object = &compositeCatalog(context).?.items[index];
+                const info = object.domain;
+                if (definition.user_array) {
+                    // Arrays of array or composite domains stay open.
+                    if (types.isArray(info.base) or info.base == .record) return error.UnsupportedStatement;
+                    column.data_type = types.arrayData(types.dataTypeOf(info.base)) orelse return error.UnsupportedStatement;
+                    column.domain = object.oid + 1;
+                } else {
+                    column.data_type = types.dataTypeOf(info.base);
+                    column.domain = object.oid;
+                }
+                column.typmod = info.typmod;
+                if (column.collation == 0) column.collation = info.collation;
+                return;
+            }
+            // A composite type or its array type (records lane): the
+            // composite's OID is the column typmod.
+            column.typmod = try compositeColumnTypmod(context, definition);
+        }
+
+        /// The user type of kind `kind` a type name denotes (an
+        /// unqualified name: the search path's first schema with a user
+        /// type of that name); `depended`: one another transaction is
+        /// dropping is 40001.
+        fn userTypeLookup(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident, kind: catalog_objects.Kind, depended: bool) Error!?usize {
+            const user_types = compositeCatalog(context) orelse return null;
+            const name = toName(context, name_ident);
+            const namespace = if (qualifier.len == 0) blk: {
+                if (!context.routine_path_known) break :blk catalog.public_namespace;
+                for (context.routine_path) |candidate| {
+                    if (user_types.userTypeNameTaken(candidate, name.slice(), context.snapshot)) break :blk candidate;
+                }
+                return null;
+            } else try qualifierNamespace(context, qualifier);
+            const index = user_types.byName(kind, namespace, name.slice(), context.snapshot) orelse return null;
+            const object = &user_types.items[index];
+            if (depended and object.xmax.epoch != 0 and !context.snapshot.own(object.xmax)) return error.SerializationFailure;
+            return index;
+        }
+
         /// A composite column's type: its OID as the column typmod. Domain
         /// and enum columns stay 0A000, `record` is a pseudo-type (42P16)
         /// and an unknown name is 42704.
@@ -8558,7 +8623,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// The domain a cast names (unqualified: the search path's first
         /// schema with a user type of that name), or null.
         fn domainIndex(context: *const Context, n: *const ast.Node) Error!?usize {
-            const user_types = context.user_type_catalog orelse return null;
+            const user_types = compositeCatalog(context) orelse return null;
             const name = toName(context, n.name);
             const namespace = if (n.qualifier.len == 0 and context.routine_path_known) blk: {
                 for (context.relation_path orelse context.routine_path) |candidate| {
@@ -8575,15 +8640,41 @@ pub fn Binder(comptime config: types.Config) type {
         /// A cast to a domain inside an expression: the base type's cast
         /// with the domain's constraint; false for other user types.
         fn bindDomainCast(context: *const Context, n: *ast.Node) Error!bool {
-            if (context.dialect != .postgres or context.user_type_catalog == null or n.name.len == 0) return false;
+            if (context.dialect != .postgres or compositeCatalog(context) == null or n.name.len == 0) return false;
             const index = (try domainIndex(context, n)) orelse return false;
-            const info = context.user_type_catalog.?.items[index].domain;
+            try setDomainCast(context, n, index);
+            return true;
+        }
+
+        /// Whether user type OID `oid` is a domain's array type.
+        fn domainArrayType(context: *const Context, oid: u32) bool {
+            const user_types = compositeCatalog(context) orelse return false;
+            if (user_types.byOid(.domain, oid, context.snapshot) != null) return false;
+            return oid > catalog_objects.first_oid and user_types.byOid(.domain, oid - 1, context.snapshot) != null;
+        }
+
+        /// A cast to the domain at catalog index `index`: its value type's
+        /// cast (and typmod), then CoerceToDomain (domains lane, B11 wave
+        /// 6). A version-1 domain keeps its constraint inline (`boolean`).
+        fn setDomainCast(context: *const Context, n: *ast.Node, index: usize) Error!void {
+            const object = &compositeCatalog(context).?.items[index];
+            const info = object.domain;
             n.cast_type = info.base;
             n.domain_cast = true;
-            n.domain_not_null = info.not_null;
-            n.domain_comparison = info.comparison;
-            n.integer = info.bound;
-            return true;
+            n.nominal = object.oid;
+            // `domain[]`: its array type, element by element.
+            n.nominal_array = false;
+            if (n.star) {
+                if (types.isArray(info.base) or info.base == .record) return error.UnsupportedStatement;
+                n.cast_type = types.arrayType(info.base) orelse return error.UnsupportedStatement;
+                n.nominal = object.oid + 1;
+                n.nominal_array = true;
+            }
+            n.boolean = info.version == 1 and !n.star;
+            n.domain_not_null = info.version == 1 and info.not_null;
+            n.domain_comparison = if (info.version == 1) info.comparison else .none;
+            n.integer = if (info.version == 1) info.bound else 0;
+            n.typmod = info.typmod;
         }
 
         /// pg_catalog placed after a schema of the search path (S071):
@@ -8640,12 +8731,8 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk catalog.public_namespace;
             } else try qualifierNamespace(context, if (n.qualifier.len == 0) null else n.qualifier);
             if (user_types.byName(.domain, namespace, name.slice(), context.snapshot)) |index| {
-                const info = user_types.items[index].domain;
-                n.cast_type = info.base;
-                n.domain_cast = true;
-                n.domain_not_null = info.not_null;
-                n.domain_comparison = info.comparison;
-                n.integer = info.bound;
+                if (compositeCatalog(context) == null) return error.UnsupportedStatement;
+                try setDomainCast(context, n, index);
                 return null;
             }
             if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot)) |index| {
@@ -8735,7 +8822,13 @@ pub fn Binder(comptime config: types.Config) type {
                     for (entry.columns[0..entry.column_count], 0..) |*column, index| {
                         if (out.count == config.columns) return error.ColumnCapacity;
                         const data_type = projectedDataType(context, column.data_type);
-                        const id = try context.pool.add(.{ .kind = .column, .column = @intCast(index), .ty = types.typeOfData(data_type), .typmod = column.typmod });
+                        const id = try context.pool.add(.{ .kind = .column, .column = @intCast(index), .ty = types.typeOfData(data_type), .typmod = column.typmod, .nominal = column.domain });
+                        if (column.domain != 0 and domainArrayType(context, column.domain)) {
+                            context.node(id).nominal_array = true;
+                            if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
+                            out.has_nominal_types = true;
+                            out.nominal_types[out.count] = .{ .oid = column.domain, .len = -1 };
+                        }
                         out.targets[out.count] = id;
                         out.names[out.count] = column.name;
                         out.types[out.count] = data_type;
@@ -8772,6 +8865,12 @@ pub fn Binder(comptime config: types.Config) type {
                 // MySQL projects standalone signed literals as BIGINT.
                 if (!context.legacy and context.dialect == .mysql and signedLiteral(context, target.expr) != null)
                     context.node(target.expr).ty = .int8;
+                // A domain array is its own type in the result (domains lane).
+                if (context.node(target.expr).nominal_array) {
+                    if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
+                    out.has_nominal_types = true;
+                    out.nominal_types[out.count] = .{ .oid = context.node(target.expr).nominal, .len = -1 };
+                }
                 out.targets[out.count] = target.expr;
                 out.names[out.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 out.types[out.count] = types.dataTypeOf(context.node(target.expr).ty);
@@ -8905,6 +9004,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
+                // A domain column's values are named by the domain.
+                n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else 0 else 0;
+                n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
                 if (!rel.privilege_exempt) noteRead(context, rel.table orelse rel.read_table, column);
                 // A column's collation is implicit (a COLLATE clause on the
                 // reference keeps its own).
@@ -9294,6 +9396,39 @@ pub fn Binder(comptime config: types.Config) type {
         /// resolve to `context.variables` only (no FROM item); subqueries
         /// need `context.plans`. With `target` the value is converted like
         /// an assignment to it (PL/pgSQL assignment, RETURN, conditions).
+        /// A domain CHECK expression over VALUE (context.domain_value;
+        /// domains lane, B11 wave 6), bound like a table CHECK: boolean
+        /// (42804), no subquery (0A000), aggregate (42803), window
+        /// function (42P20) or column (42703).
+        /// `low`: the first pool node of the parsed expression.
+        pub fn bindDomainCheck(context: *const Context, id: u16, low: usize) Error!u16 {
+            var sub = context.*;
+            sub.column_reads = null;
+            try generatedSubqueries(&sub, id);
+            const scope: Scope = .{};
+            try typeExpr(&sub, &scope, id);
+            for (context.pool.nodes[low..context.pool.len]) |*n| {
+                if (n.kind == .aggregate) return error.GroupingError;
+                if (n.kind == .function and n.window != none) return error.WindowingError;
+            }
+            try booleanArgument(&sub, id);
+            return id;
+        }
+
+        /// A domain DEFAULT expression assigned to the domain's value type
+        /// (`column`): no subquery (0A000) or column reference (42703).
+        pub fn bindDomainDefault(context: *const Context, id: u16, column: *const V.Column) Error!u16 {
+            var sub = context.*;
+            sub.column_reads = null;
+            try generatedSubqueries(&sub, id);
+            const scope: Scope = .{};
+            try typeExpr(&sub, &scope, id);
+            const n = context.node(id);
+            if (n.kind == .aggregate) return error.GroupingError;
+            if (n.kind == .function and n.window != none) return error.WindowingError;
+            return assignment(&sub, id, column);
+        }
+
         pub fn bindRoutineExpression(context: *const Context, id: u16, target: ?*const V.Column) Error!u16 {
             const scope: Scope = .{};
             try typeExpr(context, &scope, id);
@@ -9325,6 +9460,12 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, n.name);
             const qualifier: ?V.Name = if (n.qualifier.len != 0) toName(context, n.qualifier) else null;
             const schema = ast.columnSchema(n);
+            // VALUE in a domain CHECK expression (domains lane).
+            if (context.domain_value) |value_type| if (qualifier == null and schema == null and types.same(wanted.slice(), "value")) {
+                bindVariableNode(n, 0, 0, 0, value_type.ty, value_type.typmod);
+                n.nominal = value_type.nominal;
+                return;
+            };
             if (context.variables) |variables| if (schema == null) if (try resolveVariable(context, scope, variables, n, wanted, qualifier)) return;
             var current: ?*const Scope = scope;
             var level: u8 = 0;
@@ -12778,9 +12919,9 @@ pub fn Binder(comptime config: types.Config) type {
                         var column: V.Column = .{ .name = toName(context, definition.name), .not_null = definition.not_null, .primary_key = definition.primary_key, .typmod = definition.typmod, .default_kind = definition.default_kind, .virtual = definition.virtual };
                         for (out.columns[0..index]) |*previous|
                             if (types.same(previous.name.slice(), column.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
-                        try columnAttributes(context, table_name, definition, &column);
                         column.data_type = columnType(context, definition);
-                        if (column.data_type == .record or types.elementData(column.data_type) == .record) column.typmod = try compositeColumnTypmod(context, definition);
+                        if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
+                        try columnAttributes(context, table_name, definition, &column);
                         if (column.data_type == .mysql_bigint_unsigned and
                             (context.dialect != .mysql or !types.validTypeTypmod(config, column.data_type, column.typmod) or
                                 definition.default_kind != .none or create.partition_by != .none or create.inherits != null))
@@ -13451,18 +13592,20 @@ pub fn Binder(comptime config: types.Config) type {
                 const seen = try textColumns(context, other.expression.slice(), out.columns[0..out.count]);
                 if (seen[position]) return error.UnsupportedStatement;
             }
-            var definition: Ast.ColumnDef = .{ .type_name = change.type_name, .typmod = change.typmod, .user_type = change.user_type, .user_type_schema = change.user_type_schema };
+            var definition: Ast.ColumnDef = .{ .type_name = change.type_name, .typmod = change.typmod, .user_type = change.user_type, .user_type_schema = change.user_type_schema, .user_array = change.user_array };
             var target = column.*;
             target.data_type = columnType(context, &definition);
             target.typmod = change.typmod;
-            // A composite type: its OID is the column typmod (composite lane).
-            if (target.data_type == .record or types.elementData(target.data_type) == .record) target.typmod = try compositeColumnTypmod(context, &definition);
-            // COLLATE, else the new type's default collation.
+            target.domain = 0;
+            // A composite type: its OID is the column typmod (composite
+            // lane); a domain: its value type and collation (domains lane).
+            // COLLATE, else the new type's (or domain's) collation.
             target.collation = 0;
+            if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
             if (change.collation.state != .none) {
                 if (!collation.collatable(types.typeOfData(target.data_type))) return error.TypeMismatch;
                 const oid = try clauseCollation(context, change.collation);
-                if (oid != collation.default_oid) target.collation = oid;
+                target.collation = if (oid != collation.default_oid) oid else 0;
             }
             if (target.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // An identity column stays an integer (22023).
@@ -13709,9 +13852,9 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (out.count == config.columns) return error.ColumnCapacity;
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
-                    try columnAttributes(context, out.name, definition, &column);
                     column.data_type = columnType(context, definition);
-                    if (column.data_type == .record or types.elementData(column.data_type) == .record) column.typmod = try compositeColumnTypmod(context, definition);
+                    if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
+                    try columnAttributes(context, out.name, definition, &column);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     switch (definition.default_kind) {
                         // Identity and stored generation need per-row values

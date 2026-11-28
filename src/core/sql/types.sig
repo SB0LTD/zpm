@@ -1444,7 +1444,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // DROP OWNED, REASSIGN OWNED.
     alter_view, alter_materialized_view, drop_owned, reassign_owned,
     // B11 wave 6 (records lane).
-    alter_type };
+    alter_type,
+    // B11 wave 6 (domains lane).
+    alter_domain };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
