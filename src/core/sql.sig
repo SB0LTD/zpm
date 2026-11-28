@@ -6761,7 +6761,10 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[found.slot];
                 if (table.pending_drop) continue;
                 if (table.relkind == 'v' or table.relkind == 'm') {
-                    if (try self.textUsesCollation(slot, table.query.slice(), true, oid, snap)) return .{ .kind = .view, .table = found.slot };
+                    // A view column stores its derived collation too.
+                    var stored = false;
+                    for (table.columns[0..table.column_count]) |*column| stored = stored or column.collation == oid;
+                    if (stored or try self.textUsesCollation(slot, table.query.slice(), true, oid, snap)) return .{ .kind = .view, .table = found.slot };
                     continue;
                 }
                 for (table.columns[0..table.column_count], 0..) |*column, position| {

@@ -123,8 +123,11 @@ collations conflicted are 42P22 at once (PostgreSQL raises it at the
 first hashed row, so an empty input differs). A CASCADE that would drop a
 table's last column is 0A000 (zero-column tables are not supported). Index
 COLLATE elements are expression elements: they are not used by plain
-column probes, and UNIQUE ones are 0A000. Domain collations are the
-domains lane's.
+column probes, and UNIQUE ones are 0A000. Stored view, default, CHECK and
+index texts name collations by name: after ALTER COLLATION RENAME / SET
+SCHEMA they no longer resolve (42704 when used), while PostgreSQL keeps
+OIDs; DROP COLLATION still finds such views through their stored column
+collations. Domain collations are the domains lane's.
 
 ## Errors (SQLSTATE)
 

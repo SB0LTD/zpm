@@ -179,6 +179,11 @@ fn recorded() !void {
     try sameState(&catalog_probes);
     try sameState(&.{ "SELECT * FROM p", "SELECT * FROM t" });
     reset();
+    // A view stores the collation OID: renaming the collation keeps the
+    // dependency (its stored text names the old name, see SQL_TEXT.md).
+    try steps(&rename_steps);
+    try sameState(&catalog_probes);
+    reset();
     try steps(&exprs_steps);
     try sameState(&catalog_probes);
     reset();
@@ -602,6 +607,20 @@ const deps_steps = [_]Step{
     .{ .sql = "SELECT * FROM w3 ORDER BY c", .want = "yé|q|1;a|NULL|2" },
     .{ .sql = "SELECT count(*) FROM pg_indexes WHERE tablename = 'w3'", .want = "0" },
     .{ .sql = "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'w3' ORDER BY ordinal_position", .want = "a|NULL;b|NULL;c|NULL" },
+};
+
+const rename_steps = [_]Step{
+    .{ .sql = "CREATE COLLATION mc (locale = 'C')", .want = "" },
+    .{ .sql = "CREATE TABLE u(a text, n int)", .want = "" },
+    .{ .sql = "INSERT INTO u VALUES ('x', 1)", .want = "" },
+    .{ .sql = "CREATE VIEW v AS SELECT a COLLATE mc AS x FROM u", .want = "" },
+    .{ .sql = "CREATE VIEW w AS SELECT x FROM v", .want = "" },
+    .{ .sql = "ALTER COLLATION mc RENAME TO mc2", .want = "" },
+    .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name IN ('v', 'w') ORDER BY table_name, column_name", .want = "x|mc2;x|mc2" },
+    .{ .sql = "DROP COLLATION mc2", .want = "!DependentObjects" },
+    .{ .sql = "DROP COLLATION mc2 CASCADE", .want = "" },
+    .{ .sql = "SELECT count(*) FROM pg_views WHERE viewname IN ('v', 'w')", .want = "0" },
+    .{ .sql = "SELECT * FROM u", .want = "x|1" },
 };
 
 const exprs_steps = [_]Step{
