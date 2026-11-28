@@ -22,6 +22,7 @@ store publishes for its permanent statements alone.
 | Views | A view reading a temporary relation (directly or through another view) becomes temporary with PostgreSQL's NOTICE `view "v" will be a temporary view`; named in another schema it is 42P16, a materialized view over one is 0A000. A temporary view's stored text resolves its unqualified names in the temporary schema first, then public. |
 | ON COMMIT | `PRESERVE ROWS` (default), `DELETE ROWS` and `DROP`, on temporary tables only (42P16 otherwise, also for PRESERVE ROWS), also before `AS`. The actions run as a last statement of the committing transaction, after deferred triggers and deferred constraint checks as in PostgreSQL (store COMMIT, implicit commits, a COMMIT inside a top-level CALL / DO through the store's statement transaction hook, and the database's autocommit calls): DELETE ROWS empties the tables when the transaction touched a temporary relation, after checking that no table outside that set references one (0A000 "unsupported ON COMMIT and foreign key combination", failing the commit as PostgreSQL does); DROP drops the table and its dependents (views, owned sequences). |
 | Persistence rules | Foreign keys reference tables of the same persistence (42P16 in both directions, CREATE and ALTER TABLE ADD FOREIGN KEY). A permanent table cannot inherit from, or be a partition of, a temporary one; a temporary partition of a permanent table is 42809; a temporary child of a permanent INHERITS parent is allowed. CREATE TABLE AS / LIKE over temporary tables make ordinary tables. |
+| Privileges | Creating in the session's own temporary schema needs no CREATE on a schema (PostgreSQL's TEMP on the database, PUBLIC's by default): a role without CREATE on public creates temporary tables (TEMP or `pg_temp.x`) and owns them; their owner rows, grants (table, column and sequence ACLs) and policies are never durable. |
 | READ ONLY | INSERT / UPDATE / DELETE / MERGE of a temporary table and nextval / setval of a temporary sequence run in READ ONLY transactions; DDL (CREATE TEMP, TRUNCATE, DROP) stays 25006. |
 | PREPARE TRANSACTION | 0A000 ("cannot PREPARE a transaction that has operated on temporary objects") once the transaction read or wrote a temporary relation (a lock or write on one), checked before the prepared-transaction limit as PostgreSQL does; the transaction rolls back. |
 | Session end | Store `Connection.disconnect()` (RAMSQL's connection close) drops every relation of the session's schema in a transaction of its own, with no record, and frees the schema slot. With no transaction slot free the schema stays orphaned: no session resolves into it, and the next claim of a temporary schema empties it first. A database copy (`copyFrom`) orphans the schemas it copies the same way. |
@@ -93,6 +94,9 @@ count against `tables` and `sequences`.
   row type) do not search the temporary schema.
 - A permanent table's `DEFAULT nextval('temp_seq')` keeps its default when
   the session ends (PostgreSQL's cascade drops it).
+- A role that is not a superuser still cannot create views or sequences,
+  temporary ones included (the engine's ownership model for them predates
+  this lane; PostgreSQL allows both in pg_temp).
 - `ALTER ... SET SCHEMA` is not parsed; whoever adds it must reject moves
   into or out of temporary schemas (0A000).
 - `pg_toast_temp_N` schemas are not listed.

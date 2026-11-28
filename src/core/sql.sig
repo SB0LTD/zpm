@@ -18176,7 +18176,7 @@ pub fn Database(comptime config: Config) type {
         /// table's constraints, triggers, rules and policies).
         pub fn temporaryObject(self: *const Self, object: *const O.Object) bool {
             return switch (object.kind) {
-                .acl, .relation, .policy => self.temporaryOid(object.target),
+                .acl, .relation, .policy, .column_acl, .sequence_acl => self.temporaryOid(object.target),
                 .statistics, .publication_table => self.temporaryOid(object.target) or self.temporaryOid(object.grantee) or self.temporaryNamespace(object.target),
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
                 .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target),

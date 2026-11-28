@@ -12666,7 +12666,9 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn plainTableDefinition(create: *const Ast.CreateTable) bool {
-            if (create.temporary or create.as_query != none or create.like != null or create.inherits != null or
+            // A temporary table is owned like a permanent one (F531): its
+            // owner record is never durable.
+            if (create.as_query != none or create.like != null or create.inherits != null or
                 create.partition_by != .none or create.partition_of != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is

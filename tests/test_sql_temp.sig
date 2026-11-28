@@ -959,6 +959,38 @@ fn compositeTemporary() !void {
     try journalLacks(&.{ "tcomp", "three", "two" });
 }
 
+const privilege_scenario = [_]Step{
+        // TEMP privilege on the database: no CREATE on the schema needed
+        .{ 0, "CREATE ROLE w5_temp_user", "C:CREATE ROLE" },
+        .{ 0, "CREATE TABLE shared (a int)", "C:CREATE TABLE" },
+        .{ 0, "SET ROLE w5_temp_user", "C:SET" },
+        .{ 0, "CREATE TABLE nope (a int)", "E:42501" },
+        .{ 0, "CREATE TEMP TABLE mine (a int PRIMARY KEY, b text)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO mine VALUES (1, 'x'), (2, 'y')", "C:INSERT 0 2" },
+        .{ 0, "UPDATE mine SET b = 'z' WHERE a = 2", "C:UPDATE 1" },
+        .{ 0, "CREATE TABLE pg_temp.mine_too (b int)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO mine_too SELECT a FROM mine", "C:INSERT 0 2" },
+        .{ 0, "SELECT a, b FROM mine ORDER BY a", "T:a,b;1|x;2|z C:SELECT 2" },
+        .{ 0, "SELECT count(*) FROM mine_too", "T:count;2 C:SELECT 1" },
+        .{ 0, "SELECT * FROM shared", "E:42501" },
+        .{ 0, "SELECT table_name, table_type FROM information_schema.tables WHERE table_name LIKE 'mine%' ORDER BY 1", "T:table_name,table_type;mine|LOCAL TEMPORARY;mine_too|LOCAL TEMPORARY C:SELECT 2" },
+        .{ 0, "SELECT count(*) FROM information_schema.schemata WHERE schema_name = (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())", "T:count;1 C:SELECT 1" },
+        .{ 0, "SELECT relname, pg_get_userbyid(relowner) FROM pg_class WHERE relname IN ('mine', 'mine_too') ORDER BY 1", "T:relname,pg_get_userbyid;mine|w5_temp_user;mine_too|w5_temp_user C:SELECT 2" },
+        .{ 0, "DROP TABLE mine_too", "C:DROP TABLE" },
+        .{ 0, "RESET ROLE", "C:RESET" },
+        .{ 0, "SELECT count(*) FROM mine", "T:count;2 C:SELECT 1" },
+};
+
+/// A role without CREATE on public creates temporary relations: TEMP on
+/// the database (PUBLIC's) is what pg_temp needs, with no schema check.
+fn temporaryPrivileges() !void {
+    try reset();
+    try steps(&privilege_scenario);
+    try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
+    // The temporary tables' owner rows are not durable either.
+    try journalLacks(&.{"mine"});
+}
+
 // ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
 
 const dml_scenario = [_]Step{
@@ -1032,6 +1064,7 @@ pub fn main() !void {
     try temporaryRoutines();
     try procedureCommits();
     try compositeTemporary();
+    try temporaryPrivileges();
     try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
