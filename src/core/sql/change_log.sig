@@ -74,6 +74,15 @@
 //!    121 create_cast / 122 drop_cast (B11 wave 5, composite lane): a user
 //!                     cast, payload_len u32 + payload (routine_catalog.sig
 //!                     encodeCast; drop: the OID); 123-124 stay reserved.
+//!    125 view_options (B11 wave 6, routines lane): oid u32, check_option
+//!                     u8 (0-2) and view flags u8 (1 security_barrier set,
+//!                     2 its value true, 4 security_invoker set, 8 its value
+//!                     true; never 0), written instead of op 115 after the
+//!                     definition of a view with security_barrier or
+//!                     security_invoker set. Views without them keep op 115
+//!                     byte for byte. An op-12 redefinition of a view may
+//!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
+//!                     schema where its name is free; 126 stays reserved.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -203,7 +212,9 @@ const enum_array_type: u32 = 0xffff_fffc;
 
 pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update = 4, delete = 5, catalog_counters = 6, create_sequence = 7, drop_sequence = 8, sequence = 9, truncate = 11, alter_table = 12, create_sequence_cached = 13, alter_sequence = 14, create_schema = 15, drop_schema = 16, catalog_counters_with_constraints = 17, create_owned_schema = 18, create_private_schema = 19, catalog_counters_with_defaults = 20, create_scoped_identity_sequence = 21, create_scoped_sequence = 22, alter_sequence_ownership = 23, create_scoped_serial_sequence = 24, create_routine = 60, drop_routine = 61, create_trigger = 62, drop_trigger = 63, create_rule = 64, drop_rule = 65, object_create = 70, object_drop = 71, large_object_page = 72, create_routine_extended = 80, create_rule_action = 85, alter_table_rewrite = 105, view_check_option = 115, create_trigger_extended = 120,
     // B11 wave 5 (composite lane): user casts.
-    create_cast = 121, drop_cast = 122 };
+    create_cast = 121, drop_cast = 122,
+    // B11 wave 6 (routines lane): view options beyond WITH CHECK OPTION.
+    view_options = 125 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -580,6 +591,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// Op 115 after a view definition with a check option.
         fn encodeViewOptions(writer: *Writer, table: *const S.Table) Error!void {
+            // security_barrier / security_invoker (B11 wave 6): op 125 carries
+            // every option; views without them keep op 115 byte for byte.
+            if (table.relkind == 'v' and table.view_flags != 0) {
+                try writer.op(.view_options);
+                try writer.int(u32, table.oid);
+                try writer.int(u8, table.check_option);
+                try writer.int(u8, table.view_flags);
+                return;
+            }
             if (table.relkind != 'v' or table.check_option == 0) return;
             try writer.op(.view_check_option);
             try writer.int(u32, table.oid);
@@ -2531,6 +2551,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const vt = &scratch.tables[index];
                         var definition: Definition = .{ .oid = vt.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
                         try decodeDefinition(&reader, &definition);
+                        // ALTER VIEW SET SCHEMA (B11 wave 6): a view may move to
+                        // another live schema where its name is free.
+                        if (definition.namespace != vt.namespace and vt.relkind == 'v' and definition.extras.relkind == 'v') {
+                            if (!knownNamespace(scratch, definition.namespace) or nameTaken(scratch, definition.name.slice(), definition.namespace)) return error.ChangeRecordConflict;
+                            vt.namespace = definition.namespace;
+                        }
                         if (definition.namespace != vt.namespace) return error.ChangeRecordConflict;
                         try compositeColumns(scratch, &definition);
                         if (!types.same(definition.name.slice(), vt.name.slice()) and nameTaken(scratch, definition.name.slice(), vt.namespace)) return error.ChangeRecordConflict;
@@ -2630,6 +2656,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (scratch.tables[index].relkind != 'v') return error.InvalidChangeRecord;
                         const option = try reader.int(u8);
                         if (option == 0 or option > 2) return error.InvalidChangeRecord;
+                    },
+                    // B11 wave 6: check_option u8 (0-2) and the view flags u8.
+                    @intFromEnum(Op.view_options) => {
+                        const index = try findVTable(scratch, try reader.int(u32));
+                        if (scratch.tables[index].relkind != 'v') return error.InvalidChangeRecord;
+                        const option = try reader.int(u8);
+                        const flags = try reader.int(u8);
+                        // Bits 1 / 4: security_barrier / security_invoker set,
+                        // 2 / 8: their value true (only when set).
+                        if (option > 2 or flags == 0 or flags & ~@as(u8, 15) != 0 or (flags & 2 != 0 and flags & 1 == 0) or (flags & 8 != 0 and flags & 4 == 0)) return error.InvalidChangeRecord;
                     },
                     @intFromEnum(Op.truncate) => {
                         // Every database row and every row created so far by
@@ -3116,6 +3152,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         } else S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
                         table.primary_constraint_oid = definition.primary_constraint_oid;
                         table.primary_index_oid = definition.primary_index_oid;
+                        // ALTER VIEW SET SCHEMA (B11 wave 6; validated above).
+                        if (table.relkind == 'v') table.namespace = definition.namespace;
                         db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition));
                         S.rebuildCommitted(table, csn);
                         try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);
@@ -3123,6 +3161,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     @intFromEnum(Op.view_check_option) => {
                         const table = try tableByOid(db, try reader.int(u32));
                         table.check_option = try reader.int(u8);
+                    },
+                    @intFromEnum(Op.view_options) => {
+                        const table = try tableByOid(db, try reader.int(u32));
+                        table.check_option = try reader.int(u8);
+                        table.view_flags = try reader.int(u8);
                     },
                     @intFromEnum(Op.truncate) => {
                         const table = try tableByOid(db, try reader.int(u32));

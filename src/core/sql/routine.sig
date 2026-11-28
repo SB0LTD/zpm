@@ -32,6 +32,7 @@ const routine_catalog = @import("routine_catalog.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const value_module = @import("value.sig");
 const messages = @import("messages.sig");
+const array_module = @import("array.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 
@@ -50,6 +51,11 @@ pub fn Routines(comptime config: types.Config) type {
         /// CreateRoutine.language of a LANGUAGE C routine while it parses
         /// (B11 wave 5; never stored: it is 58P01).
         const c_language: u8 = 2;
+        /// CreateRoutine.language of LANGUAGE internal (B11 wave 6): the body
+        /// names a built-in C function; pg_proc reports language 12.
+        pub const internal_language: u8 = routine_catalog.internal_language;
+
+        pub const internalBody = routine_catalog.internalBody;
 
         pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
@@ -732,7 +738,7 @@ pub fn Routines(comptime config: types.Config) type {
                     } else return error.Syntax;
                     // C (B11 wave 5): no library can be loaded here, so a C
                     // routine fails as PostgreSQL's does for a missing file.
-                    if (types.keyword(raw, "sql")) out.language = 0 else if (types.keyword(raw, "plpgsql")) out.language = 1 else if (types.keyword(raw, "c")) out.language = c_language else return error.UndefinedObject;
+                    if (types.keyword(raw, "sql")) out.language = 0 else if (types.keyword(raw, "plpgsql")) out.language = 1 else if (types.keyword(raw, "c")) out.language = c_language else if (types.keyword(raw, "internal")) out.language = internal_language else return error.UndefinedObject;
                 } else if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     if (volatility) return error.Syntax;
                     volatility = true;
@@ -801,6 +807,9 @@ pub fn Routines(comptime config: types.Config) type {
             if (language and out.language == c_language) return error.UndefinedFile;
             if (c_symbol) return error.InvalidFunctionDefinition;
             if (out.sql_body and language and out.language != 0) return error.InvalidFunctionDefinition;
+            // LANGUAGE internal (B11 wave 6): the symbol must name a built-in
+            // function (42883, "there is no built-in function named ...").
+            if (language and out.language == internal_language and internalBody(out.body.slice()) == null) return error.UndefinedFunction;
             if (!language and !out.sql_body) return error.InvalidFunctionDefinition;
             if (out.procedure and (volatility or strictness)) return error.InvalidFunctionDefinition;
             try validateSignature(out);
@@ -1355,12 +1364,35 @@ pub fn Routines(comptime config: types.Config) type {
             var statements: Statements = .{ .source = cursor.source[0..out.action.end], .position = out.action.start };
             var count: usize = 0;
             while (try statements.next()) |span| {
-                const word = firstWordOf(cursor.source[span.start..span.end]);
+                const text = cursor.source[span.start..span.end];
+                const word = firstWordOf(text);
+                // NOTIFY actions (B11 wave 6) run once per statement, so a
+                // conditional rule cannot have one (42P17).
+                if (types.keyword(word, "notify")) {
+                    if (out.where.end != out.where.start) return error.InvalidObjectDefinition;
+                    count += 1;
+                    continue;
+                }
                 const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete");
-                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "notify") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                if (!known) return if (types.keyword(word, "select") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
+                // "RETURNING lists are not supported in non-INSTEAD rules".
+                if (!out.instead and try topLevelWord(text, "returning")) return error.UnsupportedStatement;
                 count += 1;
             }
             if (count == 0) return error.Syntax;
+        }
+
+        /// `word` outside parentheses in a statement's text.
+        fn topLevelWord(text: []const u8, comptime word: []const u8) Error!bool {
+            var cursor = try Cursor.init(text, 0);
+            var depth: usize = 0;
+            while (!cursor.atEnd()) {
+                if (cursor.symbol(.lparen)) depth += 1;
+                if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                if (depth == 0 and cursor.is(word)) return true;
+                try cursor.advance();
+            }
+            return false;
         }
 
         pub fn firstWordOf(text: []const u8) []const u8 {
@@ -1487,6 +1519,9 @@ pub fn Routines(comptime config: types.Config) type {
             cells: [config.routine_variables]V.Cell = @splat(.null_value),
             constant: [config.routine_variables]bool = @splat(false),
             not_null: [config.routine_variables]bool = @splat(false),
+            /// A bound cursor variable: 1 + the offset of its declaration's
+            /// `[NO] SCROLL CURSOR ...` text (0: none; B11 wave 6).
+            cursor_decl: [config.routine_variables]u32 = @splat(0),
             new: ?*E.Row = null,
             old: ?*E.Row = null,
             /// FOUND's variable index.
@@ -1509,6 +1544,7 @@ pub fn Routines(comptime config: types.Config) type {
                 self.cells[count] = .null_value;
                 self.constant[count] = false;
                 self.not_null[count] = false;
+                self.cursor_decl[count] = 0;
                 self.variables.count = count + 1;
                 return count;
             }
@@ -1529,6 +1565,10 @@ pub fn Routines(comptime config: types.Config) type {
             /// Only the row count is wanted (PERFORM): no value is kept.
             rows_only: bool = false,
         };
+
+        /// A portal a PL/pgSQL statement opened (B11 wave 6): its slot in the
+        /// session cursor pool and the open's sequence number.
+        pub const PortalHandle = struct { index: usize = 0, sequence: u64 = 0 };
 
         pub const Mode = enum { check, run, skip };
 
@@ -1781,6 +1821,28 @@ pub fn Routines(comptime config: types.Config) type {
             return types.same(condition[2..5], "000") and types.same(condition[0..2], state[0..2]);
         }
 
+        /// A condition's SQLSTATE covers `state`: the same code, or its
+        /// class when the condition is one (`22000`).
+        fn coversState(condition: []const u8, state: []const u8) bool {
+            if (types.same(condition, state)) return true;
+            return types.same(condition[2..5], "000") and types.same(condition[0..2], state[0..2]);
+        }
+
+        /// A SQLSTATE as PostgreSQL accepts one: five digits or upper-case
+        /// letters (anything else in SQLSTATE '...' is 42601).
+        fn validState(state: []const u8) bool {
+            if (state.len != 5) return false;
+            for (state) |byte| if (!((byte >= '0' and byte <= '9') or (byte >= 'A' and byte <= 'Z'))) return false;
+            return true;
+        }
+
+        /// The error RAISE raises for a SQLSTATE: the engine's own error for
+        /// it, else RaisedCondition (the host keeps the code; B11 wave 6).
+        fn stateError(state: []const u8) Error {
+            for (conditions) |entry| if (types.same(entry.state, state)) return entry.err;
+            return error.RaisedCondition;
+        }
+
         /// Errors an EXCEPTION handler never catches (PostgreSQL: cancel
         /// and the work budget end the statement; a lock wait restarts it).
         fn uncatchable(err: Error) bool {
@@ -1914,6 +1976,11 @@ pub fn Routines(comptime config: types.Config) type {
                     if (c.is("loop")) return "LOOP";
                     if (c.is("while")) return "WHILE";
                     if (c.is("for")) return "FOR with integer loop variable";
+                    if (c.is("foreach")) return "FOREACH over array";
+                    if (c.is("open")) return "OPEN";
+                    if (c.is("fetch")) return "FETCH";
+                    if (c.is("move")) return "MOVE";
+                    if (c.is("close")) return "CLOSE";
                     if (c.is("if")) return "IF";
                     if (c.is("case")) return "CASE";
                     if (c.is("exit")) return "EXIT";
@@ -1946,7 +2013,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const c = &self.cursor;
                     if (mode == .run) self.current = .{ .start = c.start(), .kind = try self.kindName() };
                     if (c.is("declare") or c.is("begin")) return self.block(mode, name, false);
-                    if (c.is("loop") or c.is("while") or c.is("for")) return self.loopStatement(mode, name);
+                    if (c.is("loop") or c.is("while") or c.is("for") or c.is("foreach")) return self.loopStatement(mode, name);
                     if (name.len != 0) return error.Syntax;
                     if (c.is("if")) return self.ifStatement(mode);
                     if (c.is("case")) return self.caseStatement(mode);
@@ -1966,6 +2033,10 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     if (c.is("commit") or c.is("rollback")) return self.transactionStatement(mode);
                     if (c.is("execute")) return self.dynamicStatement(mode);
+                    if (c.is("open")) return self.openStatement(mode);
+                    if (c.is("fetch")) return self.fetchStatement(mode, false);
+                    if (c.is("move")) return self.fetchStatement(mode, true);
+                    if (c.is("close")) return self.closeStatement(mode);
                     if (sqlWord(c)) return self.sqlStatement(mode);
                     return self.assignment(mode);
                 }
@@ -1979,7 +2050,7 @@ pub fn Routines(comptime config: types.Config) type {
 
                 // ---- expressions ------------------------------------------
 
-                const Stops = struct { then: bool = false, loop: bool = false, comma: bool = false, dots: bool = false, when: bool = false, into: bool = false, semicolon: bool = true, using: bool = false };
+                const Stops = struct { then: bool = false, loop: bool = false, comma: bool = false, dots: bool = false, when: bool = false, into: bool = false, semicolon: bool = true, using: bool = false, from_in: bool = false, rparen: bool = false };
 
                 /// Scans one expression from the cursor; the cursor stops at
                 /// the terminating token. Returns its span.
@@ -1997,6 +2068,8 @@ pub fn Routines(comptime config: types.Config) type {
                             if (stops.when and c.is("when")) break;
                             if (stops.into and c.is("into")) break;
                             if (stops.using and c.is("using")) break;
+                            if (stops.from_in and (c.is("from") or c.is("in"))) break;
+                            if (stops.rparen and c.symbol(.rparen)) break;
                             if (stops.dots) if (dotsAt(c)) |at| {
                                 if (at == begin) return error.Syntax;
                                 c.* = try Cursor.init(c.source, at + 2);
@@ -2118,8 +2191,8 @@ pub fn Routines(comptime config: types.Config) type {
                                 if (try c.take("sqlstate")) {
                                     var buffer: [8]u8 = undefined;
                                     const len = try c.string(&buffer);
-                                    if (len != 5) return error.Syntax;
-                                    if (caught) |err| matches = matches or stateMatches(buffer[0..5], err);
+                                    if (len != 5 or !validState(buffer[0..5])) return error.Syntax;
+                                    if (caught) |err| matches = matches or self.stateMatches(buffer[0..5], err);
                                 } else {
                                     const condition = try c.identifier();
                                     if (types.same(condition.slice(), "others")) {
@@ -2127,7 +2200,7 @@ pub fn Routines(comptime config: types.Config) type {
                                         matches = matches or (caught != null and caught.? != error.AssertFailure);
                                     } else {
                                         if (!knownCondition(condition.slice())) return error.UndefinedObject;
-                                        if (caught) |err| matches = matches or nameMatches(condition.slice(), err);
+                                        if (caught) |err| matches = matches or self.nameMatches(condition.slice(), err);
                                     }
                                 }
                                 if (!try c.take("or")) break;
@@ -2168,12 +2241,22 @@ pub fn Routines(comptime config: types.Config) type {
                     };
                 }
 
-                fn stateMatches(state: []const u8, err: Error) bool {
-                    return stateCovers(state, err);
+                /// The SQLSTATE of a caught error: a RAISE of a code the engine
+                /// has no error for keeps it in the host (B11 wave 6).
+                fn errorState(self: *Self, err: Error) [5]u8 {
+                    if (err == error.RaisedCondition) return self.host.routineRaisedState();
+                    const index = errorIndex(err) orelse return "XX000".*;
+                    return conditions[index].state[0..5].*;
                 }
 
-                fn nameMatches(name: []const u8, err: Error) bool {
-                    for (conditions) |entry| if (types.same(entry.name, name) and stateCovers(entry.state, err)) return true;
+                fn stateMatches(self: *Self, state: []const u8, err: Error) bool {
+                    const actual = self.errorState(err);
+                    return coversState(state, &actual);
+                }
+
+                fn nameMatches(self: *Self, name: []const u8, err: Error) bool {
+                    const actual = self.errorState(err);
+                    for (conditions) |entry| if (types.same(entry.name, name) and coversState(entry.state, &actual)) return true;
                     return false;
                 }
 
@@ -2210,12 +2293,16 @@ pub fn Routines(comptime config: types.Config) type {
                 fn declaration(self: *Self, mode: Mode) Error!void {
                     const c = &self.cursor;
                     const name = try c.identifier();
+                    // ALIAS FOR and bound cursors (B11 wave 6).
+                    if (c.is("alias")) return self.aliasDeclaration(name);
+                    if (c.is("cursor") or c.is("scroll") or (c.is("no") and try self.nextWordIs("scroll"))) return self.cursorDeclaration(name, mode);
                     const constant = try c.take("constant");
-                    if (c.is("alias") or c.is("cursor") or c.is("refcursor")) return error.UnsupportedStatement;
                     // `record` and composite types (B11 wave 5, composite
                     // lane): a record variable takes the shape of each row.
                     var typed: parser.Parser(config).TypeAt = undefined;
-                    if (c.is("record")) {
+                    if (try self.percentType(c.start())) |found| {
+                        typed = found;
+                    } else if (c.is("record")) {
                         try c.advance();
                         typed = .{ .spec = .{ .ty = .record, .typmod = -1 }, .end = c.start() };
                     } else if (try self.host.routinePercentType(self.source, c.start())) |copied| {
@@ -2267,6 +2354,49 @@ pub fn Routines(comptime config: types.Config) type {
                             self.frame.variables.count = index + 1;
                         }
                     }
+                }
+
+                fn nextWordIs(self: *Self, comptime word: []const u8) Error!bool {
+                    const next = try self.cursor.peek();
+                    return next.kind == .word and types.keyword(next.raw(self.source), word);
+                }
+
+                /// `name ALIAS FOR $n | variable;` (B11 wave 6): another name
+                /// of the same variable.
+                fn aliasDeclaration(self: *Self, name: Name) Error!void {
+                    const c = &self.cursor;
+                    try c.expect("alias");
+                    try c.expect("for");
+                    var aliased: usize = 0;
+                    if (c.current.kind == .parameter) {
+                        const lexeme = c.lexeme();
+                        const number = std.fmt.parseInt(usize, lexeme[1..], 10) catch return error.Syntax;
+                        if (number == 0 or number > self.frame.variables.parameters) return error.UndefinedObject;
+                        aliased = number - 1;
+                        try c.advance();
+                    } else {
+                        const other = try c.identifier();
+                        aliased = self.frame.variables.find(other.slice()) orelse return error.Syntax;
+                    }
+                    try c.expectSymbol(.semicolon);
+                    const item = self.frame.variables.items[aliased];
+                    const index = try self.frame.declare(name.slice(), item.ty, item.typmod);
+                    self.frame.variables.items[index].alias = @intCast(aliased + 1);
+                }
+
+                /// `variable%TYPE` (B11 wave 6): the variable's type and the
+                /// end of `%TYPE`; null for anything else (`table.column%TYPE`
+                /// and `%ROWTYPE` are routinePercentType's).
+                fn percentType(self: *Self, at: usize) Error!?parser.Parser(config).TypeAt {
+                    var c = Cursor.init(self.source, at) catch return null;
+                    const name = c.identifier() catch return null;
+                    if (!c.symbol(.percent)) return null;
+                    c.advance() catch return null;
+                    if (!c.is("type")) return null;
+                    try c.advance();
+                    const index = self.frame.variables.find(name.slice()) orelse return error.UndefinedObject;
+                    const item = self.frame.variables.items[index];
+                    return .{ .spec = .{ .ty = item.ty, .typmod = item.typmod }, .end = c.start() };
                 }
 
                 fn assignOperator(self: *Self) Error!bool {
@@ -2490,13 +2620,13 @@ pub fn Routines(comptime config: types.Config) type {
                     if (cell != .null_value and from != place.ty and from != .unknown) {
                         const session = self.host.routineSession();
                         if (value_module.castable(from, place.ty, .assignment) or (value_module.integral(from) and value_module.integral(place.ty))) {
-                            cell = try E.cast(cell, from, place.ty, place.typmod, session);
+                            cell = try E.cast(cell, from, place.ty, -1, session);
                         } else {
                             const text = try E.cast(cell, from, .text, -1, session);
-                            cell = try E.cast(text, .text, place.ty, place.typmod, session);
+                            cell = try E.cast(text, .text, place.ty, -1, session);
                         }
                     } else if (cell != .null_value and from == .unknown and cell == .text and place.ty != .text) {
-                        cell = try E.cast(cell, .text, place.ty, place.typmod, self.host.routineSession());
+                        cell = try E.cast(cell, .text, place.ty, -1, self.host.routineSession());
                     }
                     try self.store(place, cell, false);
                 }
@@ -2604,6 +2734,7 @@ pub fn Routines(comptime config: types.Config) type {
                 fn loopStatement(self: *Self, mode: Mode, name: Name) Error!Signal {
                     const c = &self.cursor;
                     if (c.is("for")) return self.forStatement(mode, name);
+                    if (c.is("foreach")) return self.foreachStatement(mode, name);
                     var condition: ?Span = null;
                     if (try c.take("while")) {
                         condition = try self.expression(.{ .loop = true, .semicolon = false });
@@ -2644,14 +2775,688 @@ pub fn Routines(comptime config: types.Config) type {
                     return signal;
                 }
 
+                /// FOR: an integer range (`a .. b [BY c]`), a query, EXECUTE
+                /// or a bound cursor (B11 wave 6; PostgreSQL's FORI, FORS,
+                /// DYNFORS and FORC, told apart as pl_gram.y does).
                 fn forStatement(self: *Self, mode: Mode, name: Name) Error!Signal {
                     const c = &self.cursor;
                     try c.expect("for");
+                    const head = c.*;
+                    _ = try c.identifier();
+                    var list = false;
+                    while (try c.takeSymbol(.comma)) {
+                        list = true;
+                        _ = try c.identifier();
+                    }
+                    try c.expect("in");
+                    if (c.is("execute")) return self.queryLoop(mode, name, head, true);
+                    if (!list) if (try self.cursorLoopVariable()) |variable| return self.cursorLoop(mode, name, head, variable);
+                    if (!list and (c.is("reverse") or try self.rangeAhead())) {
+                        self.cursor = head;
+                        return self.integerLoop(mode, name);
+                    }
+                    return self.queryLoop(mode, name, head, false);
+                }
+
+                /// A `..` at the top level before the LOOP that ends the
+                /// FOR header (an integer loop).
+                fn rangeAhead(self: *Self) Error!bool {
+                    var probe = self.cursor;
+                    var depth: usize = 0;
+                    while (!probe.atEnd()) {
+                        if (depth == 0 and probe.is("loop")) return false;
+                        if (depth == 0 and dotsAt(&probe) != null) return true;
+                        if (probe.symbol(.lparen) or probe.symbol(.lbracket)) depth += 1;
+                        if ((probe.symbol(.rparen) or probe.symbol(.rbracket)) and depth > 0) depth -= 1;
+                        try probe.advance();
+                    }
+                    return error.Syntax;
+                }
+
+                /// The cursor variable a FOR loops over: a refcursor variable
+                /// named after IN and followed by its arguments or LOOP. An
+                /// unbound one is 42601 ("cursor FOR loop must use a bound
+                /// cursor variable").
+                fn cursorLoopVariable(self: *Self) Error!?usize {
+                    const c = &self.cursor;
+                    if (c.current.kind != .word and c.current.kind != .quoted_word) return null;
+                    const index = self.variableAt(c) orelse return null;
+                    if (self.frame.variables.items[index].ty != .refcursor) return null;
+                    const next = try c.peek();
+                    const follows = (next.kind == .symbol and next.symbol == .lparen) or (next.kind == .word and types.keyword(next.raw(self.source), "loop"));
+                    if (!follows) return null;
+                    if (self.frame.cursor_decl[index] == 0) return error.Syntax;
+                    return index;
+                }
+
+                /// The variable the current word names (null: none).
+                fn variableAt(self: *Self, c: *const Cursor) ?usize {
+                    var probe = c.*;
+                    const word = probe.identifier() catch return null;
+                    return self.frame.variables.find(word.slice());
+                }
+
+                /// What a loop body's signal does to its loop: null goes on;
+                /// else the loop stops with the signal it passes outward
+                /// (`.normal` when the loop itself was the target).
+                fn loopOutcome(outcome: Signal, name: Name) ?Signal {
+                    return switch (outcome) {
+                        .normal => null,
+                        .next => |wanted| if (wanted.len != 0 and !types.same(wanted.slice(), name.slice())) outcome else null,
+                        .exit => |wanted| if (wanted.len != 0 and !types.same(wanted.slice(), name.slice())) outcome else .normal,
+                        .returned => outcome,
+                    };
+                }
+
+                /// The loop targets of a FOR over rows: a record variable or
+                /// a list of scalar variables (42601 for an unknown name).
+                const LoopTargets = struct {
+                    items: [config.columns]Target = undefined,
+                    count: usize = 0,
+                };
+
+                fn loopTargets(self: *Self, mode: Mode, out: *LoopTargets) Error!void {
+                    while (true) {
+                        if (out.count == out.items.len) return error.ColumnCapacity;
+                        out.items[out.count] = try self.target(mode);
+                        out.count += 1;
+                        if (!try self.cursor.takeSymbol(.comma)) break;
+                    }
+                }
+
+                /// FOR targets IN query LOOP / FOR targets IN EXECUTE command
+                /// [USING values] LOOP: the query runs once, its rows are
+                /// kept as a portal (an unnamed one, visible in pg_cursors
+                /// and kept across COMMIT / ROLLBACK in a procedure, as
+                /// PostgreSQL pins it) and each row is assigned in turn. The
+                /// targets keep the last row; FOUND tells whether any came.
+                noinline fn queryLoop(self: *Self, mode: Mode, name: Name, head: Cursor, dynamic: bool) Error!Signal {
+                    const c = &self.cursor;
+                    self.cursor = head;
+                    var targets: LoopTargets = .{};
+                    try self.loopTargets(mode, &targets);
+                    try c.expect("in");
+                    if (mode == .run) self.current.kind = if (dynamic) "FOR over EXECUTE statement" else "FOR over SELECT rows";
+                    var parts: Dynamic = .{};
+                    var query: Span = .{};
+                    if (dynamic) {
+                        try c.expect("execute");
+                        try self.dynamicClauses(mode, &parts, false, true);
+                    } else {
+                        query.start = c.start();
+                        var depth: usize = 0;
+                        while (!c.atEnd()) {
+                            if (depth == 0 and c.is("loop")) break;
+                            if (c.symbol(.lparen)) depth += 1;
+                            if (c.symbol(.rparen) and depth > 0) depth -= 1;
+                            try c.advance();
+                        }
+                        query.end = c.start();
+                        if (query.end == query.start) return error.Syntax;
+                    }
+                    try c.expect("loop");
+                    const body = c.*;
+                    var signal: Signal = .normal;
+                    if (mode == .check and !dynamic) try self.host.routineCheckStatement(self.source[query.start..query.end]);
+                    if (mode == .run) {
+                        var portal: V.Text = .{};
+                        const handle = if (dynamic)
+                            try self.openDynamic(&parts, null, &portal, false, true)
+                        else
+                            try self.openQuery(self.frame, self.source[query.start..query.end], null, &portal, false, true);
+                        defer self.host.routineCursorRelease(handle);
+                        var iterated = false;
+                        while (true) {
+                            try self.host.routineCheckpoint();
+                            if (!try self.fetchInto(handle, targets.items[0..targets.count])) break;
+                            iterated = true;
+                            self.cursor = body;
+                            if (loopOutcome(try self.statementList(.run), name)) |stop| {
+                                signal = stop;
+                                break;
+                            }
+                        }
+                        self.frame.cells[self.frame.found] = .{ .boolean = iterated };
+                    }
+                    self.cursor = body;
+                    _ = try self.statementList(if (mode == .check) .check else .skip);
+                    try c.expect("end");
+                    try c.expect("loop");
+                    try self.endLabel(name);
+                    try c.expectSymbol(.semicolon);
+                    return signal;
+                }
+
+                /// FOR record IN bound_cursor [(arguments)] LOOP: the cursor
+                /// opens (42P03 when its portal is open already), the loop
+                /// variable is a new record variable, and the cursor variable
+                /// names the portal while the loop runs (NULL again after it
+                /// when it was NULL before).
+                noinline fn cursorLoop(self: *Self, mode: Mode, name: Name, head: Cursor, variable: usize) Error!Signal {
+                    const c = &self.cursor;
+                    self.cursor = head;
+                    const record = try c.identifier();
+                    try c.expect("in");
+                    _ = try c.identifier();
+                    if (mode == .run) self.current.kind = "FOR over cursor";
+                    var actuals: CursorActuals = .{};
+                    try self.cursorActuals(&actuals);
+                    try c.expect("loop");
+                    const body = c.*;
+                    const spec = try self.cursorSpec(self.frame.cursor_decl[variable] - 1);
+                    try checkActuals(&spec, &actuals);
+                    const saved = self.frame.variables.count;
+                    defer self.frame.variables.count = saved;
+                    var signal: Signal = .normal;
+                    if (mode == .run) {
+                        const was_null = self.frame.cells[variable] == .null_value;
+                        const handle = try self.openBound(variable, &spec, &actuals, true);
+                        defer {
+                            self.host.routineCursorRelease(handle);
+                            if (was_null) self.frame.cells[variable] = .null_value;
+                        }
+                        const index = try self.frame.declare(record.slice(), .record, -1);
+                        const targets = [_]Target{.{ .index = index, .ty = .record, .typmod = -1 }};
+                        var iterated = false;
+                        while (true) {
+                            try self.host.routineCheckpoint();
+                            if (!try self.fetchInto(handle, &targets)) break;
+                            iterated = true;
+                            self.cursor = body;
+                            if (loopOutcome(try self.statementList(.run), name)) |stop| {
+                                signal = stop;
+                                break;
+                            }
+                        }
+                        self.frame.cells[self.frame.found] = .{ .boolean = iterated };
+                    } else _ = try self.frame.declare(record.slice(), .record, -1);
+                    self.cursor = body;
+                    _ = try self.statementList(if (mode == .check) .check else .skip);
+                    try c.expect("end");
+                    try c.expect("loop");
+                    try self.endLabel(name);
+                    try c.expectSymbol(.semicolon);
+                    return signal;
+                }
+
+                /// The next row of a loop's portal into its targets (false:
+                /// no row left; the targets keep their values).
+                noinline fn fetchInto(self: *Self, handle: PortalHandle, targets: []const Target) Error!bool {
+                    var capture: Capture = .{};
+                    const rows = try self.host.routineCursorNext(handle, &capture);
+                    if (rows == 0) return false;
+                    try self.assignRow(targets, &capture);
+                    return true;
+                }
+
+                /// A fetched row into targets, as exec_move_row: a lone
+                /// record variable takes the whole row (and its shape);
+                /// otherwise columns go to the targets in order, missing
+                /// ones NULL and extra ones ignored. No row: NULLs.
+                fn assignRow(self: *Self, targets: []const Target, capture: *const Capture) Error!void {
+                    const lone = targets[0];
+                    if (targets.len == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and !(capture.count == 1 and capture.tys[0] == .record)) {
+                        const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, capture);
+                        if (lone.typmod <= 0) {
+                            self.frame.cells[lone.index] = row;
+                        } else try self.storeCast(lone, row, .record);
+                        return;
+                    }
+                    for (targets, 0..) |place, index| {
+                        const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
+                        try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);
+                    }
+                }
+
+                /// Runs `text` with `frame`'s variables and keeps its rows as
+                /// a portal named `given` (null: a new "<unnamed portal N>");
+                /// the portal's name is left in `name`.
+                fn openQuery(self: *Self, frame: *Frame, text: []const u8, given: ?[]const u8, name: *V.Text, scroll: ?bool, pinned: bool) Error!PortalHandle {
+                    try self.host.routineContextEnter(.{ .kind = .statement, .source = std.mem.trimEnd(u8, text, " \t\r\n") });
+                    defer self.host.routineContextLeave();
+                    return self.host.routineCursorOpen(frame, text, given, name, scroll, pinned) catch |err| {
+                        self.host.routineContextCapture(err);
+                        return err;
+                    };
+                }
+
+                /// OPEN ... FOR EXECUTE / FOR ... IN EXECUTE: the command
+                /// with its USING values as $1..$n (a frame of their own).
+                noinline fn openDynamic(self: *Self, parts: *const Dynamic, given: ?[]const u8, name: *V.Text, scroll: ?bool, pinned: bool) Error!PortalHandle {
+                    var frame: Frame = .{};
+                    var string: V.Cell = .null_value;
+                    try self.dynamicPrepare(parts, &frame, &string);
+                    const text = string.text.slice();
+                    var statements: Statements = .{ .source = text };
+                    const span = (try statements.next()) orelse return error.Syntax;
+                    if ((try statements.next()) != null) return error.Syntax;
+                    return self.openQuery(&frame, text[span.start..span.end], given, name, scroll, pinned);
+                }
+
+                // ---- bound cursors ------------------------------------------
+
+                const CursorArg = struct { name: Name = .{}, ty: types.Type = .unknown, typmod: i32 = -1 };
+
+                /// A bound cursor's declaration: `[NO] SCROLL CURSOR [(name
+                /// type, ...)] FOR | IS query ;`.
+                const CursorSpec = struct {
+                    scroll: ?bool = null,
+                    args: [config.routine_args]CursorArg = undefined,
+                    arg_count: usize = 0,
+                    query: Span = .{},
+                };
+
+                fn cursorSpec(self: *Self, at: usize) Error!CursorSpec {
+                    var c = try Cursor.init(self.source, at);
+                    var spec: CursorSpec = .{};
+                    try self.cursorSpecAt(&c, &spec);
+                    return spec;
+                }
+
+                fn cursorSpecAt(self: *Self, c: *Cursor, spec: *CursorSpec) Error!void {
+                    if (c.is("no")) {
+                        try c.advance();
+                        try c.expect("scroll");
+                        spec.scroll = false;
+                    } else if (try c.take("scroll")) spec.scroll = true;
+                    try c.expect("cursor");
+                    if (try c.takeSymbol(.lparen)) {
+                        while (true) {
+                            if (spec.arg_count == spec.args.len) return error.ColumnCapacity;
+                            const arg = try c.identifier();
+                            const typed = try self.host.routineType(self.source, c.start());
+                            c.* = try Cursor.init(self.source, typed.end);
+                            spec.args[spec.arg_count] = .{ .name = arg, .ty = typed.spec.ty, .typmod = typed.spec.typmod };
+                            spec.arg_count += 1;
+                            if (!try c.takeSymbol(.comma)) break;
+                        }
+                        try c.expectSymbol(.rparen);
+                    }
+                    if (!try c.take("for")) try c.expect("is");
+                    spec.query.start = c.start();
+                    var depth: usize = 0;
+                    while (!c.atEnd()) {
+                        if (depth == 0 and c.symbol(.semicolon)) break;
+                        if (c.symbol(.lparen)) depth += 1;
+                        if (c.symbol(.rparen) and depth > 0) depth -= 1;
+                        try c.advance();
+                    }
+                    if (c.atEnd()) return error.Syntax;
+                    spec.query.end = c.start();
+                    if (spec.query.end == spec.query.start) return error.Syntax;
+                    try c.expectSymbol(.semicolon);
+                }
+
+                /// `name [NO] SCROLL CURSOR ...`: a refcursor variable that
+                /// remembers where its declaration is (OPEN re-reads it).
+                fn cursorDeclaration(self: *Self, name: Name, mode: Mode) Error!void {
+                    const at = self.cursor.start();
+                    var spec: CursorSpec = .{};
+                    try self.cursorSpecAt(&self.cursor, &spec);
+                    if (mode == .check) {
+                        // The query sees the arguments as variables.
+                        const saved = self.frame.variables.count;
+                        defer self.frame.variables.count = saved;
+                        for (spec.args[0..spec.arg_count]) |arg| _ = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
+                        try self.host.routineCheckStatement(self.source[spec.query.start..spec.query.end]);
+                    }
+                    const index = try self.frame.declare(name.slice(), .refcursor, -1);
+                    self.frame.cursor_decl[index] = @intCast(at + 1);
+                }
+
+                /// The actual arguments of OPEN c(...) / FOR r IN c(...):
+                /// positional, or `name := value` / `name => value`.
+                const CursorActuals = struct {
+                    present: bool = false,
+                    spans: [config.routine_args]Span = undefined,
+                    names: [config.routine_args]Name = undefined,
+                    count: usize = 0,
+                };
+
+                fn cursorActuals(self: *Self, out: *CursorActuals) Error!void {
+                    const c = &self.cursor;
+                    if (!try c.takeSymbol(.lparen)) return;
+                    out.present = true;
+                    while (true) {
+                        if (out.count == out.spans.len) return error.ColumnCapacity;
+                        out.names[out.count] = .{};
+                        if (try namedAhead(c)) {
+                            out.names[out.count] = try c.identifier();
+                            // `:=` or `=>` (two adjacent symbols).
+                            try c.advance();
+                            try c.advance();
+                        }
+                        const span = try self.expression(.{ .comma = true, .semicolon = false, .rparen = true });
+                        out.spans[out.count] = span;
+                        out.count += 1;
+                        if (!try c.takeSymbol(.comma)) break;
+                    }
+                    try c.expectSymbol(.rparen);
+                }
+
+                /// 42601 as PostgreSQL's read_cursor_args: arguments for a
+                /// cursor without them, none (or too few / many) for one
+                /// with them, a name given twice or not an argument.
+                fn checkActuals(spec: *const CursorSpec, actuals: *const CursorActuals) Error!void {
+                    if (spec.arg_count == 0) {
+                        if (actuals.present) return error.Syntax;
+                        return;
+                    }
+                    if (!actuals.present or actuals.count != spec.arg_count) return error.Syntax;
+                    var seen: u64 = 0;
+                    for (0..actuals.count) |index| {
+                        const position = try actualPosition(spec, actuals, index);
+                        if (seen & (@as(u64, 1) << @intCast(position)) != 0) return error.Syntax;
+                        seen |= @as(u64, 1) << @intCast(position);
+                    }
+                }
+
+                fn actualPosition(spec: *const CursorSpec, actuals: *const CursorActuals, index: usize) Error!usize {
+                    const named = actuals.names[index];
+                    if (named.len == 0) return index;
+                    for (spec.args[0..spec.arg_count], 0..) |arg, position| {
+                        if (types.same(arg.name.slice(), named.slice())) return position;
+                    }
+                    return error.Syntax;
+                }
+
+                /// Opens a bound cursor: its arguments are evaluated in the
+                /// routine's scope, then the query runs seeing them as
+                /// variables. The portal is the variable's value, or a new
+                /// unnamed one that the variable then names.
+                noinline fn openBound(self: *Self, variable: usize, spec: *const CursorSpec, actuals: *const CursorActuals, pinned: bool) Error!PortalHandle {
+                    const saved = self.frame.variables.count;
+                    defer self.frame.variables.count = saved;
+                    var values: [config.routine_args]V.Cell = undefined;
+                    var from: [config.routine_args]types.Type = undefined;
+                    for (0..actuals.count) |index| {
+                        const position = try actualPosition(spec, actuals, index);
+                        const span = actuals.spans[index];
+                        self.noteExpression(span, false);
+                        from[position] = .unknown;
+                        values[position] = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from[position]);
+                    }
+                    for (spec.args[0..spec.arg_count], 0..) |arg, position| {
+                        const index = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
+                        try self.storeCast(.{ .index = index, .ty = arg.ty, .typmod = arg.typmod }, values[position], from[position]);
+                    }
+                    var given: ?[]const u8 = null;
+                    const current = self.frame.cells[variable];
+                    var given_text: V.Text = .{};
+                    if (current == .text) {
+                        given_text = current.text;
+                        given = given_text.slice();
+                    }
+                    var portal: V.Text = .{};
+                    const handle = try self.openQuery(self.frame, self.source[spec.query.start..spec.query.end], given, &portal, spec.scroll, pinned);
+                    self.frame.cells[variable] = .{ .text = portal };
+                    return handle;
+                }
+
+                /// The cursor variable a statement names (42601 unless it is
+                /// a refcursor variable).
+                fn cursorVariable(self: *Self) Error!usize {
+                    const name = try self.cursor.identifier();
+                    const index = self.frame.variables.find(name.slice()) orelse return error.Syntax;
+                    if (self.frame.variables.items[index].ty != .refcursor) return error.TypeMismatch;
+                    return index;
+                }
+
+                /// The portal a cursor variable names (22004 when NULL).
+                fn portalName(self: *Self, variable: usize, out: *V.Text) Error!void {
+                    const value = self.frame.cells[variable];
+                    if (value != .text) return error.NullValueNotAllowed;
+                    out.* = value.text;
+                }
+
+                /// OPEN bound_cursor [(arguments)]; OPEN unbound [[NO]
+                /// SCROLL] FOR query | FOR EXECUTE command [USING values];
+                noinline fn openStatement(self: *Self, mode: Mode) Error!Signal {
+                    const c = &self.cursor;
+                    try c.expect("open");
+                    const variable = try self.cursorVariable();
+                    const decl = self.frame.cursor_decl[variable];
+                    if (decl != 0) {
+                        var actuals: CursorActuals = .{};
+                        try self.cursorActuals(&actuals);
+                        try c.expectSymbol(.semicolon);
+                        const spec = try self.cursorSpec(decl - 1);
+                        try checkActuals(&spec, &actuals);
+                        if (mode == .check) for (actuals.spans[0..actuals.count]) |span| {
+                            _ = try self.evaluate(span, .check, null);
+                        };
+                        if (mode == .run) _ = try self.openBound(variable, &spec, &actuals, false);
+                        return .normal;
+                    }
+                    var scroll: ?bool = null;
+                    if (c.is("no")) {
+                        try c.advance();
+                        try c.expect("scroll");
+                        scroll = false;
+                    } else if (try c.take("scroll")) scroll = true;
+                    try c.expect("for");
+                    if (try c.take("execute")) {
+                        var parts: Dynamic = .{};
+                        try self.dynamicClauses(mode, &parts, false, false);
+                        if (mode != .run) return .normal;
+                        var given_text: V.Text = .{};
+                        const given = try self.givenPortal(variable, &given_text);
+                        var portal: V.Text = .{};
+                        _ = try self.openDynamic(&parts, given, &portal, scroll, false);
+                        self.frame.cells[variable] = .{ .text = portal };
+                        return .normal;
+                    }
+                    const begin = c.start();
+                    var depth: usize = 0;
+                    while (!c.atEnd()) {
+                        if (depth == 0 and c.symbol(.semicolon)) break;
+                        if (c.symbol(.lparen)) depth += 1;
+                        if (c.symbol(.rparen) and depth > 0) depth -= 1;
+                        try c.advance();
+                    }
+                    if (c.atEnd()) return error.Syntax;
+                    const end = c.start();
+                    if (end == begin) return error.Syntax;
+                    try c.expectSymbol(.semicolon);
+                    switch (mode) {
+                        .check => try self.host.routineCheckStatement(self.source[begin..end]),
+                        .run => {
+                            var given_text: V.Text = .{};
+                            const given = try self.givenPortal(variable, &given_text);
+                            var portal: V.Text = .{};
+                            _ = try self.openQuery(self.frame, self.source[begin..end], given, &portal, scroll, false);
+                            self.frame.cells[variable] = .{ .text = portal };
+                        },
+                        .skip => {},
+                    }
+                    return .normal;
+                }
+
+                /// The portal name an OPEN uses: the variable's value, else
+                /// null (a new unnamed portal).
+                fn givenPortal(self: *Self, variable: usize, out: *V.Text) Error!?[]const u8 {
+                    const value = self.frame.cells[variable];
+                    if (value != .text) return null;
+                    out.* = value.text;
+                    return out.slice();
+                }
+
+                /// FETCH [direction {FROM | IN}] cursor INTO targets; and
+                /// MOVE [direction {FROM | IN}] cursor; FOUND and ROW_COUNT
+                /// tell whether a row was fetched (moved over). A FETCH that
+                /// could return several rows is 0A000.
+                noinline fn fetchStatement(self: *Self, mode: Mode, move: bool) Error!Signal {
+                    const c = &self.cursor;
+                    try c.advance();
+                    var direction: ast.FetchDirection = .forward;
+                    var count_span: ?Span = null;
+                    var count: i64 = 1;
+                    var all = false;
+                    var multiple = false;
+                    if (try c.take("next")) {} else if (try c.take("prior")) {
+                        direction = .backward;
+                    } else if (try c.take("first")) {
+                        direction = .absolute;
+                    } else if (try c.take("last")) {
+                        direction = .absolute;
+                        count = -1;
+                    } else if (try c.take("absolute")) {
+                        direction = .absolute;
+                        count_span = try self.expression(.{ .from_in = true, .semicolon = false });
+                    } else if (try c.take("relative")) {
+                        direction = .relative;
+                        count_span = try self.expression(.{ .from_in = true, .semicolon = false });
+                    } else if (c.is("forward") or c.is("backward")) {
+                        if (c.is("backward")) direction = .backward;
+                        try c.advance();
+                        if (try c.take("all")) {
+                            all = true;
+                            multiple = true;
+                        } else if (!c.is("from") and !c.is("in")) {
+                            count_span = try self.expression(.{ .from_in = true, .semicolon = false });
+                            multiple = true;
+                        }
+                    } else if (try c.take("all")) {
+                        all = true;
+                        multiple = true;
+                    } else if (self.variableAt(c) == null) {
+                        count_span = try self.expression(.{ .from_in = true, .semicolon = false });
+                        multiple = true;
+                    }
+                    if (!try c.take("from")) _ = try c.take("in");
+                    const variable = try self.cursorVariable();
+                    var targets: LoopTargets = .{};
+                    if (!move) {
+                        try c.expect("into");
+                        try self.loopTargets(mode, &targets);
+                    }
+                    try c.expectSymbol(.semicolon);
+                    if (!move and multiple) return error.UnsupportedStatement;
+                    if (mode == .check) {
+                        if (count_span) |span| _ = try self.evaluate(span, .check, null);
+                        return .normal;
+                    }
+                    if (mode != .run) return .normal;
+                    if (count_span) |span| {
+                        const column: V.Column = .{ .data_type = .integer };
+                        const value = try self.evaluate(span, .run, &column);
+                        if (value != .integer) return error.NullValueNotAllowed;
+                        count = value.integer;
+                    }
+                    var portal: V.Text = .{};
+                    try self.portalName(variable, &portal);
+                    const rows = if (move)
+                        try self.host.routineCursorFetch(portal.slice(), direction, count, all, null)
+                    else
+                        try self.fetchRow(portal.slice(), direction, count, targets.items[0..targets.count]);
+                    self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
+                    self.frame.row_count = rows;
+                    return .normal;
+                }
+
+                noinline fn fetchRow(self: *Self, portal: []const u8, direction: ast.FetchDirection, count: i64, targets: []const Target) Error!usize {
+                    var capture: Capture = .{};
+                    const rows = try self.host.routineCursorFetch(portal, direction, count, false, &capture);
+                    try self.assignRow(targets, &capture);
+                    return rows;
+                }
+
+                /// CLOSE cursor; (34000 when its portal is not open).
+                noinline fn closeStatement(self: *Self, mode: Mode) Error!Signal {
+                    const c = &self.cursor;
+                    try c.expect("close");
+                    const variable = try self.cursorVariable();
+                    try c.expectSymbol(.semicolon);
+                    if (mode != .run) return .normal;
+                    var portal: V.Text = .{};
+                    try self.portalName(variable, &portal);
+                    try self.host.routineCursorClose(portal.slice());
+                    return .normal;
+                }
+
+                /// FOREACH target [SLICE n] IN ARRAY expression LOOP: each
+                /// element (SLICE 0) or each n-dimensional slice in storage
+                /// order. A NULL array is 22004, a non-array 42804; a slice
+                /// needs an array variable and n up to the dimensions
+                /// (2202E); without one the variable must not be an array.
+                noinline fn foreachStatement(self: *Self, mode: Mode, name: Name) Error!Signal {
+                    const c = &self.cursor;
+                    try c.expect("foreach");
+                    const place = try self.target(mode);
+                    if (c.symbol(.comma)) return error.UnsupportedStatement;
+                    var slice: usize = 0;
+                    if (try c.take("slice")) {
+                        if (c.current.kind != .integer) return error.Syntax;
+                        const lexeme = c.lexeme();
+                        slice = std.fmt.parseInt(usize, lexeme, 10) catch return error.Syntax;
+                        try c.advance();
+                    }
+                    try c.expect("in");
+                    try c.expect("array");
+                    const span = try self.expression(.{ .loop = true, .semicolon = false });
+                    try c.expect("loop");
+                    const body = c.*;
+                    var signal: Signal = .normal;
+                    if (mode == .check) _ = try self.evaluate(span, .check, null);
+                    if (mode == .run) {
+                        var ty: types.Type = .unknown;
+                        self.noteExpression(span, false);
+                        const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty);
+                        if (value == .null_value) return error.NullValueNotAllowed;
+                        const element = types.elementType(ty) orelse return error.TypeMismatch;
+                        if (value != .array or value.array.indirect()) return error.TextCapacity;
+                        const target_array = types.elementType(place.ty) != null;
+                        if (slice > 0 and !target_array) return error.TypeMismatch;
+                        if (slice == 0 and target_array) return error.TypeMismatch;
+                        const layout = V.Arrays.shape(value.array.slice());
+                        if (slice > layout.ndim) return error.ArraySubscriptError;
+                        var reader = V.Arrays.Reader.init(value.array.slice());
+                        var iterated = false;
+                        while (reader.index < reader.total) {
+                            try self.host.routineCheckpoint();
+                            try self.foreachAssign(place, &reader, &layout, slice, element, ty);
+                            iterated = true;
+                            self.cursor = body;
+                            if (loopOutcome(try self.statementList(.run), name)) |stop| {
+                                signal = stop;
+                                break;
+                            }
+                        }
+                        self.frame.cells[self.frame.found] = .{ .boolean = iterated };
+                    }
+                    self.cursor = body;
+                    _ = try self.statementList(if (mode == .check) .check else .skip);
+                    try c.expect("end");
+                    try c.expect("loop");
+                    try self.endLabel(name);
+                    try c.expectSymbol(.semicolon);
+                    return signal;
+                }
+
+                /// The next element (or slice: the last `slice` dimensions'
+                /// elements as an array with lower bounds 1) into `place`.
+                noinline fn foreachAssign(self: *Self, place: Target, reader: *V.Arrays.Reader, layout: *const array_module.Shape, slice: usize, element: types.Type, ty: types.Type) Error!void {
+                    var cell: V.Cell = .null_value;
+                    if (slice == 0) {
+                        _ = reader.next(&cell);
+                        return self.storeCast(place, cell, element);
+                    }
+                    var shape: array_module.Shape = .{ .element = layout.element, .ndim = slice };
+                    for (0..slice) |dim| shape.dims[dim] = layout.dims[layout.ndim - slice + dim];
+                    var out: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&out, &shape);
+                    for (0..shape.count()) |_| {
+                        _ = reader.next(&cell);
+                        try writer.append(&cell);
+                    }
+                    return self.storeCast(place, .{ .array = out }, ty);
+                }
+
+                fn integerLoop(self: *Self, mode: Mode, name: Name) Error!Signal {
+                    const c = &self.cursor;
                     const variable = try c.identifier();
                     try c.expect("in");
                     const reverse = try c.take("reverse");
-                    // Query loops (FOR record IN SELECT ...) are outside the subset.
-                    if (sqlWord(c)) return error.UnsupportedStatement;
                     const low = try self.expression(.{ .dots = true, .semicolon = false });
                     const high = try self.expression(.{ .loop = true, .semicolon = false });
                     var step_span: ?Span = null;
@@ -2734,6 +3539,22 @@ pub fn Routines(comptime config: types.Config) type {
                         cursor.advance() catch return null;
                     }
                     return null;
+                }
+
+                /// Whether `span` has a top-level `name.*` (a select list's
+                /// expansion: PERFORM runs it as a query, B11 wave 6).
+                fn qualifiedStar(source: []const u8, span: Span) bool {
+                    var cursor = Cursor.init(source[0..span.end], span.start) catch return false;
+                    var depth: usize = 0;
+                    var dot = false;
+                    while (!cursor.atEnd()) {
+                        if (cursor.symbol(.lparen)) depth += 1;
+                        if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                        if (depth == 0 and dot and cursor.symbol(.star)) return true;
+                        dot = cursor.symbol(.dot);
+                        cursor.advance() catch return false;
+                    }
+                    return false;
                 }
 
                 fn exitStatement(self: *Self, mode: Mode) Error!Signal {
@@ -2924,6 +3745,7 @@ pub fn Routines(comptime config: types.Config) type {
                     var diag: Diagnostics = .{ .active = true };
                     var raised: Error = error.RaiseException;
                     var has_message = false;
+                    var format_given = false;
                     var condition_text: ?[]const u8 = null;
                     if (c.current.kind == .string) {
                         var buffer: [config.text_bytes]u8 = undefined;
@@ -2948,6 +3770,7 @@ pub fn Routines(comptime config: types.Config) type {
                         if (given != placeholders) return error.Syntax;
                         if (given > spans.len) return error.ColumnCapacity;
                         has_message = true;
+                        format_given = true;
                         if (describe) {
                             try self.format(buffer[0..len], spans[0..given], &diag.message, level != null);
                         } else for (spans[0..given]) |span| {
@@ -2956,9 +3779,8 @@ pub fn Routines(comptime config: types.Config) type {
                     } else if (try c.take("sqlstate")) {
                         var buffer: [8]u8 = undefined;
                         const len = try c.string(&buffer);
-                        if (len != 5) return error.Syntax;
-                        const found = stateIndex(buffer[0..5]) orelse return error.UnsupportedStatement;
-                        raised = conditions[found].err;
+                        if (len != 5 or !validState(buffer[0..5])) return error.Syntax;
+                        raised = stateError(buffer[0..5]);
                         diag.state = buffer[0..5].*;
                         has_errcode = true;
                         setText(&diag.message, buffer[0..5]);
@@ -2979,21 +3801,29 @@ pub fn Routines(comptime config: types.Config) type {
                         const span = try self.expression(.{ .comma = true });
                         const o = option.slice();
                         if (types.same(o, "errcode")) {
-                            // A literal condition name or SQLSTATE.
-                            var probe = try Cursor.init(self.source[0..span.end], span.start);
-                            var buffer: [64]u8 = undefined;
-                            const len = probe.string(&buffer) catch return error.UnsupportedStatement;
-                            const by_name = conditionIndex(buffer[0..len]);
-                            const by_state: ?usize = if (len == 5) stateIndex(buffer[0..5]) else null;
-                            const found = by_name orelse by_state orelse return if (len == 5) error.UnsupportedStatement else error.UndefinedObject;
-                            raised = conditions[found].err;
-                            diag.state = if (by_name == null) buffer[0..5].* else conditions[found].state[0..5].*;
+                            // A condition name or SQLSTATE, evaluated when
+                            // the RAISE runs (B11 wave 6: any five-character
+                            // code; an unknown name is 42704 then).
+                            if (describe) {
+                                const text_column: V.Column = .{ .data_type = .text };
+                                const value = try self.evaluate(span, mode, &text_column);
+                                if (value != .text) return error.NullValueNotAllowed;
+                                const code = value.text.slice();
+                                if (code.len == 5 and validState(code)) {
+                                    raised = stateError(code);
+                                    diag.state = code[0..5].*;
+                                } else {
+                                    const found = conditionIndex(code) orelse return error.UndefinedObject;
+                                    raised = conditions[found].err;
+                                    diag.state = conditions[found].state[0..5].*;
+                                }
+                            } else _ = try self.evaluate(span, mode, null);
                             has_errcode = true;
                         } else {
                             const field: ?*V.Text = if (types.same(o, "message")) &diag.message else if (types.same(o, "detail")) &diag.detail else if (types.same(o, "hint")) &diag.hint else if (types.same(o, "column")) &diag.column else if (types.same(o, "constraint")) &diag.constraint else if (types.same(o, "datatype")) &diag.datatype else if (types.same(o, "table")) &diag.table else if (types.same(o, "schema")) &diag.schema else null;
                             const out = field orelse return error.UnsupportedStatement;
                             // MESSAGE beside a format string is 42601.
-                            if (types.same(o, "message") and has_message) return error.Syntax;
+                            if (types.same(o, "message") and format_given) return error.Syntax;
                             if (describe) {
                                 const text_column: V.Column = .{ .data_type = .text };
                                 const value = try self.evaluate(span, mode, &text_column);
@@ -3080,7 +3910,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (text.len + 7 > buffer.len) return error.TextCapacity;
                     @memcpy(buffer[0..7], "SELECT ");
                     @memcpy(buffer[7..][0..text.len], text);
-                    if (findWord(self.source, span, "from") != null or findWord(self.source, span, "where") != null) {
+                    if (findWord(self.source, span, "from") != null or findWord(self.source, span, "where") != null or qualifiedStar(self.source, span)) {
                         if (mode == .skip) return .normal;
                         if (mode == .check) {
                             try self.host.routineCheckStatement(buffer[0 .. 7 + text.len]);
@@ -3120,6 +3950,8 @@ pub fn Routines(comptime config: types.Config) type {
                         return .normal;
                     }
                     if (mode != .run) return .normal;
+                    // plpgsql.check_asserts = off skips the test (B11 wave 6).
+                    if (!self.host.routineCheckAsserts()) return .normal;
                     const column: V.Column = .{ .data_type = .boolean };
                     const value = try self.evaluate(condition, .run, &column);
                     // NULL or false: assert_failure (P0004), with the message
@@ -3291,11 +4123,13 @@ pub fn Routines(comptime config: types.Config) type {
                     using_count: usize = 0,
                 };
 
-                fn dynamicClauses(self: *Self, mode: Mode, out: *Dynamic, comptime allow_into: bool) Error!void {
+                /// `until_loop`: a FOR ... IN EXECUTE header, ended by LOOP (left
+                /// for the caller) instead of a semicolon.
+                fn dynamicClauses(self: *Self, mode: Mode, out: *Dynamic, comptime allow_into: bool, comptime until_loop: bool) Error!void {
                     const c = &self.cursor;
-                    out.command = try self.expression(.{ .into = allow_into, .using = true });
+                    out.command = try self.expression(.{ .into = allow_into, .using = true, .loop = until_loop, .semicolon = !until_loop });
                     var has_using = false;
-                    while (!c.symbol(.semicolon)) {
+                    while (if (until_loop) !c.is("loop") else !c.symbol(.semicolon)) {
                         if (allow_into and !out.into and c.is("into")) {
                             out.into = true;
                             try c.advance();
@@ -3313,7 +4147,7 @@ pub fn Routines(comptime config: types.Config) type {
                             try c.advance();
                             while (true) {
                                 if (out.using_count == out.using.len) return error.ColumnCapacity;
-                                out.using[out.using_count] = try self.expression(.{ .comma = true, .into = allow_into });
+                                out.using[out.using_count] = try self.expression(.{ .comma = true, .into = allow_into, .loop = until_loop, .semicolon = !until_loop });
                                 out.using_count += 1;
                                 if (!try c.takeSymbol(.comma)) break;
                             }
@@ -3321,7 +4155,7 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         return error.Syntax;
                     }
-                    try c.expectSymbol(.semicolon);
+                    if (!until_loop) try c.expectSymbol(.semicolon);
                     if (mode == .check) {
                         _ = try self.evaluate(out.command, .check, null);
                         for (out.using[0..out.using_count]) |span| _ = try self.evaluate(span, .check, null);
@@ -3360,7 +4194,7 @@ pub fn Routines(comptime config: types.Config) type {
                 noinline fn dynamicStatement(self: *Self, mode: Mode) Error!Signal {
                     try self.cursor.expect("execute");
                     var parts: Dynamic = .{};
-                    try self.dynamicClauses(mode, &parts, true);
+                    try self.dynamicClauses(mode, &parts, true, false);
                     if (mode != .run) return .normal;
                     var frame: Frame = .{};
                     var string: V.Cell = .null_value;
@@ -3393,7 +4227,7 @@ pub fn Routines(comptime config: types.Config) type {
                 noinline fn returnQueryExecute(self: *Self, mode: Mode) Error!Signal {
                     try self.cursor.expect("execute");
                     var parts: Dynamic = .{};
-                    try self.dynamicClauses(mode, &parts, false);
+                    try self.dynamicClauses(mode, &parts, false, false);
                     if (mode != .run) return .normal;
                     var frame: Frame = .{};
                     var string: V.Cell = .null_value;

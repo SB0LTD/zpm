@@ -1211,7 +1211,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
             }
-            try failure(w, sqlstate(err), diagnosticMessage(err));
+            // A RAISE with its own SQLSTATE (B11 wave 6, routines lane).
+            var raised_state: [5]u8 = undefined;
+            try failure(w, errorState(db, err, &raised_state), diagnosticMessage(err));
         }
 
         /// PostgreSQL's field order: S V C M D H P p q W s t c d n (the
@@ -2780,6 +2782,16 @@ fn parameter(w: *Writer, key: []const u8, value: []const u8) !void {
     try w.string(value);
     w.end(p);
 }
+/// The SQLSTATE of a failed statement: a PL/pgSQL RAISE of a code the
+/// engine has no error for keeps its own (B11 wave 6, routines lane).
+fn errorState(db: anytype, err: anyerror, buffer: *[5]u8) []const u8 {
+    if (err == error.RaisedCondition) if (comptime @hasDecl(@TypeOf(db.*), "raisedState")) {
+        buffer.* = db.raisedState();
+        return buffer;
+    };
+    return sqlstate(err);
+}
+
 fn failure(w: *Writer, state: []const u8, message: []const u8) !void {
     return diagnostic(w, 'E', "ERROR", state, message);
 }
@@ -3043,6 +3055,9 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "StatementNotFound")) return "26000";
     if (equal(name, "PortalNotFound")) return "34000";
     if (equal(name, "InvalidCursorState")) return "24000";
+    // B11 wave 6 (routines lane).
+    if (equal(name, "InvalidCursorDefinition")) return "42P11";
+    if (equal(name, "RaisedCondition")) return "P0001";
     if (equal(name, "DuplicateStatement")) return "42P05";
     if (equal(name, "DuplicatePortal")) return "42P03";
     if (equal(name, "TransactionFailed")) return "25P02";

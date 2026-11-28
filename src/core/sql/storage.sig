@@ -698,6 +698,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// A temporary table's ON COMMIT action (F531, B11 wave 5): 0
             /// PRESERVE ROWS, 1 DELETE ROWS, 2 DROP. Never durable.
             on_commit: u8 = 0,
+            /// View options security_barrier and security_invoker (view_*
+            /// bits below; B11 wave 6, change-log op 125).
+            view_flags: u8 = 0,
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
             depends: [config.tables]u32 = @splat(0),
@@ -929,10 +932,18 @@ pub fn Storage(comptime config: types.Config) type {
             partition: Partition = .{},
             check_option: u8 = 0,
             on_commit: u8 = 0,
+            view_flags: u8 = 0,
         };
 
+        /// Table.view_flags bits (B11 wave 6): an option is set (it shows in
+        /// reloptions) and its value.
+        pub const view_barrier_set: u8 = 1;
+        pub const view_barrier_on: u8 = 2;
+        pub const view_invoker_set: u8 = 4;
+        pub const view_invoker_on: u8 = 8;
+
         pub fn extrasOf(table: *const Table) Extras {
-            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit };
+            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
         }
 
         /// Installs the extras after reset(); index entries are rebuilt by
@@ -954,6 +965,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.partition = extras.partition;
             table.check_option = extras.check_option;
             table.on_commit = extras.on_commit;
+            table.view_flags = extras.view_flags;
         }
 
         /// Whether a partition bound admits a key value (NULL only into a

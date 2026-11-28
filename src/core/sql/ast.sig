@@ -978,6 +978,8 @@ pub fn Ast(comptime config: types.Config) type {
             check_option: u8 = 0,
             /// CREATE [OR REPLACE] TEMP VIEW (F531).
             temporary: bool = false,
+            /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
+            view_options: ViewOptions = .{},
         };
 
         /// MERGE INTO target [AS alias] USING source ON condition WHEN ...
@@ -1372,14 +1374,24 @@ pub fn Ast(comptime config: types.Config) type {
             /// ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY
             /// {DEFERRED | IMMEDIATE}] (ddl-alter): 0 unset, 1 no, 2 yes.
             alter_deferrable: struct { name: Ident, deferrable: u8 = 0, deferred: u8 = 0 },
+            /// ALTER VIEW / ALTER TABLE ... SET SCHEMA s (B11 wave 6; views only).
+            set_schema: Ident,
+            /// ALTER VIEW ... SET / RESET (view options) (B11 wave 6).
+            view_options: ViewOptions,
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
         pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default };
 
+        /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
+        /// security_barrier, 4 security_invoker; SET gives their values.
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+
         /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
         pub const AlterTable = struct {
             if_exists: bool = false,
+            /// ALTER VIEW (B11 wave 6): the relation must be a view.
+            view: bool = false,
             table: TableRef = .{},
             actions: [config.columns]AlterAction = undefined,
             count: usize = 0,

@@ -781,6 +781,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("alter")) {
                 try self.advance();
                 if (try self.takeWord("TABLE")) return .{ .alter_table = try self.alterTable() };
+                if (try self.takeRaw("view")) return .{ .alter_table = try self.alterView() };
                 if (try self.takeWord("SEQUENCE")) {
                     var out: Ast.AlterSequence = .{ .if_exists = try self.ifExists() };
                     out.name = try self.qualifiedName();
@@ -1012,14 +1013,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
-            // WITH (check_option = local | cascaded) (B11 wave 5); other
-            // view options stay outside the subset (0A000).
+            // WITH (check_option = local | cascaded) (B11 wave 5),
+            // security_barrier and security_invoker (B11 wave 6).
             if (!materialized and try self.takeWord("WITH")) {
-                try self.expectSymbol(.lparen);
-                if (!try self.takeRaw("check_option")) return error.UnsupportedStatement;
-                if (!try self.takeSymbol(.eq)) return error.Syntax;
-                out.check_option = try self.checkOptionValue();
-                try self.expectSymbol(.rparen);
+                out.view_options = try self.viewOptions(false);
+                if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
             }
             try self.expectWord("AS");
             if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
@@ -1197,6 +1195,98 @@ pub fn Parser(comptime config: types.Config) type {
             out.count += 1;
         }
 
+        /// ALTER VIEW [IF EXISTS] name RENAME [COLUMN] a TO b | RENAME TO n |
+        /// ALTER [COLUMN] c SET DEFAULT e | ALTER [COLUMN] c DROP DEFAULT |
+        /// SET SCHEMA s | SET (option [= value], ...) | RESET (option, ...)
+        /// (B11 wave 6). OWNER TO is a catalog-object statement.
+        fn alterView(self: *Self) Error!Ast.AlterTable {
+            var out: Ast.AlterTable = .{ .if_exists = try self.ifExists(), .view = true };
+            out.table = try self.qualifiedName();
+            if (try self.takeRaw("rename")) {
+                if (try self.takeWord("TO")) {
+                    try pushAction(&out, .{ .rename_table = try self.identifier() });
+                } else {
+                    _ = try self.takeRaw("column");
+                    const from = try self.identifier();
+                    try self.expectWord("TO");
+                    try pushAction(&out, .{ .rename_column = .{ .from = from, .to = try self.identifier() } });
+                }
+            } else if (self.rawWord("alter")) {
+                try self.advance();
+                _ = try self.takeRaw("column");
+                const name = try self.identifier();
+                if (try self.takeWord("SET")) {
+                    try self.expectWord("DEFAULT");
+                    const start = self.tokenStart();
+                    _ = try self.expression();
+                    try pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
+                } else if (try self.takeWord("DROP")) {
+                    try self.expectWord("DEFAULT");
+                    try pushAction(&out, .{ .drop_default = name });
+                } else return error.Syntax;
+            } else if (try self.takeWord("SET")) {
+                if (try self.takeRaw("schema")) {
+                    try pushAction(&out, .{ .set_schema = try self.identifier() });
+                } else try pushAction(&out, .{ .view_options = try self.viewOptions(false) });
+            } else if (try self.takeRaw("reset")) {
+                try pushAction(&out, .{ .view_options = try self.viewOptions(true) });
+            } else return error.Syntax;
+            try self.finish();
+            return out;
+        }
+
+        /// `( name [= value] [, ...] )` of a view's options: check_option
+        /// (local | cascaded), security_barrier, security_invoker (booleans;
+        /// no value is true). An unknown name or a bad value is 22023.
+        fn viewOptions(self: *Self, reset: bool) Error!Ast.ViewOptions {
+            var out: Ast.ViewOptions = .{};
+            try self.expectSymbol(.lparen);
+            while (true) {
+                const which: u8 = if (try self.takeRaw("check_option")) 1 else if (try self.takeRaw("security_barrier")) 2 else if (try self.takeRaw("security_invoker")) 4 else blk: {
+                    if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                    break :blk 0;
+                };
+                if (which == 0) return error.InvalidParameterValue;
+                if (reset) {
+                    out.reset |= which;
+                } else {
+                    out.set |= which;
+                    out.reset &= ~which;
+                    const given = try self.takeSymbol(.eq);
+                    if (which == 1) {
+                        if (!given) return error.InvalidParameterValue;
+                        out.check_option = try self.checkOptionValue();
+                    } else {
+                        const value = if (given) try self.booleanOptionValue() else true;
+                        if (which == 2) out.barrier = value else out.invoker = value;
+                    }
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            return out;
+        }
+
+        /// A boolean reloption value (PostgreSQL's parse_bool: true / false,
+        /// on / off, yes / no, 1 / 0 and their prefixes; 22023 otherwise).
+        fn booleanOptionValue(self: *Self) Error!bool {
+            const token = self.current;
+            var buffer: [16]u8 = undefined;
+            const text: []const u8 = switch (token.kind) {
+                .string => blk: {
+                    if (token.len > buffer.len) return error.InvalidParameterValue;
+                    lexer.decodeQuoted(self.source, token.quoted(), &buffer);
+                    break :blk buffer[0..token.len];
+                },
+                .word, .quoted_word, .integer => token.raw(self.source),
+                else => return error.Syntax,
+            };
+            try self.advance();
+            inline for (.{ "true", "on", "yes", "1", "t", "y" }) |word| if (types.keyword(text, word)) return true;
+            inline for (.{ "false", "off", "no", "0", "f", "n" }) |word| if (types.keyword(text, word)) return false;
+            return error.InvalidParameterValue;
+        }
+
         /// ALTER TABLE [IF EXISTS] [ONLY] name [*] followed by
         /// RENAME [COLUMN] a TO b | RENAME TO name, or a list of
         /// ADD [COLUMN] [IF NOT EXISTS] column | ADD table_constraint |
@@ -1226,6 +1316,14 @@ pub fn Parser(comptime config: types.Config) type {
                 // never remains pending here.
                 if (self.rawWord("finalize")) return error.UnsupportedStatement;
                 try pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
+                try self.finish();
+                return out;
+            }
+            // SET SCHEMA (B11 wave 6: views; a table's is 0A000).
+            if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "schema")) {
+                try self.advance();
+                try self.advance();
+                try pushAction(&out, .{ .set_schema = try self.identifier() });
                 try self.finish();
                 return out;
             }
@@ -2322,6 +2420,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => true,
                 .national, .nchar => true,
+                .refcursor => true,
                 else => false,
             };
         }
@@ -2642,6 +2741,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .box => .{ .ty = .box },
                 .xml => .{ .ty = .xml },
                 .jsonpath => .{ .ty = .jsonpath },
+                .refcursor => .{ .ty = .refcursor },
                 .tsvector => .{ .ty = .tsvector },
                 .tsquery => .{ .ty = .tsquery },
                 .void => .{ .ty = .void },
@@ -4077,9 +4177,9 @@ pub fn Parser(comptime config: types.Config) type {
                     target.expr = try self.expression();
                     const n = &self.pool.nodes[target.expr];
                     if (n.kind == .column and n.star) {
-                        // t.*
+                        // t.* (without FROM: a variable's fields, else
+                        // the binder's 42P01, as PostgreSQL)
                         target.star = true;
-                        star = true;
                         self.pool.complex = true;
                     } else {
                         if (self.mode == .standard and self.tokens.dialect == .postgres and !self.pool.complex and n.kind == .function) {
