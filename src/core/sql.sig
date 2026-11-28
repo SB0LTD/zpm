@@ -4663,6 +4663,10 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if ((CO.userType(o.kind) or o.kind == .collation) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
+            // Comments on its collations go with them (B11 wave 6).
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .collation and o.target == drop.oid and o.xmax.epoch != 0 and o.xmax_csn == 0 and current.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, current);
+            }
             schema.pending_drop = true;
             schema.creator = slot;
             tx.push(.{ .kind = .drop_schema, .table = @intCast(drop.slot) }) catch unreachable;
@@ -6620,10 +6624,8 @@ pub fn Database(comptime config: Config) type {
                     try bindNamespaceCreate(self, self.session.role, current.target, snap, true);
                     next.name = name;
                     if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
-                    if (self.catalog_objects.byName(.collation, current.target, name.slice(), latest)) |other| {
-                        if (other != index) return error.DuplicateObject;
-                        return;
-                    }
+                    // The same name again is taken too (42710).
+                    if (self.catalog_objects.byName(.collation, current.target, name.slice(), latest) != null) return error.DuplicateObject;
                 },
                 .owner => {
                     const owner = try self.objectRole(source, alter.owner, latest);
@@ -6708,6 +6710,8 @@ pub fn Database(comptime config: Config) type {
             for (found[0..count]) |index| try self.dropCollationDependents(slot, self.catalog_objects.items[index].oid, drop.cascade, snap);
             try self.reserveWrites(slot, count);
             for (found[0..count]) |index| self.objectDelete(slot, index, snap);
+            // Their comments go with them.
+            for (found[0..count]) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
         }
 
         /// Stored expression text names user collation `oid` in a COLLATE
@@ -6738,82 +6742,95 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        /// The dependents of a user collation being dropped: columns that
-        /// use it (CASCADE drops them through ALTER TABLE ... DROP COLUMN
-        /// ... CASCADE), views whose query names it (CASCADE drops them),
-        /// and column defaults, CHECK constraints and index expressions
-        /// that name it (CASCADE is 0A000 for those). RESTRICT is 2BP01.
-        noinline fn dropCollationDependents(self: *Self, slot: u16, oid: u32, cascade: bool, snap: Snapshot) Error!void {
-            var current = snap;
-            current.csn = self.csn;
+        /// A dependent of a user collation being dropped (pg_depend's
+        /// entries for it): a view or materialized view whose query names
+        /// it, a column that uses it, a generated column, a column default,
+        /// a CHECK constraint or an index whose expression names it.
+        const CollationDependent = struct {
+            kind: enum { view, column, generated, default, check, index },
+            table: usize,
+            item: usize = 0,
+        };
+
+        /// The first dependent of collation `oid` visible under `snap`.
+        noinline fn collationDependent(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!?CollationDependent {
             var relations: [K.relation_rows]K.Found = undefined;
-            const count = self.catalog.visibleRelations(current, &relations);
+            const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') continue;
                 const table = &self.tables[found.slot];
                 if (table.pending_drop) continue;
                 if (table.relkind == 'v' or table.relkind == 'm') {
-                    if (!try self.textUsesCollation(slot, table.query.slice(), true, oid, current)) continue;
-                    if (!cascade) return error.DependentObjects;
-                    _ = try self.dropTable(slot, found.slot, true, current);
+                    if (try self.textUsesCollation(slot, table.query.slice(), true, oid, snap)) return .{ .kind = .view, .table = found.slot };
                     continue;
                 }
-                for (table.columns[0..table.column_count]) |*column| {
-                    if (column.collation == oid) {
-                        if (!cascade) return error.DependentObjects;
-                        continue;
-                    }
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (column.collation == oid) return .{ .kind = .column, .table = found.slot, .item = position };
                     if (column.default_kind == .default or column.default_kind == .generated) {
-                        if (try self.textUsesCollation(slot, column.expression.slice(), false, oid, current)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
+                        if (try self.textUsesCollation(slot, column.expression.slice(), false, oid, snap))
+                            return .{ .kind = if (column.default_kind == .generated) .generated else .default, .table = found.slot, .item = position };
                     }
                 }
-                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .check) continue;
-                    if (try self.textUsesCollation(slot, constraint.expression.slice(), false, oid, current)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
+                    if (try self.textUsesCollation(slot, constraint.expression.slice(), false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
                 }
-                for (table.indexes[0..table.index_count]) |*index| {
-                    if (try self.textUsesCollation(slot, index.expressions.slice(), false, oid, current) or
-                        try self.textUsesCollation(slot, index.predicate.slice(), false, oid, current)) return if (cascade) error.UnsupportedStatement else error.DependentObjects;
+                for (table.indexes[0..table.index_count], 0..) |*index, position| {
+                    if (try self.textUsesCollation(slot, index.expressions.slice(), false, oid, snap) or
+                        try self.textUsesCollation(slot, index.predicate.slice(), false, oid, snap)) return .{ .kind = .index, .table = found.slot, .item = position };
                 }
             }
-            if (!cascade) return;
-            // Columns: one ALTER TABLE ... DROP COLUMN ... CASCADE each, as
-            // its own command of the statement (views reading them follow).
-            var rounds: usize = 0;
-            while (rounds < config.tables * config.columns) : (rounds += 1) {
-                const latest_count = self.catalog.visibleRelations(self.routineSnapshot(slot, true), &relations);
-                var dropped = false;
-                for (relations[0..latest_count]) |found| {
-                    if (found.kind == 'S') continue;
-                    const table = &self.tables[found.slot];
-                    if (table.pending_drop or table.relkind == 'v' or table.relkind == 'm') continue;
-                    for (table.columns[0..table.column_count]) |*column| {
-                        if (column.collation != oid) continue;
-                        try self.dropCollationColumn(slot, table, column.name.slice());
-                        dropped = true;
-                        break;
-                    }
-                    if (dropped) break;
-                }
-                if (!dropped) break;
-            }
+            return null;
         }
 
-        /// ALTER TABLE ONLY "schema"."table" DROP COLUMN "column" CASCADE,
-        /// run as a command of the DROP COLLATION statement.
-        noinline fn dropCollationColumn(self: *Self, slot: u16, table: *const S.Table, column: []const u8) Error!void {
+        /// The dependents of a user collation being dropped: RESTRICT is
+        /// 2BP01; CASCADE drops them one command at a time (views as DROP
+        /// does, the rest through ALTER TABLE / DROP INDEX), PostgreSQL's
+        /// "drop cascades to" set.
+        noinline fn dropCollationDependents(self: *Self, slot: u16, oid: u32, cascade: bool, snap: Snapshot) Error!void {
+            var current = snap;
+            current.csn = self.csn;
+            var rounds: usize = 0;
+            while (rounds <= config.tables * (config.columns + config.table_constraints + config.table_indexes)) : (rounds += 1) {
+                const dependent = (try self.collationDependent(slot, oid, current)) orelse return;
+                if (!cascade) return error.DependentObjects;
+                const table = &self.tables[dependent.table];
+                switch (dependent.kind) {
+                    .view => _ = try self.dropTable(slot, dependent.table, true, current),
+                    .column, .generated => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " DROP COLUMN ", null, " CASCADE" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),
+                    .default => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " ALTER COLUMN ", null, " DROP DEFAULT" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),
+                    .check => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " DROP CONSTRAINT ", null }, &.{ table.name.slice(), table.constraints[dependent.item].name.slice() }, table.namespace),
+                    .index => try self.collationCommand(slot, &.{ "DROP INDEX ", null }, &.{table.indexes[dependent.item].name.slice()}, table.namespace),
+                }
+                current = self.routineSnapshot(slot, true);
+            }
+            return error.UnsupportedStatement;
+        }
+
+        /// Runs one DDL command of a DROP COLLATION ... CASCADE: `parts`
+        /// with each null replaced by the next of `names` quoted (the first
+        /// one qualified with `namespace`).
+        noinline fn collationCommand(self: *Self, slot: u16, comptime parts: []const ?[]const u8, names: []const []const u8, namespace: u32) Error!void {
             var text: [6 * config.name_bytes + 96]u8 = undefined;
             var at: usize = 0;
-            const parts = [_][]const u8{ "ALTER TABLE ONLY ", self.namespaceName(table.namespace), ".", table.name.slice(), " DROP COLUMN ", column, " CASCADE" };
-            for (parts, 0..) |part, position| {
-                const quote = position == 1 or position == 3 or position == 5;
-                if (quote) {
-                    if (2 * part.len + 2 > text.len - at) return error.NameCapacity;
-                    at += collation.quoteName(part, text[at..]);
+            var next: usize = 0;
+            inline for (parts) |part| {
+                if (part) |literal| {
+                    if (literal.len > text.len - at) return error.NameCapacity;
+                    @memcpy(text[at..][0..literal.len], literal);
+                    at += literal.len;
                 } else {
-                    if (part.len > text.len - at) return error.NameCapacity;
-                    @memcpy(text[at..][0..part.len], part);
-                    at += part.len;
+                    if (next == 0) {
+                        const schema = self.namespaceName(namespace);
+                        if (2 * schema.len + 3 > text.len - at) return error.NameCapacity;
+                        at += collation.quoteName(schema, text[at..]);
+                        text[at] = '.';
+                        at += 1;
+                    }
+                    const name = names[next];
+                    next += 1;
+                    if (2 * name.len + 2 > text.len - at) return error.NameCapacity;
+                    at += collation.quoteName(name, text[at..]);
                 }
             }
             const statement_text = text[0..at];
@@ -8225,6 +8242,21 @@ pub fn Database(comptime config: Config) type {
                     if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_policy;
                     key.target = self.catalog_objects.items[index].oid;
+                },
+                // B11 wave 6: built-in collations belong to the bootstrap role.
+                .collation => {
+                    key.grantee = CO.class_collation;
+                    switch ((try self.findCollation(source, comment.object, snap)) orelse return error.UndefinedObject) {
+                        .builtin => |oid| {
+                            if (!privileged) return error.InsufficientPrivilege;
+                            key.target = oid;
+                        },
+                        .foreign => return error.UnsupportedStatement,
+                        .user => |index| {
+                            if (!privileged and !self.catalog_objects.memberOf(role, self.catalog_objects.items[index].owner, true, snap)) return error.InsufficientPrivilege;
+                            key.target = self.catalog_objects.items[index].oid;
+                        },
+                    }
                 },
                 .fdw, .server, .publication => {
                     const kind: CO.Kind = switch (comment.target) {

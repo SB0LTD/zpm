@@ -76,6 +76,8 @@ pub const class_server: u32 = 1417;
 pub const class_publication: u32 = 6104;
 pub const class_policy: u32 = 3256;
 pub const class_large_object: u32 = 2613;
+/// pg_collation (B11 wave 6: comments on collations).
+pub const class_collation: u32 = 3456;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -533,7 +535,9 @@ pub const TableSecurity = struct {
     owner: Grantee = .{},
 };
 
-pub const CommentTarget = enum { table, view, materialized_view, sequence, index, foreign_table, column, schema, role, policy, fdw, server, publication, extension, large_object };
+pub const CommentTarget = enum { table, view, materialized_view, sequence, index, foreign_table, column, schema, role, policy, fdw, server, publication, extension, large_object,
+    // B11 wave 6 (collations lane).
+    collation };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -951,7 +955,13 @@ const Parser = struct {
             if (try self.takeSymbol(.eq)) {
                 const token = self.current;
                 switch (token.kind) {
-                    .word, .quoted_word => slot.* = .{ .kind = .name, .name = try self.ident() },
+                    // def_arg: any word, reserved ones (true, false) too.
+                    .word => {
+                        if (token.len > self.name_bytes) return error.NameCapacity;
+                        slot.* = .{ .kind = .name, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } };
+                        try self.advance();
+                    },
+                    .quoted_word => slot.* = .{ .kind = .name, .name = try self.ident() },
                     .string => slot.* = .{ .kind = .string, .string = try self.string() },
                     .integer, .decimal => {
                         slot.* = .{ .kind = .number, .span = .{ .start = token.start, .len = token.end - token.start } };
@@ -1654,6 +1664,9 @@ const Parser = struct {
         } else if (try self.take("extension")) {
             out.target = .extension;
             out.object = .{ .name = try self.ident() };
+        } else if (try self.take("collation")) {
+            out.target = .collation;
+            out.object = try self.qualified();
         } else return error.UnsupportedStatement;
         try self.expect("is");
         if (self.current.kind == .word and self.current.isWord("NULL")) {
@@ -2511,7 +2524,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .relation, .schema_acl_state, .schema_owner, .role_settings, .large_object => o.oid == 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -3005,6 +3018,7 @@ pub fn Objects(comptime config: types.Config) type {
                             class_server => self.liveOid(.server, target),
                             class_publication => self.liveOid(.publication, target),
                             class_policy => self.liveOid(.policy, target),
+                            class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),
                             class_large_object => blk: {
                                 for (&self.items) |*entry| {
                                     if (entry.live and entry.kind == .large_object and entry.target == target) break :blk true;

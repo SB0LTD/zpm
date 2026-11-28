@@ -145,7 +145,9 @@ pub fn collatable(ty: types.Type) bool {
 pub fn typeCollation(ty: types.Type) u32 {
     return switch (types.elementType(ty) orelse ty) {
         .name => c_oid,
-        .text, .varchar, .bpchar, .unknown => default_oid,
+        .text, .varchar, .bpchar => default_oid,
+        // An untyped literal has none until it is resolved (unknown's
+        // typcollation is 0).
         else => 0,
     };
 }

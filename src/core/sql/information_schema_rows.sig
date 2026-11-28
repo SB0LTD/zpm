@@ -1962,6 +1962,13 @@ pub fn Rows(comptime config: types.Config) type {
                                 try static(name), try static("COLLATION"), try static("USAGE"), try yesNo(false) });
                         }
                     }
+                    // User collations (B11 wave 6): their owner grants PUBLIC.
+                    for (&self.objects().items) |*o| {
+                        if (o.kind != .collation or !O.visible(o, self.snap)) continue;
+                        if (role_grants and !self.hasRole(o.owner)) continue;
+                        try self.add(&.{ try self.text(self.roleName(o.owner)), try static("PUBLIC"), try self.catalogName(), try self.text(self.namespaceName(o.target)),
+                            try self.text(o.name.slice()), try static("COLLATION"), try static("USAGE"), try yesNo(false) });
+                    }
                     // Domains: acldefault('T') = PUBLIC and owner USAGE.
                     for (is_domains) |domain| {
                         try self.defaultUsageRows("information_schema", IS.domainName(domain), "DOMAIN", CO.bootstrap_role, role_grants);

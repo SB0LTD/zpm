@@ -998,6 +998,12 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             }
             n.ty = if (target == .unknown) .text else target;
+            // A resolved literal takes its type's collation (implicitly),
+            // as a Const of that type does (B11 wave 6).
+            if (!n.collate_clause and n.collation_state == .none and n.collation != collation.no_collation) {
+                n.collation = collation.typeCollation(n.ty);
+                n.collation_state = if (n.collation == collation.none_oid) .none else .implicit;
+            }
         }
 
         /// An untyped INTERVAL literal reads a bare number in the unit of
@@ -5498,6 +5504,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.constant = isConstant(context, n.a) and isConstant(context, n.b);
                 try context.pool.raise(id, n.a);
                 try context.pool.raise(id, n.b);
+                try deriveCollation(context, id);
             }
             return id;
         }
@@ -5630,7 +5637,7 @@ pub fn Binder(comptime config: types.Config) type {
                 (n.collation_state != .implicit and n.collation != collation.no_collation))
             {
                 n.collation = collation.typeCollation(n.ty);
-                n.collation_state = .implicit;
+                n.collation_state = if (n.collation == collation.none_oid) .none else .implicit;
             }
         }
 
@@ -5652,7 +5659,7 @@ pub fn Binder(comptime config: types.Config) type {
                 cast.collation_state = inner.collation_state;
             } else {
                 cast.collation = collation.typeCollation(cast.ty);
-                cast.collation_state = .implicit;
+                cast.collation_state = if (cast.collation == collation.none_oid) .none else .implicit;
             }
         }
 
@@ -8137,7 +8144,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (n.integer < 1 or n.integer > out.count) return error.InvalidColumnReference;
                     id = out.targets[@intCast(n.integer - 1)];
                 } else blk: {
-                    if (n.kind == .column and n.qualifier.len == 0) {
+                    if (n.kind == .column and n.qualifier.len == 0 and !n.collate_clause) {
                         // An output column name wins over an input column.
                         const wanted = toName(context, n.name);
                         for (out.names[0..out.count], 0..) |*name, index| if (types.same(name.slice(), wanted.slice())) {
@@ -9542,7 +9549,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (n.integer < 1 or n.integer > p.count) return error.InvalidColumnReference;
                 return searchTarget(context, scope, p, @intCast(n.integer - 1));
             }
-            if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
+            if (n.kind == .column and n.qualifier.len == 0 and !n.star and !n.collate_clause) {
                 const wanted = toName(context, n.name);
                 for (p.names[0..p.count], 0..) |*name, index| if (types.same(name.slice(), wanted.slice())) return searchTarget(context, scope, p, @intCast(index));
             }
@@ -9912,6 +9919,16 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         pub const plan_collation_unset: u32 = 0xffff_ffff;
+
+        /// The collation a CREATE VIEW / CREATE TABLE AS column stores (0
+        /// for its type's default); 42P22 when its inputs conflicted.
+        fn outputColumnCollation(context: *const Context, plan: *const Plan, column: usize) Error!u32 {
+            const ty = plan.tys[column];
+            if (!collation.collatable(ty)) return 0;
+            const oid = planColumnCollation(context, plan, column, ty);
+            if (oid == collation.none_oid) return error.IndeterminateCollation;
+            return if (oid == collation.typeCollation(ty)) 0 else oid;
+        }
 
         /// The collation a query output column carries (exprCollation of
         /// its target): 0 for conflicting inputs.
@@ -13707,6 +13724,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (types.pseudoColumn(plan.tys[index], plan.typmods[index])) return error.InvalidTableDefinition;
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 if (index < create.column_count) column.name = toName(context, create.columns[index]);
+                // "could not determine which collation to use for view
+                // column" (42P22, B11 wave 6).
+                column.collation = try outputColumnCollation(context, plan, index);
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
                 out.columns[index] = column;
             }
@@ -13861,6 +13881,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (types.pseudoColumn(plan.tys[index], plan.typmods[index])) return error.InvalidTableDefinition;
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 if (index < create.as_column_count) column.name = toName(context, create.as_columns[index]);
+                // "no collation was derived for column" (42P22, B11 wave 6).
+                column.collation = try outputColumnCollation(context, plan, index);
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
                 out.columns[index] = column;
             }
