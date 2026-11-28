@@ -3605,6 +3605,8 @@ fn fixedMessage(name: []const u8) ?[]const u8 {
         .{ "NoActiveTransaction", "there is no transaction in progress" },
         .{ "ActiveSqlTransaction", "there is already a transaction in progress" },
         .{ "ProtocolViolation", "protocol violation" },
+        // Value-heap lane (B12 wave 7): out-of-line value memory is full.
+        .{ "ValueHeapCapacity", "out of memory" },
     };
     for (texts) |entry| if (equal(entry[0], name)) return entry[1];
     return null;
@@ -3675,6 +3677,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "TimeZoneCapacity")) return "53200";
     if (equal(name, "StatementTooComplex")) return "54001";
     if (equal(name, "VersionCapacity")) return "53200";
+    if (equal(name, "ValueHeapCapacity")) return "53200";
     if (equal(name, "TableCapacity") or equal(name, "ColumnCapacity") or equal(name, "RowCapacity") or
         equal(name, "NameCapacity") or equal(name, "TextCapacity") or equal(name, "PredicateCapacity")) return "54000";
     if (equal(name, "UnsupportedLogVersion") or equal(name, "InvalidChangeRecord") or equal(name, "ChangeRecordConflict")) return "XX001";

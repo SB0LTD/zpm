@@ -178,6 +178,9 @@ pub fn Exec(comptime config: types.Config) type {
             dml_rows: [config.ctes]List = undefined,
             value_backing: [types.catalogValueBytes(config)]u8 = undefined,
             values: types.ValueBytes = .{},
+            /// Runtime-sized statement scratch (value-heap lane, B12 wave 7):
+            /// Database.bindValueMemory replaces value_backing with it.
+            value_region: []u8 = &.{},
             /// Nested statements (B11 wave 4): the cells, refs and value
             /// bytes below the floors and the cells and refs above the tops
             /// belong to the statements suspended under the running one.
@@ -187,8 +190,13 @@ pub fn Exec(comptime config: types.Config) type {
             top_refs: usize = 0,
             floor_values: usize = 0,
 
+            /// The statement value region: the bound scratch, else inline.
+            pub fn valueBacking(self: *Work) []u8 {
+                return if (self.value_region.len != 0) self.value_region else &self.value_backing;
+            }
+
             fn setupValues(self: *Work, session: *const value_module.Session) value_module.Session {
-                self.values = .{ .bytes = self.value_backing[self.floor_values..] };
+                self.values = .{ .bytes = self.valueBacking()[self.floor_values..] };
                 var active = session.*;
                 active.value_bytes = &self.values;
                 return active;

@@ -85,8 +85,11 @@ pub fn Types(comptime Result: type) type {
 
         pub fn sendText(cell: *const Cell, session: *const Session, out: []u8) Error!usize {
             if (comptime @hasDecl(Io.Text, "indirect")) {
+                // Out-of-line values (value-heap lane) format straight into
+                // the output: jsonb renders and bytea hex-encodes there.
                 if ((cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
-                    (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()))
+                    (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
+                    (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()))
                     return (Io.format(cell, false, session, out) catch return error.BufferTooSmall).len;
             }
             var buffer: [Io.format_bytes]u8 = undefined;

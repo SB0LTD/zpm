@@ -1700,6 +1700,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "out_of_memory", .state = "53200", .err = error.WriteSetCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.LockCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.VersionCapacity },
+            .{ .name = "out_of_memory", .state = "53200", .err = error.ValueHeapCapacity },
             .{ .name = "feature_not_supported", .state = "0A000", .err = error.UnsupportedStatement },
             .{ .name = "data_exception", .state = "22000", .err = error.DataException },
             .{ .name = "error_in_assignment", .state = "22005", .err = error.ErrorInAssignment },

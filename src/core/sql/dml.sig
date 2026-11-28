@@ -24,6 +24,17 @@ pub fn Dml(comptime config: types.Config) type {
     return struct {
         /// Converts an evaluated value into the column's stored form.
         pub fn store(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
+            return storeAs(column, evaluated, session, false);
+        }
+
+        /// store() for a table row: a value longer than Config.text_bytes
+        /// stays out of line, and the Database moves it into its value heap
+        /// right before the row version is created (value-heap lane).
+        pub fn storeValue(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
+            return storeAs(column, evaluated, session, true);
+        }
+
+        fn storeAs(column: *const V.Column, evaluated: V.Cell, session: *const value.Session, out_of_line: bool) Error!V.Cell {
             var cell = evaluated;
             switch (column.data_type) {
                 .text, .name => if (cell != .null_value and cell != .text) {
@@ -38,7 +49,7 @@ pub fn Dml(comptime config: types.Config) type {
                 else => {},
             }
             cell = Io.applyTypmod(cell, types.typeOfData(column.data_type), column.typmod) catch |err| return storeFailure(session, column, err);
-            V.validate(column, &cell) catch |err| return storeFailure(session, column, err);
+            (if (out_of_line) V.validateValue(column, &cell) else V.validate(column, &cell)) catch |err| return storeFailure(session, column, err);
             // A domain column's value passes the domain's constraints
             // (CoerceToDomain; domains lane, B11 wave 6).
             if (column.domain != 0) try value.checkDomain(session, column.domain, &cell);
@@ -226,7 +237,7 @@ pub fn Dml(comptime config: types.Config) type {
                 if (column.domain != 0) try value.checkDomain(session, column.domain, &evaluated);
                 return .null_value;
             }
-            return store(column, evaluated, session);
+            return storeValue(column, evaluated, session);
         }
 
         /// ExecConstraints' NOT NULL pass over a built row (23502).
@@ -290,7 +301,7 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn storeRelaxed(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
             var relaxed = column.*;
             relaxed.not_null = false;
-            return store(&relaxed, evaluated, session);
+            return storeValue(&relaxed, evaluated, session);
         }
 
         /// insertedRow up to the BEFORE ROW triggers: values and defaults

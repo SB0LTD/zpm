@@ -130,6 +130,7 @@ const routine_types = @import("sql/routine_types.sig");
 const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
+const value_store_module = @import("sql/value_store.sig");
 const CO = @import("sql/catalog_objects.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
@@ -148,6 +149,8 @@ pub const HashLoad = storage.HashLoad;
 /// Caller-backed MVCC storage for PostgreSQL large-object payload pages.
 pub const large_object_pages = @import("sql/large_object_pages.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
+/// Out-of-line values (B12 wave 7, value-heap lane): the bounded value heap.
+pub const value_heap = @import("sql/value_heap.sig");
 const large_object_file = @import("sql/large_object_file.sig");
 pub const stack_guard = @import("sql/stack_guard.sig");
 pub const LargeObjectFiles = large_object_file.Access;
@@ -306,6 +309,7 @@ pub fn Database(comptime config: Config) type {
     const RC = routine_catalog.Catalog(config);
     const R = routine_module.Routines(config);
     const O = CO.Objects(config);
+    const VS = value_store_module.Store(config);
 
     return struct {
         const Self = @This();
@@ -430,10 +434,12 @@ pub fn Database(comptime config: Config) type {
 
             pub fn bindMemory(self: *Result, bytes: []u8, rows: usize) Error!void {
                 if (comptime !config.external_results) @compileError("result binding requires external_results");
-                const requested = try rowBytes(rows);
+                _ = try rowBytes(rows);
                 const row_end = rows * @sizeOf(ResultRow);
                 if (bytes.len < row_end) return error.WorkspaceCapacity;
-                const capacity = @min(requested, bytes.len);
+                // Every byte after the rows holds the result's wide values
+                // (value-heap lane: the caller sizes them at runtime).
+                const capacity = bytes.len;
                 const values = try storageView(ResultRow, bytes, 0, rows);
                 const start = @intFromPtr(values.ptr);
                 const own = @intFromPtr(self);
@@ -453,7 +459,7 @@ pub fn Database(comptime config: Config) type {
 
             pub fn copyCells(self: *Result, output: []Cell, input: []const Cell) Error!void {
                 for (output, input) |*destination, *value| {
-                    destination.* = if (V.largeBytes(value)) |bytes| V.largeCell(value, try self.values.copy(bytes)) else value.*;
+                    destination.* = if (V.outOfLine(value)) |bytes| V.relocated(value, try self.values.copy(bytes)) else value.*;
                 }
             }
 
@@ -1988,6 +1994,7 @@ pub fn Database(comptime config: Config) type {
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
                 try db.enumResult(result);
+                if (db.value_heap.enabled()) try VS.ownResult(result);
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
@@ -2054,6 +2061,9 @@ pub fn Database(comptime config: Config) type {
                 }
                 result.recordIdentities();
                 try db.enumResult(result);
+                // Value-heap lane: the result owns its out-of-line values
+                // before the caller releases the read gate.
+                if (db.value_heap.enabled()) try VS.ownResult(result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
                     else try cache.?.put(self, hash, result);
@@ -2506,6 +2516,67 @@ pub fn Database(comptime config: Config) type {
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
         temp_spaces: [config.temp_sessions]TempSpace = @splat(.{}),
+        /// Out-of-line values (B12 wave 7, value-heap lane;
+        /// docs/SQL_VALUE_HEAP.md): stored values longer than
+        /// Config.text_bytes, bound by bindValueMemory, and the row a
+        /// version is built in when its values move into the heap.
+        value_heap: value_store_module.Heap = .{},
+        value_row: V.Row = .{},
+
+        /// Binds out-of-line value memory (value-heap lane): `heap` holds
+        /// stored text, json, jsonb and bytea values longer than
+        /// Config.text_bytes until no row version references them, and
+        /// `scratch` the statement's computed values (it replaces the
+        /// inline statement value region). `max_value` caps one value
+        /// (at most Config.max_value_bytes; 54000 beyond). Both regions are
+        /// caller-owned, 16-byte aligned for the heap and disjoint. Empty
+        /// slices keep values inline-only (TextCapacity beyond
+        /// text_bytes). Rebinding is refused while the heap holds values.
+        pub fn bindValueMemory(self: *Self, heap: []u8, scratch: []u8, max_value: usize) Error!void {
+            if (self.value_heap.holdsValues()) return error.InvalidParameterValue;
+            if (heap.len != 0 and scratch.len != 0) {
+                const a = @intFromPtr(heap.ptr);
+                const b = @intFromPtr(scratch.ptr);
+                if (a < b + scratch.len and b < a + heap.len) return error.InvalidParameterValue;
+            }
+            const own = @intFromPtr(self);
+            for ([_][]u8{ heap, scratch }) |region| if (region.len != 0) {
+                const at = @intFromPtr(region.ptr);
+                if (at < own + @sizeOf(Self) and own < at + region.len) return error.InvalidParameterValue;
+            };
+            if (comptime config.text_bytes < @sizeOf(usize)) if (heap.len != 0 or scratch.len != 0) return error.InvalidParameterValue;
+            try self.value_heap.bind(heap, @min(max_value, config.max_value_bytes));
+            self.workspace.query.value_region = scratch;
+            self.session.max_value_bytes = if (heap.len != 0) @min(max_value, config.max_value_bytes) else 0;
+        }
+
+        /// The value heap's occupancy (value-heap lane).
+        pub fn valueHeapStats(self: *const Self) value_store_module.Stats {
+            return self.value_heap.stats();
+        }
+
+        /// Collects the value heap now (normally only when it is full).
+        pub fn collectValues(self: *Self) void {
+            if (self.value_heap.enabled()) VS.collect(self);
+        }
+
+        /// Before a value-heap collection: reclaims the dead row versions no
+        /// snapshot can see (as ensureTableVersions does for one table), so
+        /// their values become garbage. Row slots do not move.
+        pub fn reclaimForValues(self: *Self) void {
+            // Reclamation by snapshot intervals, as ensureTableVersions.
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            for (&self.tables) |*table| if (table.live and table.dead_csn == 0) {
+                _ = S.vacuumIntervals(table, points.horizon(), 0, table.version_high);
+            };
+        }
+
+        /// Longest string literal a statement may carry: one value when out
+        /// of line values are bound, else Config.text_bytes.
+        fn literalLimit(self: *const Self) usize {
+            return if (self.value_heap.enabled()) VS.maxValue(&self.value_heap) else 0;
+        }
 
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
@@ -2936,6 +3007,8 @@ pub fn Database(comptime config: Config) type {
         pub fn copyFrom(self: *Self, source: *const Self) void {
             if (comptime config.external_storage) @compileError("use checked copyFromInto with external storage");
             self.copyState(source);
+            // Out-of-line values that do not fit leave no table (copyFromInto reports why).
+            self.copyValues(source) catch {};
         }
 
         fn copyBankFits(dst: *const S.Table, src: *const S.Table) bool {
@@ -3059,6 +3132,7 @@ pub fn Database(comptime config: Config) type {
                 } else pages.clear();
             }
             self.copyState(source);
+            try self.copyValues(source);
         }
 
         fn copyState(self: *Self, source: *const Self) void {
@@ -3150,7 +3224,11 @@ pub fn Database(comptime config: Config) type {
             self.exclusive_table_waiters = .{};
             self.outcome = .{};
             self.dialect = .postgres;
+            // Bound out-of-line value memory stays bound (value-heap lane).
+            const value_region = self.workspace.query.value_region;
+            const max_value_bytes = self.session.max_value_bytes;
             self.session = .{};
+            self.session.max_value_bytes = max_value_bytes;
             self.session_state = null;
             self.default_session_state = .{};
             self.session_counter = 0;
@@ -3172,6 +3250,7 @@ pub fn Database(comptime config: Config) type {
                     self.workspace.query.cell_high = cells.len;
                 }
             } else self.workspace = .{};
+            self.workspace.query.value_region = value_region;
             self.locks = .{};
             for (&self.txs) |*tx| tx.active = false;
             for (&self.tables, &source.tables) |*destination, *table| {
@@ -3182,6 +3261,17 @@ pub fn Database(comptime config: Config) type {
                 if (!table.live) continue;
                 S.copyTable(destination, table);
             }
+        }
+
+        /// The copies own their out-of-line values (value-heap lane): the
+        /// destination's earlier values are garbage, the source's are copied
+        /// into its heap. A copy whose values do not fit holds no table.
+        fn copyValues(self: *Self, source: *const Self) Error!void {
+            self.value_heap.advance();
+            VS.rehome(self, source) catch |err| {
+                for (&self.tables) |*table| table.live = false;
+                return err;
+            };
         }
 
         pub fn tableCount(self: *const Self) usize {
@@ -3504,15 +3594,18 @@ pub fn Database(comptime config: Config) type {
             while (try reader.next(&old, &new)) |change| {
                 const table = &self.tables[try self.preparedTable(change.oid)];
                 if (table.relkind != 'r') return error.InvalidChangeRecord;
-                if (change.tag != .insert) try validatePreparedImage(table, old.cells[0..change.old_count]);
-                if (change.tag != .delete) try validatePreparedImage(table, new.cells[0..change.new_count]);
+                if (change.tag != .insert) try validatePreparedImage(table, old.cells[0..change.old_count], self.value_heap.enabled());
+                if (change.tag != .delete) try validatePreparedImage(table, new.cells[0..change.new_count], self.value_heap.enabled());
             }
         }
 
-        fn validatePreparedImage(table: *const S.Table, values: []const V.Cell) Error!void {
+        fn validatePreparedImage(table: *const S.Table, values: []const V.Cell, out_of_line: bool) Error!void {
             if (values.len != table.column_count) return error.InvalidChangeRecord;
+            // Out-of-line values (tag 51) move into the value heap as the
+            // row is placed; without one they conflict, as before.
             for (table.columns[0..values.len], values) |*column, *cell| {
-                V.validate(column, cell) catch return error.ChangeRecordConflict;
+                if (!out_of_line and V.outOfLine(cell) != null) return error.ChangeRecordConflict;
+                V.validateValue(column, cell) catch return error.ChangeRecordConflict;
             }
         }
 
@@ -3598,7 +3691,7 @@ pub fn Database(comptime config: Config) type {
                 previous = current;
             }
             if (change.tag != .delete) {
-                try validatePreparedImage(table, new_image[0..change.new_count]);
+                try validatePreparedImage(table, new_image[0..change.new_count], self.value_heap.enabled());
                 if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &new_image[column], row orelse 0xffffffff, snap)) {
                     .free => {},
                     else => return error.ChangeRecordConflict,
@@ -3889,6 +3982,28 @@ pub fn Database(comptime config: Config) type {
         /// (atomicity) and leaves `result` untouched; WouldBlock keeps it
         /// open with its versions and locks (re-deliver with .resume).
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            // Value-heap lane: a top-level statement opens a heap epoch, and
+            // its result keeps no out-of-line handle afterwards.
+            if (self.value_heap.enabled()) {
+                const top = self.nested_depth == 0;
+                if (top) {
+                    // Row expressions outside a query (INSERT VALUES, SET)
+                    // spill into the statement value region too.
+                    self.value_heap.advance();
+                    const work = &self.workspace.query;
+                    work.values = .{ .bytes = work.valueBacking()[work.floor_values..] };
+                    self.session.value_bytes = &work.values;
+                }
+                defer if (top) {
+                    self.session.value_bytes = null;
+                };
+                try self.statementBody(slot, source, result, options);
+                return VS.ownResult(result);
+            }
+            return self.statementBody(slot, source, result, options);
+        }
+
+        fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             if (!options.@"resume") self.clearMessages();
             if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
@@ -3898,7 +4013,7 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared) return error.ObjectNotInPrerequisiteState;
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
-            const top: P.Parsed = if (routine) .{ .command = .{ .control = .commit } } else P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect }) catch |err| {
+            const top: P.Parsed = if (routine) .{ .command = .{ .control = .commit } } else P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
                 if (err == error.Syntax) self.syntaxFailure(source);
                 return legacy(options.mode, err);
@@ -17473,7 +17588,8 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 const row = X.rowAt(work, list, position);
                 var cells: E.Row = @splat(.null_value);
-                for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.store(column, row[column_index], &self.session);
+                // Out-of-line values move into the value heap as the row is placed.
+                for (table.columns[0..table.column_count], 0..) |*column, column_index| cells[column_index] = try D.storeValue(column, row[column_index], &self.session);
                 try self.appendRow(slot, index, &cells, snap);
             }
             return list.count;
@@ -17913,7 +18029,7 @@ pub fn Database(comptime config: Config) type {
                         if (span.len != 0) sub.source = span.slice(alter.rewrite_source);
                         sub.row = old_cells;
                         const value = try E.eval(&sub, id);
-                        S.setVersionCell(copy, version, column, try D.store(&copy.columns[column], value, &self.session));
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, try D.storeValue(&copy.columns[column], value, &self.session)));
                     }
                 }
                 S.pruneRow(copy, @intCast(row), kept);
@@ -18935,7 +19051,7 @@ pub fn Database(comptime config: Config) type {
                         var updated: E.Row = undefined;
                         S.copyVersionRow(child, goal, &updated);
                         var prior_row = updated;
-                        for (constraint.keyColumns(), constraint.refColumns()) |column, key| updated[column] = try D.store(&child.columns[column], cells[key], &self.session);
+                        for (constraint.keyColumns(), constraint.refColumns()) |column, key| updated[column] = try D.storeValue(&child.columns[column], cells[key], &self.session);
                         if (!try self.referentialRow(child_index, tg.tg_update, &updated, &prior_row, goal, snap)) continue;
                         try self.cascadeUpdate(slot, child_index, goal, &updated, .none, snap);
                     } else {
@@ -19035,7 +19151,8 @@ pub fn Database(comptime config: Config) type {
             try self.reserveWrites(slot, 1);
             try self.ensureTableVersions(table, 1);
             try S.admitVersion(table, cells[0..]);
-            const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, cells);
+            const stored = try VS.ownedRow(self, cells);
+            const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid, .older = old + 1 }, stored);
             table.versions[old].markDeletion(tx.ref(slot), snap.cid);
             S.indexKey(table, version);
             tx.push(.{ .kind = .update, .table = @intCast(table_index), .old = old, .new = version }) catch unreachable;
@@ -19400,10 +19517,11 @@ pub fn Database(comptime config: Config) type {
             // A statement suspended under a nested one may be scanning this
             // table: its row slots must not move (B11 wave 4).
             if (self.nested_depth != 0 and table.row_high >= table.rows.len and self.suspendedTable(table_index)) return error.RowCapacity;
+            const stored = try VS.ownedRow(self, cells);
             try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);
             table.next_rowid = @max(table.next_rowid, rowid + 1);
-            const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid }, cells);
+            const version = S.createVersion(table, .{ .row = row, .xmin = tx.ref(slot), .cid = snap.cid }, stored);
             S.indexKey(table, version);
             tx.push(.{ .kind = .insert, .table = @intCast(table_index), .new = version }) catch unreachable;
         }
@@ -22448,11 +22566,13 @@ pub fn Database(comptime config: Config) type {
             for (0..rows) |row| {
                 const destination = self.cursors.rows[self.cursors.used_rows + row].cells[0..columns];
                 const input = result.rows[row].cells[0..columns];
-                if (result.values.used == 0) {
+                // Stored values (value-heap lane) are copied too: a cursor
+                // row never keeps a heap or statement handle.
+                if (result.values.used == 0 and !self.value_heap.enabled()) {
                     @memcpy(destination, input);
                 } else {
                     for (destination, input) |*to, *from| {
-                        to.* = if (V.largeBytes(from)) |bytes| V.largeCell(from, try values.copy(bytes)) else from.*;
+                        to.* = if (V.outOfLine(from)) |bytes| V.relocated(from, try values.copy(bytes)) else from.*;
                     }
                 }
             }
@@ -27813,7 +27933,7 @@ pub fn Database(comptime config: Config) type {
                         .returned => |returned| work.cells[returned.base + row * width + column],
                         .result => |result| result.rows[row].cells[column],
                     };
-                    to.* = if (V.largeBytes(&from)) |bytes| V.largeCell(&from, values.copy(bytes) catch return error.SessionCapacity) else from;
+                    to.* = if (V.outOfLine(&from)) |bytes| V.relocated(&from, values.copy(bytes) catch return error.SessionCapacity) else from;
                 }
             }
             const statement_offset = values.used - value_base;

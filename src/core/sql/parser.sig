@@ -40,7 +40,13 @@ const Symbol = lexer.Symbol;
 const none = ast.none;
 
 pub const Mode = enum { standard, legacy_alpha };
-pub const Options = struct { mode: Mode = .standard, dialect: types.Dialect = .postgres };
+pub const Options = struct {
+    mode: Mode = .standard,
+    dialect: types.Dialect = .postgres,
+    /// Longest string literal (value-heap lane): 0 keeps Config.text_bytes.
+    /// A longer bound admits literals that evaluate out of line.
+    literal_limit: usize = 0,
+};
 
 pub fn Parser(comptime config: types.Config) type {
     const Ast = ast.Ast(config);
@@ -278,7 +284,7 @@ pub fn Parser(comptime config: types.Config) type {
             pool.reset();
             if (options.mode == .legacy_alpha) try alpha.Recognizer(config).check(source);
             const dialect: types.Dialect = if (options.mode == .legacy_alpha) .postgres else options.dialect;
-            self.* = .{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .dialect = dialect },
+            self.* = .{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, options.literal_limit), .dialect = dialect },
                 .pool = pool, .source = source, .mode = options.mode };
             try self.advance();
         }
