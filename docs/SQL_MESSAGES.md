@@ -146,6 +146,10 @@ EXCEPTION texts keep failing with 54000, as before).
   columns, constraints, roles, types and domains, functions and
   procedures (with argument types), triggers, policies, rules, duplicate
   column definitions, savepoints.
+- Roles: `current user cannot be dropped`, `session user cannot be
+  dropped` (55006), `cannot drop role r because it is required by the
+  database system` and `role "r" cannot be dropped because some objects
+  depend on it` (2BP01; its DETAIL lines are not built yet).
 - Dependencies: DROP TABLE / VIEW / SCHEMA / COLUMN without CASCADE
   (`cannot drop ... because other objects depend on it`, every dependent in
   DETAIL, HINT); with CASCADE one NOTICE (`drop cascades to view v`, or
@@ -178,6 +182,9 @@ EXCEPTION texts keep failing with 54000, as before).
 - `type "x" does not exist`, malformed array / range / record literals,
   JSON input errors, the DateStyle HINT of a date field overflow.
 - Statement position of an operator error.
+- The DETAIL of DROP ROLE / DROP OWNED 2BP01 (`owner of table t`,
+  `privileges for table t`, ...): `roleDependents` in sql.sig is where
+  the list would be built, in pg_shdepend's order.
 - Dependencies through types, function defaults and other non-relation
   objects (the engine does not track them), TRUNCATE of a referenced table.
 - Messages of COPY rows (CONTEXT `COPY t, line n`), of the large-object,
