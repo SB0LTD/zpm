@@ -556,6 +556,7 @@ pub fn Database(comptime config: Config) type {
                     ast.regclass_typmod => if (data_type == .oid) .{ .oid = 2205, .len = 4, .representation = .regclass } else null,
                     ast.regtype_typmod => if (data_type == .oid) .{ .oid = 2206, .len = 4, .representation = .regtype } else null,
                     ast.regnamespace_typmod => if (data_type == .oid) .{ .oid = 4089, .len = 4, .representation = .regnamespace } else null,
+                    ast.regprocedure_typmod => if (data_type == .oid) .{ .oid = 2202, .len = 4, .representation = .regprocedure } else null,
                     ast.int2vector_typmod => if (data_type == comptime types.arrayData(.smallint).?) .{ .oid = 22, .len = -1, .representation = .vector } else null,
                     ast.oidvector_typmod => if (data_type == comptime types.arrayData(.oid).?) .{ .oid = 30, .len = -1, .representation = .vector } else null,
                     ast.pg_node_tree_typmod => if (data_type == .text) .{ .oid = 194, .len = -1 } else null,
@@ -583,6 +584,7 @@ pub fn Database(comptime config: Config) type {
                     const found = switch (kind) {
                         .regclass => if (hook.relation_display_name) |name| try name(hook.ptr, oid, out) else null,
                         .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
+                        .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
                         else => null,
                     };
                     if (found) |used| return used;
@@ -606,7 +608,7 @@ pub fn Database(comptime config: Config) type {
                 const identity = self.nominalColumnType(column) orelse return null;
                 switch (identity.representation) {
                     .scalar, .vector => return null,
-                    .regclass, .regtype, .regnamespace => {
+                    .regclass, .regtype, .regnamespace, .regprocedure => {
                         if (cell.* != .integer) return null;
                         return try regText(identity.representation, @intCast(cell.integer & 0xffff_ffff), session, out);
                     },
@@ -1767,6 +1769,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regclass,.regclass_in,.regclass_out,.pg_get_serial_sequence,.pg_table_is_visible,.pg_function_is_visible,.pg_type_is_visible,.pg_get_indexdef,.pg_get_constraintdef,.pg_get_triggerdef,.pg_get_viewdef,.pg_partition_ancestors,
                         .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
+                        .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,
@@ -12465,62 +12468,165 @@ pub fn Database(comptime config: Config) type {
                     for (catalog_module.access_methods) |am| if (am.handler == oid) return .{ .builtin = oid };
                     return null;
                 },
-                .name => |text| {
-                    const open = std.mem.indexOfScalar(u8, text, '(') orelse return error.InvalidTextRepresentation;
-                    const trimmed = std.mem.trimEnd(u8, text, " \t\n\r");
-                    if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')') return error.InvalidTextRepresentation;
-                    var qualified = std.mem.trim(u8, text[0..open], " \t\n\r");
-                    var schema: ?[]const u8 = null;
-                    var name_buffer: [64]u8 = undefined;
-                    var schema_buffer: [64]u8 = undefined;
-                    if (std.mem.lastIndexOfScalar(u8, qualified, '.')) |dot| {
-                        schema = try identifierText(qualified[0..dot], &schema_buffer);
-                        qualified = qualified[dot + 1 ..];
-                    }
-                    const name = try identifierText(qualified, &name_buffer);
-                    var args: [config.routine_args]u32 = undefined;
-                    var count: usize = 0;
-                    const inside = std.mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " \t\n\r");
-                    var depth: usize = 0;
-                    var start: usize = 0;
-                    if (inside.len != 0) for (inside, 0..) |byte, at| {
-                        if (byte == '(') depth += 1;
-                        if (byte == ')' and depth != 0) depth -= 1;
-                        if ((byte == ',' and depth == 0) or at + 1 == inside.len) {
-                            const end = if (byte == ',' and depth == 0) at else at + 1;
-                            if (count == args.len) return error.UndefinedFunction;
-                            var spelled = std.mem.trim(u8, inside[start..end], " \t\n\r");
-                            // Type modifiers do not identify a routine.
-                            if (std.mem.indexOfScalar(u8, spelled, '(')) |paren| spelled = std.mem.trimEnd(u8, spelled[0..paren], " ");
-                            args[count] = self.signatureTypeOid(spelled) orelse return error.UndefinedObject;
-                            count += 1;
-                            start = at + 1;
-                        }
-                    };
-                    var path: [routine_path_capacity]u32 = undefined;
-                    var path_len: usize = 0;
-                    if (schema) |given| {
-                        path[0] = namespaceFor(&self.catalog, given, snap) orelse return error.UndefinedSchema;
-                        path_len = 1;
-                    } else path_len = self.routinePath(snap, &path);
-                    for (path[0..path_len]) |namespace| {
-                        if (self.objects.findRoutine(namespace, name, args[0..count], snap)) |index| return .{ .routine = index };
-                    }
-                    const catalog_visible = if (schema) |given| types.same(given, "pg_catalog") else true;
-                    if (catalog_visible) {
-                        for (catalog_module.builtin_callbacks) |callback| {
-                            if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
-                        }
-                        for (operator_catalog.functions) |op| {
-                            if (!types.same(op.function_name, name)) continue;
-                            const wanted = [_]u32{ op.left, op.right };
-                            const given = if (op.left == 0) wanted[1..] else wanted[0..];
-                            if (std.mem.eql(u32, given, args[0..count])) return .{ .builtin = op.function_oid };
-                        }
-                    }
-                    return error.UndefinedFunction;
-                },
+                .name => |text| return try self.signatureFunction(text, snap, true),
             }
+        }
+
+        /// regprocedurein's `[schema.]name(type, ...)` (B11 wave 6): the
+        /// argument types are type names (built-in, or user types, row
+        /// types and their arrays through the search path or a schema;
+        /// typmods do not identify a routine), then the first schema of
+        /// the path with that signature, else a pg_catalog built-in. 22P02
+        /// without the parentheses, 42704 / 3F000 for an argument type or
+        /// its schema, 42883 when nothing matches (an unknown routine
+        /// schema too); `report` attaches regprocedurein's messages.
+        fn signatureFunction(self: *Self, text: []const u8, snap: Snapshot, report: bool) Error!InquiryFunction {
+            const open = std.mem.indexOfScalar(u8, text, '(') orelse {
+                if (report) return self.raiseWith(error.InvalidTextRepresentation).message("expected a left parenthesis", .{}).raise();
+                return error.InvalidTextRepresentation;
+            };
+            const trimmed = std.mem.trimEnd(u8, text, " \t\n\r");
+            if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')') {
+                if (report) return self.raiseWith(error.InvalidTextRepresentation).message("expected a right parenthesis", .{}).raise();
+                return error.InvalidTextRepresentation;
+            }
+            var qualified = std.mem.trim(u8, text[0..open], " \t\n\r");
+            if (qualified.len == 0) {
+                if (report) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return error.InvalidName;
+            }
+            var schema: ?[]const u8 = null;
+            var name_buffer: [64]u8 = undefined;
+            var schema_buffer: [64]u8 = undefined;
+            if (regclassSeparator(qualified)) |dot| {
+                schema = try identifierText(qualified[0..dot], &schema_buffer);
+                qualified = qualified[dot + 1 ..];
+            }
+            const name = try identifierText(qualified, &name_buffer);
+            var args: [config.routine_args]u32 = undefined;
+            var count: usize = 0;
+            const inside = std.mem.trim(u8, trimmed[open + 1 .. trimmed.len - 1], " \t\n\r");
+            var depth: usize = 0;
+            var quoted = false;
+            var start: usize = 0;
+            if (inside.len != 0) for (inside, 0..) |byte, at| {
+                if (byte == '"') quoted = !quoted;
+                if (!quoted and byte == '(') depth += 1;
+                if (!quoted and byte == ')' and depth != 0) depth -= 1;
+                if ((byte == ',' and depth == 0 and !quoted) or at + 1 == inside.len) {
+                    const end = if (byte == ',' and depth == 0 and !quoted) at else at + 1;
+                    if (count == args.len) return error.UndefinedFunction;
+                    const spelled = std.mem.trim(u8, inside[start..end], " \t\n\r");
+                    const resolved = self.signatureTypeOid(spelled) catch |err| {
+                        if (report and err == error.UndefinedSchema) return self.signatureSchemaMissing(spelled);
+                        return err;
+                    };
+                    args[count] = resolved orelse {
+                        if (report) return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{spelled}).raise();
+                        return error.UndefinedObject;
+                    };
+                    count += 1;
+                    start = at + 1;
+                }
+            };
+            var path: [routine_path_capacity]u32 = undefined;
+            var path_len: usize = 0;
+            if (schema) |given| {
+                if (namespaceFor(&self.catalog, given, snap)) |namespace| {
+                    path[0] = namespace;
+                    path_len = 1;
+                }
+            } else path_len = self.routinePath(snap, &path);
+            for (path[0..path_len]) |namespace| {
+                if (self.objects.findRoutine(namespace, name, args[0..count], snap)) |index| return .{ .routine = index };
+            }
+            const catalog_visible = if (schema) |given| types.same(given, "pg_catalog") else true;
+            if (catalog_visible) {
+                for (catalog_module.builtin_callbacks) |callback| {
+                    if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args[0..count])) return .{ .builtin = callback.oid };
+                }
+                for (operator_catalog.functions) |op| {
+                    if (!types.same(op.function_name, name)) continue;
+                    const wanted = [_]u32{ op.left, op.right };
+                    const given = if (op.left == 0) wanted[1..] else wanted[0..];
+                    if (std.mem.eql(u32, given, args[0..count])) return .{ .builtin = op.function_oid };
+                }
+            }
+            if (report) return self.raiseWith(error.UndefinedFunction).message("function \"{s}\" does not exist", .{trimmed}).raise();
+            return error.UndefinedFunction;
+        }
+
+        /// `schema "x" does not exist` for a signature type's schema.
+        noinline fn signatureSchemaMissing(self: *Self, spelled: []const u8) Error {
+            const dot = regclassSeparator(spelled) orelse return error.UndefinedSchema;
+            var buffer: [64]u8 = undefined;
+            const schema = identifierText(spelled[0..dot], &buffer) catch return error.UndefinedSchema;
+            return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema}).raise();
+        }
+
+        /// regprocedurein / to_regprocedure (B11 wave 6): an OID (digits),
+        /// `-` (0) or a signature text; without `strict` a signature that
+        /// names nothing (or is malformed) is NULL.
+        fn postgresProcedureLookup(ptr: *anyopaque, raw: []const u8, strict: bool) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const text = std.mem.trim(u8, raw, " \t\r\n");
+            if (text.len == 1 and text[0] == '-') return 0;
+            if (text.len != 0 and text.len <= 10) digits: {
+                var value: u64 = 0;
+                for (text) |byte| {
+                    if (byte < '0' or byte > '9') break :digits;
+                    value = value * 10 + (byte - '0');
+                }
+                if (value <= 0xffff_ffff) return @intCast(value);
+            }
+            var snap = self.seq_snap;
+            snap.csn = @max(snap.csn, self.csn);
+            const found = self.signatureFunction(text, snap, strict) catch |err| {
+                const soft = switch (err) {
+                    error.InvalidTextRepresentation, error.UndefinedObject, error.UndefinedSchema, error.UndefinedFunction, error.InvalidName, error.NameCapacity => true,
+                    else => false,
+                };
+                if (!strict and soft) return null;
+                return err;
+            };
+            return switch (found) {
+                .routine => |index| self.objects.routines[index].oid,
+                .builtin => |oid| oid,
+            };
+        }
+
+        /// regprocedureout (format_procedure): `name(argtypes)`, the name
+        /// schema-qualified when the search path does not find it, the
+        /// types as format_type_be spells them; null for an unknown OID.
+        fn postgresProcedureName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var writer: ContextWriter = .{ .out = out };
+            if (self.objects.routineByOid(oid, self.seq_snap)) |index| {
+                self.writeRoutineSignature(&writer, index);
+            } else {
+                var args: []const u32 = &.{};
+                var pair: [2]u32 = undefined;
+                const name = for (catalog_module.builtin_callbacks) |callback| {
+                    if (callback.oid != oid) continue;
+                    args = callback.args;
+                    break callback.name;
+                } else for (operator_catalog.functions) |op| {
+                    if (op.function_oid != oid) continue;
+                    pair = .{ op.left, op.right };
+                    args = if (op.left == 0) pair[1..] else pair[0..];
+                    break op.function_name;
+                } else return null;
+                writer.add(name);
+                writer.add("(");
+                for (args, 0..) |arg, position| {
+                    if (position != 0) writer.add(",");
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    writer.add(self.signatureTypeName(arg, &type_name) catch "?");
+                }
+                writer.add(")");
+            }
+            if (writer.overflow) return error.TextCapacity;
+            return writer.len;
         }
 
         /// An identifier of a signature text: quoted keeps its case.
@@ -12542,32 +12648,39 @@ pub fn Database(comptime config: Config) type {
             return out[0..text.len];
         }
 
-        /// A built-in or user type name of a signature text; `name[]` and
-        /// `_name` spell a domain's or enum's array type (domain-routines
-        /// lane).
-        fn signatureTypeOid(self: *Self, spelled: []const u8) ?u32 {
-            if (types.typeByName(spelled)) |data_type| return types.typeOid(data_type);
-            var text = spelled;
-            const array = std.mem.endsWith(u8, text, "[]");
-            if (array) text = std.mem.trimEnd(u8, text[0 .. text.len - 2], " \t\n\r");
-            var buffer: [64]u8 = undefined;
-            const name = identifierText(text, &buffer) catch return null;
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
-            for (path[0..count]) |namespace| {
-                for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
-                    const index = self.catalog_objects.byName(kind, namespace, name, self.seq_snap) orelse continue;
-                    const oid = self.catalog_objects.items[index].oid;
-                    if (!array) return oid;
-                    return if (kind == .composite_type) null else oid + 1;
-                }
-                if (array) continue;
-                for (&self.catalog_objects.items) |*o| {
-                    if ((o.kind != .domain and o.kind != .enum_type) or o.target != namespace or !O.visible(o, self.seq_snap)) continue;
-                    if (types.same(o.arrayName(), name)) return o.oid + 1;
-                }
+        /// A type name of a signature text (parseTypeString): a built-in
+        /// (`pg_catalog.` names too), else a domain, enum, composite or
+        /// table row type or an array type of one (`name[]`, `_name`),
+        /// schema-qualified or through the search path (3F000 for an
+        /// unknown schema). Typmods do not identify a type.
+        fn signatureTypeOid(self: *Self, raw: []const u8) Error!?u32 {
+            var spelled = std.mem.trim(u8, raw, " \t\n\r");
+            // `numeric(10,2)`, `varchar(3)[]`: the modifier goes.
+            var stripped: [256]u8 = undefined;
+            if (std.mem.indexOfScalar(u8, spelled, '(')) |paren| {
+                const close = std.mem.lastIndexOfScalar(u8, spelled, ')') orelse return error.InvalidTextRepresentation;
+                if (close < paren or spelled.len - (close - paren + 1) > stripped.len) return error.InvalidTextRepresentation;
+                const head = std.mem.trimEnd(u8, spelled[0..paren], " ");
+                const tail = spelled[close + 1 ..];
+                @memcpy(stripped[0..head.len], head);
+                @memcpy(stripped[head.len..][0..tail.len], tail);
+                spelled = std.mem.trim(u8, stripped[0 .. head.len + tail.len], " ");
             }
-            return null;
+            if (types.typeByName(spelled)) |data_type| return types.typeOid(data_type);
+            if (types.regtypeInput(spelled)) |oid| {
+                if (oid != 0 and !std.ascii.isDigit(spelled[0])) return oid;
+            } else |_| {}
+            // pg_catalog.int4 / pg_catalog._int4.
+            if (spelled.len > "pg_catalog.".len and std.ascii.eqlIgnoreCase(spelled[0.."pg_catalog.".len], "pg_catalog.")) {
+                var buffer: [64]u8 = undefined;
+                const name = identifierText(spelled["pg_catalog.".len..], &buffer) catch return null;
+                if (types.typeByCatalogName(name)) |data_type| return types.typeOid(data_type);
+                return null;
+            }
+            return postgresTypeOid(@ptrCast(self), spelled) catch |err| switch (err) {
+                error.InvalidName => return null,
+                else => return err,
+            };
         }
 
         /// Grant options `role` holds on an object (owners hold them all).
@@ -19228,7 +19341,7 @@ pub fn Database(comptime config: Config) type {
         /// and regtype text; the Store's wire session has no statement
         /// hooks then; S071, B11 wave 5).
         pub fn installOutputHooks(self: *Self) void {
-            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid };
+            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
@@ -19236,7 +19349,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
@@ -23363,8 +23476,19 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// A signature typmod: a type modifier is dropped (-1); the
+        /// negative identities of regclass, int2vector and the like stay.
+        fn signatureTypmod(typmod: i32) i32 {
+            return if (typmod >= 0) -1 else typmod;
+        }
+
         fn routineFromDefinition(source: []const u8, definition: *const R.CreateRoutine, item: *RC.Routine) Error!void {
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = definition.return_typmod, .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            // pg_proc keeps no type modifiers (B11 wave 6): `numeric(10,2)`
+            // or `varchar(3)` in a signature is numeric or varchar, so
+            // neither arguments nor results are rounded or truncated. A
+            // RETURNS SETOF table keeps its columns' (the row type's).
+            const keep = definition.rowtype;
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -23373,7 +23497,7 @@ pub fn Database(comptime config: Config) type {
                     const input = item.arg_count;
                     item.arg_names[input] = arg.name;
                     item.arg_oids[input] = arg.oid;
-                    item.arg_typmods[input] = arg.typmod;
+                    item.arg_typmods[input] = signatureTypmod(arg.typmod);
                     item.arg_modes[input] = arg.mode;
                     item.arg_count += 1;
                     if (arg.default.end != 0) {
@@ -23390,7 +23514,7 @@ pub fn Database(comptime config: Config) type {
                     const output = item.out_count;
                     item.out_names[output] = arg.name;
                     item.out_oids[output] = arg.oid;
-                    item.out_typmods[output] = arg.typmod;
+                    item.out_typmods[output] = if (keep) arg.typmod else signatureTypmod(arg.typmod);
                     item.out_inputs[output] = if (arg.mode == 'b') @intCast(item.arg_count - 1) else 0xff;
                     item.out_count += 1;
                 }
@@ -24195,7 +24319,8 @@ pub fn Database(comptime config: Config) type {
             const param_count = RC.callParams(routine, true, &params);
             RC.resolveParams(params[0..param_count], &self.catalog_objects.items);
             // Output arguments of a CALL inside a routine must be
-            // variables: they receive the results (42601 otherwise).
+            // variables: they receive the results (make_callstmt_target:
+            // 42601 otherwise; a CONSTANT one 22005).
             const caller = self.routine_frame;
             var targets: [config.routine_args]usize = @splat(0);
             if (caller) |outer| if (routine.out_count != 0) {
@@ -24203,9 +24328,14 @@ pub fn Database(comptime config: Config) type {
                 for (params[0..param_count], 0..) |param, position| {
                     if (!R.outputMode(param.mode)) continue;
                     const slot_arg = best_match.slots[position];
-                    if (slot_arg == RC.default_slot or slot_arg == RC.expanded_slot) return error.Syntax;
+                    if (slot_arg == RC.default_slot or slot_arg == RC.expanded_slot) return self.notWritable(&param, position);
                     const span = call.args[slot_arg];
-                    targets[output] = callerVariable(outer, source[span.start..span.end]) orelse return error.Syntax;
+                    const variable = callerVariable(outer, source[span.start..span.end]) orelse return self.notWritable(&param, position);
+                    if (outer.constant[variable]) return self.raiseWith(error.ErrorInAssignment).message("variable \"{s}\" is declared CONSTANT", .{outer.variables.items[variable].name.slice()}).raise();
+                    // An argument the call must coerce (another type, a
+                    // domain's base type) is no variable any more.
+                    if (!self.callTargetType(&outer.variables.items[variable], &param)) return self.notWritable(&param, position);
+                    targets[output] = variable;
                     output += 1;
                 }
             };
@@ -24226,8 +24356,7 @@ pub fn Database(comptime config: Config) type {
                 frame.cells[param.input] = if (slot_arg == RC.default_slot)
                     try self.routineDefault(routine, param.input)
                 else if (slot_arg == RC.expanded_slot)
-                    // Expanding VARIADIC elements in CALL is not supported here.
-                    return error.UnsupportedStatement
+                    try self.variadicArgument(&param, args[best_match.expand_from..call.arg_count])
                 else if (param.value) |typed| blk: {
                     // A domain or enum parameter (domain-routines lane): the
                     // value type, then the domain's constraints.
@@ -24327,13 +24456,63 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The caller frame's variable a CALL argument names, if any.
+        /// CALL's VARIADIC elements (B11 wave 6): one array of the
+        /// parameter's element type (an enum array reads labels; a domain
+        /// array passes its domain).
+        noinline fn variadicArgument(self: *Self, param: *const RC.Param, elements: []const Argument) Error!V.Cell {
+            const column = self.columnOfOid(param.oid, param.typmod);
+            const to = types.typeOfData(column.data_type);
+            const element = types.elementType(to) orelse return error.UndefinedFunction;
+            const identity: i32 = if (types.enumType(to)) column.typmod else -1;
+            var out: Text = .{};
+            var shape: array_module.Shape = .{ .element = types.dataTypeOf(element), .ndim = 1 };
+            shape.dims[0] = @intCast(elements.len);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (elements) |arg| {
+                var cell = arg.cell;
+                if (cell != .null_value) {
+                    const from: types.Type = if (arg.unknown) .text else arg.ty;
+                    if (from != element or identity > 0) cell = try E.cast(cell, from, element, identity, &self.session);
+                }
+                try writer.append(&cell);
+            }
+            return D.store(&column, .{ .array = out }, &self.session);
+        }
+
+        /// A variable named alone (in any parentheses) by a CALL argument.
         fn callerVariable(frame: *R.Frame, text: []const u8) ?usize {
             var cursor = R.Cursor.init(text, 0) catch return null;
+            var depth: usize = 0;
+            while (cursor.symbol(.lparen)) {
+                cursor.advance() catch return null;
+                depth += 1;
+            }
             const name = cursor.identifier() catch return null;
+            while (depth != 0) : (depth -= 1) {
+                if (!cursor.symbol(.rparen)) return null;
+                cursor.advance() catch return null;
+            }
             if (!cursor.atEnd()) return null;
-            const index = frame.variables.find(name.slice()) orelse return null;
-            if (frame.constant[index]) return null;
-            return index;
+            return frame.variables.find(name.slice());
+        }
+
+        /// Whether a variable has exactly an OUT / INOUT parameter's type
+        /// (B11 wave 6): the same value type, domain and enum or composite
+        /// identity. Typmods do not identify a type.
+        fn callTargetType(self: *const Self, item: *const B.RoutineVariable, param: *const RC.Param) bool {
+            const typed = self.signatureType(param.oid, param.typmod) orelse return false;
+            if (item.ty != typed.ty or item.domain != typed.domain) return false;
+            if (types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty)) return item.typmod == typed.typmod;
+            return true;
+        }
+
+        /// make_callstmt_target: `procedure parameter "y" is an output
+        /// parameter but corresponding argument is not writable` (42601),
+        /// by position when the parameter has no name.
+        noinline fn notWritable(self: *Self, param: *const RC.Param, position: usize) Error {
+            const report = self.raiseWith(error.Syntax);
+            if (param.name.len != 0) return report.message("procedure parameter \"{s}\" is an output parameter but corresponding argument is not writable", .{param.name.slice()}).raise();
+            return report.message("procedure parameter {d} is an output parameter but corresponding argument is not writable", .{position + 1}).raise();
         }
 
         /// DO: the whole block is checked first, then run.

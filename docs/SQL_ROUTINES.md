@@ -590,7 +590,9 @@ Not covered (open):
   wave 6, routines lane.)
 - (S211's probe, a function returning a domain over NUMERIC(10,2), passes
   since wave 6: domain and enum types in routine signatures and PL/pgSQL
-  are docs/SQL_DOMAINS.md's "Routines" section.)
+  are docs/SQL_DOMAINS.md's "Routines" section; PL/pgSQL conversions,
+  signature typmods, CALL targets and regprocedure its "Routine leftovers"
+  section.)
 - A set-returning call nested in another one's arguments
   (`generate_series(1, generate_series(1, 3))`) is 0A000 where PostgreSQL
   stacks ProjectSet nodes. JSON set-returning functions (json_each,

@@ -170,6 +170,44 @@ PostgreSQL 18.7 and every committed record replays on a replica.
   array types) and that a record dropping a domain or enum leaves no live
   routine naming it (ChangeRecordConflict).
 
+## Routine leftovers (B11 wave 6)
+
+Recorded in `contract-sql-domain-routines` against native PostgreSQL 18.7.
+
+- **PL/pgSQL conversions.** RETURN, RETURN NEXT, assignments (OUT
+  parameters included) and conditions (IF, ELSIF, WHILE, EXIT / CONTINUE
+  WHEN, ASSERT) convert a value as exec_cast_value does: an assignment
+  cast, else I/O conversion through the types' text forms, so `RETURN
+  '5'::text` into integer is 5, `RETURN x` from text into an enum reads its
+  label, `RETURN true` into integer and `WHILE 3` are 22P02 (the target's
+  input function decides), `IF 1` is true. A composite result still binds
+  against its type.
+- **Signature typmods.** pg_proc keeps no type modifiers: `numeric(10,2)`
+  or `varchar(3)` in an argument, OUT / TABLE column or RETURNS type is
+  numeric or varchar, so nothing is rounded or truncated (a domain's typmod
+  still applies; RETURNS SETOF a table keeps its columns'). Routines
+  recorded before keep the typmods their records carry.
+- **CALL targets.** In PL/pgSQL an OUT / INOUT argument must be a variable,
+  in any parentheses, of exactly the parameter's type (domain, enum and
+  composite identities included); otherwise `procedure parameter "y" is an
+  output parameter but corresponding argument is not writable` (42601, by
+  position when the parameter has no name), and a CONSTANT variable is
+  `variable "v" is declared CONSTANT` (22005). CALL expands VARIADIC
+  elements (an enum array reads labels, a domain array passes its domain).
+- **regprocedure.** A type (OID 2202, array 2207) like regclass: input
+  `[schema.]name(type, ...)` with built-in types (`pg_catalog.` names too)
+  and domains, enums, composite and row types and their arrays (`name[]`,
+  `_name`), schema-qualified or through the search path; typmods do not
+  identify a routine; digits are an OID and `-` is 0. Errors are
+  regprocedurein's: `expected a left / right parenthesis` (22P02), `invalid
+  name syntax` (42602), `type "x" does not exist` (42704), `schema "x"
+  does not exist` (3F000), `function "f(text)" does not exist` (42883, also
+  for an unknown routine schema). `to_regprocedure` returns NULL for every
+  one of them. Output is format_procedure's `name(argtypes)`, qualified
+  when the search path does not find the routine first; regproc and
+  regprocedure convert to each other; has_function_privilege's text form
+  shares the input.
+
 ## Durability
 
 - Domain payload version 2 in catalog_objects (base type OID and typmod,
@@ -188,13 +226,10 @@ PostgreSQL 18.7 and every committed record replays on a replica.
 
 ## Open
 
-- PL/pgSQL `RETURN expr` converts by assignment, not by PL/pgSQL's I/O
-  coercion: `RETURN 'ok'::text` in a function returning an enum (or `RETURN
-  '5'::text` returning integer) is 42804 where PostgreSQL converts.
-- `CALL p(v)` from PL/pgSQL with a variable of the base type for a domain
-  INOUT parameter runs; PostgreSQL rejects it (42601, the argument is a
-  coercion, not a writable variable).
-- `'f(posint)'::regprocedure` does not resolve user types (42704).
+- Arrays of composite or row types in routine signatures (`f(x pt[])`) are
+  0A000; regprocedure input resolves those types all the same.
+- `CALL p(r.f)` from PL/pgSQL (a record field as an OUT / INOUT target) is
+  42601; PostgreSQL assigns the field.
 - A domain over a table's row type is 0A000 (PostgreSQL accepts it).
 - `information_schema.check_constraints.check_clause` shows the CHECK text
   as written (as for table CHECKs), not PostgreSQL's deparsed form with

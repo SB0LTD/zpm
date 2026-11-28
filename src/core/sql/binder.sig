@@ -2230,6 +2230,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "to_regtype", .func = .to_regtype },
                 .{ .name = "to_regclass", .func = .to_regclass },
                 .{ .name = "to_regnamespace", .func = .to_regnamespace },
+                .{ .name = "to_regprocedure", .func = .to_regprocedure },
                 .{ .name = "to_regproc", .func = .to_regproc },
                 .{ .name = "format_type", .func = .format_type },
                 .{ .name = "pg_get_expr", .func = .pg_get_expr },
@@ -3324,7 +3325,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
             switch (n.func) {
                 // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out => {
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => {
                     n.constant = false;
                     return;
                 },
@@ -3541,13 +3542,13 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_encoding_to_char => try bindSignature(context, n, &.{.int4}, .name, true),
-                .to_regtype, .to_regclass, .to_regnamespace => {
+                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = context.node(n.b).ty;
                     if (ty == .unknown) try coerce(context, n.b, .text) else if (ty != .text and ty != .name) return error.UndefinedFunction;
                     n.ty = .oid;
                     // PostgreSQL returns regtype / regclass: `::text` prints the name.
-                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, else => unreachable };
+                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, else => unreachable };
                     n.constant = false;
                 },
                 .to_regproc => {
@@ -3591,7 +3592,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
                 },
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out => unreachable,
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out => unreachable,
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
@@ -3759,6 +3760,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
+                        .regprocedure => 2202,
                         .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
                             @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
@@ -5200,7 +5202,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .unknown or from == .text or from == .name) {
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
-                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .none => unreachable };
+                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .none => unreachable };
                 n.b = n.a;
                 n.a = none;
                 n.ty = .oid;
@@ -5209,7 +5211,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.constant = false;
                 return;
             }
-            if (!value.integral(from) and from != .oid) return error.CannotCoerce;
+            // regproc and regprocedure are the same OID (binary coercible).
+            if (from == .regproc and reg == .regprocedure) n.a = try convert(context, n.a, .oid, -1, .explicit);
+            if (!value.integral(context.node(n.a).ty) and context.node(n.a).ty != .oid) return error.CannotCoerce;
             n.cast_type = .oid;
             n.typmod = -1;
             n.ty = .oid;
@@ -6753,7 +6757,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (target == .text and reg != .none) {
                         // regclass/regtype output: the relation or type name.
                         n.kind = .function;
-                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .none => unreachable };
+                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .none => unreachable };
                         n.b = n.a;
                         n.a = none;
                         n.ty = .text;
@@ -7499,15 +7503,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .function => blk: {
                     switch (n.func) {
                         // Converted casts: `x::regclass::text` is named like a cast.
-                        .regclass_out, .regtype_out, .regnamespace_out => {
+                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
                             break :blk .{ .name = "text", .strength = 1 };
                         },
-                        .regclass_in, .regtype_in, .regnamespace_in => {
+                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
-                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", else => unreachable };
+                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", else => unreachable };
                             break :blk .{ .name = label, .strength = 1 };
                         },
                         // TRIM(...) calls btrim/ltrim/rtrim, named after them.
@@ -8085,6 +8089,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regclass => return ast.regclass_typmod,
                 .regtype => return ast.regtype_typmod,
                 .regnamespace => return ast.regnamespace_typmod,
+                .regprocedure => return ast.regprocedure_typmod,
                 .none => {
                     if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
                     if (n.kind == .case_expr) {

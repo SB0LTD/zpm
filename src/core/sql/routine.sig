@@ -2151,10 +2151,19 @@ pub fn Routines(comptime config: types.Config) type {
                     self.current.assignment = assigned;
                 }
 
+                /// A condition (IF, ELSIF, WHILE, EXIT / CONTINUE WHEN):
+                /// exec_eval_boolean casts the value to boolean as
+                /// exec_cast_value does (`IF 1` is true, `WHILE 3` is 22P02).
                 fn boolean(self: *Self, span: Span, mode: Mode) Error!bool {
-                    const column: V.Column = .{ .data_type = .boolean };
-                    const value = try self.evaluate(span, mode, &column);
-                    return value == .boolean and value.boolean;
+                    if (mode != .run) {
+                        _ = try self.evaluate(span, mode, null);
+                        return false;
+                    }
+                    self.noteExpression(span, false);
+                    var from: types.Type = .unknown;
+                    const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    const cell = try self.castValue(value, from, .boolean, -1);
+                    return cell == .boolean and cell.boolean;
                 }
 
                 fn columnOf(ty: types.Type, typmod: i32) V.Column {
@@ -2653,24 +2662,52 @@ pub fn Routines(comptime config: types.Config) type {
                         if (cell != .null_value and cell != .record) return error.TypeMismatch;
                         return self.store(place, cell, false);
                     }
+                    cell = try self.castValue(cell, from, place.ty, place.typmod);
+                    try self.store(place, cell, false);
+                }
+
+                /// exec_cast_value (COERCION_PLPGSQL): a value of type `from`
+                /// becomes type `to` by an assignment cast, else through the
+                /// types' text forms (I/O coercion: any type converts, the
+                /// target's input function decides; B11 wave 6). The typmod
+                /// and a domain's constraints are the caller's (D.store).
+                fn castValue(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!V.Cell {
+                    var cell = value;
                     // An enum's typmod is its type: labels are read with it
                     // (domain-routines lane).
-                    const enum_typmod: i32 = if (types.enumType(place.ty)) place.typmod else -1;
+                    const enum_typmod: i32 = if (types.enumType(to)) typmod else -1;
                     // Another enum type converts through its text, as
                     // PL/pgSQL's I/O coercion.
-                    const other_enum = cell == .enum_value and place.ty == .enum_value and place.typmod > 0 and @as(i64, cell.enum_value.type_oid) != place.typmod;
-                    if (cell != .null_value and (from != place.ty or other_enum) and from != .unknown) {
+                    const other_enum = cell == .enum_value and to == .enum_value and typmod > 0 and @as(i64, cell.enum_value.type_oid) != typmod;
+                    if (cell != .null_value and (from != to or other_enum) and from != .unknown) {
                         const session = self.host.routineSession();
-                        if (!other_enum and (value_module.castable(from, place.ty, .assignment) or (value_module.integral(from) and value_module.integral(place.ty)))) {
-                            cell = try E.cast(cell, from, place.ty, enum_typmod, session);
+                        if (!other_enum and (value_module.castable(from, to, .assignment) or (value_module.integral(from) and value_module.integral(to)))) {
+                            cell = try E.cast(cell, from, to, enum_typmod, session);
                         } else {
                             const text = try E.cast(cell, from, .text, -1, session);
-                            cell = try E.cast(text, .text, place.ty, enum_typmod, session);
+                            cell = try E.cast(text, .text, to, enum_typmod, session);
                         }
-                    } else if (cell != .null_value and from == .unknown and cell == .text and place.ty != .text) {
-                        cell = try E.cast(cell, .text, place.ty, enum_typmod, self.host.routineSession());
+                    } else if (cell != .null_value and from == .unknown and cell == .text and to != .text) {
+                        cell = try E.cast(cell, .text, to, enum_typmod, self.host.routineSession());
                     }
-                    try self.store(place, cell, false);
+                    return cell;
+                }
+
+                /// A RETURN / RETURN NEXT value of the function's result
+                /// column: exec_cast_value to the result type (I/O coercion
+                /// where no assignment cast exists), then the column's
+                /// domain. A composite result binds against its type.
+                fn resultValue(self: *Self, span: Span) Error!V.Cell {
+                    const column = &self.return_column;
+                    const to = types.typeOfData(column.data_type);
+                    if (to == .record or types.recordArray(to)) {
+                        const value = try self.evaluate(span, .run, column);
+                        return D.store(column, value, self.host.routineSession());
+                    }
+                    self.noteExpression(span, false);
+                    var from: types.Type = .unknown;
+                    const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    return D.store(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
@@ -3649,8 +3686,7 @@ pub fn Routines(comptime config: types.Config) type {
                         _ = try self.evaluate(span, mode, null);
                         return .normal;
                     }
-                    const value = try self.evaluate(span, .run, &self.return_column);
-                    self.result = try D.store(&self.return_column, value, self.host.routineSession());
+                    self.result = try self.resultValue(span);
                     self.returned = true;
                     return .returned;
                 }
@@ -3706,8 +3742,7 @@ pub fn Routines(comptime config: types.Config) type {
                             _ = try self.evaluate(span, mode, null);
                             return .normal;
                         }
-                        const value = try self.evaluate(span, .run, &self.return_column);
-                        row[0] = try D.store(&self.return_column, value, self.host.routineSession());
+                        row[0] = try self.resultValue(span);
                     }
                     const sink = self.rows orelse return error.UnsupportedStatement;
                     try sink.call(sink.ptr, &row);
@@ -3995,11 +4030,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (mode != .run) return .normal;
                     // plpgsql.check_asserts = off skips the test (B11 wave 6).
                     if (!self.host.routineCheckAsserts()) return .normal;
-                    const column: V.Column = .{ .data_type = .boolean };
-                    const value = try self.evaluate(condition, .run, &column);
                     // NULL or false: assert_failure (P0004), with the message
                     // (its text) or PostgreSQL's "assertion failed".
-                    if (value == .boolean and value.boolean) return .normal;
+                    if (try self.boolean(condition, .run)) return .normal;
                     return self.assertFailed(message);
                 }
 

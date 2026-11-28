@@ -253,7 +253,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     pg_type_is_visible, pg_get_functiondef,
     // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
-    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array };
+    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
+    // regprocedure input and output, to_regprocedure (B11 wave 6).
+    to_regprocedure, regprocedure_in, regprocedure_out };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -394,6 +396,7 @@ pub fn strictFunction(func: Func) bool {
         .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
+        .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -451,12 +454,14 @@ pub const mysql_integer_cast_typmod: i32 = -6;
 pub const int2vector_typmod: i32 = -8;
 pub const oidvector_typmod: i32 = -9;
 pub const pg_node_tree_typmod: i32 = -10;
+/// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
+pub const regprocedure_typmod: i32 = -11;
 
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
-pub const Reg = enum(u8) { none, regclass, regtype, regnamespace };
+pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure };
 
 pub fn regKind(typmod: i32) Reg {
-    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, else => .none };
+    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, else => .none };
 }
 
 pub const Test = enum { is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown };
