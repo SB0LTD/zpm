@@ -2383,34 +2383,19 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.variables.items[index].alias = @intCast(aliased + 1);
                 }
 
-                /// `variable%TYPE`, `table.column%TYPE` or
-                /// `schema.table.column%TYPE` (B11 wave 6): the type it
-                /// names and the end of `%TYPE`; null for anything else.
+                /// `variable%TYPE` (B11 wave 6): the variable's type and the
+                /// end of `%TYPE`; null for anything else (`table.column%TYPE`
+                /// and `%ROWTYPE` are routinePercentType's).
                 fn percentType(self: *Self, at: usize) Error!?parser.Parser(config).TypeAt {
                     var c = Cursor.init(self.source, at) catch return null;
-                    var parts: [3]Name = undefined;
-                    var count: usize = 0;
-                    while (true) {
-                        if (count == parts.len) return null;
-                        parts[count] = c.identifier() catch return null;
-                        count += 1;
-                        if (!(c.takeSymbol(.dot) catch return null)) break;
-                    }
+                    const name = c.identifier() catch return null;
                     if (!c.symbol(.percent)) return null;
                     c.advance() catch return null;
                     if (!c.is("type")) return null;
                     try c.advance();
-                    const end = c.start();
-                    if (count == 1) {
-                        const index = self.frame.variables.find(parts[0].slice()) orelse return error.UndefinedObject;
-                        const item = self.frame.variables.items[index];
-                        return .{ .spec = .{ .ty = item.ty, .typmod = item.typmod }, .end = end };
-                    }
-                    var table: TableName = .{};
-                    if (count == 3) table.schema = parts[0];
-                    table.name = parts[count - 2];
-                    const column = try self.host.routineColumnType(&table, parts[count - 1].slice());
-                    return .{ .spec = .{ .ty = column.ty, .typmod = column.typmod }, .end = end };
+                    const index = self.frame.variables.find(name.slice()) orelse return error.UndefinedObject;
+                    const item = self.frame.variables.items[index];
+                    return .{ .spec = .{ .ty = item.ty, .typmod = item.typmod }, .end = c.start() };
                 }
 
                 fn assignOperator(self: *Self) Error!bool {

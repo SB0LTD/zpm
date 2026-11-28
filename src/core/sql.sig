@@ -24182,17 +24182,6 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        /// `table.column%TYPE` in a PL/pgSQL DECLARE (B11 wave 6): the
-        /// column's type (42P01 / 42703 when either is missing).
-        pub fn routineColumnType(self: *Self, table: *const R.TableName, column: []const u8) Error!struct { ty: types.Type, typmod: i32 } {
-            const index = try self.namedTable(table, self.routine_snap);
-            const item = &self.tables[index];
-            for (item.columns[0..item.column_count]) |*entry| {
-                if (types.same(entry.name.slice(), column)) return .{ .ty = types.typeOfData(entry.data_type), .typmod = entry.typmod };
-            }
-            return error.ColumnNotFound;
-        }
-
         /// A SQL body that is not inlined, called in FROM: every statement
         /// runs nested; a set-returning body emits every row of its final
         /// statement (a query or a RETURNING), another one the first row
