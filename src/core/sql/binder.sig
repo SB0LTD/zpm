@@ -2339,6 +2339,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "pg_get_serial_sequence", .func = .pg_get_serial_sequence },
                 .{ .name = "pg_table_is_visible", .func = .pg_table_is_visible },
                 .{ .name = "pg_function_is_visible", .func = .pg_function_is_visible },
+                .{ .name = "pg_type_is_visible", .func = .pg_type_is_visible },
                 .{ .name = "acldefault", .func = .acldefault },
             };
             for (table) |entry| if (types.same(name.slice(), entry.name)) return entry.func;
@@ -3458,6 +3459,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
+                    // pg_get_viewdef(text [, bool]) names the view (B11 wave 6).
+                    if (n.func == .pg_get_viewdef and n.b != none and context.node(n.b).kind == .text_literal) try regclassArgument(context, n);
                     const signature: []const ast.Type = if (count == 1) &.{.oid} else &.{ .oid, .boolean };
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
@@ -3635,7 +3638,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
-                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else types.typeOid(types.dataTypeOf(argument.ty)),
+                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain cast's type is the domain (S071).
                     if (argument.kind == .cast and argument.domain_cast) {
@@ -3661,7 +3664,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &[_]ast.Type{ .pg_internal_char, .oid }, types.arrayType(.aclitem).?, true);
                     n.constant = false;
                 },
-                .pg_table_is_visible, .pg_function_is_visible => {
+                .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible => {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .boolean, true);
                     n.constant = false;
                 },
@@ -7759,6 +7762,34 @@ pub fn Binder(comptime config: types.Config) type {
             // A record's typmod is its composite type OID (composite lane),
             // a record[]'s its element's (records lane).
             if (n.ty == .record or types.recordArray(n.ty)) return n.typmod;
+            // regclass / regtype / regnamespace values keep their wire
+            // identity and print as names (B11 wave 6, catalog lane).
+            if (n.ty == .oid) switch (n.reg) {
+                .regclass => return ast.regclass_typmod,
+                .regtype => return ast.regtype_typmod,
+                .regnamespace => return ast.regnamespace_typmod,
+                .none => {
+                    if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
+                    if (n.kind == .case_expr) {
+                        // Every result of the CASE is the same reg type.
+                        var common: i32 = 0;
+                        var arm = n.b;
+                        while (arm != none) : (arm = context.node(arm).next) {
+                            const result = context.node(arm).b;
+                            if (context.node(result).kind == .null_literal) continue;
+                            const typmod = outputTypmod(context, result);
+                            if (ast.regKind(typmod) == .none or (common != 0 and common != typmod)) return -1;
+                            common = typmod;
+                        }
+                        if (n.c != none and context.node(n.c).kind != .null_literal) {
+                            const typmod = outputTypmod(context, n.c);
+                            if (ast.regKind(typmod) == .none or (common != 0 and common != typmod)) return -1;
+                            common = typmod;
+                        }
+                        if (common != 0) return common;
+                    }
+                },
+            };
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,

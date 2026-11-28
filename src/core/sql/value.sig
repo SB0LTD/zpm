@@ -157,10 +157,15 @@ pub const SequenceHook = struct {
     /// pg_function_is_visible: a routine of that OID visible on the path
     /// (null: no such routine).
     function_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
+    /// pg_type_is_visible (B11 wave 6, catalog lane).
+    type_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
     /// Index definition or one index attribute in the owning snapshot.
     index_definition: ?*const fn (ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize = null,
     constraint_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
     view_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
+    /// pg_get_expr(expr, relation, true): the pretty deparse of a stored
+    /// pg_node_tree text over its relation (B11 wave 6, catalog lane).
+    expression_text: ?*const fn (ptr: *anyopaque, relation: u32, text: []const u8, pretty: bool, out: []u8) Error!?usize = null,
     statistics_columns: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     relation_publishable: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
     partition_key_definition: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,

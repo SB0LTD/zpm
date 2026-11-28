@@ -1850,7 +1850,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             try sink.append(options.null_string);
                             continue;
                         }
-                        const nominal = try self.nominalText(field, cell, &text);
+                        const nominal = try self.nominalText(field, cell, session, &text);
                         const length = nominal orelse (T.sendText(cell, session, &text) catch return error.BufferTooSmall);
                         if (options.format == .csv) {
                             const forced = if (comptime @hasDecl(CopyInfo, "forceQuoteColumn")) info.forceQuoteColumn(field) else false;
@@ -2535,9 +2535,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             w.end(p);
         }
 
-        fn nominalText(self: *const Self, column_index: usize, cell: anytype, out: []u8) !?usize {
+        fn nominalText(self: *const Self, column_index: usize, cell: anytype, session: *const T.Session, out: []u8) !?usize {
             if (comptime @hasDecl(DB.Result, "formatNominalText"))
-                return self.result.formatNominalText(column_index, cell, out) catch error.BufferTooSmall;
+                return self.result.formatNominalText(column_index, cell, session, out) catch error.BufferTooSmall;
             return null;
         }
 
@@ -2566,11 +2566,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .null_value => unreachable,
                 .integer => |n| if (binary) {
                     w.at += T.sendBinary(cell, data_type, session, w.bytes[w.at..]) catch return error.BufferTooSmall;
+                } else if (if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null) |size| {
+                    // regclass / regtype / regnamespace (B11 wave 6): the name.
+                    w.at += size;
                 } else try w.number(n),
                 .boolean => |b| try w.byte(if (binary) @intFromBool(b) else if (b) 't' else 'f'),
                 .text => |*t| try w.append(t.slice()),
                 else => {
-                    const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, w.bytes[w.at..]) else null;
+                    const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null;
                     const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch return error.BufferTooSmall);
                     w.at += size;
                 },

@@ -671,6 +671,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const visible = hook.function_visible orelse return error.UnsupportedStatement;
                     return if (visible(hook.ptr, @intCast(first.integer))) |found| boolCell(found) else .null_value;
                 },
+                .pg_type_is_visible => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.type_visible orelse return error.UnsupportedStatement;
+                    return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
+                },
                 .to_regtype, .regtype_in => {
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
@@ -741,7 +746,36 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
                 },
-                .pg_get_expr => return first,
+                .pg_get_expr => {
+                    // pg_node_tree values reference their definition; the
+                    // engine deparses it (B11 wave 6, catalog lane). Plain
+                    // text is returned, or deparsed again when pretty.
+                    const second = node(ctx, n.b).next;
+                    const third = if (second == none) none else node(ctx, second).next;
+                    var pretty = false;
+                    if (third != none) {
+                        const flag = try eval(ctx, third);
+                        if (flag == .null_value) return .null_value;
+                        pretty = flag.boolean;
+                    }
+                    const relation = try eval(ctx, second);
+                    if (relation == .null_value) return .null_value;
+                    const hook = ctx.session.sequences orelse return first;
+                    const render = hook.expression_text orelse return first;
+                    const target: u32 = @intCast(relation.integer & 0xffff_ffff);
+                    const text = first.text.slice();
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return first;
+                    return textCell(buffer[0..length]);
+                },
                 .pg_get_indexdef => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const definition = hook.index_definition orelse return error.UnsupportedStatement;
@@ -1781,7 +1815,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
@@ -2213,7 +2247,11 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     const value = try eval(ctx, n.a);
                     if (n.typmod == ast.mysql_integer_cast_typmod) return Io.mysqlIntegerCast(value, n.cast_type);
-                    const converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
+                    var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
+                    // int2vector / oidvector to an array (B11 wave 6).
+                    const source_typmod = node(ctx, n.a).typmod;
+                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                        @import("array.sig").markVector(&converted.array.bytes, false);
                     if (n.domain_cast) {
                         if (converted == .null_value) {
                             if (n.domain_not_null) return error.NotNullViolation;

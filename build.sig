@@ -324,6 +324,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // Client introspection and ruleutils-faithful deparse (B11 wave 6,
+    // catalog lane): native PostgreSQL 18.7 recordings of the deparse
+    // functions, index catalogs and real drivers' catalog queries.
+    _ = try addContract(ctx, test_sql, "contract-sql-introspection", "tests/test_sql_introspection.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-features", "tests/test_sql_features.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),

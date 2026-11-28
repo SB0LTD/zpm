@@ -477,6 +477,10 @@ pub fn Storage(comptime config: types.Config) type {
             /// NOT ENFORCED CHECK / FOREIGN KEY: never checked
             /// (pg_constraint.conenforced and convalidated false).
             not_enforced: bool = false,
+            /// FOREIGN KEY ... MATCH FULL (B11 wave 6, catalog lane): a key
+            /// with some but not all columns NULL is a violation. Change-log
+            /// constraint flag bit 5 (foreign keys only).
+            match_full: bool = false,
 
             pub fn keyColumns(self: *const Constraint) []const u8 {
                 return self.columns[0..self.column_count];

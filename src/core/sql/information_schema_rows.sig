@@ -965,7 +965,6 @@ pub fn Rows(comptime config: types.Config) type {
                                 .identity_by_default => 'd',
                                 else => 0,
                             };
-                            const DbType = @typeInfo(Db).pointer.child;
                             try self.columnRow(schema, table.name.slice(), .{
                                 .name = column.name.slice(),
                                 .position = index + 1,
@@ -973,11 +972,11 @@ pub fn Rows(comptime config: types.Config) type {
                                 .typmod = column.typmod,
                                 .not_null = notNullColumn(table, index, primary),
                                 .collation_oid = column.collation,
-                                .default = if (kind == .default) DbType.expressionTextWithPool(self.pool, column) else .null_value,
+                                .default = if (kind == .default) self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .identity = identity,
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
-                                .generated = if (kind == .generated) DbType.expressionTextWithPool(self.pool, column) else .null_value,
+                                .generated = if (kind == .generated) self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
                             });
                         }
@@ -1111,12 +1110,8 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .check) continue;
                             var clause: [config.text_bytes + 2]u8 = undefined;
-                            const expression = constraint.expression.slice();
-                            if (expression.len + 2 > clause.len) return error.TextCapacity;
-                            clause[0] = '(';
-                            @memcpy(clause[1..][0..expression.len], expression);
-                            clause[expression.len + 1] = ')';
-                            try self.checkRow(schema, constraint.name.slice(), clause[0 .. expression.len + 2]);
+                            const length = try self.db.checkConstraintText(table, constraint, false, &clause);
+                            try self.checkRow(schema, constraint.name.slice(), clause[0..length]);
                         }
                     }
                     for (self.relations) |found| {

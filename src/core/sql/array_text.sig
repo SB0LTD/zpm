@@ -66,6 +66,21 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             return buffer[0..out.len];
         }
 
+        /// int2vectorout / oidvectorout: the elements separated by spaces.
+        fn vector(bytes: []const u8, session: *const Io.SessionValues, out: *Out) Error![]const u8 {
+            var reader = A.Reader.init(bytes);
+            var cell: V.Cell = undefined;
+            var element: [64]u8 = undefined;
+            var first = true;
+            while (reader.next(&cell)) {
+                if (!first) try out.byte(' ');
+                first = false;
+                if (cell == .null_value) continue;
+                try out.bytes(try Io.format(&cell, false, session, &element));
+            }
+            return out.buffer[0..out.len];
+        }
+
         fn needsQuote(text: []const u8) bool {
             if (text.len == 0) return true;
             if (text.len == 4 and types.keyword(text, "null")) return true;
@@ -79,6 +94,7 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
         pub fn format(bytes: []const u8, session: *const Io.SessionValues, buffer: []u8) Error![]const u8 {
             const layout = A.shape(bytes);
             var out: Out = .{ .buffer = buffer };
+            if (array.isVector(bytes)) return vector(bytes, session, &out);
             if (layout.ndim == 0) {
                 try out.bytes("{}");
                 return buffer[0..out.len];

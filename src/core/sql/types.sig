@@ -1024,7 +1024,10 @@ pub const TypeInfo = struct { oid: u32, name: []const u8, len: i16, category: u8
 pub const NominalColumnType = struct {
     oid: u32 = 0,
     len: i16 = 0,
-    representation: enum(u8) { scalar, flat_record } = .scalar,
+    /// regclass / regtype / regnamespace: an OID value that prints as the
+    /// object's name; vector: an int2vector / oidvector array (catalog
+    /// lane, B11 wave 6).
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.

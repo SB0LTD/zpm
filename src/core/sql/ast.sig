@@ -247,7 +247,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
     has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
     // Temporary schemas (B11 wave 5, F531; Database session hook).
-    pg_my_temp_schema, pg_is_other_temp_schema };
+    pg_my_temp_schema, pg_is_other_temp_schema,
+    // pg_type_is_visible(oid) (B11 wave 6, catalog lane).
+    pg_type_is_visible };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -406,7 +408,7 @@ pub fn strictFunction(func: Func) bool {
         // jsonb_set_lax reads NULL arguments itself.
         .jsonb_set_lax => false,
         .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
-        .pg_function_is_visible => true,
+        .pg_function_is_visible, .pg_type_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
         .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
@@ -438,6 +440,13 @@ pub const regnamespace_typmod: i32 = -5;
 pub const mysql_unsigned_sum_typmod: i32 = -7;
 /// Contextual MySQL CAST(... AS SIGNED/UNSIGNED), distinct from assignment.
 pub const mysql_integer_cast_typmod: i32 = -6;
+/// Catalog columns whose wire identity differs from their value storage
+/// (B11 wave 6, catalog lane): int2vector / oidvector are int2[] / oid[]
+/// arrays with lower bound 0 that print space-separated; pg_node_tree is
+/// text.
+pub const int2vector_typmod: i32 = -8;
+pub const oidvector_typmod: i32 = -9;
+pub const pg_node_tree_typmod: i32 = -10;
 
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
 pub const Reg = enum(u8) { none, regclass, regtype, regnamespace };
