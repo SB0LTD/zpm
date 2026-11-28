@@ -17603,12 +17603,23 @@ pub fn Database(comptime config: Config) type {
             // A temporary table's copy takes the last free bank (F531).
             const temporary = self.temporaryNamespace(source.namespace);
             for (0..2) |attempt| {
+                var fallback: ?usize = null;
                 for (0..config.tables) |position| {
                     const index = if (temporary) config.tables - 1 - position else position;
-                    if (self.tables[index].live) continue;
+                    const candidate = &self.tables[index];
+                    if (candidate.live) continue;
+                    if (fallback == null) fallback = index;
+                    // The smallest free bank the copy fits (PERF-13): an
+                    // earlier, smaller bank no longer refuses the rewrite.
+                    if (candidate.rows.len < source.row_high or candidate.versions.len < source.version_high or
+                        !S.indexFits(candidate, alter.extras.index_count, source.version_used)) continue;
+                    if (destination) |best| {
+                        const chosen = &self.tables[best];
+                        if (candidate.rows.len > chosen.rows.len or (candidate.rows.len == chosen.rows.len and candidate.versions.len >= chosen.versions.len)) continue;
+                    }
                     destination = index;
-                    break;
                 }
+                if (destination == null and attempt == 1) destination = fallback;
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
