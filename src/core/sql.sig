@@ -1801,6 +1801,9 @@ pub fn Database(comptime config: Config) type {
                         .pg_advisory_xact_lock,.pg_advisory_xact_lock_shared,.pg_advisory_unlock_all=>return error.UnsupportedStatement,
                         // Also served by that hook (random source, collation names).
                         .array_sample,.array_shuffle,.pg_collation_for=>return error.UnsupportedStatement,
+                        // Wave-7 built-ins reading the session (random, txid,
+                        // pg_trgm's threshold) run serialized.
+                        .builtin_volatile,.builtin_stable=>return error.UnsupportedStatement,
                         else=>{},
                     }
                 };
@@ -6908,14 +6911,149 @@ pub fn Database(comptime config: Config) type {
                     }
                     break :blk .drop_statistics;
                 },
-                .create_extension => |*named| blk: {
-                    // plpgsql is the only extension, installed in every database.
-                    if (!types.same(objectName(source, named.name).slice(), "plpgsql")) return error.UnsupportedStatement;
-                    if (!named.if_not_exists) return error.DuplicateObject;
+                .create_extension => |*spec| blk: {
+                    try self.createExtension(slot, source, spec, snap);
                     break :blk .create_extension;
+                },
+                .drop_extension => |*drop| blk: {
+                    try self.dropExtensions(slot, source, drop, snap);
+                    break :blk .drop_extension;
                 },
             };
             self.outcome = .{ .affected = 0, .command = command };
+        }
+
+        // ---- extensions (B11 wave 7, functions lane; extensions.sig) -----
+
+        /// DROP EXTENSION's DETAIL line.
+        const ExtensionDetail = struct {
+            bytes: [512]u8 = undefined,
+            len: usize = 0,
+            fn slice(self: *const ExtensionDetail) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+
+        /// CREATE EXTENSION (CreateExtension): one of the built-in
+        /// extensions as a catalog object owning an OID block.
+        noinline fn createExtension(self: *Self, slot: u16, source: []const u8, spec: *const CO.CreateExtension, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            const name = objectName(source, spec.name);
+            if (types.same(name.slice(), "plpgsql")) {
+                if (spec.if_not_exists) return self.collationNotice("42710", "extension \"{s}\" already exists, skipping", .{name.slice()});
+                return self.raiseWith(error.DuplicateObject).message("extension \"{s}\" already exists", .{name.slice()}).raise();
+            }
+            const extension = extensions_module.lookup(name.slice()) orelse
+                return self.raiseWith(error.UnsupportedStatement).message("extension \"{s}\" is not available", .{name.slice()}).hint("The extension must first be installed on the system where PostgreSQL is running.", .{}).raise();
+            const info = extensions_module.info(extension);
+            var version_text: Name = .{};
+            if (spec.version) |quoted| {
+                if (quoted.len > version_text.bytes.len) return error.NameCapacity;
+                lexer.decodeQuoted(source, quoted, version_text.bytes[0..quoted.len]);
+                version_text.len = quoted.len;
+            } else if (spec.version_name) |ident| version_text = objectName(source, ident);
+            if (version_text.len != 0 and !types.same(version_text.slice(), info.version))
+                return self.raiseWith(error.InvalidParameterValue).message("extension \"{s}\" has no installation script nor update path for version \"{s}\"", .{ name.slice(), version_text.slice() }).raise();
+            var latest = snap;
+            latest.csn = @max(snap.csn, self.csn);
+            if (self.catalog_objects.byName(.extension, 0, name.slice(), latest) != null) {
+                if (spec.if_not_exists) return self.collationNotice("42710", "extension \"{s}\" already exists, skipping", .{name.slice()});
+                return self.raiseWith(error.DuplicateObject).message("extension \"{s}\" already exists", .{name.slice()}).raise();
+            }
+            const namespace = if (spec.schema) |ident| blk: {
+                const schema = objectName(source, ident);
+                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse
+                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
+            } else blk: {
+                var path: [routine_path_capacity]u32 = undefined;
+                const count = self.routinePath(snap, &path);
+                if (count == 0) return self.raiseWith(error.UndefinedSchema).message("no schema has been selected to create in", .{}).raise();
+                break :blk path[0];
+            };
+            var object: O.Object = .{ .kind = .extension, .owner = self.session.role, .target = namespace };
+            try object.setName(name.slice());
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            const width = object.oidWidth();
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
+            object.oid = change_log.first_oid + self.oid_counter;
+            _ = try self.objectInsert(slot, &object, false, snap);
+            self.oid_counter += width;
+        }
+
+        /// What depends on an installed extension (DROP EXTENSION's check):
+        /// a stored default, generation or CHECK expression, an index's
+        /// expressions, predicate or operator class, or a view's query that
+        /// calls one of its functions. Writes PostgreSQL's DETAIL line.
+        fn extensionDependent(self: *const Self, extension: extensions_module.Extension, snap: Snapshot, detail: *ExtensionDetail) bool {
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            for (visible[0..count]) |relation| {
+                const table = &self.tables[relation.slot];
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default and column.default_kind != .generated) continue;
+                    if (extensions_module.calledIn(extension, column.expression.slice())) |function| {
+                        detail.len = if (std.fmt.bufPrint(&detail.bytes, "default value for column {s} of table {s} depends on function {s}()", .{ column.name.slice(), table.name.slice(), function })) |shown| shown.len else |_| 0;
+                        return true;
+                    }
+                }
+                for (table.indexes[0..table.index_count]) |*index| {
+                    for (index.opclasses[0..index.key_count]) |code| {
+                        const opclass: index_catalog.Opclass = @enumFromInt(code);
+                        if (extension == .pg_trgm and (opclass == .gin_trgm or opclass == .gist_trgm)) {
+                            detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on operator class {s} for access method {s}", .{ index.name.slice(), index_catalog.opclassName(opclass), index_catalog.methodName(@enumFromInt(index.method), false) })) |shown| shown.len else |_| 0;
+                            return true;
+                        }
+                    }
+                    for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
+                        if (extensions_module.calledIn(extension, text)) |function| {
+                            detail.len = if (std.fmt.bufPrint(&detail.bytes, "index {s} depends on function {s}()", .{ index.name.slice(), function })) |shown| shown.len else |_| 0;
+                            return true;
+                        }
+                    }
+                }
+                if (extensions_module.calledIn(extension, table.query.slice())) |function| {
+                    detail.len = if (std.fmt.bufPrint(&detail.bytes, "view {s} depends on function {s}()", .{ table.name.slice(), function })) |shown| shown.len else |_| 0;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
+        /// CASCADE over dependent objects is 0A000 (they are not dropped).
+        noinline fn dropExtensions(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var victims: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            for (drop.names[0..drop.count]) |ident| {
+                const name = objectName(source, ident);
+                if (types.same(name.slice(), "plpgsql")) return error.UnsupportedStatement;
+                const index = self.catalog_objects.byName(.extension, 0, name.slice(), snap) orelse {
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("extension \"{s}\" does not exist, skipping", .{name.slice()}).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("extension \"{s}\" does not exist", .{name.slice()}).raise();
+                };
+                const o = &self.catalog_objects.items[index];
+                if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, o.owner, true, snap))
+                    return self.denied("must be owner of extension {s}", .{name.slice()});
+                const extension = extensions_module.lookup(name.slice()) orelse return error.UndefinedObject;
+                var detail: ExtensionDetail = .{};
+                if (self.extensionDependent(extension, snap, &detail)) {
+                    if (drop.cascade) return self.raiseWith(error.UnsupportedStatement).message("DROP EXTENSION ... CASCADE is not supported: objects depend on extension {s}", .{name.slice()}).detail("{s}", .{detail.slice()}).raise();
+                    return self.raiseWith(error.DependentObjects).message("cannot drop extension {s} because other objects depend on it", .{name.slice()}).detail("{s}", .{detail.slice()}).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+                if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+                var known = false;
+                for (victims[0..count]) |seen| known = known or seen == index;
+                if (known) continue;
+                victims[count] = index;
+                count += 1;
+            }
+            try self.reserveWrites(slot, count);
+            for (victims[0..count]) |index| self.objectDelete(slot, index, snap);
         }
 
         fn typeNamespace(self: *const Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
@@ -13662,10 +13800,24 @@ pub fn Database(comptime config: Config) type {
         /// row literal has its own wide slot, and the 4 MiB stack gate runs
         /// catalog-row queries under deep expression frames).
         noinline fn objectRowsPgExtension(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
-            _ = self;
-            _ = snapshot;
             _ = view;
             try sink.add(&.{ intCell(CO.plpgsql_extension_oid), nameCell("plpgsql"), intCell(CO.bootstrap_role), intCell(catalog_module.catalog_namespace), boolCell(false), nameCell("1.0"), .null_value, .null_value });
+            // Installed built-in extensions (B11 wave 7, functions lane).
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .extension or !O.visible(o, snapshot)) continue;
+                const extension = extensions_module.lookup(o.name.slice()) orelse continue;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), boolCell(true), nameCell(extensions_module.info(extension).version), .null_value, .null_value });
+            }
+        }
+
+        /// pg_available_extensions (B11 wave 7, functions lane): plpgsql
+        /// and the built-in extensions CREATE EXTENSION installs.
+        noinline fn objectRowsAvailableExtensions(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            try sink.add(&.{ nameCell("plpgsql"), nameCell("1.0"), nameCell("1.0"), nameCell("PL/pgSQL procedural language") });
+            for (extensions_module.registry) |info| {
+                const installed = self.catalog_objects.byName(.extension, 0, info.name, snapshot) != null;
+                try sink.add(&.{ nameCell(info.name), nameCell(info.version), if (installed) nameCell(info.version) else .null_value, nameCell(info.comment) });
+            }
         }
 
         /// .pg_tables rows (split out of catalogObjectRows: in Debug every
@@ -15064,6 +15216,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
                 .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
+                .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
             };
         }
@@ -28572,6 +28725,31 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// pg_proc rows of installed extensions' functions (B11 wave 7,
+        /// functions lane): language c, in the extension's schema.
+        noinline fn procExtensionRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .extension or !O.visible(o, snapshot)) continue;
+                const extension = extensions_module.lookup(o.name.slice()) orelse continue;
+                for (extensions_module.functions, 0..) |entry, position| {
+                    if (entry.extension != extension or entry.f == null) continue;
+                    var buffer: [43]u8 = undefined;
+                    var argtypes: CatalogTextWriter = .{ .out = &buffer };
+                    for (entry.args, 0..) |oid, index| {
+                        if (index != 0) argtypes.add(" ");
+                        var digits: [10]u8 = undefined;
+                        argtypes.add(std.fmt.bufPrint(&digits, "{d}", .{oid}) catch unreachable);
+                    }
+                    try procRow(sink, &.{
+                        intCell(extensions_module.functionOid(o.oid, position)), nameCell(entry.name), intCell(o.target),
+                        .{ .pg_internal_char = 'f' }, intCell(13), .{ .pg_internal_char = entry.volatility },
+                        boolCell(entry.strict), intCell(@intCast(entry.args.len)), intCell(entry.result), nameCell(argtypes.slice()),
+                        nameCell(entry.name), intCell(o.owner), .null_value,
+                    });
+                }
+            }
+        }
+
         /// pg_proc rows: one loop per noinline part (Debug gives every row
         /// literal its own wide slot; 4 MiB stack gate).
         noinline fn procAccessMethodRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
@@ -28643,6 +28821,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn viewRowsPgProc(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             try self.procCallbackRows(snapshot, sink);
+            try self.procExtensionRows(snapshot, sink);
             try self.procAccessMethodRows(snapshot, sink);
             try self.procOperatorRows(snapshot, sink);
             try self.procRoutineRows(snapshot, sink);

@@ -3086,6 +3086,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .reassign_owned => "REASSIGN OWNED",
                 .drop_statistics => "DROP STATISTICS",
                 .create_extension => "CREATE EXTENSION",
+                .drop_extension => "DROP EXTENSION",
                 .create_domain => "CREATE DOMAIN",
                 .drop_domain => "DROP DOMAIN",
                 .alter_domain => "ALTER DOMAIN",

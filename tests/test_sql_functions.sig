@@ -476,6 +476,86 @@ fn indexKinds() void {
     report("index-kinds",before);
 }
 
+// ---- U-11: CREATE EXTENSION (pgcrypto, uuid-ossp, pg_trgm) ---------------------------
+
+fn extensionsSection() void {
+    const before=begin("extensions");
+    rejects("SELECT digest('abc','sha1')",error.UndefinedFunction,null);
+    rejects("CREATE EXTENSION nosuch",error.UnsupportedStatement,"extension \"nosuch\" is not available");
+    rejects("CREATE EXTENSION citext",error.UnsupportedStatement,"extension \"citext\" is not available");
+    rejects("CREATE EXTENSION pgcrypto VERSION '9.9'",error.InvalidParameterValue,"extension \"pgcrypto\" has no installation script nor update path for version \"9.9\"");
+    rejects("CREATE EXTENSION pgcrypto WITH SCHEMA nosuchschema",error.UndefinedSchema,"schema \"nosuchschema\" does not exist");
+    rejects("DROP EXTENSION nosuch",error.UndefinedObject,"extension \"nosuch\" does not exist");
+    setup(&.{"DROP EXTENSION IF EXISTS nosuch","CREATE EXTENSION pgcrypto","CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"","CREATE EXTENSION pg_trgm WITH SCHEMA public VERSION '1.6'"});
+    rejects("CREATE EXTENSION pgcrypto",error.DuplicateObject,"extension \"pgcrypto\" already exists");
+    setup(&.{"CREATE EXTENSION IF NOT EXISTS pgcrypto","CREATE EXTENSION IF NOT EXISTS plpgsql"});
+    rows("SELECT e.extname, e.extversion, e.extrelocatable, n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace ORDER BY 1",&.{"pg_trgm|1.6|t|public","pgcrypto|1.4|t|public","plpgsql|1.0|f|pg_catalog","uuid-ossp|1.1|t|public"});
+    rows("SELECT name, default_version, installed_version FROM pg_available_extensions WHERE name IN ('pgcrypto','uuid-ossp','pg_trgm','plpgsql') ORDER BY 1",&.{"pg_trgm|1.6|1.6","pgcrypto|1.4|1.4","plpgsql|1.0|1.0","uuid-ossp|1.1|1.1"});
+    // pgcrypto.
+    row("SELECT encode(digest('abc','sha1'),'hex'), encode(digest('abc'::bytea,'sha256'),'hex'), encode(digest('abc','md5'),'hex')",&.{"a9993e364706816aba3e25717850c26c9cd0d89d","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","900150983cd24fb0d6963f7d28e17f72"});
+    value("SELECT encode(digest('abc','SHA512'),'hex')",25,"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    row("SELECT encode(hmac('data','key','sha256'),'hex'), encode(hmac('data'::bytea,'key'::bytea,'md5'),'hex')",&.{"5031fe3d989c6d1537a013fa6e739da23463fdaec3b70137d828e36ace221bd0","9d5c73ef85594d34ec4438b7c97e51d8"});
+    rejects("SELECT digest('abc','nosuch')",error.InvalidParameterValue,"Cannot use \"nosuch\": No such hash algorithm");
+    value("SELECT length(encode(gen_random_bytes(16),'hex'))",23,"32");
+    value("SELECT pg_typeof(gen_random_bytes(1))",2206,"bytea");
+    rejects("SELECT gen_random_bytes(0)",error.InvalidParameterValue,"Length not in range");
+    rejects("SELECT gen_random_bytes(1025)",error.InvalidParameterValue,"Length not in range");
+    value("SELECT crypt('password', '$2a$06$abcdefghijklmnopqrstuu')",25,"$2a$06$abcdefghijklmnopqrstuuNBpXtlux7FnXJE0fnrtkSXNhdOGmWHu");
+    value("SELECT crypt('password', '$1$saltsalt')",25,"$1$saltsalt$qjXMvbEw8oaL.CzflDtaK/");
+    value("SELECT crypt('p\xc3\xa4ssw\xc3\xb6rd', '$2a$04$abcdefghijklmnopqrstuu')",25,"$2a$04$abcdefghijklmnopqrstuuyx2n0Zzopyr9QuYTMCfOJJOj526QVoC");
+    value("SELECT crypt(repeat('x',80), '$2a$04$abcdefghijklmnopqrstuu')",25,"$2a$04$abcdefghijklmnopqrstuubzadhGtS2zEF.gu0yd0opP6cVzb.e0i");
+    value("SELECT crypt('', '$2a$04$abcdefghijklmnopqrstuu')",25,"$2a$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq");
+    value("SELECT crypt('password', '$2x$04$abcdefghijklmnopqrstuu')",25,"$2x$04$abcdefghijklmnopqrstuughE8Ev8uGFaUgY2cNEySvxngrb/Jzdm");
+    rejects("SELECT crypt('password', '$2a$03$abcdefghijklmnopqrstuu')",error.InvalidParameterValue,"invalid salt");
+    value("SELECT crypt('password', crypt('password', '$2a$04$abcdefghijklmnopqrstuu')) = crypt('password', '$2a$04$abcdefghijklmnopqrstuu')",16,"t");
+    row("SELECT length(gen_salt('bf')), substr(gen_salt('bf'),1,7), substr(gen_salt('bf', 10),1,7), length(gen_salt('md5')), substr(gen_salt('md5'),1,3)",&.{"29","$2a$06$","$2a$10$","11","$1$"});
+    value("SELECT crypt('x', gen_salt('bf', 4)) LIKE '$2a$04$%'",16,"t");
+    rejects("SELECT gen_salt('foo')",error.InvalidParameterValue,"gen_salt: Unknown salt algorithm");
+    rejects("SELECT gen_salt('bf', 3)",error.InvalidParameterValue,"gen_salt: Incorrect number of rounds");
+    rejects("SELECT pgp_sym_encrypt('a','b')",error.UnsupportedStatement,null);
+    // uuid-ossp.
+    row("SELECT uuid_nil(), uuid_ns_dns(), uuid_ns_url(), uuid_ns_oid(), uuid_ns_x500()",&.{"00000000-0000-0000-0000-000000000000","6ba7b810-9dad-11d1-80b4-00c04fd430c8","6ba7b811-9dad-11d1-80b4-00c04fd430c8","6ba7b812-9dad-11d1-80b4-00c04fd430c8","6ba7b814-9dad-11d1-80b4-00c04fd430c8"});
+    row("SELECT uuid_generate_v3(uuid_ns_dns(), 'www.example.com'), uuid_generate_v5(uuid_ns_url(), 'http://x/')",&.{"5df41881-3aed-3515-88a7-2f4a814cf09e","be3eb191-c297-5830-bbd0-33d52c04f8fc"});
+    row("SELECT uuid_extract_version(uuid_generate_v1()), uuid_extract_version(uuid_generate_v1mc()), uuid_extract_version(uuid_generate_v4()), uuid_extract_version(public.uuid_generate_v4())",&.{"1","1","4","4"});
+    // pg_trgm.
+    value("SELECT show_trgm('Hello World')",1009,"{\"  h\",\"  w\",\" he\",\" wo\",ell,hel,\"ld \",llo,\"lo \",orl,rld,wor}");
+    row("SELECT show_trgm('a'), show_trgm(''), show_trgm('ab-cd  e1')",&.{"{\"  a\",\" a \"}","{}","{\"  a\",\"  c\",\"  e\",\" ab\",\" cd\",\" e1\",\"ab \",\"cd \",\"e1 \"}"});
+    value("SELECT show_trgm('\xc3\x9cn\xc3\xafc\xc3\xb6d\xc3\xa9')",1009,"{0x8c1b15,0x9ab6cb,0xabe363,0x006375,0x0d7f89,0x4fd16d,0x57ba36,0x57bc55}");
+    row("SELECT similarity('word','two words'), similarity('abc','abd'), similarity('',''), similarity('Hello','hello')",&.{"0.36363637","0.33333334","0","1"});
+    row("SELECT 'abc' % 'abd', 'abc' % 'xyz', show_limit(), 'abc' <-> 'abd'",&.{"t","f","0.3","0.6666666"});
+    setup(&.{"SELECT set_limit(0.1)"});
+    row("SELECT 'abc' % 'xbc', show_limit()",&.{"t","0.1"});
+    rejects("SELECT word_similarity('word','two words')",error.UnsupportedStatement,null);
+    setup(&.{"CREATE TABLE tr(id int, body text)","INSERT INTO tr VALUES (1,'hello world'),(2,'goodbye')","CREATE INDEX tr_trgm ON tr USING gin (body gin_trgm_ops)"});
+    rows("SELECT id FROM tr WHERE body % 'hello wrld' ORDER BY id",&.{"1"});
+    value("SELECT indexdef FROM pg_indexes WHERE indexname = 'tr_trgm'",25,"CREATE INDEX tr_trgm ON public.tr USING gin (body gin_trgm_ops)");
+    // Dependencies.
+    setup(&.{"CREATE TABLE dep(id uuid DEFAULT uuid_generate_v4())","INSERT INTO dep DEFAULT VALUES"});
+    value("SELECT count(*) FROM dep WHERE uuid_extract_version(id) = 4",20,"1");
+    rejects("DROP EXTENSION \"uuid-ossp\"",error.DependentObjects,"cannot drop extension uuid-ossp because other objects depend on it");
+    rejects("DROP EXTENSION pg_trgm",error.DependentObjects,"cannot drop extension pg_trgm because other objects depend on it");
+    setup(&.{"DROP TABLE dep","DROP EXTENSION \"uuid-ossp\"","DROP EXTENSION pgcrypto CASCADE"});
+    rejects("SELECT uuid_generate_v4()",error.UndefinedFunction,null);
+    rows("SELECT extname FROM pg_extension ORDER BY 1",&.{"pg_trgm","plpgsql"});
+    // Durability: the extension object replays.
+    replica=.{};
+    db=.{};
+    for ([_][]const u8{"CREATE EXTENSION pgcrypto","CREATE TABLE pw(h text DEFAULT crypt('x','$1$ab'))"}) |source| {
+        var record:[4096]u8=undefined;var used:usize=0;
+        db.executeChanges(source,&r,&record,&used,null,null) catch |err| {fail(source,"{s}",.{@errorName(err)});continue;};
+        replica.applyChangeRecord(record[0..used],&replay_scratch) catch |err| fail(source,"replay {s}",.{@errorName(err)});
+    }
+    replica.execute("INSERT INTO pw DEFAULT VALUES",&r) catch |err| fail("replica insert","{s}",.{@errorName(err)});
+    replica.execute("SELECT h FROM pw",&r) catch |err| fail("replica select","{s}",.{@errorName(err)});
+    assertions+=1;
+    if(r.row_count!=1) fail("replica select","{d} rows",.{r.row_count}) else {
+        var buffer:[DB.Io.format_bytes]u8=undefined;
+        const shown=DB.Io.format(&r.rows[0].cells[0],false,&replica.session,&buffer) catch "";
+        if(!std.mem.eql(u8,shown,"$1$ab$e2KlfqG5YBMTjSz7XF.Eu1")) fail("replica crypt","'{s}'",.{shown});
+    }
+    report("extensions",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -485,6 +565,7 @@ pub fn main(init:std.process.Init) !void {
     jsonSets();
     uniquePartial();
     indexKinds();
+    extensionsSection();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

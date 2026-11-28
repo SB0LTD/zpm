@@ -38,6 +38,7 @@ const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
 const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
+const EX = @import("extensions.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -2645,6 +2646,30 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
+                // Extension functions (B11 wave 7).
+                .digest => {
+                    if (count != 2) return error.UndefinedFunction;
+                    const data: T = if (context.node(args[0]).ty == .bytea) .bytea else .text;
+                    return builtinSignature(context, n, args[0..2], &[_]T{ data, .text }, .bytea);
+                },
+                .hmac => {
+                    if (count != 3) return error.UndefinedFunction;
+                    const data: T = if (context.node(args[0]).ty == .bytea or context.node(args[1]).ty == .bytea) .bytea else .text;
+                    return builtinSignature(context, n, args[0..3], &[_]T{ data, data, .text }, .bytea);
+                },
+                .gen_random_bytes => return builtinSignature(context, n, args[0..count], &[_]T{.int4}, .bytea),
+                .crypt => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .text),
+                .gen_salt => {
+                    if (count != 1 and count != 2) return error.UndefinedFunction;
+                    return builtinSignature(context, n, args[0..count], (&[_]T{ .text, .int4 })[0..count], .text);
+                },
+                .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4 => return builtinSignature(context, n, args[0..count], &[_]T{}, .uuid),
+                .uuid_generate_v3, .uuid_generate_v5 => return builtinSignature(context, n, args[0..count], &[_]T{ .uuid, .text }, .uuid),
+                .similarity, .similarity_dist => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .float4),
+                .similarity_op => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, .boolean),
+                .show_trgm => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
+                .show_limit => return builtinSignature(context, n, args[0..count], &[_]T{}, .float4),
+                .set_limit => return builtinSignature(context, n, args[0..count], &[_]T{.float4}, .float4),
                 _ => return error.UndefinedFunction,
             }
         }
@@ -3739,6 +3764,16 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 n.constant = isConstant(context, n.b);
                 return;
+            }
+            // Extension functions (B11 wave 7, functions lane): resolve
+            // while their extension is installed, in its schema.
+            if (n.func == .none and n.window == none and !n.within_group and n.order == none) {
+                if (EX.functionNamed(toName(context, n.name).slice())) |entry| {
+                    if (try extensionVisible(context, n.qualifier, entry.extension)) {
+                        const f = entry.f orelse return fail(context, error.UnsupportedStatement).message("function {s} of extension \"{s}\" is not supported", .{ entry.name, EX.info(entry.extension).name }).raise();
+                        return typeBuiltinScalar(context, scope, n, f);
+                    }
+                }
             }
             // An explicitly named schema never falls back to a built-in.
             // Resolve ordinary routines before name-based aggregate/window
@@ -6943,6 +6978,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+                    if (try trigramOperator(context, n)) return;
                     if (try extOperator(context, n)) return;
                     if (try geometryOperator(context, n)) return;
                     if (try multirangeOperator(context, n)) return;
@@ -8612,8 +8648,45 @@ pub fn Binder(comptime config: types.Config) type {
         /// Whether extension `name` is installed (B11 wave 7, functions
         /// lane: catalog_objects kind extension).
         fn extensionInstalled(context: *const Context, name: []const u8) bool {
-            const objects = context.composite_types orelse return false;
+            const objects = context.composite_types orelse context.user_type_catalog orelse return false;
             return objects.byName(.extension, 0, name, context.snapshot) != null;
+        }
+
+        /// Whether an installed extension's member resolves under
+        /// `qualifier` (its schema) or, unqualified, on the search path.
+        fn extensionVisible(context: *const Context, qualifier: ast.Ident, extension: EX.Extension) Error!bool {
+            const objects = context.composite_types orelse context.user_type_catalog orelse return false;
+            const index = objects.byName(.extension, 0, EX.info(extension).name, context.snapshot) orelse return false;
+            const namespace = objects.items[index].target;
+            if (qualifier.len != 0) {
+                if (types.same(toName(context, qualifier).slice(), "pg_catalog")) return false;
+                return (qualifierNamespace(context, qualifier) catch return false) == namespace;
+            }
+            if (context.routine_path_known) return std.mem.indexOfScalar(u32, context.routine_path, namespace) != null;
+            return namespace == catalog.public_namespace;
+        }
+
+        /// pg_trgm's text % text and text <-> text (B11 wave 7).
+        fn trigramOperator(context: *const Context, n: *ast.Node) Error!bool {
+            if (n.op != .mod and n.op != .distance) return false;
+            for ([_]u16{ n.a, n.b }) |side| {
+                const ty = context.node(side).ty;
+                if (ty != .unknown and !value.stringType(ty)) return false;
+            }
+            if (!try extensionVisible(context, .{}, .pg_trgm)) return false;
+            const f: FB.Fn = if (n.op == .mod) .similarity_op else .similarity_dist;
+            const left = try convert(context, n.a, .text, -1, .implicit);
+            const right = try convert(context, n.b, .text, -1, .implicit);
+            context.node(left).next = right;
+            context.node(right).next = none;
+            n.kind = .function;
+            n.func = FB.funcOf(FB.volatility(f));
+            n.integer = @intFromEnum(f);
+            n.a = none;
+            n.b = left;
+            n.ty = if (f == .similarity_op) .boolean else .float4;
+            n.constant = n.func != .builtin_volatile and isConstant(context, left) and isConstant(context, right);
+            return true;
         }
 
         fn bindDropIndex(context: *const Context, drop: *const Ast.Drop) Error!Bound {

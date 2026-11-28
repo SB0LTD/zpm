@@ -71,7 +71,9 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     routines, sequences, sql_features, sql_implementation_info, sql_parts, sql_sizing, transforms,
     triggered_update_columns, triggers, udt_privileges, usage_privileges, user_defined_types, user_mapping_options,
     user_mappings, view_column_usage, view_routine_usage, view_table_usage, views,
-    _pg_foreign_data_wrappers, _pg_foreign_servers, _pg_foreign_table_columns, _pg_foreign_tables, _pg_user_mappings };
+    _pg_foreign_data_wrappers, _pg_foreign_servers, _pg_foreign_table_columns, _pg_foreign_tables, _pg_user_mappings,
+    // B11 wave 7 (functions lane): the extensions CREATE EXTENSION offers.
+    pg_available_extensions };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -964,6 +966,7 @@ const pg_publication_rel_columns = [_]ViewColumn{
 };
 const pg_publication_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("pnpubid", .oid), col("pnnspid", .oid) };
 const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .name), col("extowner", .oid), col("extnamespace", .oid), col("extrelocatable", .boolean), col("extversion", .text), col("extconfig", oid_array), col("extcondition", text_array) };
+const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
@@ -1044,6 +1047,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_publication_namespace => &pg_publication_namespace_columns,
         .pg_extension => &pg_extension_columns,
         .pg_tables => &pg_tables_columns,
+        .pg_available_extensions => &pg_available_extensions_columns,
         else => information_schema.columnsOf(view),
     };
 }
@@ -1055,7 +1059,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
-        .pg_cursors };
+        .pg_cursors, .pg_available_extensions };
     const qualified = schema orelse {
         for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
         return null;

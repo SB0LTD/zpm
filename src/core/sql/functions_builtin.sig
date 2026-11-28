@@ -29,6 +29,10 @@ const numeric = @import("numeric.sig");
 const json_build = @import("json_build.sig");
 const pg_prng = @import("pg_prng.sig");
 const uuid_module = @import("uuid.sig");
+const array_module = @import("array.sig");
+const pgcrypto = @import("ext_pgcrypto.sig");
+const uuid_ossp = @import("ext_uuid_ossp.sig");
+const pg_trgm = @import("ext_pg_trgm.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -38,6 +42,12 @@ pub const Fn = enum(u8) {
     jsonb_extract_path, jsonb_extract_path_text, json_extract_path, json_extract_path_text,
     random, random_normal, setseed, gen_random_uuid, uuidv7, uuid_extract_version, uuid_extract_timestamp,
     pg_sleep, pg_sleep_for, pg_sleep_until, txid_current, txid_current_if_assigned, pg_current_xact_id, pg_current_xact_id_if_assigned,
+    // Extension functions (extensions.sig): pgcrypto (ext_pgcrypto.sig),
+    // uuid-ossp (ext_uuid_ossp.sig) and pg_trgm (ext_pg_trgm.sig). They
+    // resolve only while their extension is installed.
+    digest, hmac, gen_random_bytes, crypt, gen_salt,
+    uuid_nil, uuid_ns_dns, uuid_ns_url, uuid_ns_oid, uuid_ns_x500, uuid_generate_v1, uuid_generate_v1mc, uuid_generate_v3, uuid_generate_v4, uuid_generate_v5,
+    similarity, show_trgm, show_limit, set_limit, similarity_op, similarity_dist,
     _,
 };
 
@@ -84,6 +94,8 @@ pub fn volatility(f: Fn) u8 {
     return switch (f) {
         .format, .array_to_json, .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => 's',
         .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until => 'v',
+        .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
+        .show_limit, .similarity_op => 's',
         else => 'i',
     };
 }
@@ -653,6 +665,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
+                .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
+                .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
+                .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;
@@ -1182,6 +1197,137 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (ctx.session.sleep) |pause| pause(@min(remaining, 10000));
             }
             return voidCell();
+        }
+
+        fn byteaBytes(bytes: []const u8) Error!V.Cell {
+            if (bytes.len > config.text_bytes) return error.TextCapacity;
+            var text: V.Text = .{ .len = bytes.len };
+            @memcpy(text.bytes[0..bytes.len], bytes);
+            return .{ .bytea = text };
+        }
+
+        /// pgcrypto and uuid-ossp (all strict).
+        noinline fn extensionCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            switch (f) {
+                .digest, .hmac => {
+                    const name = cells[evaluated.count - 1].text.slice();
+                    const algorithm = pgcrypto.algorithmOf(name) orelse return describe(ctx, error.InvalidParameterValue, "Cannot use \"{s}\": No such hash algorithm", .{name});
+                    var out: [64]u8 = undefined;
+                    const length = if (f == .digest) pgcrypto.digest(algorithm, textOf(&cells[0]), &out) else pgcrypto.hmac(algorithm, textOf(&cells[0]), textOf(&cells[1]), &out);
+                    return byteaBytes(out[0..length]);
+                },
+                .gen_random_bytes => {
+                    const count = cells[0].integer;
+                    if (count < 1 or count > 1024) {
+                        if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("Length not in range", .{}).state("39000");
+                        return error.InvalidParameterValue;
+                    }
+                    if (count > config.text_bytes) return error.TextCapacity;
+                    var text: V.Text = .{ .len = @intCast(count) };
+                    try strongRandom(ctx, text.bytes[0..text.len]);
+                    return .{ .bytea = text };
+                },
+                .crypt => {
+                    var out: [pgcrypto.crypt_bytes]u8 = undefined;
+                    var failure: pgcrypto.CryptFailure = .none;
+                    const result = pgcrypto.crypt(textOf(&cells[0]), textOf(&cells[1]), &out, &failure) catch |err| return switch (failure) {
+                        .invalid_salt => describe(ctx, err, "invalid salt", .{}),
+                        .unsupported_salt => describe(ctx, err, "crypt() with a DES or extended DES salt is not supported", .{}),
+                        .none => err,
+                    };
+                    return E.textCell(result);
+                },
+                .gen_salt => {
+                    var random_bytes: [16]u8 = undefined;
+                    try strongRandom(ctx, &random_bytes);
+                    var out: [32]u8 = undefined;
+                    var failure: pgcrypto.SaltFailure = .none;
+                    const rounds: ?i64 = if (evaluated.count == 2) cells[1].integer else null;
+                    const salt = pgcrypto.genSalt(textOf(&cells[0]), rounds, &random_bytes, &out, &failure) catch |err| return switch (failure) {
+                        .unknown => describe(ctx, err, "gen_salt: Unknown salt algorithm", .{}),
+                        .rounds => describe(ctx, err, "gen_salt: Incorrect number of rounds", .{}),
+                        .unsupported => describe(ctx, err, "gen_salt: DES and extended DES salts are not supported", .{}),
+                        .none => err,
+                    };
+                    return E.textCell(salt);
+                },
+                .uuid_nil => return .{ .uuid = uuid_ossp.nil },
+                .uuid_ns_dns => return .{ .uuid = uuid_ossp.ns_dns },
+                .uuid_ns_url => return .{ .uuid = uuid_ossp.ns_url },
+                .uuid_ns_oid => return .{ .uuid = uuid_ossp.ns_oid },
+                .uuid_ns_x500 => return .{ .uuid = uuid_ossp.ns_x500 },
+                .uuid_generate_v3, .uuid_generate_v5 => return .{ .uuid = uuid_ossp.nameBased(&cells[0].uuid, textOf(&cells[1]), f == .uuid_generate_v5) },
+                .uuid_generate_v4 => {
+                    var random_bytes: [16]u8 = undefined;
+                    try strongRandom(ctx, &random_bytes);
+                    return .{ .uuid = uuid_ossp.random(&random_bytes) };
+                },
+                .uuid_generate_v1, .uuid_generate_v1mc => {
+                    var random_bytes: [8]u8 = undefined;
+                    try strongRandom(ctx, &random_bytes);
+                    const ns = try clockNs(ctx);
+                    return .{ .uuid = uuid_ossp.timeBased(@divFloor(ns, 1000), &random_bytes) };
+                },
+                else => return error.UnsupportedStatement,
+            }
+        }
+
+        /// pg_trgm.similarity_threshold (a custom setting; 0.3 unset).
+        fn trigramThreshold(ctx: *const E.Context) f64 {
+            const hook = ctx.session.engine orelse return pg_trgm.default_threshold;
+            var out: [64]u8 = undefined;
+            const reply = hook.call(hook.ptr, .current_setting, "pg_trgm.similarity_threshold", "", 0, 0, 1, &out) catch return pg_trgm.default_threshold;
+            if (reply.null_value or reply.len == 0) return pg_trgm.default_threshold;
+            return std.fmt.parseFloat(f64, out[0..reply.len]) catch pg_trgm.default_threshold;
+        }
+
+        /// pg_trgm (all strict).
+        noinline fn trigramCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const control = ctx.session.control;
+            switch (f) {
+                .show_limit => return .{ .float4 = @floatCast(trigramThreshold(ctx)) },
+                .set_limit => {
+                    const limit = cells[0].float4;
+                    if (!(limit >= 0 and limit <= 1)) return describe(ctx, error.InternalError, "wrong limit, should be between 0 and 1", .{});
+                    const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                    var shown: [32]u8 = undefined;
+                    const text = std.fmt.bufPrint(&shown, "{d}", .{limit}) catch return error.TextCapacity;
+                    var out: [64]u8 = undefined;
+                    _ = try hook.call(hook.ptr, .set_config, "pg_trgm.similarity_threshold", text, 0, 0, 0, &out);
+                    return .{ .float4 = limit };
+                },
+                .show_trgm => {
+                    var trigrams: [pg_trgm.max_trigrams]pg_trgm.Trigram = undefined;
+                    const count = try pg_trgm.generate(textOf(&cells[0]), &trigrams, control);
+                    var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+                    shape.dims[0] = @intCast(count);
+                    var out: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&out, &shape);
+                    for (trigrams[0..count]) |*trigram| {
+                        var shown: [8]u8 = undefined;
+                        const element = try E.textCell(pg_trgm.showText(trigram, &shown));
+                        try writer.append(&element);
+                    }
+                    return .{ .array = out };
+                },
+                else => {},
+            }
+            var left: [pg_trgm.max_trigrams]pg_trgm.Trigram = undefined;
+            var right: [pg_trgm.max_trigrams]pg_trgm.Trigram = undefined;
+            const left_count = try pg_trgm.generate(textOf(&cells[0]), &left, control);
+            const right_count = try pg_trgm.generate(textOf(&cells[1]), &right, control);
+            const result = pg_trgm.similarity(left[0..left_count], right[0..right_count]);
+            return switch (f) {
+                .similarity => .{ .float4 = result },
+                .similarity_dist => .{ .float4 = 1.0 - result },
+                else => .{ .boolean = @as(f64, result) >= trigramThreshold(ctx) },
+            };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

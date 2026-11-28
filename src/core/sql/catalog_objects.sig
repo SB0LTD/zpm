@@ -722,6 +722,18 @@ pub const Comment = struct {
 };
 
 pub const Named = struct { name: Ident = .{}, if_not_exists: bool = false };
+
+/// CREATE EXTENSION [IF NOT EXISTS] name [WITH] [SCHEMA s] [VERSION v]
+/// [CASCADE] (B11 wave 7, functions lane).
+pub const CreateExtension = struct {
+    name: Ident = .{},
+    if_not_exists: bool = false,
+    schema: ?Ident = null,
+    /// VERSION as a string or as a name.
+    version: ?lexer.Quoted = null,
+    version_name: ?Ident = null,
+    cascade: bool = false,
+};
 pub const Drop = struct { names: [list_capacity]Ident = @splat(.{}), count: usize = 0, if_exists: bool = false, cascade: bool = false };
 
 pub const Server = struct {
@@ -881,7 +893,7 @@ pub const Statement = union(enum) {
     create_statistics: Statistics,
     alter_statistics: AlterStatistics,
     drop_statistics: DropTypes,
-    create_extension: Named,
+    create_extension: CreateExtension,
     create_domain: CreateDomain,
     drop_domain: DropTypes,
     alter_domain: AlterDomain,
@@ -895,6 +907,8 @@ pub const Statement = union(enum) {
     reassign_owned: Owned,
     /// B11 wave 6 (records lane).
     alter_type: AlterType,
+    /// B11 wave 7 (functions lane).
+    drop_extension: Drop,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -939,9 +953,19 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         if (dialect == .postgres and try p.take("statistics")) return .{ .create_statistics = try p.statistics() };
         if (p.word("subscription")) return error.UnsupportedStatement;
         if (try p.take("extension")) {
-            var out: Named = .{ .if_not_exists = try p.ifNotExists() };
+            var out: CreateExtension = .{ .if_not_exists = try p.ifNotExists() };
             out.name = try p.ident();
-            if (!p.atEnd()) return error.UnsupportedStatement;
+            _ = try p.take("with");
+            while (!p.atEnd()) {
+                if (try p.take("schema")) {
+                    out.schema = try p.ident();
+                } else if (try p.take("version")) {
+                    if (p.current.kind == .string) out.version = try p.string() else out.version_name = try p.ident();
+                } else if (try p.take("cascade")) {
+                    out.cascade = true;
+                } else return error.Syntax;
+            }
+            try p.finish();
             return .{ .create_extension = out };
         }
         return null;
@@ -1027,7 +1051,8 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         }
         if (try p.take("server")) return .{ .drop_server = try p.dropList() };
         if (try p.take("publication")) return .{ .drop_publication = try p.dropList() };
-        if (p.word("extension") or p.word("subscription")) return error.UnsupportedStatement;
+        if (try p.take("extension")) return .{ .drop_extension = try p.dropList() };
+        if (p.word("subscription")) return error.UnsupportedStatement;
         return null;
     }
     if (try p.take("grant")) return .{ .grant = try p.grant(false, dialect == .postgres, false) };
@@ -2332,12 +2357,12 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint;
+        kind == .domain_constraint or kind == .extension;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation;
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation or kind == .extension;
 }
 
 fn scoped(kind: Kind) bool {
@@ -2403,6 +2428,8 @@ pub fn Objects(comptime config: types.Config) type {
 
             pub fn oidWidth(self: *const Object) u32 {
                 if (self.kind == .composite_type) return 3;
+                // An extension's member objects (B11 wave 7).
+                if (self.kind == .extension) return @import("extensions.sig").oid_block;
                 if (self.kind == .enum_type and self.enum_version != 1) return self.enum_width;
                 if (userType(self.kind)) return 2 + @as(u32, self.enum_label_count);
                 if (defaultAcl(self.kind)) return @intFromBool(self.oid != 0);
@@ -3025,7 +3052,8 @@ pub fn Objects(comptime config: types.Config) type {
         fn decodeKind(cursor: Cursor) Error!Kind {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
-                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind);
+                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
+                raw == @intFromEnum(Kind.extension);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
