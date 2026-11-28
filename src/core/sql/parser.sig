@@ -6405,21 +6405,27 @@ pub fn Parser(comptime config: types.Config) type {
                     return call;
                 }
                 // `schema.table.column` and `catalog.schema.table.column`
-                // (F651, B11 wave 5): the column's qualifier is the table.
+                // (F651, B11 wave 5): the column's qualifier is the table,
+                // the binder checks the schema.
+                var schema: ?ast.Ident = null;
                 if (self.mode == .standard and self.isSymbol(.dot)) {
                     try self.advance();
                     const third = try self.identifier();
                     if (self.isSymbol(.dot)) {
                         try self.advance();
                         try self.pool.addCatalog(name);
+                        schema = column;
                         qualifier = third;
                         column = try self.identifier();
                     } else {
+                        schema = name;
                         qualifier = column;
                         column = third;
                     }
                 }
-                return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier }));
+                const node = try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier });
+                if (schema) |named| ast.setColumnSchema(&self.pool.nodes[node], named);
+                return self.subscriptTail(node);
             }
             return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = name }));
         }

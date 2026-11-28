@@ -626,6 +626,11 @@ pub fn Binder(comptime config: types.Config) type {
             read_table: ?usize = null,
             /// An expanded view's row type (whole-row references; records lane).
             row_type: u32 = 0,
+            /// The FROM item has an alias, and the schema of the table or
+            /// view it names (0: none): `schema.table.column` matches an
+            /// unaliased relation of that schema only (B11 wave 5).
+            aliased: bool = false,
+            namespace: u32 = 0,
         };
 
         /// USING column merged from the relations joined before `right`.
@@ -5515,7 +5520,10 @@ pub fn Binder(comptime config: types.Config) type {
             out.inferred = conflict.constraint == null and conflict.column_count == 0;
             if (conflict.action != .update) return;
             var scope = tableScope(context, index);
-            if (table_alias) |name| scope.rels[0].name = toName(context, name);
+            if (table_alias) |name| {
+                scope.rels[0].name = toName(context, name);
+                scope.rels[0].aliased = true;
+            }
             // EXCLUDED is an ordinary relation name: an unqualified column
             // present in both is ambiguous (42702), as in PostgreSQL.
             scope.rels[1] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
@@ -7729,13 +7737,16 @@ pub fn Binder(comptime config: types.Config) type {
             const reference = from orelse return .{};
             const index = try readableTable(context, try resolveQualified(context, reference.schema, reference.name));
             var out = tableScope(context, index);
-            if (reference.alias) |alias| out.rels[0].name = toName(context, alias);
+            if (reference.alias) |alias| {
+                out.rels[0].name = toName(context, alias);
+                out.rels[0].aliased = true;
+            }
             return out;
         }
 
         fn tableScope(context: *const Context, index: usize) Scope {
             var out: Scope = .{ .rel_count = 1 };
-            out.rels[0] = .{ .table = index, .name = context.tables[index].name };
+            out.rels[0] = .{ .table = index, .name = context.tables[index].name, .namespace = context.tables[index].namespace };
             return out;
         }
 
@@ -7764,7 +7775,10 @@ pub fn Binder(comptime config: types.Config) type {
             var out: Returning = .{ .output = list.output };
             if (list.count == 0) return out;
             var scope = tableScope(context, index);
-            if (table_alias) |name| scope.rels[0].name = toName(context, name);
+            if (table_alias) |name| {
+                scope.rels[0].name = toName(context, name);
+                scope.rels[0].aliased = true;
+            }
             const entry = &context.tables[index];
             if (list.output and (context.dialect != .tds or context.nested_dml or entry.relkind != 'r')) return error.UnsupportedStatement;
             for (list.targets[0..list.count]) |*target| {
@@ -9293,16 +9307,38 @@ pub fn Binder(comptime config: types.Config) type {
             return bound;
         }
 
+        /// `schema.table.column` (B11 wave 5): the relation must be an
+        /// unaliased table, view or system view of that schema, as
+        /// PostgreSQL's scanNameSpaceForRelid (else 42P01).
+        fn relationInSchema(context: *const Context, rel: *const Relation, schema: ast.Ident) bool {
+            if (rel.aliased) return false;
+            const name = toName(context, schema);
+            if (rel.view) |view| return catalog.findView(name.slice(), @tagName(view)) == view;
+            if (rel.namespace == 0) return false;
+            const namespace = namespaceOf(context, name.slice()) catch return false;
+            return namespace == rel.namespace;
+        }
+
         fn resolveColumn(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             const wanted = toName(context, n.name);
             const qualifier: ?V.Name = if (n.qualifier.len != 0) toName(context, n.qualifier) else null;
-            if (context.variables) |variables| if (try resolveVariable(context, scope, variables, n, wanted, qualifier)) return;
+            const schema = ast.columnSchema(n);
+            if (context.variables) |variables| if (schema == null) if (try resolveVariable(context, scope, variables, n, wanted, qualifier)) return;
             var current: ?*const Scope = scope;
             var level: u8 = 0;
             while (current) |s| {
                 defer {
                     current = s.parent;
                     level += 1;
+                }
+                if (schema) |named| {
+                    for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                        if (!types.same(rel.name.slice(), qualifier.?.slice()) or !relationInSchema(context, rel, named)) continue;
+                        const column = selectableColumn(context, rel, wanted.slice(), true) orelse return error.ColumnNotFound;
+                        try opaqueColumn(context, scope, rel, column);
+                        return bindColumn(context, scope, n, s, level, index, column);
+                    }
+                    continue;
                 }
                 if (qualifier) |q| {
                     // A USING join alias names the join's merged columns
@@ -9476,8 +9512,52 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// `(a, b) IN (SELECT x, y ...)`, `= ANY` and `<> ALL` (B11 wave
+        /// 5): each field compares with its own output column, typed like
+        /// a one-column IN; `column` keeps the field count. The subquery
+        /// width must match (42601). Ordering operators stay 0A000.
+        fn typeRowInSubquery(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            const plans = context.plans orelse return error.UnsupportedStatement;
+            if (n.op != .eq) return error.UnsupportedStatement;
+            try bindRowFields(context, scope, n.a);
+            const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            n.integer = plan_id;
+            var fields: usize = 0;
+            var item = context.node(n.a).b;
+            while (item != none) : (item = context.node(item).next) fields += 1;
+            if (fields == 0 or fields != plans.items[plan_id].count) return error.Syntax;
+            var previous: u16 = none;
+            var field = context.node(n.a).b;
+            var column: usize = 0;
+            while (field != none) : (column += 1) {
+                const next = context.node(field).next;
+                if (plans.items[plan_id].tys[column] == .unknown) try castColumn(context, plan_id, column, .text);
+                const left = context.node(field).ty;
+                const right = plans.items[plan_id].tys[column];
+                if (left == .json or right == .json) return error.UndefinedFunction;
+                var bound = field;
+                if (left == .unknown) {
+                    try coerce(context, field, right);
+                } else if (left != right and !(value.integral(left) and value.integral(right))) {
+                    const target = value.comparisonType(left, right) orelse return error.UndefinedFunction;
+                    context.node(field).next = none;
+                    bound = try convert(context, field, target, -1, .implicit);
+                    context.node(bound).next = next;
+                    try castColumn(context, plan_id, column, target);
+                }
+                if (previous == none) context.node(n.a).b = bound else context.node(previous).next = bound;
+                try context.pool.raise(n.a, bound);
+                previous = bound;
+                field = next;
+            }
+            n.column = @intCast(fields);
+            n.ty = .boolean;
+            n.constant = false;
+        }
+
         fn typeSubquery(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
+            if (n.kind == .in_subquery and context.node(n.a).kind == .row_constructor) return typeRowInSubquery(context, scope, n);
             if (n.kind == .in_subquery) try typeExpr(context, scope, n.a);
             const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
             n.integer = plan_id;
@@ -11785,6 +11865,15 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
                 if (item.alias) |alias| rel.name = toName(context, alias);
+                // An expanded view or family keeps its own name as an alias.
+                rel.aliased = if (item.alias) |alias| alias.span.start != item.name.span.start or alias.span.len != item.name.span.len else false;
+                if (rel.table) |table| {
+                    rel.namespace = context.tables[table].namespace;
+                } else if (item.view and item.query != none) {
+                    if (resolveRelation(context, item.schema, item.name)) |found| {
+                        if (found.kind != 'S') rel.namespace = context.tables[found.slot].namespace;
+                    } else |_| {}
+                }
                 if (item.sample_method != 0) {
                     try bindSample(context, parent, env, item, &rel, &source);
                     if (plans.items[rel.plan].correlated) plans.items[id].correlated = true;
@@ -12938,7 +13027,10 @@ pub fn Binder(comptime config: types.Config) type {
                     var scope = tableScope(context, index);
                     // A family member keeps the name the statement used.
                     if (family) scope.rels[0].name = toName(context, update.table);
-                    if (update.alias) |alias| scope.rels[0].name = toName(context, alias);
+                    if (update.alias) |alias| {
+                        scope.rels[0].name = toName(context, alias);
+                        scope.rels[0].aliased = true;
+                    }
                     // An inheritance parent's UPDATE reaches its children
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
@@ -12976,7 +13068,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, delete.schema, delete.table), family);
                     var scope = tableScope(context, index);
                     if (family) scope.rels[0].name = toName(context, delete.table);
-                    if (delete.alias) |alias| scope.rels[0].name = toName(context, alias);
+                    if (delete.alias) |alias| {
+                        scope.rels[0].name = toName(context, alias);
+                        scope.rels[0].aliased = true;
+                    }
                     if (!family and !delete.only and hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement;
                     var out: Delete = .{ .table = index, .where = none, .key = none };
                     if (delete.using != none) try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
@@ -14689,7 +14784,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// base item had one.
         pub fn bindViewCheck(context: *const Context, id: u16, table: usize, alias: ?ast.Ident) Error!u16 {
             var scope = tableScope(context, table);
-            if (alias) |name| scope.rels[0].name = toName(context, name);
+            if (alias) |name| {
+                scope.rels[0].name = toName(context, name);
+                scope.rels[0].aliased = true;
+            }
             try typeExpr(context, &scope, id);
             try booleanArgument(context, id);
             return id;
@@ -14877,7 +14975,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (entry.primary_column) |key| if (entry.columns[key].default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
             var scope = tableScope(context, index);
-            if (merge.table.alias) |alias| scope.rels[0].name = toName(context, alias);
+            if (merge.table.alias) |alias| {
+                scope.rels[0].name = toName(context, alias);
+                scope.rels[0].aliased = true;
+            }
             var out: Merge = .{ .table = index, .source = none, .on = none };
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);

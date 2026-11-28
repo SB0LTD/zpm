@@ -4036,9 +4036,9 @@ pub fn Database(comptime config: Config) type {
                 self.outcome.mysql_insert_id = if (tx.mysql_first_generated != 0) tx.mysql_first_generated else tx.mysql_explicit_insert_id;
             }
             switch (bound.*) {
-                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.rows.len, snap.cid),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.rows.len, snap.cid),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.rows.len, snap.cid),
+                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.rows.len, snap),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.rows.len, snap),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.rows.len, snap),
                 else => {},
             }
         }
@@ -4154,8 +4154,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.rows.len, snap.cid),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.rows.len, snap.cid),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.rows.len, snap),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.rows.len, snap),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -4451,7 +4451,8 @@ pub fn Database(comptime config: Config) type {
         /// The statement's write slice survives a park, so a resumed
         /// statement emits every row exactly once. Every value is computed
         /// into the workspace first; a failure leaves the result untouched.
-        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_capacity: usize, cid: u32) Error!void {
+        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_capacity: usize, snap: Snapshot) Error!void {
+            const cid = snap.cid;
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
             // inside the CALL / DO statement's subtransaction).
@@ -4464,10 +4465,15 @@ pub fn Database(comptime config: Config) type {
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
             if (count > result_capacity) return error.RowCapacity;
             const work = &self.workspace.query;
-            if (fresh) X.resetWork(work);
+            var ctx = self.evalContext(source);
+            // Subqueries in RETURNING (B11 wave 5) read the statement
+            // snapshot: the rows the statement wrote are invisible to them.
+            var queries: X.StatementQueries = .{};
+            if (!list.output and self.returningQueries(list)) {
+                self.statementQueries(&queries, source, snap, fresh, &ctx);
+            } else if (fresh) X.resetWork(work);
             const width = list.count;
             const base = try X.stageCells(work, count * width);
-            var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
             var cell_scratch: Cell = undefined;
             var row: usize = 0;
@@ -4493,6 +4499,21 @@ pub fn Database(comptime config: Config) type {
             @memcpy(returned.types[0..width], list.types[0..width]);
             @memcpy(returned.typmods[0..width], list.typmods[0..width]);
             self.outcome.returning = returned;
+        }
+
+        fn returningQueries(self: *const Self, list: *const B.Returning) bool {
+            for (list.targets[0..list.count]) |id| if (self.containsSubquery(id)) return true;
+            return false;
+        }
+
+        fn containsSubquery(self: *const Self, id: u16) bool {
+            if (id == ast.none) return false;
+            const n = &self.workspace.nodes.nodes[id];
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return true;
+            if (self.containsSubquery(n.a) or self.containsSubquery(n.c)) return true;
+            var item = n.b;
+            while (item != ast.none) : (item = self.workspace.nodes.nodes[item].next) if (self.containsSubquery(item)) return true;
+            return false;
         }
 
         fn rowWrite(kind: anytype) bool {
@@ -18060,7 +18081,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The installed session's temporary schema (0: none yet).
-        fn ownTempNamespace(self: *const Self) u32 {
+        pub fn ownTempNamespace(self: *const Self) u32 {
             const state = self.currentSession();
             const index = self.tempSpaceOf(state.temp_namespace) orelse return 0;
             if (state.id == 0 or self.temp_spaces[index].session != state.id) return 0;
@@ -18068,7 +18089,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A temporary schema of another session (pg_is_other_temp_schema).
-        fn otherTempNamespace(self: *const Self, oid: u32) bool {
+        pub fn otherTempNamespace(self: *const Self, oid: u32) bool {
             return self.temporaryNamespace(oid) and oid != self.ownTempNamespace();
         }
 

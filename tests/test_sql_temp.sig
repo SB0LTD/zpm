@@ -859,11 +859,76 @@ fn checkpointAndCopy() !void {
     try expectRows(&restored, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
 }
 
+// ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
+
+const dml_scenario = [_]Step{
+        .{ 0, "CREATE TABLE r (id int PRIMARY KEY, v text, n int)", "C:CREATE TABLE" },
+        .{ 0, "CREATE TABLE s (id int, w text)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO s VALUES (1, 'one'), (2, 'two'), (2, 'deux'), (NULL, 'null')", "C:INSERT 0 4" },
+        .{ 0, "INSERT INTO r VALUES (1, 'a', 10), (2, 'b', 20) RETURNING id, (SELECT w FROM s WHERE s.id = r.id LIMIT 1) AS w", "T:id,w;1|one;2|two C:INSERT 0 2" },
+        .{ 0, "INSERT INTO r VALUES (3, 'c', 30) RETURNING (SELECT count(*) FROM s) AS c, (SELECT max(n) FROM r) AS m", "T:c,m;4|20 C:INSERT 0 1" },
+        .{ 0, "UPDATE r SET n = n + 1 WHERE id <= 2 RETURNING id, n, (SELECT count(*) FROM s WHERE s.id = r.id) AS c", "T:id,n,c;1|11|1;2|21|2 C:UPDATE 2" },
+        .{ 0, "UPDATE r SET v = 'x' WHERE id = 3 RETURNING id, (SELECT v FROM r WHERE id = 3) AS old_v, EXISTS (SELECT 1 FROM s WHERE s.id = r.id) AS e", "T:id,old_v,e;3|c|f C:UPDATE 1" },
+        .{ 0, "DELETE FROM r WHERE id = 3 RETURNING id, (SELECT count(*) FROM r) AS before_count, id IN (SELECT id FROM s) AS i", "T:id,before_count,i;3|3|\\N C:DELETE 1" },
+        .{ 0, "UPDATE r SET n = 0 WHERE id = 1 RETURNING (SELECT w FROM s WHERE s.id = 2)", "E:21000" },
+        .{ 0, "SELECT id, v, n FROM r ORDER BY id", "T:id,v,n;1|a|11;2|b|21 C:SELECT 2" },
+        .{ 0, "INSERT INTO r VALUES (4, 'd', 40) RETURNING (SELECT id FROM s)", "E:21000" },
+        .{ 0, "SELECT id, n FROM r ORDER BY id", "T:id,n;1|11;2|21 C:SELECT 2" },
+        .{ 0, "SELECT (1::bigint, 'a'::varchar) IN (SELECT id, v FROM r), (2.0, 'b') IN (SELECT id, v FROM r), (2, 'b') NOT IN (SELECT id, v FROM r)", "T:?column?,?column?,?column?;t|t|f C:SELECT 1" },
+        .{ 0, "SELECT id FROM r WHERE (id, 'one') IN (SELECT s.id, s.w FROM s) ORDER BY id", "T:id;1 C:SELECT 1" },
+        .{ 0, "SELECT id, (id, v) IN (SELECT s.id, s.w FROM s WHERE s.id = r.id) FROM r ORDER BY id", "T:id,?column?;1|f;2|f C:SELECT 2" },
+        .{ 0, "CREATE TABLE p (a int, b int)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO p VALUES (1, 1), (1, 2), (2, NULL), (NULL, 1), (3, 3)", "C:INSERT 0 5" },
+        .{ 0, "CREATE TABLE q (x int, y int)", "C:CREATE TABLE" },
+        .{ 0, "INSERT INTO q VALUES (1, 1), (2, 2), (NULL, 3), (3, NULL)", "C:INSERT 0 4" },
+        .{ 0, "SELECT a, b, (a, b) IN (SELECT x, y FROM q) AS in_q, (a, b) NOT IN (SELECT x, y FROM q) AS not_in_q FROM p ORDER BY a NULLS LAST, b NULLS LAST", "T:a,b,in_q,not_in_q;1|1|t|f;1|2|f|t;2|\\N|\\N|\\N;3|3|\\N|\\N;\\N|1|\\N|\\N C:SELECT 5" },
+        .{ 0, "SELECT a, b FROM p WHERE (a, b) IN (SELECT x, y FROM q) ORDER BY 1, 2", "T:a,b;1|1 C:SELECT 1" },
+        .{ 0, "SELECT a, b FROM p WHERE (a, b) NOT IN (SELECT x, y FROM q) ORDER BY 1, 2", "T:a,b;1|2 C:SELECT 1" },
+        .{ 0, "SELECT a, b FROM p WHERE (a, b) NOT IN (SELECT x, y FROM q WHERE x IS NOT NULL AND y IS NOT NULL) ORDER BY 1, 2", "T:a,b;1|2;3|3 C:SELECT 2" },
+        .{ 0, "SELECT (1, 2) IN (SELECT x, y FROM q WHERE false), (1, 2) NOT IN (SELECT x, y FROM q WHERE false)", "T:?column?,?column?;f|t C:SELECT 1" },
+        .{ 0, "SELECT (1, NULL) IN (SELECT 1, 2), (1, NULL) NOT IN (SELECT 1, 2), (1, NULL) IN (SELECT 2, 2), (1, NULL) NOT IN (SELECT 2, 2)", "T:?column?,?column?,?column?,?column?;\\N|\\N|f|t C:SELECT 1" },
+        .{ 0, "SELECT (1, 2) IN (SELECT x FROM q)", "E:42601" },
+        .{ 0, "SELECT (1, 2, 3) IN (SELECT x, y FROM q)", "E:42601" },
+        .{ 0, "SELECT 1 IN (SELECT x, y FROM q)", "E:42601" },
+        .{ 0, "SELECT (1, 'a') IN (SELECT x, y FROM q)", "E:22P02" },
+        .{ 0, "SELECT (1, 2) = ANY (SELECT x, y FROM q), (1, 2) <> ALL (SELECT x, y FROM q)", "T:?column?,?column?;f|t C:SELECT 1" },
+        .{ 0, "SELECT ROW(1, 1) IN (SELECT x, y FROM q)", "T:?column?;t C:SELECT 1" },
+        .{ 0, "UPDATE p SET b = 9 WHERE (a, b) IN (SELECT x, y FROM q)", "C:UPDATE 1" },
+        .{ 0, "WITH d AS (DELETE FROM p WHERE (a, b) NOT IN (SELECT x, y FROM q WHERE y IS NOT NULL) RETURNING a, b) SELECT a, b FROM d ORDER BY a, b", "T:a,b;1|2;1|9 C:SELECT 2" },
+        .{ 0, "SELECT a, b FROM p ORDER BY 1 NULLS LAST, 2 NULLS LAST", "T:a,b;2|\\N;3|3;\\N|1 C:SELECT 3" },
+        .{ 0, "SELECT public.p.a FROM p ORDER BY 1 LIMIT 1", "T:a;2 C:SELECT 1" },
+        .{ 0, "SELECT nosuch.p.a FROM p", "E:42P01" },
+        .{ 0, "SELECT pg_catalog.p.a FROM p", "E:42P01" },
+        .{ 0, "SELECT public.p.nosuch FROM p", "E:42703" },
+        .{ 0, "SELECT public.q.x FROM p", "E:42P01" },
+        .{ 0, "CREATE SCHEMA s2", "C:CREATE SCHEMA" },
+        .{ 0, "CREATE TABLE s2.p (a int)", "C:CREATE TABLE" },
+        .{ 0, "SELECT s2.p.a FROM p", "E:42P01" },
+        .{ 0, "SELECT public.p.a FROM s2.p", "E:42P01" },
+        .{ 0, "SELECT s2.p.a FROM s2.p", "T:a C:SELECT 0" },
+        .{ 0, "SELECT public.p.a, s2.p.a FROM public.p, s2.p", "T:a,a C:SELECT 0" },
+        .{ 0, "UPDATE p SET a = a WHERE nosuch.p.a = 1", "E:42P01" },
+        .{ 0, "SELECT p.a FROM p AS x", "E:42P01" },
+        .{ 0, "SELECT public.x.a FROM p AS x", "E:42P01" },
+};
+
+/// RETURNING subqueries read the statement snapshot (rows the statement
+/// writes are invisible to them), (a, b) [NOT] IN (SELECT x, y ...) has
+/// PostgreSQL's NULL semantics, and a schema.table.column reference must
+/// name the FROM item's schema (42P01).
+fn dmlGaps() !void {
+    try reset();
+    try steps(&dml_scenario);
+    try sameOnReplica("SELECT id, v, n FROM r ORDER BY id");
+    try sameOnReplica("SELECT a, b FROM p ORDER BY a, b");
+}
+
 pub fn main() !void {
     try temporaryScenario();
     try durabilityScenario();
     try otherSessions();
     try sessionEnd();
     try checkpointAndCopy();
+    try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

@@ -5902,6 +5902,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .exists_subquery => return .{ .boolean = list.count != 0 },
                     .in_subquery => {
+                        if (self.pool.nodes[n.a].kind == .row_constructor) return rowInRows(self, ctx, n, list);
                         const value = try E.eval(ctx, n.a);
                         if (list.count == 0) return .{ .boolean = n.negated };
                         // All currently admitted comparison operators are
@@ -5929,6 +5930,43 @@ pub fn Exec(comptime config: types.Config) type {
 
         fn std_assert(ok: bool) void {
             if (!ok) unreachable;
+        }
+
+        /// `(a, b) IN (SELECT x, y ...)` over the subquery's rows `list`
+        /// (B11 wave 5): a row matches when every field is equal; a row
+        /// with no unequal field and a NULL comparison is unknown. TRUE on
+        /// a match, else NULL when any row was unknown, else FALSE (NOT IN
+        /// and <> ALL negate it).
+        fn rowInRows(self: *Query, ctx: *const E.Context, n: *const ast.Node, list: List) Error!V.Cell {
+            if (list.count == 0) return .{ .boolean = n.negated };
+            const width: usize = n.column;
+            const left = try self.cells(width);
+            var item = self.pool.nodes[n.a].b;
+            var field: usize = 0;
+            while (item != none and field < width) : (field += 1) {
+                self.work.cells[left + field] = try E.eval(ctx, item);
+                item = self.pool.nodes[item].next;
+            }
+            var unknown = false;
+            for (self.handles(list)) |offset| {
+                try ctx.session.checkpoint();
+                const candidate = self.row(offset);
+                var unequal = false;
+                var row_unknown = false;
+                for (0..width) |column| {
+                    if (E.compareOp(.eq, &self.work.cells[left + column], &candidate[column])) |matched| {
+                        if (!matched) {
+                            unequal = true;
+                            break;
+                        }
+                    } else row_unknown = true;
+                }
+                if (unequal) continue;
+                if (!row_unknown) return .{ .boolean = !n.negated };
+                unknown = true;
+            }
+            if (unknown) return .null_value;
+            return .{ .boolean = n.negated };
         }
 
         /// Runs the plan `root` and writes its rows into `result`.

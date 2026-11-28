@@ -686,6 +686,20 @@ pub const AggregateInput = struct {
 /// Catalog qualifiers one statement may write (`catalog.schema.name`).
 pub const catalog_ref_capacity: usize = 8;
 
+/// The schema part of a `schema.table.column` reference (B11 wave 5): a
+/// column node keeps it in `text` (otherwise unused by column nodes), the
+/// quoted flag in the top bit of `len`.
+pub fn setColumnSchema(node: *Node, schema: Ident) void {
+    node.text = .{ .start = schema.span.start, .end = schema.span.start + schema.span.len, .len = schema.len | (if (schema.quoted) schema_quoted_bit else 0) };
+}
+
+const schema_quoted_bit: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+
+pub fn columnSchema(node: *const Node) ?Ident {
+    if (node.kind != .column or node.text.end <= node.text.start) return null;
+    return .{ .span = .{ .start = node.text.start, .len = node.text.end - node.text.start }, .quoted = node.text.len & schema_quoted_bit != 0, .len = node.text.len & ~schema_quoted_bit };
+}
+
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
