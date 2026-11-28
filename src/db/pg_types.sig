@@ -274,6 +274,8 @@ pub fn Types(comptime Result: type) type {
                         at += size;
                     }
                 },
+                // enum_send (domains lane): the label's bytes.
+                .enum_value => at = (Io.format(cell, false, session, out) catch return error.UnsupportedBinaryType).len,
                 // record_send (B11 wave 5, composite lane): the field count,
                 // then each field's type OID, length (-1 NULL) and binary.
                 .record => |*fields| {

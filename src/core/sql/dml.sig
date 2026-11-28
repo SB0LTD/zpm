@@ -39,6 +39,9 @@ pub fn Dml(comptime config: types.Config) type {
             }
             cell = Io.applyTypmod(cell, types.typeOfData(column.data_type), column.typmod) catch |err| return storeFailure(session, column, err);
             V.validate(column, &cell) catch |err| return storeFailure(session, column, err);
+            // A domain column's value passes the domain's constraints
+            // (CoerceToDomain; domains lane, B11 wave 6).
+            if (column.domain != 0) try value.checkDomain(session, column.domain, &cell);
             return cell;
         }
 
@@ -155,7 +158,13 @@ pub fn Dml(comptime config: types.Config) type {
         /// unlisted column or a DEFAULT item; NULL without one.
         fn defaultCell(ctx: *const E.Context, table: *const S.Table, derived: Derived, column: usize) Error!V.Cell {
             const id = derived.defaults[column];
-            if (id == none) return .null_value;
+            if (id == none) {
+                // A domain column without a DEFAULT takes the domain's
+                // (domains lane, B11 wave 6).
+                var cell: V.Cell = .null_value;
+                if (table.columns[column].domain != 0) _ = try value.domainDefault(ctx.session, table.columns[column].domain, &cell);
+                return cell;
+            }
             var sub = ctx.*;
             sub.source = table.columns[column].expression.slice();
             sub.row = null;
@@ -211,7 +220,12 @@ pub fn Dml(comptime config: types.Config) type {
         /// store() with a NULL kept for the NOT NULL check of the whole
         /// row (ExecConstraints names the first such column and the row).
         fn storeNullable(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
-            if (evaluated == .null_value) return .null_value;
+            if (evaluated == .null_value) {
+                // A domain's NOT NULL holds as the value is coerced
+                // (CoerceToDomain), before the row's pass (domains lane).
+                if (column.domain != 0) try value.checkDomain(session, column.domain, &evaluated);
+                return .null_value;
+            }
             return store(column, evaluated, session);
         }
 

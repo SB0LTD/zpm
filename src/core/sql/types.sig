@@ -304,6 +304,13 @@ pub const Config = struct {
     /// sequence slots with permanent relations.
     temp_relations: usize = 8,
     temp_sessions: usize = 8,
+    /// Index-key programs (B11 wave 6 planner, index_key.sig): ops of one
+    /// ordered index's compiled expression elements and the expression
+    /// elements one program covers. An index whose expressions need more
+    /// keeps them out of its order (the planner does not use them); no
+    /// statement fails.
+    index_key_ops: usize = 16,
+    index_key_expressions: usize = 2,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -662,6 +669,9 @@ pub const Error = error{
     /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
     /// wave 6, records lane).
     AmbiguousAlias,
+    /// SQLSTATE 55P04: an enum label this transaction added to an enum
+    /// type created before it (domains lane, B11 wave 6).
+    UnsafeNewEnumValueUsage,
     /// A PL/pgSQL RAISE of a SQLSTATE no engine error has (B11 wave 6,
     /// routines lane): the code is the database's raisedState().
     RaisedCondition,
@@ -737,6 +747,9 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // B11 wave 5 (composite lane): composite (row) values. The typmod holds
     // the composite type's OID, or -1 for an anonymous record.
     record,
+    // B11 wave 6 (domains lane): enum values. The typmod holds the enum
+    // type's OID.
+    enum_value,
     // B11 wave 6 (routines lane): refcursor, a portal name stored as text.
     refcursor, _ };
 
@@ -748,12 +761,28 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     macaddr8,
     lseg, line, path, polygon, circle,
     int4multirange, int8multirange, nummultirange, datemultirange, tsmultirange, tstzmultirange,
-    record, refcursor, _ };
+    record,
+    // B11 wave 6 (domains lane): enum values (typmod: the enum type's OID).
+    enum_value,
+    refcursor, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
 /// pg_type `record` (RECORDOID): anonymous composite values.
 pub const record_oid: u32 = 2249;
+/// pg_type `anyenum`: the identity enum values carry where no enum type
+/// names them (change records; domains lane).
+pub const anyenum_oid: u32 = 3500;
+
+/// An enum value (domains lane, B11 wave 6): its enum type and the
+/// label's immutable sort key (catalog_objects enum labels). Values of one
+/// type order by key; the label text comes from the catalog.
+pub const EnumValue = struct { type_oid: u32 = 0, key: u64 = 0 };
+
+/// An enum type's value type or its array type.
+pub fn enumType(ty: Type) bool {
+    return ty == .enum_value or elementType(ty) == .enum_value;
+}
 
 /// The type OID a record type and typmod report: the composite type's
 /// OID, or `record` for an anonymous record (composite lane, B11 wave 5).
@@ -947,6 +976,7 @@ pub fn dataTypeOf(ty: Type) DataType {
         .tsmultirange => .tsmultirange,
         .tstzmultirange => .tstzmultirange,
         .record => .record,
+        .enum_value => .enum_value,
         .refcursor => .refcursor,
         _ => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
@@ -1018,6 +1048,7 @@ pub fn typeOfData(data_type: DataType) Type {
         .tsmultirange => .tsmultirange,
         .tstzmultirange => .tstzmultirange,
         .record => .record,
+        .enum_value => .enum_value,
         .refcursor => .refcursor,
         _ => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
@@ -1051,8 +1082,9 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .interval => @import("interval_text.sig").validTypmod(typmod),
         .varchar, .bpchar => character.validTypmod(typmod),
         .bit, .varbit => bit_string.validTypmod(typmod),
-        // A composite column's typmod is its type's OID (composite lane).
-        .record => typmod > 0,
+        // A composite column's typmod is its type's OID (composite lane);
+        // so is an enum column's (domains lane).
+        .record, .enum_value => typmod > 0,
         else => typmod == -1,
     };
 }
@@ -1149,6 +1181,9 @@ fn baseInfo(data_type: DataType) TypeInfo {
         .tsmultirange => .{ .oid = 4533, .name = "tsmultirange", .len = -1, .category = 'R', .array = 6152, .alignment = 'd' },
         .tstzmultirange => .{ .oid = 4534, .name = "tstzmultirange", .len = -1, .category = 'R', .array = 6153, .alignment = 'd' },
         .record => .{ .oid = record_oid, .name = "record", .len = -1, .category = 'P', .array = record_array_oid, .alignment = 'd' },
+        // Enum values (domains lane): a pseudo identity; their enum type's
+        // OID is the typmod. Arrays of them have none either.
+        .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
         _ => .{ .oid = 0, .name = "", .len = -1, .category = 'A', .array = 0 },
     };
@@ -1248,6 +1283,7 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .tsmultirange => "tsmultirange",
         .tstzmultirange => "tstzmultirange",
         .record => "record",
+        .enum_value => "anyenum",
         .refcursor => "refcursor",
         _ => "",
     };
@@ -1307,6 +1343,7 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .circle => "circle_in",
         .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => "multirange_in",
         .record => "record_in",
+        .enum_value => "enum_in",
         .refcursor => "textin",
         _ => "array_in",
     };
@@ -1341,7 +1378,7 @@ pub fn typeByCatalogName(name: []const u8) ?DataType {
     const base = if (array) name[1..] else name;
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
-        if (data_type != .mysql_bigint_unsigned and same(base, typeInfo(data_type).name)) {
+        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and same(base, typeInfo(data_type).name)) {
             return if (array) arrayData(data_type) else data_type;
         }
     }
@@ -1384,6 +1421,8 @@ fn scalarByName(input: []const u8) ?DataType {
     for (aliases) |alias| if (same(name, alias.name)) return alias.data_type;
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
+        // anyenum is a pseudo-type, not a cast target (domains lane).
+        if (data_type == .enum_value) continue;
         if (same(name, typeInfo(data_type).name)) return data_type;
         // `_element`: the array type's typname.
         if (name.len > 1 and name[0] == '_' and same(name[1..], typeInfo(data_type).name)) return arrayData(data_type);
@@ -1457,7 +1496,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // DROP OWNED, REASSIGN OWNED.
     alter_view, alter_materialized_view, drop_owned, reassign_owned,
     // B11 wave 6 (records lane).
-    alter_type };
+    alter_type,
+    // B11 wave 6 (domains lane).
+    alter_domain };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -1596,7 +1637,9 @@ pub fn Values(comptime config: Config) type {
             // B11 wave-4 types-ext.
             macaddr8, geo, multirange,
             // B11 wave 5 (composite lane): record.sig layout.
-            record };
+            record,
+            // B11 wave 6 (domains lane): enum values.
+            enum_value };
 
         pub const Cell = union(CellTag) {
             null_value: void,
@@ -1653,6 +1696,8 @@ pub fn Values(comptime config: Config) type {
             multirange: Text,
             /// Composite (row) values (record.sig layout).
             record: Text,
+            /// Enum values: type and label sort key (domains lane).
+            enum_value: EnumValue,
         };
 
         /// Range values of these cells (range.sig).
@@ -1754,6 +1799,7 @@ pub fn Values(comptime config: Config) type {
                 .lseg, .line, .path, .polygon, .circle => .geo,
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => .multirange,
                 .record => .record,
+                .enum_value => .enum_value,
                 _ => .array,
             };
         }
@@ -1798,6 +1844,8 @@ pub fn Values(comptime config: Config) type {
                 .geo => |*value| bytesOrder(value.slice(), right.geo.slice()),
                 .multirange => |*value| Multiranges.compare(value.slice(), right.multirange.slice()),
                 .record => |*value| Records.compare(value.slice(), right.record.slice()),
+                // One enum type's labels order by their sort key.
+                .enum_value => |label| if (label.type_oid != right.enum_value.type_oid) order(u32, label.type_oid, right.enum_value.type_oid) else order(u64, label.key, right.enum_value.key),
                 .point => |value| geometric.comparePoints(value, right.point),
                 .box => |value| geometric.compareBoxes(value, right.box),
                 .xml => |*value| bytesOrder(value.slice(), right.xml.slice()),
@@ -1892,6 +1940,7 @@ pub fn Values(comptime config: Config) type {
                 },
                 .multirange => |*set| return wordHash(Multiranges.hash(set.slice()), tag),
                 .record => |*fields| return wordHash(Records.hash(fields.slice()), tag),
+                .enum_value => |label| return wordHash(label.key ^ (@as(u64, label.type_oid) *% 0x9e3779b97f4a7c15), tag),
                 .point => |point| {
                     mix(&code, tag);
                     mix(&code, @bitCast(normalFloat(point.x)));

@@ -422,8 +422,9 @@ fn shapes() !void {
         .{ "SELECT id FROM q WHERE b = 2 AND t = 'T1'", "Bitmap Heap Scan" },
         .{ "SELECT id FROM q WHERE b = 2 AND t > 'T'", "Bitmap Heap Scan" },
         .{ "SELECT id FROM q WHERE b = 2", "Select Plan" },
-        // Expression elements are outside the tree order: no lookup on them.
-        .{ "SELECT id FROM q WHERE lower(t) = 't1'", "Select Plan" },
+        // Expression elements are ordered by their key programs (wave 6
+        // planner): a lookup on lower(t) walks q_x.
+        .{ "SELECT id FROM q WHERE lower(t) = 't1'", "Bitmap Heap Scan" },
         .{ "SELECT id FROM q WHERE id > 100 AND a + 1 = 3", "Bitmap Heap Scan" },
     }) |case| {
         try explains(&with, case[0], case[1]);

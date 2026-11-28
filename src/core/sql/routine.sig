@@ -1762,6 +1762,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "object_not_in_prerequisite_state", .state = "55000", .err = error.ObjectNotInPrerequisiteState },
             .{ .name = "object_not_in_prerequisite_state", .state = "55000", .err = error.SequenceNotReady },
             .{ .name = "object_in_use", .state = "55006", .err = error.ObjectInUse },
+            .{ .name = "unsafe_new_enum_value_usage", .state = "55P04", .err = error.UnsafeNewEnumValueUsage },
             .{ .name = "lock_not_available", .state = "55P03", .err = error.LockNotAvailable },
             .{ .name = "query_canceled", .state = "57014", .err = error.QueryCanceled },
             .{ .name = "invalid_grant_operation", .state = "0LP01", .err = error.InvalidGrantOperation },
