@@ -350,4 +350,13 @@ pub const programs = [_]Program{
         .{ .source = "CREATE TABLE ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOP (a int);", .head = "N:SNOTICE,VNOTICE,C42622,Midentifier \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop\" will be truncated to \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk\";C:CREATE TABLE;Z:I", .rows = &.{} },
         .{ .source = "SELECT \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\"y\" FROM (SELECT 1 AS \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\") s;", .head = "N:SNOTICE,VNOTICE,C42622,Midentifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"y\" will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";T;C:SELECT 1;Z:I", .rows = &.{"1"} },
     } },
+    .{ .name = "roles", .statements = &.{
+        .{ .source = "CREATE ROLE w6m_dr;", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
+        .{ .source = "CREATE TABLE w6m_t (a int);", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
+        .{ .source = "ALTER TABLE w6m_t OWNER TO w6m_dr;", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
+        .{ .source = "DROP ROLE w6m_dr;", .fields = "SVCM", .head = "E:SERROR,VERROR,C2BP01,Mrole \"w6m_dr\" cannot be dropped because some objects depend on it,Downer of table w6m_t;Z:I", .rows = &.{} },
+        .{ .source = "DROP ROLE pg_monitor;", .head = "E:SERROR,VERROR,C2BP01,Mcannot drop role pg_monitor because it is required by the database system;Z:I", .rows = &.{} },
+        .{ .source = "DROP TABLE w6m_t;", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
+        .{ .source = "DROP ROLE w6m_dr;", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
+    } },
 };

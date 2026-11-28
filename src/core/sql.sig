@@ -7719,10 +7719,12 @@ pub fn Database(comptime config: Config) type {
                     }
                     return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{role_name.slice()}).raise();
                 };
-                if (oid == self.session.role or oid == self.session.session_role) return error.ObjectInUse;
+                if (oid == self.session.role) return self.raiseWith(error.ObjectInUse).message("current user cannot be dropped", .{}).raise();
+                if (oid == self.session.session_role) return self.raiseWith(error.ObjectInUse).message("session user cannot be dropped", .{}).raise();
                 // The bootstrap superuser and the predefined roles are
                 // required by the database system (2BP01).
-                if (oid == CO.bootstrap_role or CO.predefinedRole(oid)) return error.DependentObjects;
+                if (oid == CO.bootstrap_role or CO.predefinedRole(oid))
+                    return self.raiseWith(error.DependentObjects).message("cannot drop role {s} because it is required by the database system", .{objectName(source, ident).slice()}).raise();
                 if (!superuser and (actor & CO.role_createrole == 0 or self.catalog_objects.superuser(oid, snap) or !self.roleAdmin(self.session.role, oid, snap))) return error.InsufficientPrivilege;
                 if (std.mem.indexOfScalar(u32, roles[0..count], oid) != null) continue;
                 roles[count] = oid;
@@ -7745,7 +7747,7 @@ pub fn Database(comptime config: Config) type {
                     if (!referenced) continue;
                     if (routine.stamp.creatorOther(snap) orelse routine.stamp.deleterOther(snap)) |other| return self.objectPark(slot, other);
                     if (routine.stamp.visible(snap) != routine.stamp.visible(latest)) return error.SerializationFailure;
-                    if (routine.stamp.visible(snap)) return error.DependentObjects;
+                    if (routine.stamp.visible(snap)) return self.roleDependents(oid, snap);
                 }
                 for (&self.schemas) |*schema| {
                     if (!schema.live) continue;
@@ -7758,7 +7760,7 @@ pub fn Database(comptime config: Config) type {
                     const owned_before = owned_then and old != null and old.?.oid == schema.oid;
                     const owned_now = owned_latest and now != null and now.?.oid == schema.oid;
                     if (owned_before != owned_now) return error.SerializationFailure;
-                    if (owned_before) return error.DependentObjects;
+                    if (owned_before) return self.roleDependents(oid, snap);
                 }
                 for (&self.catalog_objects.items) |*o| {
                     const affected = (CO.userType(o.kind) or o.kind == .statistics or o.kind == .relation or o.kind == .large_object) and o.owner == oid or
@@ -7772,20 +7774,20 @@ pub fn Database(comptime config: Config) type {
                         .member => {
                             const removed = std.mem.indexOfScalar(u32, roles[0..count], o.target) != null or
                                 std.mem.indexOfScalar(u32, roles[0..count], o.grantee) != null;
-                            if (!removed and o.owner == oid) return error.DependentObjects;
+                            if (!removed and o.owner == oid) return self.roleDependents(oid, snap);
                         },
                         .comment => if (o.grantee == CO.class_authid and o.target == oid) {
                             writes += 1;
                         },
                         .role_settings => if (o.target == oid) { writes += 1; },
                         .acl, .schema_acl, .large_object_acl, .large_object_default_acl, .routine_default_acl, .builtin_routine_acl,
-                        .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return error.DependentObjects,
+                        .column_acl, .type_acl, .sequence_acl, .database_acl, .default_acl => if (o.grantee == oid or o.owner == oid) return self.roleDependents(oid, snap),
                         .policy => {
                             for (o.roleList()) |listed| {
-                                if (listed == oid) return error.DependentObjects;
+                                if (listed == oid) return self.roleDependents(oid, snap);
                             }
                         },
-                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object, .collation => if (o.owner == oid) return error.DependentObjects,
+                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object, .collation => if (o.owner == oid) return self.roleDependents(oid, snap),
                         else => {},
                     }
                 }
@@ -22377,6 +22379,13 @@ pub fn Database(comptime config: Config) type {
                 .notice => if (provider.notice) |sink| sink(provider.context, &item.state, item.message),
                 else => {},
             }
+        }
+
+        /// DropRole's 2BP01 for a role other objects depend on. (The DETAIL
+        /// listing them, `owner of table t` ..., is not built yet.)
+        noinline fn roleDependents(self: *Self, oid: u32, snap: Snapshot) Error {
+            const name = self.catalog_objects.roleName(oid, snap) orelse return error.DependentObjects;
+            return self.raiseWith(error.DependentObjects).message("role \"{s}\" cannot be dropped because some objects depend on it", .{name}).raise();
         }
 
         /// `relation "[schema.]name" does not exist` (42P01).

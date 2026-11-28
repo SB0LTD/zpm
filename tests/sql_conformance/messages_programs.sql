@@ -357,3 +357,14 @@ COMMIT;
 SELECT 1 AS abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz;
 CREATE TABLE ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOP (a int);
 SELECT "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx""y" FROM (SELECT 1 AS "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") s;
+
+-- program roles
+CREATE ROLE w6m_dr;
+CREATE TABLE w6m_t (a int);
+ALTER TABLE w6m_t OWNER TO w6m_dr;
+-- # The DETAIL lines (owner of table w6m_t ...) are not built yet.
+-- fields SVCM
+DROP ROLE w6m_dr;
+DROP ROLE pg_monitor;
+DROP TABLE w6m_t;
+DROP ROLE w6m_dr;
