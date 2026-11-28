@@ -897,6 +897,36 @@ fn temporaryRoutines() !void {
     try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
 }
 
+const proc_scenario = [_]Step{
+        // ON COMMIT actions at a COMMIT inside a procedure
+        .{ 0, "CREATE TABLE pc_log (step int, n int)", "C:CREATE TABLE" },
+        .{ 0, "CREATE TEMP TABLE pc_del (a int) ON COMMIT DELETE ROWS", "C:CREATE TABLE" },
+        .{ 0, "CREATE PROCEDURE pc_proc() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO pc_del VALUES (1); INSERT INTO pc_log SELECT 1, count(*) FROM pc_del; COMMIT; INSERT INTO pc_log SELECT 2, count(*) FROM pc_del; CREATE TEMP TABLE pc_drop (b int) ON COMMIT DROP; INSERT INTO pc_drop VALUES (2); INSERT INTO pc_log SELECT 3, count(*) FROM pc_drop; COMMIT; INSERT INTO pc_log SELECT 4, count(*) FROM pg_class WHERE relname = 'pc_drop'; INSERT INTO pc_del VALUES (5); END $$", "C:CREATE PROCEDURE" },
+        .{ 0, "CALL pc_proc()", "C:CALL" },
+        .{ 0, "SELECT step, n FROM pc_log ORDER BY step", "T:step,n;1|1;2|0;3|1;4|0 C:SELECT 4" },
+        .{ 0, "SELECT count(*) FROM pc_del", "T:count;0 C:SELECT 1" },
+        .{ 0, "SELECT * FROM pc_drop", "E:42P01" },
+        .{ 0, "CREATE PROCEDURE pc_late() LANGUAGE plpgsql AS $$ BEGIN CREATE TEMP TABLE pc_gone (c int) ON COMMIT DROP; COMMIT; INSERT INTO pc_gone VALUES (1); END $$", "C:CREATE PROCEDURE" },
+        .{ 0, "CALL pc_late()", "E:42P01" },
+        .{ 0, "SELECT count(*) FROM pg_class WHERE relname = 'pc_gone'", "T:count;0 C:SELECT 1" },
+        .{ 0, "CREATE INDEX pc_del_a ON pc_del (a)", "C:CREATE INDEX" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "INSERT INTO pc_del VALUES (3), (1), (2)", "C:INSERT 0 3" },
+        .{ 0, "SELECT a FROM pc_del WHERE a >= 2 ORDER BY a", "T:a;2;3 C:SELECT 2" },
+        .{ 0, "COMMIT", "C:COMMIT" },
+        .{ 0, "SELECT a FROM pc_del WHERE a >= 2 ORDER BY a", "T:a C:SELECT 0" },
+};
+
+/// ON COMMIT DELETE ROWS and DROP also run at a COMMIT inside a CALL (the
+/// store's statement transaction hook), and an index on a temporary table
+/// serves ordered reads; the replica sees the permanent rows only.
+fn procedureCommits() !void {
+    try reset();
+    try steps(&proc_scenario);
+    try sameOnReplica("SELECT step, n FROM pc_log ORDER BY step");
+    try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
+}
+
 // ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
 
 const dml_scenario = [_]Step{
@@ -968,6 +998,7 @@ pub fn main() !void {
     try sessionEnd();
     try checkpointAndCopy();
     try temporaryRoutines();
+    try procedureCommits();
     try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
