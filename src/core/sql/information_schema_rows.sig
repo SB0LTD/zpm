@@ -733,7 +733,7 @@ pub fn Rows(comptime config: types.Config) type {
                     // Temporary schemas (F531): the bootstrap superuser's;
                     // a session may always use its own.
                     for (&self.db.temp_spaces) |*space| {
-                        if (space.oid == 0 or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
+                        if (!self.db.temporarySchemaListed(space) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
                         try self.schemaRow(space.slice(), CO.bootstrap_role);
                     }
                 }
