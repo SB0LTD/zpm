@@ -580,7 +580,9 @@ pub fn Parser(comptime config: types.Config) type {
             user_type: ast.Ident = .{},
             user_type_schema: ast.Ident = .{},
             user_array: bool = false,
-            collation: u8 = 0,
+            /// COLLATE: a built-in OID, or a Pool.collation_names slot the
+            /// Database resolves (user collations; wave 6 collations lane).
+            collation: ast.CollateClause = .{},
             default: ?ast.Span = null,
             constraints: [ast.domain_constraints]DomainConstraintAt = undefined,
             count: usize = 0,
@@ -609,10 +611,10 @@ pub fn Parser(comptime config: types.Config) type {
                 var name: ?ast.Ident = null;
                 if (try self.takeWord("CONSTRAINT")) name = try self.identifier();
                 if (name == null and try self.takeRaw("collate")) {
-                    if (out.collation != 0) return error.Syntax;
+                    // PostgreSQL: multiple COLLATE clauses (42601).
+                    if (out.collation.state != .none) return error.Syntax;
                     const value = try self.collationName();
-                    if (value == collation_module.unknown) return error.UndefinedObject;
-                    if (value == collation_module.unsupported) return error.UnsupportedStatement;
+                    if (value.state == .unsupported) return error.UnsupportedStatement;
                     out.collation = value;
                     continue;
                 }
@@ -1388,14 +1390,20 @@ pub fn Parser(comptime config: types.Config) type {
         /// After `ALTER [COLUMN] c [SET DATA] TYPE`: the type, an optional
         /// COLLATE and an optional USING expression (ddl-alter, wave 5).
         fn alterColumnType(self: *Self, column: ast.Ident) Error!Ast.AlterAction {
-            // A user type: binding resolves a composite type (domain and
-            // enum columns stay 0A000), as CREATE TABLE's columnDef does.
+            // A user type: binding resolves a domain, enum or composite
+            // type, as CREATE TABLE's columnDef does.
             if (!typeWord(self.current) and !(try self.catalogTypeAhead()) and
                 (self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))) {
                 const named = try self.qualifiedName();
                 const array_of = try self.userArraySuffix();
                 if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
                 var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = if (array_of) types.arrayType(.record).? else .record, .user_type = named.name, .user_type_schema = named.schema orelse .{}, .user_array = array_of } };
+                // COLLATE: the binder checks the resolved type (a domain's
+                // value type) is collatable (42804; domains lane).
+                if (try self.takeRaw("collate")) {
+                    action.alter_type.collation = try self.collationName();
+                    if (action.alter_type.collation.state == .unsupported) return error.UnsupportedStatement;
+                }
                 if (try self.takeRaw("using")) {
                     const start = self.tokenStart();
                     _ = try self.expression();

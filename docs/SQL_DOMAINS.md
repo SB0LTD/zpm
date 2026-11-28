@@ -53,6 +53,17 @@ record on a replica.
   column_domain_usage, domain_udt_usage and column_udt_usage.
 - **USAGE**: a domain or enum column (an array column: its element type)
   needs USAGE on its type (42501); casts need none, as in PostgreSQL.
+- **Collations** (with the wave-6 collations lane): COLLATE names a
+  built-in or user collation (42704 for none, 42804 on a non-collatable
+  base, two clauses 42601); "default" is the base type's. A domain over a
+  domain keeps its base's collation. A domain column's collation is the
+  domain's unless its own COLLATE names another, and it takes part in
+  derivation as the column's (implicit). A cast to a domain with a
+  non-default collation gives that collation (implicit) unless the input's
+  is explicit, as parse_collate.c. DROP COLLATION finds domains whose
+  collation or DEFAULT names it (CASCADE: DROP DOMAIN ... CASCADE) and
+  domain CHECK constraints naming it (CASCADE: the constraint alone);
+  RESTRICT is 2BP01. Replay checks a domain's user collation is live.
 
 ## Enums
 

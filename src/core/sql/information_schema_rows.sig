@@ -2040,7 +2040,9 @@ pub fn Rows(comptime config: types.Config) type {
                     const data_type = types.dataTypeOf(o.domain.base);
                     const typmod = o.domain.base_typmod;
                     const facts = !udt.user_defined;
-                    const collation_name: ?[]const u8 = if (o.domain.collation != 0) collation.nameOfOid(o.domain.collation) else null;
+                    // A built-in or user collation (wave 6 collations).
+                    const stored = if (o.domain.collation != 0) self.storedCollation(o.domain.collation) else null;
+                    const collation_name: ?[]const u8 = if (stored) |pair| pair[1] else null;
                     const DbType = @typeInfo(Db).pointer.child;
                     var column: V.Column = .{ .data_type = data_type, .typmod = typmod };
                     const default_text = o.domainDefault();
@@ -2053,7 +2055,7 @@ pub fn Rows(comptime config: types.Config) type {
                         optionalInt(if (facts) charMaxLength(data_type, typmod) else null), optionalInt(if (facts) charOctetLength(data_type, typmod) else null),
                         .null_value,                                          .null_value,
                         .null_value,                                          if (collation_name != null) try self.catalogName() else .null_value,
-                        if (collation_name != null) try static("pg_catalog") else .null_value, try self.optionalText(collation_name),
+                        if (stored) |pair| try self.text(pair[0]) else .null_value, try self.optionalText(collation_name),
                         optionalInt(if (facts) numericPrecision(data_type, typmod) else null), optionalInt(if (facts) numericRadix(data_type) else null),
                         optionalInt(if (facts) numericScale(data_type, typmod) else null), optionalInt(if (facts) datetimePrecision(data_type, typmod) else null),
                         .null_value,                                          .null_value,

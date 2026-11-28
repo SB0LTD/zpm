@@ -7497,6 +7497,17 @@ pub fn Database(comptime config: Config) type {
             defer poolRestore(pool, mark);
             const parsed = try P.parseDomainAt(source, create.body.start, create.body.start + create.body.len, pool);
             const definition = &parsed;
+            // COLLATE: a built-in, or a user collation resolved while the
+            // parse's collation names are in the pool (42704 for none).
+            const collation_oid: u32 = switch (definition.collation.state) {
+                .none => collation.none_oid,
+                .explicit => definition.collation.value,
+                .pending => blk: {
+                    const context = self.bindContext(source, .standard, snap);
+                    break :blk try B.resolveCollationName(&context, definition.collation.value);
+                },
+                else => return error.UnsupportedStatement,
+            };
             var object: O.Object = .{ .kind = .domain };
             object.domain = .{ .version = 2 };
             var default_text: []const u8 = if (definition.default) |span| span.slice(source) else "";
@@ -7545,10 +7556,11 @@ pub fn Database(comptime config: Config) type {
                 // USAGE on the base type (DefineDomain's aclcheck, 42501).
                 try self.needTypeUsage(base.oid, snap);
             }
-            if (definition.collation != 0) {
-                // Collations need a collatable base (42804).
+            if (definition.collation.state != .none) {
+                // Collations need a collatable base (42804); "default" is
+                // the base type's (typcollation 100, stored as 0).
                 if (!collation.collatable(object.domain.base)) return error.TypeMismatch;
-                object.domain.collation = collation.oidOf(definition.collation);
+                object.domain.collation = if (collation_oid == collation.default_oid) 0 else collation_oid;
             }
             // NULL / NOT NULL as DefineDomain: NULL after NOT NULL (or NOT
             // NULL after NULL) is 42601, NOT NULL twice 42P17.
@@ -8750,10 +8762,13 @@ pub fn Database(comptime config: Config) type {
         /// A dependent of a user collation being dropped (pg_depend's
         /// entries for it): a view or materialized view whose query names
         /// it, a column that uses it, a generated column, a column default,
-        /// a CHECK constraint or an index whose expression names it.
+        /// a CHECK constraint or an index whose expression names it; a
+        /// domain whose collation it is or whose DEFAULT names it, and a
+        /// domain CHECK constraint naming it (domains lane; `item` the
+        /// catalog object).
         const CollationDependent = struct {
-            kind: enum { view, column, generated, default, check, index },
-            table: usize,
+            kind: enum { view, column, generated, default, check, index, domain, domain_check },
+            table: usize = 0,
             item: usize = 0,
         };
 
@@ -8788,6 +8803,23 @@ pub fn Database(comptime config: Config) type {
                         try self.textUsesCollation(slot, index.predicate.slice(), false, oid, snap)) return .{ .kind = .index, .table = found.slot, .item = position };
                 }
             }
+            return self.domainCollationDependent(slot, oid, snap);
+        }
+
+        /// Domains depending on collation `oid` (domains lane): the type
+        /// through its collation or DEFAULT, a CHECK constraint through its
+        /// expression. Version-1 domains name no collations.
+        noinline fn domainCollationDependent(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!?CollationDependent {
+            for (&self.catalog_objects.items, 0..) |*object, index| {
+                if (!O.visible(object, snap)) continue;
+                switch (object.kind) {
+                    .domain => if (object.domain.version != 1 and (object.domain.collation == oid or
+                        try self.textUsesCollation(slot, object.domainDefault(), false, oid, snap))) return .{ .kind = .domain, .item = index },
+                    .domain_constraint => if (object.flags & CO.domain_constraint_not_null == 0 and
+                        try self.textUsesCollation(slot, object.textSlice(), false, oid, snap)) return .{ .kind = .domain_check, .item = index },
+                    else => {},
+                }
+            }
             return null;
         }
 
@@ -8799,11 +8831,23 @@ pub fn Database(comptime config: Config) type {
             var current = snap;
             current.csn = self.csn;
             var rounds: usize = 0;
-            while (rounds <= config.tables * (config.columns + config.table_constraints + config.table_indexes)) : (rounds += 1) {
+            while (rounds <= config.tables * (config.columns + config.table_constraints + config.table_indexes) + config.catalog_objects) : (rounds += 1) {
                 const dependent = (try self.collationDependent(slot, oid, current)) orelse return;
                 if (!cascade) return error.DependentObjects;
                 const table = &self.tables[dependent.table];
                 switch (dependent.kind) {
+                    // DROP DOMAIN ... CASCADE drops the domains and columns
+                    // over it; a CHECK goes alone (domains lane).
+                    .domain => {
+                        const object = &self.catalog_objects.items[dependent.item];
+                        try self.collationCommand(slot, &.{ "DROP DOMAIN ", null, " CASCADE" }, &.{object.name.slice()}, object.target);
+                    },
+                    .domain_check => {
+                        const constraint = &self.catalog_objects.items[dependent.item];
+                        const domain_index = self.catalog_objects.byOid(.domain, constraint.target, current) orelse return error.UnsupportedStatement;
+                        const domain = &self.catalog_objects.items[domain_index];
+                        try self.collationCommand(slot, &.{ "ALTER DOMAIN ", null, " DROP CONSTRAINT ", null }, &.{ domain.name.slice(), constraint.name.slice() }, domain.target);
+                    },
                     .view => _ = try self.dropTable(slot, dependent.table, true, current),
                     .column, .generated => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " DROP COLUMN ", null, " CASCADE" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),
                     .default => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " ALTER COLUMN ", null, " DROP DEFAULT" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),

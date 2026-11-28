@@ -469,6 +469,71 @@ fn usage() !void {
     try run("RESET ROLE");
 }
 
+// ---- collations (wave 6 collations lane) --------------------------------------
+
+fn collations() !void {
+    reset();
+    try run("CREATE COLLATION mycoll (provider = libc, locale = 'C')");
+    try run("CREATE DOMAIN dc AS TEXT COLLATE \"C\"");
+    try run("CREATE DOMAIN du AS TEXT COLLATE mycoll");
+    try run("CREATE DOMAIN dd AS TEXT COLLATE \"default\"");
+    try rejects("CREATE DOMAIN di AS INT COLLATE \"C\"", error.TypeMismatch);
+    try rejects("CREATE DOMAIN dx AS TEXT COLLATE nosuch", error.UndefinedObject);
+    try run("CREATE DOMAIN dp AS TEXT COLLATE public.mycoll");
+    try run("CREATE DOMAIN d2 AS du");
+    try rejects("CREATE DOMAIN d3 AS TEXT COLLATE \"C\" COLLATE \"POSIX\"", error.Syntax);
+    try expect("SELECT typname, collname FROM pg_type t LEFT JOIN pg_collation c ON c.oid = t.typcollation WHERE typname IN ('dc','du','dd','dp','d2','_dc','_du') ORDER BY 1",
+        "_dc|C;_du|mycoll;d2|mycoll;dc|C;dd|default;dp|mycoll;du|mycoll");
+    // A domain column takes the domain's collation unless COLLATE names one.
+    try run("CREATE TABLE t(a dc, b du, c d2, e dd COLLATE \"C\", f du COLLATE \"default\", g dc[])");
+    try expect("SELECT attname, collname FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum",
+        "a|C;b|mycoll;c|mycoll;e|C;f|default;g|C");
+    try expect("SELECT column_name, collation_name, domain_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
+        "a|C|dc;b|mycoll|du;c|mycoll|d2;e|C|dd;f|NULL|du;g|C|NULL");
+    try rejects("CREATE TABLE tk(a dc COLLATE nosuch)", error.UndefinedObject);
+    // CoerceToDomain: the domain's non-default collation unless the input's
+    // is explicit.
+    try expect("SELECT collation for ('x'::dc), collation for ('x'::du), collation for ('x'::d2), collation for ('x'::dd), collation for (('x' COLLATE \"POSIX\")::dd), collation for (('x' COLLATE \"POSIX\")::dc)",
+        "\"C\"|mycoll|mycoll|\"default\"|\"POSIX\"|\"POSIX\"");
+    try run("INSERT INTO t VALUES ('b', 'b', 'b', 'b', 'b', NULL), ('A', 'A', 'A', 'A', 'A', NULL)");
+    try expect("SELECT collation for (a), collation for (b), collation for (c), collation for (e), collation for (f) FROM t LIMIT 1", "\"C\"|mycoll|mycoll|\"C\"|\"default\"");
+    try expect("SELECT a FROM t WHERE a < 'a' ORDER BY a", "A");
+    try rejects("SELECT a = b FROM t LIMIT 1", error.IndeterminateCollation);
+    try rejects("SELECT a || b FROM t ORDER BY 1", error.CollationMismatch);
+    try run("CREATE TABLE tv(a TEXT)");
+    try run("ALTER TABLE tv ALTER COLUMN a TYPE du");
+    try run("ALTER TABLE tv ALTER COLUMN a TYPE dc COLLATE \"POSIX\"");
+    try run("ALTER TABLE tv ADD COLUMN b du");
+    try expect("SELECT attname, collname FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation WHERE attrelid = 'tv'::regclass AND attnum > 0 ORDER BY attnum", "a|POSIX;b|mycoll");
+    try expect("SELECT domain_name, collation_name FROM information_schema.domains WHERE domain_name IN ('dc','du','dd','d2') ORDER BY 1", "d2|mycoll;dc|C;dd|NULL;du|mycoll");
+    // DROP COLLATION: domains depend on their collation (2BP01); CASCADE
+    // drops them, the domains over them and their columns.
+    try rejects("DROP COLLATION mycoll", error.DependentObjects);
+    try rejects("DROP COLLATION mycoll RESTRICT", error.DependentObjects);
+    try run("CREATE TABLE tw(z INT, w du)");
+    try run("DROP COLLATION mycoll CASCADE");
+    try expect("SELECT typname FROM pg_type WHERE typname IN ('du','d2','dp','_du') ORDER BY 1", "");
+    try expect("SELECT c.relname, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN ('t', 'tv', 'tw') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, a.attnum",
+        "t|a;t|e;t|g;tv|a;tw|z");
+    try sameState(&.{ "SELECT a, e FROM t ORDER BY a", "SELECT typname FROM pg_type WHERE typname IN ('dc','dd','_dc') ORDER BY 1" });
+
+    // A domain DEFAULT naming the collation drops the domain; a domain
+    // CHECK naming it drops the constraint.
+    reset();
+    try run("CREATE COLLATION mycoll (provider = libc, locale = 'C')");
+    try run("CREATE DOMAIN dk AS TEXT CONSTRAINT kc CHECK (VALUE COLLATE mycoll > 'a')");
+    try run("CREATE DOMAIN df AS TEXT DEFAULT 'x' COLLATE mycoll");
+    try run("CREATE DOMAIN dn AS TEXT");
+    try run("ALTER DOMAIN dn ADD CONSTRAINT nc CHECK (VALUE < 'z' COLLATE mycoll) NOT VALID");
+    try run("CREATE TABLE t(a dk, b df, c dn, d INT)");
+    try rejects("DROP COLLATION mycoll", error.DependentObjects);
+    try run("DROP COLLATION mycoll CASCADE");
+    try expect("SELECT typname FROM pg_type WHERE typname IN ('dk','df','dn') ORDER BY 1", "dk;dn");
+    try expect("SELECT conname FROM pg_constraint WHERE contypid IN ('dk'::regtype, 'dn'::regtype)", "");
+    try expect("SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum", "a;c;d");
+    try sameState(&.{"SELECT typname FROM pg_type WHERE typname IN ('dk','dn') ORDER BY 1"});
+}
+
 // ---- crafted records ----------------------------------------------------------
 
 fn rejectRecord(bytes: []const u8, wanted: anyerror) !void {
@@ -652,6 +717,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "enums", .run = &enums },
         .{ .name = "arrays", .run = &arrays },
         .{ .name = "usage", .run = &usage },
+        .{ .name = "collations", .run = &collations },
         .{ .name = "crafted records", .run = &craftedRecords },
         .{ .name = "wire", .run = &wireContracts },
     };

@@ -3388,8 +3388,9 @@ pub fn Objects(comptime config: types.Config) type {
             acl_columns: u16 = 0,
             /// A default_acl row's objtype (privileges lane, wave 6).
             default_objtype: u8 = 0,
-            /// A version-2 domain's base type (domains lane).
+            /// A version-2 domain's base type and collation (domains lane).
             base_oid: u32 = 0,
+            collation: u32 = 0,
         };
 
         pub const Overlay = struct {
@@ -3408,7 +3409,10 @@ pub fn Objects(comptime config: types.Config) type {
                 if (o.kind == .statistics) out.last_statistics_column = o.text[o.text_len - 1];
                 if (o.kind == .column_acl) out.acl_columns = o.text_len / 2;
                 if (o.kind == .default_acl) out.default_objtype = if (o.oid >= first_oid) o.text[0] else @intCast(o.oid);
-                if (o.kind == .domain and o.domain.version != 1) out.base_oid = o.domain.base_oid;
+                if (o.kind == .domain and o.domain.version != 1) {
+                    out.base_oid = o.domain.base_oid;
+                    out.collation = o.domain.collation;
+                }
                 if (userType(o.kind)) {
                     const name = o.arrayName();
                     out.array_name.len = name.len;
@@ -3691,6 +3695,8 @@ pub fn Objects(comptime config: types.Config) type {
                         // A version-2 domain's user base type (domains lane).
                         if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or
                             (!self.typeLive(v.base_oid) and !(v.base_oid > first_oid and self.typeLive(v.base_oid - 1))))) return error.ChangeRecordConflict;
+                        // Its user collation (wave 6 collations).
+                        if (v.kind == .domain and v.collation >= first_oid and !self.collationLive(v.collation)) return error.ChangeRecordConflict;
                     },
                     .domain_constraint => if (!self.liveOid(.domain, target)) return error.ChangeRecordConflict,
                     .comment => {

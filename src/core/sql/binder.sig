@@ -6144,6 +6144,24 @@ pub fn Binder(comptime config: types.Config) type {
                 n.collation = collation.typeCollation(n.ty);
                 n.collation_state = if (n.collation == collation.none_oid) .none else .implicit;
             }
+            // CoerceToDomain (domains lane): a domain's non-default
+            // collation is the result's (implicit) unless the input's is
+            // explicit, as parse_collate.c.
+            if (n.kind == .cast and n.domain_cast and n.nominal != 0 and merged.state != .explicit and collation.collatable(n.ty)) {
+                const domain_collation = domainCollation(context, if (n.nominal_array) n.nominal - 1 else n.nominal);
+                if (domain_collation != 0) {
+                    n.collation = domain_collation;
+                    n.collation_state = .implicit;
+                }
+            }
+        }
+
+        /// A version-2 domain's collation (0: its base type's).
+        fn domainCollation(context: *const Context, oid: u32) u32 {
+            const objects = compositeCatalog(context) orelse return 0;
+            const index = objects.byOid(.domain, oid, context.snapshot) orelse return 0;
+            const domain = &objects.items[index].domain;
+            return if (domain.version == 1) 0 else domain.collation;
         }
 
         /// A conversion node (cast) over `operand`: its input collation, and
