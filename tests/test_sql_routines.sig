@@ -1655,7 +1655,9 @@ fn viewReturnRuleDiscovery() !void {
     try run("INSERT INTO rule_source VALUES (1,7),(2,-3)");
     try run("CREATE VIEW \"Rule Space\".\"The Returning View\" (\"Renamed Column\",v) AS SELECT \"a\"\"b\" AS \"old name\",v FROM public.rule_source WHERE v>0");
     const probe = "SELECT pg_get_ruledef(r.oid) FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class WHERE c.relname='The Returning View'";
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>0\n;");
+    // PostgreSQL 18.7's deparsed _RETURN rules (catalog lane, wave 6).
+    const returning = "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD  SELECT \"a\"\"b\" AS \"Renamed Column\",\n    v\n   FROM rule_source\n  WHERE (v > 0);";
+    try expect(probe, returning);
     try expect("SELECT count(*) FROM pg_rules", "0");
     try expect("SELECT pg_get_ruledef('public.rule_source'::regclass)", "NULL");
     try expect("SELECT \"Renamed Column\",v FROM \"Rule Space\".\"The Returning View\"", "1|7");
@@ -1665,15 +1667,15 @@ fn viewReturnRuleDiscovery() !void {
     const before = db.csn;
     if (db.execute(probe, &result)) |_| return error.ReturnRuleBudgetIgnored else |err| try check(err == error.WorkspaceCapacity);
     try check(db.csn == before and db.usage().transactions == 0);
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>0\n;");
+    try expect(probe, returning);
     try run("CREATE MATERIALIZED VIEW rule_mat AS SELECT 1 AS n");
-    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO rule_mat DO INSTEAD SELECT 1 AS n\n;");
+    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO rule_mat DO INSTEAD  SELECT 1 AS n;");
     try run("SET quote_all_identifiers=on");
-    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='public.rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"rule_mat\" DO INSTEAD SELECT 1 AS n\n;");
+    try expect("SELECT pg_get_ruledef(oid,true) FROM pg_rewrite WHERE ev_class='public.rule_mat'::regclass", "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"rule_mat\" DO INSTEAD  SELECT 1 AS \"n\";");
     try run("RESET quote_all_identifiers");
     try run("DROP VIEW \"Rule Space\".\"The Returning View\"");
     try run("CREATE VIEW \"Rule Space\".\"The Returning View\" AS SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>=7");
-    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD SELECT \"a\"\"b\" AS \"Renamed Column\",v FROM public.rule_source WHERE v>=7\n;");
+    try expect(probe, "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO \"Rule Space\".\"The Returning View\" DO INSTEAD  SELECT \"a\"\"b\" AS \"Renamed Column\",\n    v\n   FROM rule_source\n  WHERE (v >= 7);");
     const transaction = try db.begin();
     try statement(transaction, "DROP VIEW \"Rule Space\".\"The Returning View\"");
     try same(try rows(transaction, "SELECT count(*) FROM pg_rewrite WHERE ev_class=(SELECT oid FROM pg_class WHERE relname='The Returning View')"), "0");
