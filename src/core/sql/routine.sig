@@ -2380,6 +2380,23 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                 }
 
+                /// A record column bound for a field of another type converts
+                /// through its text, as PL/pgSQL's I/O coercion (records lane:
+                /// `SELECT row INTO composite` assigns the row to the first
+                /// field).
+                fn ioRecordColumns(self: *Self, place: Target, capture: *Capture) Error!void {
+                    const item = &self.frame.variables.items[place.index];
+                    const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
+                    var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                    var column: usize = 0;
+                    while (fields.next()) |field| : (column += 1) {
+                        if (column == capture.count) break;
+                        if (capture.tys[column] != .record or types.typeFromOid(field.oid) == null) continue;
+                        if (capture.cells[column] != .null_value) capture.cells[column] = try E.cast(capture.cells[column], .record, .text, -1, self.host.routineSession());
+                        capture.tys[column] = .unknown;
+                    }
+                }
+
                 /// The record a SELECT INTO gives a lone composite or `record`
                 /// target from separate columns: a composite variable's type,
                 /// or the row's own shape for a `record` variable.
@@ -3208,7 +3225,11 @@ pub fn Routines(comptime config: types.Config) type {
                         if (strict and capture.rows == 0) return error.NoDataFound;
                         if (strict and capture.rows > 1) return error.TooManyRows;
                         const lone = targets[0];
-                        if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and !(capture.count == 1 and capture.tys[0] == .record)) {
+                        // A composite variable takes the columns as its fields
+                        // even from one record column (records lane: PostgreSQL
+                        // assigns that record to the first field).
+                        if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and (lone.typmod > 0 or !(capture.count == 1 and capture.tys[0] == .record))) {
+                            if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
                             const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
                             // A record variable keeps the row's own shape.
                             if (lone.typmod <= 0) {

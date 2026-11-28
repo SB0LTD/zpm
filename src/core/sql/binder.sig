@@ -804,6 +804,9 @@ pub fn Binder(comptime config: types.Config) type {
             function: u16 = none,
             series: Series = .none,
             ordinality: bool = false,
+            /// A routine in FROM returning a composite (records lane): the
+            /// record it yields per row spreads into the field columns.
+            split_record: bool = false,
             /// The RETURNING rows of data-modifying WITH entry `dml` (B11).
             dml: u8 = no_dml,
             with_ties: bool = false,
@@ -8597,20 +8600,53 @@ pub fn Binder(comptime config: types.Config) type {
             const plan = &plans.items[plan_id];
             plan.correlated = true;
             // The result columns: OUT / TABLE parameters, else the return type.
+            if (routine.out_count == 0 and RC.userTypeOid(routine.return_oid)) {
+                // A composite result in FROM (records lane): one record
+                // column (spread by the scan), or one column per field.
+                if (plan.count == 1 and plan.tys[0] == .record) {
+                    if (plan.typmods[0] > 0 and plan.typmods[0] != @as(i64, routine.return_oid)) return error.InvalidFunctionDefinition;
+                } else {
+                    var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
+                    var column: usize = 0;
+                    while (fields.next()) |field| : (column += 1) {
+                        if (column == plan.count) return error.InvalidFunctionDefinition;
+                        const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                        try inlineColumn(context, plan_id, column, typed.ty, typed.typmod);
+                    }
+                    if (column != plan.count) return error.InvalidFunctionDefinition;
+                }
+                if (!from) plan.limit = @min(plan.limit, 1);
+                return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
+            }
             const wanted: usize = if (routine.out_count != 0) routine.out_count else 1;
             if (plan.count != wanted) return error.InvalidFunctionDefinition;
             for (0..wanted) |column| {
                 const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
-                const target = types.typeOfData(types.typeFromOid(oid) orelse return error.UnsupportedStatement);
-                const ty = plan.tys[column];
-                if (ty != target and ty != .unknown and !value.castable(ty, target, .assignment) and !(value.integral(ty) and value.integral(target))) return error.InvalidFunctionDefinition;
-                if (ty != target and ty != .unknown and !(value.integral(ty) and value.integral(target))) {
-                    plan.targets[column] = try convert(context, plan.targets[column], target, -1, .assignment);
-                    plan.tys[column] = target;
-                } else try castColumn(context, plan_id, column, target);
+                const typed = types.oidType(oid, if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod) orelse return error.UnsupportedStatement;
+                try inlineColumn(context, plan_id, column, typed.ty, typed.typmod);
             }
             if (!from) plan.limit = @min(plan.limit, 1);
             return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
+        }
+
+        /// An inlined body's column `column` converted (by assignment) to a
+        /// result column of type `target` (a record: of composite `typmod`).
+        fn inlineColumn(context: *const Context, plan_id: u16, column: usize, target: ast.Type, typmod: i32) Error!void {
+            const plan = &plansOf(context).items[plan_id];
+            const ty = plan.tys[column];
+            if (target == .record) {
+                if (ty != .record and ty != .unknown) return error.InvalidFunctionDefinition;
+                if (ty == .record and (typmod <= 0 or plan.typmods[column] == typmod)) return;
+                plan.targets[column] = try convert(context, plan.targets[column], .record, typmod, .assignment);
+                plan.tys[column] = .record;
+                plan.typmods[column] = typmod;
+                return;
+            }
+            if (ty != target and ty != .unknown and !value.castable(ty, target, .assignment) and !(value.integral(ty) and value.integral(target))) return error.InvalidFunctionDefinition;
+            if (ty != target and ty != .unknown and !(value.integral(ty) and value.integral(target))) {
+                plan.targets[column] = try convert(context, plan.targets[column], target, -1, .assignment);
+                plan.tys[column] = target;
+            } else try castColumn(context, plan_id, column, target);
         }
 
         fn namedArguments(context: *const Context, n: *const ast.Node) bool {
@@ -10883,7 +10919,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
                     const routine = &context.routines.?.routines[@intCast(call.integer)];
-                    if (routine.retset or routine.out_count != 0 or call.c != none) return bindRoutineFrom(context, id, item, routine, name);
+                    if (routine.retset or routine.out_count != 0 or call.c != none or RC.userTypeOid(routine.return_oid)) return bindRoutineFrom(context, id, item, routine, name);
                 }
             }
             const p = &plans.items[id];
@@ -10940,18 +10976,37 @@ pub fn Binder(comptime config: types.Config) type {
             p.function = item.function;
             p.series = .routine;
             p.ordinality = item.ordinality;
-            const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
-            if (columns + @intFromBool(item.ordinality) > p.names.len) return error.ColumnCapacity;
-            for (0..columns) |column| {
-                const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
-                const ty = types.typeOfData(types.typeFromOid(oid) orelse return error.UnsupportedStatement);
-                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
-                p.tys[column] = ty;
-                p.typmods[column] = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
-                // One column takes the alias's name, else its parameter's or the function's.
-                p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else literalName("column");
+            // A composite result (no OUT parameters) is one column per field
+            // (B11 wave 6, records lane).
+            if (routine.out_count == 0 and RC.userTypeOid(routine.return_oid)) {
+                var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
+                var column: usize = 0;
+                while (fields.next()) |field| : (column += 1) {
+                    if (column + @intFromBool(item.ordinality) >= p.names.len) return error.ColumnCapacity;
+                    const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
+                    p.tys[column] = typed.ty;
+                    p.typmods[column] = typed.typmod;
+                    p.names[column] = literalName(field.name);
+                }
+                p.count = column;
+                p.split_record = true;
+            } else {
+                const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
+                if (columns + @intFromBool(item.ordinality) > p.names.len) return error.ColumnCapacity;
+                for (0..columns) |column| {
+                    const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
+                    const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
+                    const typed = types.oidType(oid, typmod) orelse return error.UnsupportedStatement;
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
+                    p.tys[column] = typed.ty;
+                    p.typmods[column] = typed.typmod;
+                    // One column takes the alias's name, else its parameter's or the function's.
+                    p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else literalName("column");
+                }
+                p.count = columns;
             }
-            p.count = columns;
+            const columns = p.count;
             if (item.ordinality) {
                 p.targets[columns] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
                 p.names[columns] = literalName("ordinality");

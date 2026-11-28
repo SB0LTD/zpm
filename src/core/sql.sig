@@ -22053,11 +22053,42 @@ pub fn Database(comptime config: Config) type {
             self.row_staging = &staged;
             _ = try self.routineStatement(frame, text, null);
             if (!staged.done) return error.UnsupportedStatement;
+            // A set of a composite type from one column per field (B11 wave
+            // 6, records lane): each row becomes a record.
+            if (columns.len == 1 and columns[0].data_type == .record and columns[0].typmod > 0 and (staged.width != 1 or staged.tys[0] != .record))
+                return self.emitStagedRecords(&staged, sink, &columns[0]);
             if (staged.width != columns.len) return error.TypeMismatch;
             for (columns, staged.tys[0..staged.width]) |column, from| {
                 if (from != .unknown and from != types.typeOfData(column.data_type)) return error.TypeMismatch;
             }
             return self.emitStaged(&staged, sink, columns);
+        }
+
+        /// Kept rows as records of composite column `column`'s type, one per
+        /// row (records lane): each row's columns convert by assignment.
+        fn emitStagedRecords(self: *Self, staged: *const RowStaging, sink: R.Emit, column: *const V.Column) Error!usize {
+            const work = &self.workspace.query;
+            const width = staged.width;
+            const total = staged.rows * width;
+            if (staged.rows == 0) return 0;
+            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return error.WorkspaceCapacity;
+            const start = work.cell_high - total;
+            var at = total;
+            while (at > 0) {
+                at -= 1;
+                work.cells[start + at] = work.cells[staged.start + at];
+            }
+            const saved_high = work.cell_high;
+            defer work.cell_high = saved_high;
+            work.cell_high = start;
+            var row: [1]V.Cell = undefined;
+            for (0..staged.rows) |index| {
+                try self.session.checkpoint();
+                row[0] = self.compositeOfColumns(column.typmod, work.cells[start + index * width ..][0..width], staged.tys[0..width]) catch |err|
+                    return if (err == error.InvalidFunctionDefinition) error.TypeMismatch else err;
+                try sink.call(sink.ptr, &row);
+            }
+            return staged.rows;
         }
 
         /// Emits kept rows through a function's row sink. The rows move to
@@ -22125,6 +22156,12 @@ pub fn Database(comptime config: Config) type {
                 return err;
             };
             var row: [config.columns]V.Cell = @splat(.null_value);
+            // A composite result from one column per field (records lane).
+            if (capture.rows != 0 and columns.len == 1 and columns[0].data_type == .record and columns[0].typmod > 0 and (capture.count != 1 or capture.tys[0] != .record)) {
+                row[0] = self.compositeOfColumns(columns[0].typmod, capture.cells[0..capture.count], capture.tys[0..capture.count]) catch |err|
+                    return if (err == error.InvalidFunctionDefinition) error.TypeMismatch else err;
+                return sink.call(sink.ptr, &row);
+            }
             if (capture.rows != 0) {
                 if (capture.count != columns.len) return error.TypeMismatch;
                 for (columns, 0..) |*column, position| {

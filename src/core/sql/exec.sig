@@ -478,6 +478,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const routine: usize = @intCast(call.integer);
                 const columns = p.count - @intFromBool(p.ordinality);
                 var sink: RoutineSink = .{ .query = self, .plan = p, .columns = columns, .list = .{ .start = @intCast(self.work.ref_low) } };
+                // A composite result yields one record per row (records
+                // lane), unless an inlined body gives the field columns.
+                sink.split = p.split_record and (call.c == none or self.plans.items[@intCast(self.pool.nodes[call.c].integer)].count == 1);
                 if (call.c != none) {
                     const prepare = hook.prepare orelse return error.UnsupportedStatement;
                     if (!try prepare(hook.ptr, routine, &args, count, defaulted)) {
@@ -516,10 +519,21 @@ pub fn Exec(comptime config: types.Config) type {
                 plan: *const B.Plan,
                 columns: usize,
                 list: List,
+                split: bool = false,
 
                 fn emit(self: *RoutineSink, values: [*]const V.Cell) Error!void {
                     const at = try self.query.cells(self.plan.width);
-                    @memcpy(self.query.work.cells[at..][0..self.columns], values[0..self.columns]);
+                    if (self.split) {
+                        // The fields of the record (a NULL one: NULLs).
+                        const target = self.query.work.cells[at..][0..self.columns];
+                        @memset(target, .null_value);
+                        if (values[0] == .record) {
+                            var reader = V.Records.Reader.init(values[0].record.slice());
+                            var field: V.Records.Field = .{};
+                            var index: usize = 0;
+                            while (index < target.len and reader.next(&field)) : (index += 1) target[index] = field.cell;
+                        } else if (values[0] != .null_value) return error.TypeMismatch;
+                    } else @memcpy(self.query.work.cells[at..][0..self.columns], values[0..self.columns]);
                     if (self.plan.ordinality) self.query.work.cells[at + self.columns] = .{ .integer = @as(i64, self.list.count) + 1 };
                     try self.query.push(&self.list, at);
                 }

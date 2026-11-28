@@ -345,10 +345,77 @@ fn variables() !void {
     try sameState(&.{ "SELECT c1(), c2(), c3(), c6(), c7(), c8(), c9()", "SELECT a5(ROW(1,'a')), a8(ROW(1,'a')), a11(ROW(4,'d'))" });
 }
 
+// ---- composite results ---------------------------------------------------------
+
+/// Routines returning a composite or SETOF composite: one column per field in
+/// FROM (a record per row or the field columns from a SQL body), a record in an
+/// expression; SELECT INTO a composite variable takes the columns as fields.
+fn compositeResults() !void {
+    try run("CREATE TYPE rpt AS (x INT, y TEXT)");
+    try run("CREATE FUNCTION rb1(n INT) RETURNS SETOF rpt LANGUAGE SQL AS $$SELECT g, 'v' || g FROM generate_series(1, n) g$$");
+    try expect("SELECT * FROM rb1(3)", "1|v1;2|v2;3|v3");
+    try expect("SELECT rb1(2)", "(1,v1);(2,v2)");
+    try expect("SELECT (rb1(2)).*", "1|v1;2|v2");
+    try expect("SELECT x FROM rb1(2) WHERE y = 'v2'", "2");
+    try expect("SELECT z.y, z FROM rb1(2) z", "v1|(1,v1);v2|(2,v2)");
+    try expect("SELECT * FROM rb1(2) WITH ORDINALITY", "1|v1|1;2|v2|2");
+    try run("CREATE FUNCTION rb2(n INT) RETURNS SETOF rpt LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN FOR i IN 1..n LOOP r.x := i; r.y := 'p' || i; RETURN NEXT r; END LOOP; END$$");
+    try expect("SELECT * FROM rb2(2)", "1|p1;2|p2");
+    try expect("SELECT rb2(2)", "(1,p1);(2,p2)");
+    try run("CREATE FUNCTION rb3() RETURNS rpt LANGUAGE SQL AS $$SELECT 5, 'five'$$");
+    try expect("SELECT * FROM rb3()", "5|five");
+    try expect("SELECT rb3()", "(5,five)");
+    try expect("SELECT (rb3()).y", "five");
+    try run("CREATE FUNCTION rb4() RETURNS rpt LANGUAGE SQL AS $$SELECT ROW(6, 'six')::rpt$$");
+    try expect("SELECT * FROM rb4()", "6|six");
+    try run("CREATE FUNCTION rb5() RETURNS rpt LANGUAGE plpgsql AS $$BEGIN RETURN ROW(7, 'seven')::rpt; END$$");
+    try expect("SELECT * FROM rb5()", "7|seven");
+    try expect("SELECT * FROM rb5() AS q", "7|seven");
+    try run("CREATE FUNCTION rb6() RETURNS rpt LANGUAGE SQL AS $$SELECT 1, 'a' WHERE false$$");
+    try expect("SELECT * FROM rb6()", "NULL|NULL");
+    try expect("SELECT rb6() IS NULL", "t");
+    try run("CREATE FUNCTION rb7() RETURNS SETOF rpt LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT 8, 'eight' UNION ALL SELECT 9, 'nine'; END$$");
+    try expect("SELECT * FROM rb7()", "8|eight;9|nine");
+    try expect("SELECT rb7()", "(8,eight);(9,nine)");
+    try run("CREATE FUNCTION rb8() RETURNS SETOF rpt LANGUAGE SQL AS $$SELECT ROW(1, 'r')::rpt UNION ALL SELECT ROW(2, 's')::rpt$$");
+    try expect("SELECT * FROM rb8()", "1|r;2|s");
+    try fails("CREATE FUNCTION rb9() RETURNS rpt LANGUAGE SQL AS $$SELECT 1$$", error.InvalidFunctionDefinition);
+    try fails("CREATE FUNCTION rb10() RETURNS rpt LANGUAGE SQL AS $$SELECT 1, 2, 3$$", error.InvalidFunctionDefinition);
+    try fails("CREATE FUNCTION rb11() RETURNS rpt LANGUAGE SQL AS $$SELECT 'a', 1$$", error.InvalidFunctionDefinition);
+    try run("CREATE TABLE rt(a INT, b TEXT)");
+    try run("INSERT INTO rt VALUES (1,'x'),(2,'y')");
+    try run("CREATE FUNCTION rc3() RETURNS rt LANGUAGE plpgsql AS $$DECLARE r rt; BEGIN SELECT * INTO r FROM rt WHERE a = 1; RETURN r; END$$");
+    try expect("SELECT * FROM rc3()", "1|x");
+    try run("CREATE FUNCTION rd1() RETURNS SETOF rt LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT * FROM rt ORDER BY a; END$$");
+    try expect("SELECT * FROM rd1()", "1|x;2|y");
+    try expect("SELECT rd1()", "(1,x);(2,y)");
+    try run("CREATE FUNCTION rd2() RETURNS TABLE(p rpt, n INT) LANGUAGE SQL AS $$SELECT ROW(1,'z')::rpt, 2$$");
+    try expect("SELECT * FROM rd2()", "(1,z)|2");
+    try expect("SELECT (p).y FROM rd2()", "z");
+    try run("CREATE FUNCTION rd3() RETURNS SETOF rt LANGUAGE SQL AS $$SELECT * FROM rt ORDER BY a DESC$$");
+    try expect("SELECT * FROM rd3()", "2|y;1|x");
+    try expect("SELECT rd3()", "(2,y);(1,x)");
+    try run("CREATE FUNCTION rd4(OUT p rpt, OUT q INT) LANGUAGE plpgsql AS $$BEGIN p := ROW(3,'w'); q := 4; END$$");
+    try expect("SELECT * FROM rd4()", "(3,w)|4");
+    try run("CREATE FUNCTION rc5() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN SELECT ROW(7,'w')::rpt INTO r; RETURN r.y; END$$");
+    try fails("SELECT rc5()", error.InvalidTextRepresentation);
+    try run("CREATE TYPE rtp AS (y TEXT, x INT)");
+    try fails("CREATE FUNCTION rc5() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN SELECT ROW(7,'w')::rpt INTO r; RETURN r.y; END$$", error.DuplicateFunction);
+    try fails("SELECT rc5()", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rc5c() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN SELECT 7, 'w' INTO r; RETURN r::text; END$$");
+    try expect("SELECT rc5c()", "(7,w)");
+    try run("CREATE FUNCTION rc5d() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rtp; BEGIN SELECT ROW('7','w')::rtp INTO r; RETURN r::text; END$$");
+    try fails("SELECT rc5d()", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rc5e() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r rpt; BEGIN r := ROW(7,'w')::rpt; RETURN r::text; END$$");
+    try expect("SELECT rc5e()", "(7,w)");
+    try sameState(&.{ "SELECT * FROM rb1(3)", "SELECT rb2(2)", "SELECT * FROM rd2()", "SELECT * FROM rc3()" });
+}
+
 fn contract() !void {
     try rowTypes();
     try tableTypeUses();
     try variables();
+    try compositeResults();
 }
 
 pub fn main(init: std.process.Init) !void {
