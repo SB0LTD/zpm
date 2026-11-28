@@ -187,6 +187,9 @@ fn recorded() !void {
     try steps(&indexes_steps);
     try sameState(&.{ "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'u' ORDER BY 1", "SELECT a FROM u ORDER BY a COLLATE \"C\"" });
     reset();
+    try steps(&views_steps);
+    try sameState(&.{ "SELECT c.relname, a.attname, a.attcollation < 16384, CASE WHEN a.attcollation < 16384 THEN a.attcollation END FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN ('v', 'v3', 'v4', 'v6', 'ct2', 'ct3', 'lk', 'mv') AND a.attnum > 0 ORDER BY 1, 2", "SELECT * FROM v ORDER BY n" });
+    reset();
     try steps(&ctype_steps);
     try sameState(&.{ "SELECT upper(l), lower(l), initcap(b), l ILIKE '%É%' FROM ct" });
 }
@@ -814,4 +817,35 @@ const indexes_steps = [_]Step{
     .{ .sql = "DROP COLLATION mc", .want = "!DependentObjects" },
     .{ .sql = "DROP COLLATION mc CASCADE", .want = "" },
     .{ .sql = "SELECT indexname FROM pg_indexes WHERE tablename = 'u' ORDER BY 1", .want = "ui;ui2;ui3;ui5" },
+};
+
+const views_steps = [_]Step{
+    .{ .sql = "CREATE COLLATION mc (locale = 'POSIX')", .want = "" },
+    .{ .sql = "CREATE TABLE u(a text, b text COLLATE mc, n int)", .want = "" },
+    .{ .sql = "INSERT INTO u VALUES ('b', 'B', 1), ('A', 'a', 2)", .want = "" },
+    .{ .sql = "CREATE VIEW v AS SELECT a COLLATE \"POSIX\" AS x, a || b AS y, a::varchar AS z, (a COLLATE \"C\") || (b COLLATE \"C\") AS w, b, n FROM u", .want = "" },
+    .{ .sql = "SELECT column_name, collation_schema, collation_name FROM information_schema.columns WHERE table_name = 'v' ORDER BY ordinal_position", .want = "x|pg_catalog|POSIX;y|public|mc;z|NULL|NULL;w|pg_catalog|C;b|public|mc;n|NULL|NULL" },
+    .{ .sql = "SELECT attname, attcollation < 16384, CASE WHEN attcollation < 16384 THEN attcollation END FROM pg_attribute WHERE attrelid = 'v'::regclass AND attnum <= 4 ORDER BY attnum", .want = "x|t|951;y|f|NULL;z|t|100;w|t|950" },
+    .{ .sql = "SELECT collation for (x), collation for (y), collation for (b) FROM v WHERE n = 1", .want = "\"POSIX\"|mc|mc" },
+    .{ .sql = "SELECT x FROM v ORDER BY x", .want = "A;b" },
+    .{ .sql = "CREATE TABLE cc(a text COLLATE \"C\", b text COLLATE \"POSIX\")", .want = "" },
+    .{ .sql = "CREATE VIEW v2 AS SELECT a || b AS y FROM cc", .want = "!IndeterminateCollation" },
+    .{ .sql = "CREATE VIEW v3 AS SELECT (a || b) COLLATE \"C\" AS y FROM cc", .want = "" },
+    .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name = 'v3'", .want = "y|C" },
+    .{ .sql = "CREATE TABLE ct AS SELECT a || b AS y, a FROM cc", .want = "!IndeterminateCollation" },
+    .{ .sql = "CREATE TABLE ct2 AS SELECT a COLLATE \"POSIX\" AS y, b, a FROM cc", .want = "" },
+    .{ .sql = "SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'ct2'::regclass AND attnum > 0 ORDER BY attnum", .want = "y|951;b|951;a|950" },
+    .{ .sql = "CREATE TABLE ct3 AS SELECT b COLLATE mc AS y FROM u", .want = "" },
+    .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name = 'ct3'", .want = "y|mc" },
+    .{ .sql = "CREATE TABLE lk (LIKE cc)", .want = "" },
+    .{ .sql = "SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'lk'::regclass AND attnum > 0 ORDER BY attnum", .want = "a|950;b|951" },
+    .{ .sql = "CREATE VIEW v4 AS SELECT b FROM u", .want = "" },
+    .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name = 'v4'", .want = "b|mc" },
+    .{ .sql = "DROP COLLATION mc", .want = "!DependentObjects" },
+    .{ .sql = "SELECT x FROM (SELECT a FROM cc UNION ALL SELECT b FROM cc) s(x)", .want = "" },
+    .{ .sql = "CREATE VIEW v5 AS SELECT a FROM cc UNION ALL SELECT b FROM cc", .want = "!IndeterminateCollation" },
+    .{ .sql = "CREATE VIEW v6 AS SELECT a FROM cc UNION ALL SELECT a COLLATE \"POSIX\" FROM cc", .want = "" },
+    .{ .sql = "SELECT column_name, collation_name FROM information_schema.columns WHERE table_name = 'v6'", .want = "a|POSIX" },
+    .{ .sql = "CREATE MATERIALIZED VIEW mv AS SELECT a COLLATE \"POSIX\" AS x FROM cc", .want = "" },
+    .{ .sql = "SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'mv'::regclass AND attnum > 0", .want = "x|951" },
 };
