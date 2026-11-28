@@ -72,6 +72,9 @@ pub fn Binder(comptime config: types.Config) type {
             command: types.CommandTag = .create_table,
             /// PARTITION OF: bound values checked against sibling partitions.
             parent_slot: ?usize = null,
+            /// The name was schema-qualified (a view reading a temporary
+            /// relation becomes temporary only when it was not, F531).
+            qualified: bool = false,
         };
 
         /// DROP TABLE / VIEW / MATERIALIZED VIEW [CASCADE].
@@ -430,6 +433,20 @@ pub fn Binder(comptime config: types.Config) type {
             /// listed pg_catalog (0: pg_catalog is searched first; S071,
             /// B11 wave 5).
             catalog_rank: usize = 0,
+            // Temporary relations (B11 wave 5, F531).
+            /// The session's temporary schema (0: none yet), whether an
+            /// unqualified CREATE goes there (pg_temp leads search_path)
+            /// and the relation search path: the routine path with the
+            /// temporary schema (null: the routine path). Routines and
+            /// types never search the temporary schema.
+            temp_namespace: u32 = 0,
+            temp_creation: bool = false,
+            relation_path: ?[]const u32 = null,
+            /// pg_temp / pg_temp_N qualifiers (null: none resolve).
+            temp_schema: ?TempSchema = null,
+            /// Expansion text [start, end) of temporary views: unqualified
+            /// names there resolve in temp_namespace before public.
+            temp_view_text: []const [2]usize = &.{},
             /// The FROM item's call node bindTableFunction binds: it may be
             /// a set-returning routine or return a record (B11 wave 4).
             table_function: u16 = none,
@@ -489,6 +506,14 @@ pub fn Binder(comptime config: types.Config) type {
             const reads = context.column_reads orelse return;
             reads.note(table orelse return, column);
         }
+
+        /// Resolves a pg_temp / pg_temp_N schema name (B11 wave 5): the
+        /// session's temporary schema, null for other names, 0A000 for
+        /// another session's, 3F000 for pg_temp before the session has one.
+        pub const TempSchema = struct {
+            ptr: *const anyopaque,
+            resolve: *const fn (*const anyopaque, []const u8) Error!?u32,
+        };
 
         /// $1..$n of a SQL prepared statement (tx-session lane).
         pub const Parameters = struct {
@@ -2249,6 +2274,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "has_parameter_privilege", .func = .has_parameter_privilege },
                 .{ .name = "has_largeobject_privilege", .func = .has_largeobject_privilege },
                 .{ .name = "pg_is_in_recovery", .func = .pg_is_in_recovery },
+                .{ .name = "pg_my_temp_schema", .func = .pg_my_temp_schema },
+                .{ .name = "pg_is_other_temp_schema", .func = .pg_is_other_temp_schema },
                 // void-returning session functions (B11 wave-4 types-ext).
                 .{ .name = "pg_notify", .func = .pg_notify },
                 .{ .name = "pg_advisory_lock", .func = .pg_advisory_lock },
@@ -3540,6 +3567,17 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_is_in_recovery => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{}, .boolean, true);
+                    n.constant = false;
+                },
+                // Temporary schemas (F531): STABLE oid / boolean.
+                .pg_my_temp_schema => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    try bindSignature(context, n, &.{}, .oid, true);
+                    n.constant = false;
+                },
+                .pg_is_other_temp_schema => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    try bindSignature(context, n, &.{.oid}, .boolean, true);
                     n.constant = false;
                 },
                 .pg_backend_pid => {
@@ -7325,12 +7363,15 @@ pub fn Binder(comptime config: types.Config) type {
         /// or a user schema visible to the statement (3F000 otherwise).
         fn namespaceOf(context: *const Context, name: []const u8) Error!u32 {
             for (catalog.namespaces) |namespace| if (types.same(namespace.name, name)) return namespace.oid;
+            if (context.temp_schema) |temp| if (try temp.resolve(temp.ptr, name)) |oid| return oid;
             const found = context.catalog.findSchema(name, context.snapshot) orelse return error.UndefinedSchema;
             return found.oid;
         }
 
         fn specifiedNamespace(context: *const Context, schema: ?ast.Ident) Error!u32 {
             const qualifier = schema orelse {
+                // pg_temp leading search_path: the temporary schema (F531).
+                if (context.temp_creation and context.temp_namespace != 0) return context.temp_namespace;
                 // An unqualified CREATE: the search path's first existing
                 // schema (ddl-dml, wave 4; 3F000 with none).
                 if (context.routine_path_known) return if (context.routine_path.len != 0) context.routine_path[0] else error.UndefinedSchema;
@@ -7347,7 +7388,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (schema != null or !context.routine_path_known or
                 (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)) return qualifierNamespace(context, schema);
             const wanted = toName(context, name);
-            for (context.routine_path) |namespace| {
+            for (context.relation_path orelse context.routine_path) |namespace| {
                 if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot) == null) continue;
                 if (context.namespace_usage) |usage| usage.check(usage.ptr, context.session.role, namespace, context.snapshot) catch |err| {
                     if (err == error.InsufficientPrivilege) continue;
@@ -7373,7 +7414,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn indexPathNamespace(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!u32 {
             if (schema != null or !context.routine_path_known) return qualifierNamespace(context, schema);
             const wanted = toName(context, name);
-            for (context.routine_path) |namespace| if (indexNameTaken(context, namespace, wanted.slice())) return namespace;
+            for (context.relation_path orelse context.routine_path) |namespace| if (indexNameTaken(context, namespace, wanted.slice())) return namespace;
             return if (context.routine_path.len != 0) context.routine_path[0] else error.UndefinedSchema;
         }
 
@@ -7394,12 +7435,41 @@ pub fn Binder(comptime config: types.Config) type {
             const namespace = if (schema != null) qualifierNamespace(context, schema) catch |err| {
                 return if (err == error.UndefinedSchema) error.TableNotFound else err;
             } else if (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)
-                catalog.public_namespace
+                storedNamespace(context, name)
             else if (context.routine_path_known)
                 try relationPathNamespace(context, null, name)
             else if (publicLookup(context, name)) catalog.public_namespace else return error.TableNotFound;
             const wanted = toName(context, name);
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
+        }
+
+        /// An unqualified relation name in a stored view text: public,
+        /// except in a temporary view's text, where the session's
+        /// temporary schema comes first (F531, B11 wave 5).
+        fn storedNamespace(context: *const Context, name: ast.Ident) u32 {
+            if (context.temp_namespace == 0) return catalog.public_namespace;
+            for (context.temp_view_text) |range| {
+                if (name.span.start < range[0] or name.span.start >= range[1]) continue;
+                const wanted = toName(context, name);
+                if (context.catalog.findIn(context.temp_namespace, wanted.slice(), context.snapshot) != null) return context.temp_namespace;
+                break;
+            }
+            return catalog.public_namespace;
+        }
+
+        /// The schema a CREATE names (F531): TEMP makes the session's
+        /// temporary schema (42P16 with any other schema named); a
+        /// pg_temp qualifier or pg_temp leading search_path does too.
+        fn creationNamespace(context: *const Context, schema: ?ast.Ident, temporary: bool, qualified_check: bool) Error!u32 {
+            // Another session's pg_temp_N: "cannot create relations in
+            // temporary schemas of other sessions" (42P16).
+            const namespace = (if (temporary or !qualified_check or schema == null) specifiedNamespace(context, schema) else qualifierNamespace(context, schema)) catch |err| {
+                return if (err == error.UnsupportedStatement) error.InvalidTableDefinition else err;
+            };
+            if (!temporary) return namespace;
+            if (context.temp_namespace == 0) return error.UnsupportedStatement;
+            if (schema != null and namespace != context.temp_namespace) return error.InvalidTableDefinition;
+            return context.temp_namespace;
         }
 
         /// A user table, optionally schema-qualified.
@@ -12570,12 +12640,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const create = &statement.create_table;
                     const table_name = toName(context, create.name);
                     const postgres_acl = context.dialect == .postgres and context.namespace_create != null;
-                    const namespace = if (postgres_acl or create.schema == null)
-                        try specifiedNamespace(context, create.schema)
-                    else
-                        try qualifierNamespace(context, create.schema);
+                    const namespace = try creationNamespace(context, create.schema, create.temporary, !postgres_acl);
                     // System namespaces are not writable here.
                     if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
+                    // ON COMMIT belongs to temporary tables (42P16, F531).
+                    if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return error.InvalidTableDefinition;
                     const plain = plainTableDefinition(create);
                     if (postgres_acl) {
                         const privilege = context.namespace_create.?;
@@ -12601,8 +12670,12 @@ pub fn Binder(comptime config: types.Config) type {
                         if (index_lookup) _ = try qualifierNamespace(context, create.schema);
                     }
                     if (create.invalid_definition) return error.Syntax;
-                    if (create.as_query != none) return setBoundValue(bound, try bindCreateAs(context, create, table_name, namespace));
-                    if (create.partition_of) |parent| return setBoundValue(bound, try bindPartitionOf(context, create, table_name, namespace, parent));
+                    const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
+                    if (create.as_query != none or create.partition_of != null) {
+                        var bound_create = if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent) else try bindCreateAs(context, create, table_name, namespace);
+                        if (bound_create == .create_table) bound_create.create_table.extras.on_commit = on_commit;
+                        return setBoundValue(bound, bound_create);
+                    }
                     if (create.inherits != null and (create.like != null or create.partition_by != .none)) return error.UnsupportedStatement;
                     var out: Create = .{ .name = table_name, .columns = @splat(.{}), .count = create.count, .namespace = namespace, .plain_definition = plain };
                     if (namespace != catalog.public_namespace) for (create.columns[0..create.count]) |*definition| {
@@ -12630,7 +12703,10 @@ pub fn Binder(comptime config: types.Config) type {
                             const seq_name = try serialSequence(context, &out, column.name);
                             column.not_null = true;
                             column.default_kind = .default;
-                            const schema = if (namespace != catalog.public_namespace)
+                            // A temporary table's sequence resolves through the
+                            // session's search path (F531), like PostgreSQL's
+                            // nextval('t_a_seq'::regclass).
+                            const schema = if (namespace != catalog.public_namespace and namespace != context.temp_namespace)
                                 toName(context, create.schema orelse return error.UndefinedSchema)
                             else
                                 null;
@@ -12717,6 +12793,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.extras.relkind = 'p';
                         out.extras.partition = .{ .strategy = if (create.partition_by == .range) .range else .list, .key = key };
                     }
+                    out.extras.on_commit = on_commit;
                     return setBound(bound, .create_table, out);
 
                 },
@@ -12742,7 +12819,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .create_sequence => {
                     const create = &statement.create_sequence;
-                    const namespace = try specifiedNamespace(context, create.name.schema);
+                    const namespace = try creationNamespace(context, create.name.schema, create.temporary, false);
                     const name = toName(context, create.name.name);
                     // CREATE on the schema (privileges lane, wave 6), before
                     // IF NOT EXISTS (RangeVarGetAndCheckCreationNamespace).
@@ -14480,7 +14557,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// statement expanded, added by the caller).
         fn bindCreateView(context: *const Context, create: *const Ast.CreateView) Error!Bound {
             const name = toName(context, create.name.name);
-            const namespace = if (create.name.schema == null) try specifiedNamespace(context, null) else try qualifierNamespace(context, create.name.schema);
+            const namespace = try creationNamespace(context, create.name.schema, create.temporary, true);
             if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
             const tag: types.CommandTag = if (create.materialized) .create_materialized_view else .create_view;
             const existing_view = context.catalog.findIn(namespace, name.slice(), context.snapshot);
@@ -14510,7 +14587,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (top.targets[0..top.count]) |*target| star = star or target.star;
                 if (star) return error.UnsupportedStatement;
             }
-            var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag };
+            var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
             if (plan.count > config.columns) return error.ColumnCapacity;
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];

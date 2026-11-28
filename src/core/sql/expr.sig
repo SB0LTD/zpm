@@ -971,6 +971,15 @@ pub fn Eval(comptime config: types.Config) type {
                     const reply = try hook.call(hook.ptr, .backend_pid, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
                 },
+                .pg_my_temp_schema => {
+                    const reply = try hook.call(hook.ptr, .my_temp_schema, "", "", 0, 0, 0, &out.bytes);
+                    return .{ .integer = reply.integer };
+                },
+                .pg_is_other_temp_schema => {
+                    if (args[0] == .null_value) return .null_value;
+                    const reply = try hook.call(hook.ptr, .other_temp_schema, "", "", args[0].integer, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
                 .current_setting => {
                     if (args[0] == .null_value or (count == 2 and args[1] == .null_value)) return .null_value;
                     const missing_ok = count == 2 and args[1].boolean;
@@ -1931,7 +1940,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .boolean = holds != (n.integer & 8 != 0) };
                 },
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => return range_eval.RangeEval(config, @This()).call(ctx, n),
-                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery => return sessionFunction(ctx, n),
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema => return sessionFunction(ctx, n),
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => return sessionFunction(ctx, n),
                 .xmlparse, .xmlserialize, .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => {
                     const argument = try eval(ctx, n.b);

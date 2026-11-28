@@ -215,7 +215,10 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // A pseudo-random 64-bit word (array_sample / array_shuffle, B11 wave 4).
     random,
     // generate_collation_name of collation OID `x` (B11 wave 6).
-    collation_name };
+    collation_name,
+    // The session's temporary schema OID and whether `x` is another
+    // session's temporary schema (B11 wave 5, F531).
+    my_temp_schema, other_temp_schema };
 
 pub fn routineOid(session: *const Session, input: []const u8, strict: bool) Error!?u32 {
     if (types.same(input, "-")) return 0;

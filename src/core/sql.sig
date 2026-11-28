@@ -1078,6 +1078,10 @@ pub fn Database(comptime config: Config) type {
             /// Columns the statement reads, for column privileges
             /// (privileges lane, B11 wave 5).
             column_reads: B.ColumnReads = .{},
+            /// Expansion text ranges of temporary views (B11 wave 5): their
+            /// unqualified names resolve in the temporary schema first.
+            temp_view_text: [config.subqueries][2]usize = undefined,
+            temp_view_count: usize = 0,
         };
 
         /// A decoded identifier (quoted names keep case, others fold).
@@ -1101,6 +1105,12 @@ pub fn Database(comptime config: Config) type {
         /// Resolve direct access separately from catalog discovery and
         /// previously analyzed references inside a stored view.
         fn namespaceForUsage(self: *const Self, role: u32, schema: ?[]const u8, snap: Snapshot) Error!?u32 {
+            // pg_temp / pg_temp_N (F531): the session's temporary schema
+            // (none before it has one; another session's is 0A000).
+            if (schema) |name| if (self.tempQualifier(name) catch |err| {
+                if (err == error.UndefinedSchema) return null;
+                return err;
+            }) |oid| return oid;
             const namespace = namespaceFor(&self.catalog, schema, snap) orelse return null;
             try self.checkNamespaceUsage(role, namespace, snap);
             return namespace;
@@ -1122,6 +1132,9 @@ pub fn Database(comptime config: Config) type {
 
         fn bindNamespaceCreate(pointer: *const anyopaque, role: u32, namespace: u32, snap: Snapshot, plain: bool) Error!void {
             const self: *const Self = @ptrCast(@alignCast(pointer));
+            // Every role may create in its own temporary schema (TEMP on
+            // the database is PUBLIC's by default).
+            if (namespace != 0 and namespace == self.ownTempNamespace()) return;
             var authority = snap;
             authority.csn = self.csn;
             if (self.catalog_objects.superuser(role, authority)) return;
@@ -1261,6 +1274,8 @@ pub fn Database(comptime config: Config) type {
             workspace.expanded_count = 0;
             workspace.column_reads = .{};
             workspace.view_qualifier_count = 0;
+            workspace.temp_view_count = 0;
+            const temp_namespace = db.ownTempNamespace();
             const pool = &workspace.nodes;
             // Each appended query remembers the view and parent that introduced
             // it. A repeated sibling is legal; a repeated ancestor is recursive
@@ -1313,11 +1328,16 @@ pub fn Database(comptime config: Config) type {
                     // (the store runs them only with such paths).
                     const namespace = if (direct)
                         (if (qualified != null) db.namespaceForUsage(session.role, qualified, snap) catch |err| return db.amendPosition(err, item.schema.?.span.start - @intFromBool(item.schema.?.quoted)) else if (session == &db.session) try db.pathRelation(session.role, name.slice(), snap) else if (session.public_schema_on_path) try db.namespaceForUsage(session.role, null, snap) else null)
+                    else if (qualified) |schema|
+                        ((db.tempQualifier(schema) catch null) orelse namespaceFor(catalog, qualified, snap))
                     else
-                        namespaceFor(catalog, qualified, snap);
+                        storedNamespace(workspace, catalog, temp_namespace, item.name.span.start, name.slice(), snap);
                     // A stored definition names its relations by text: one
-                    // outside public is stored qualified (ddl-alter, wave 5).
-                    if (direct and qualified == null and namespace != null and namespace.? != catalog_module.public_namespace) switch (bound_statement.*) {
+                    // outside public is stored qualified (ddl-alter, wave 5);
+                    // a temporary view's text keeps its names and resolves
+                    // them in the session's temporary schema first (F531).
+                    if (direct and qualified == null and namespace != null and namespace.? != catalog_module.public_namespace and
+                        (temp_namespace == 0 or namespace.? != temp_namespace)) switch (bound_statement.*) {
                         .create_view => if (catalog.findIn(namespace.?, name.slice(), snap) != null) {
                             if (workspace.view_qualifier_count == config.view_qualifiers) return error.ProgramLimitExceeded;
                             const start = item.name.span.start - @intFromBool(item.name.quoted);
@@ -1364,7 +1384,13 @@ pub fn Database(comptime config: Config) type {
                         ancestor = view_parents[ancestor];
                     }
                     const first = pool.query_len;
+                    const text_start = @max(length, source.len);
                     item.query = try appendQuery(workspace, &length, source, view.query.slice());
+                    if (temp_namespace != 0 and view.namespace == temp_namespace) {
+                        if (workspace.temp_view_count == workspace.temp_view_text.len) return error.WorkspaceCapacity;
+                        workspace.temp_view_text[workspace.temp_view_count] = .{ text_start, length };
+                        workspace.temp_view_count += 1;
+                    }
                     for (first..pool.query_len) |introduced| {
                         view_origins[introduced] = view.oid;
                         view_parents[introduced] = @intCast(block);
@@ -1392,6 +1418,18 @@ pub fn Database(comptime config: Config) type {
             }
             if (workspace.inline_count != 0) workspace.inline_source_len = length;
             return workspace.expansion[0..length];
+        }
+
+        /// An unqualified name in a stored view text: public, or in a
+        /// temporary view's text the session's temporary schema when it
+        /// holds the name (F531).
+        fn storedNamespace(workspace: *const Workspace, catalog: *const K, temp_namespace: u32, at: usize, name: []const u8, snap: Snapshot) ?u32 {
+            if (temp_namespace != 0) for (workspace.temp_view_text[0..workspace.temp_view_count]) |range| {
+                if (at < range[0] or at >= range[1]) continue;
+                if (catalog.findIn(temp_namespace, name, snap) != null) return temp_namespace;
+                break;
+            };
+            return catalog_module.public_namespace;
         }
 
         /// Items inside an inlined routine body are checked like the
@@ -1657,7 +1695,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
-                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,
+                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
                         .pg_advisory_unlock,.pg_advisory_unlock_shared,
@@ -2198,6 +2236,10 @@ pub fn Database(comptime config: Config) type {
         /// (routinePath; B11 wave 4).
         routine_path_items: [routine_path_capacity]u32 = @splat(0),
         routine_path_len: usize = 0,
+        /// The binder's relation search path (routine path plus the
+        /// session's temporary schema, B11 wave 5).
+        relation_path_items: [relation_path_capacity]u32 = @splat(0),
+        relation_path_len: usize = 0,
         /// The output row of the CALL being run (its cells at the start
         /// of the query workspace).
         call_returned: Returned = .{},
@@ -2323,6 +2365,9 @@ pub fn Database(comptime config: Config) type {
         cascade_count: usize = 0,
         cascade_used: usize = 0,
         cascade_bytes: [config.message_bytes]u8 = undefined,
+        /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
+        /// holding temporary relations (Config.temp_sessions).
+        temp_spaces: [config.temp_sessions]TempSpace = @splat(.{}),
 
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
@@ -2771,6 +2816,7 @@ pub fn Database(comptime config: Config) type {
             self.catalog_objects = source.catalog_objects;
             self.seqs = source.seqs;
             self.schemas = source.schemas;
+            self.copyTempSpaces(source);
             for (&self.schemas) |*schema| {
                 schema.pending_create = false;
                 schema.pending_drop = false;
@@ -2817,6 +2863,7 @@ pub fn Database(comptime config: Config) type {
             self.call_returned = .{};
             self.statement_start = 0;
             self.routine_path_len = 0;
+            self.relation_path_len = 0;
             self.routine_diag = .{};
             self.error_detail = "";
             // Client messages (wave 6): a copy describes no error.
@@ -2968,8 +3015,16 @@ pub fn Database(comptime config: Config) type {
             // The hook may observe the database (read-only), which reuses
             // `outcome`; keep this statement's own.
             const outcome = self.outcome;
+            // ON COMMIT actions of temporary tables (F531).
+            self.preCommit(slot) catch |err| {
+                self.abort(slot);
+                return err;
+            };
+            // A statement that wrote only temporary objects publishes
+            // nothing (F531): the sink is skipped like a SELECT's.
+            const temporary_only = self.txs[slot].write_len != 0 and self.readOnly(slot);
 
-            sink.before(self, slot, (outcome.command == .select or outcome.noop) and self.readOnly(slot)) catch |err| {
+            sink.before(self, slot, ((outcome.command == .select or outcome.noop) and self.readOnly(slot)) or temporary_only) catch |err| {
                 self.abort(slot);
                 return err;
             };
@@ -3057,7 +3112,10 @@ pub fn Database(comptime config: Config) type {
         /// log-ahead value of its own and none carried (design §4.6).
         pub fn readOnly(self: *const Self, slot: u16) bool {
             const tx = &self.txs[slot];
-            return tx.write_len == 0 and !tx.seq_dirty.any() and !self.seq_carried.any();
+            if (tx.seq_dirty.any() or self.seq_carried.any()) return false;
+            // Writes of temporary objects alone publish nothing (F531).
+            for (tx.writes[0..tx.write_len]) |entry| if (!self.temporaryWrite(entry)) return false;
+            return true;
         }
 
         /// Encodes the transaction's change record into `buffer`. Fallible,
@@ -3074,6 +3132,9 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const state = self.ownSession(slot) orelse return error.NoActiveTransaction;
             if (tx.prepared or tx.copy_table != null or tx.pin != null or tx.running_snap != null) return error.ObjectNotInPrerequisiteState;
+            // "cannot PREPARE a transaction that has operated on temporary
+            // objects" (0A000, F531).
+            if (self.touchedTemporary(slot)) return error.UnsupportedStatement;
             if (tx.ssi != null or tx.seq_dirty.any() or tx.deferred_checks or state.listen_action_count != 0) return error.UnsupportedStatement;
             for (self.notify.pending) |entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return error.UnsupportedStatement;
             for (self.cursors.slots) |cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return error.UnsupportedStatement;
@@ -3653,8 +3714,12 @@ pub fn Database(comptime config: Config) type {
             self.messages.positions = self.nested_depth == 0 and self.routine_depth == 0;
             self.routine_path_len = self.routinePath(snap, &self.routine_path_items);
             const catalog_rank = self.routineCatalogRank(snap);
+            self.relation_path_len = self.relationPath(snap, &self.relation_path_items);
             const inlined = self.workspace.inline_count != 0 and source.ptr == &self.workspace.expansion and source.len == self.workspace.inline_source_len;
-            return .{ .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = &self.tables, .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
+            return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
+                .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
+                .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
+                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = &self.tables, .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
                 .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
@@ -3680,6 +3745,12 @@ pub fn Database(comptime config: Config) type {
                 else => {},
             }
             try self.serializableSnapshot(slot);
+            // CREATE TEMP / pg_temp: the session's temporary schema (F531).
+            if (self.createsTemporary(original, parsed, snap)) {
+                if (parsed.* == .create_table and parsed.create_table.global_temp)
+                    self.raiseNotice("01000", &.{"GLOBAL is deprecated in temporary table creation"});
+                _ = try self.claimTempNamespace();
+            }
             self.workspace.security_check = ast.none;
             // View check options belong to this statement only: a later
             // write that does not come through body() (COPY) checks none.
@@ -3743,7 +3814,7 @@ pub fn Database(comptime config: Config) type {
             try B.bindInto(&context, &statement_copy, &bound);
             self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
-            if (self.txs[slot].read_only and (explain == null or explain.?.analyze)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
+            if (self.txs[slot].read_only and (explain == null or explain.?.analyze) and !self.temporaryTarget(&bound)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
             if (view_owner) |owner| {
                 // The view's owner needs the privileges on the base relation.
                 const role = self.session.role;
@@ -3806,6 +3877,7 @@ pub fn Database(comptime config: Config) type {
                             definition.extras.depend_count += 1;
                         }
                     }
+                    try self.temporaryView(&definition, snap);
                     break :blk try self.createTable(slot, &definition, snap, source);
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
@@ -4767,6 +4839,7 @@ pub fn Database(comptime config: Config) type {
         /// Schema name of a namespace OID for the system views.
         fn namespaceName(self: *const Self, oid: u32) []const u8 {
             for (catalog_module.namespaces) |namespace| if (namespace.oid == oid) return namespace.name;
+            if (self.tempSpaceOf(oid)) |index| return self.temp_spaces[index].slice();
             for (&self.schemas) |*schema| if (schema.live and schema.oid == oid) return schema.name.slice();
             return "";
         }
@@ -11286,6 +11359,7 @@ pub fn Database(comptime config: Config) type {
         /// CREATE SEQUENCE, or an identity column's owned sequence.
         fn checkNamespaceForCreate(self: *Self, slot: u16, namespace: u32) Error!void {
             if (namespace == catalog_module.public_namespace) return;
+            if (namespace != 0 and namespace == self.ownTempNamespace()) return;
             const tx = &self.txs[slot];
             for (&self.schemas) |*schema| {
                 if (!schema.live or schema.oid != namespace) continue;
@@ -11303,6 +11377,7 @@ pub fn Database(comptime config: Config) type {
 
         fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: u8, serial: bool, snap: Snapshot) Error!void {
             try self.checkNamespaceForCreate(slot, namespace);
+            try self.checkTemporaryCapacity(namespace, snap);
             const tx = &self.txs[slot];
             if (self.catalog.creatorIn(namespace, name.slice(), snap)) |other| {
                 var waits: L.Set = .{};
@@ -11540,8 +11615,8 @@ pub fn Database(comptime config: Config) type {
             }
             const name = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return missing;
             if (self.regclassIn(catalog_module.catalog_namespace, name.slice())) |oid| return oid;
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(self.seq_snap, &path);
             for (path[0..count]) |namespace| if (self.regclassIn(namespace, name.slice())) |oid| return oid;
             return missing;
         }
@@ -11612,6 +11687,12 @@ pub fn Database(comptime config: Config) type {
             if (try numericRegOid(raw)) |oid| return oid;
             const name = try namespaceIdentifier(raw);
             if (namespaceFor(&self.catalog, name.slice(), self.seq_snap)) |oid| return oid;
+            // regnamespace input of pg_temp / pg_temp_N (F531): any
+            // session's temporary schema is a catalog name.
+            if (std.mem.eql(u8, name.slice(), "pg_temp")) {
+                const own = self.ownTempNamespace();
+                if (own != 0) return own;
+            } else for (&self.temp_spaces) |*space| if (space.oid != 0 and std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
             if (strict) return error.UndefinedSchema;
             return null;
         }
@@ -11621,6 +11702,7 @@ pub fn Database(comptime config: Config) type {
             for (catalog_module.namespaces) |known| {
                 if (oid == known.oid) return try self.writeNamespaceName(known.name, out);
             }
+            if (self.tempSpaceOf(oid)) |index| return try self.writeNamespaceName(self.temp_spaces[index].slice(), out);
             var schemas: [K.relation_rows]K.SchemaFound = undefined;
             const count = self.catalog.visibleSchemas(self.seq_snap, &schemas);
             for (schemas[0..count]) |found| {
@@ -11956,8 +12038,8 @@ pub fn Database(comptime config: Config) type {
             // pg_catalog first, then the search path's first holder.
             if (namespace == catalog_module.catalog_namespace) return true;
             if (self.catalog.findSystemView(null, name) != null) return false;
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(self.seq_snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(self.seq_snap, &path);
             // PostgreSQL's RelationIsVisible: the relation's own schema is on
             // the path and no earlier schema holds the same name. Comparing
             // the namespace first also covers indexes, which the relation
@@ -12114,8 +12196,11 @@ pub fn Database(comptime config: Config) type {
             };
             if (needed != 0 and self.sequencePrivileges(index, self.session.role, self.seq_snap) & needed == 0) return self.denied("permission denied for sequence {s}", .{seq.name.slice()});
             const tx = &self.txs[self.seq_slot];
+            // A temporary sequence's values are never logged and may change
+            // in a READ ONLY transaction (PostgreSQL, F531).
+            const temporary = self.temporaryNamespace(seq.namespace);
             // nextval/setval write the sequence: 25006 in a READ ONLY transaction.
-            if (kind != .currval and tx.active and tx.read_only) return error.ReadOnlyTransaction;
+            if (kind != .currval and tx.active and tx.read_only and !temporary) return error.ReadOnlyTransaction;
             if (kind != .currval and seq.pending_drop and seq.creator != self.seq_slot and self.active(seq.creator)) {
                 // Another transaction is replacing or dropping it: wait, as
                 // nextval/setval wait for PostgreSQL's sequence lock.
@@ -12130,7 +12215,7 @@ pub fn Database(comptime config: Config) type {
                     if (seq.spec.cache > 1) {
                         if (session.cachedNext(seq.oid)) |value| return value;
                         const batch = try Q.nextCached(seq);
-                        if (batch.logged) {
+                        if (batch.logged and !temporary) {
                             tx.seq_dirty.add(index);
                             self.seq_carried.add(index);
                         }
@@ -12138,7 +12223,7 @@ pub fn Database(comptime config: Config) type {
                         return batch.value;
                     }
                     const out = try Q.next(seq);
-                    if (out.logged) {
+                    if (out.logged and !temporary) {
                         tx.seq_dirty.add(index);
                         self.seq_carried.add(index);
                     }
@@ -12149,8 +12234,10 @@ pub fn Database(comptime config: Config) type {
                 .setval => {
                     try Q.set(seq, amount, called);
                     session.forget(seq.oid);
-                    tx.seq_dirty.add(index);
-                    self.seq_carried.add(index);
+                    if (!temporary) {
+                        tx.seq_dirty.add(index);
+                        self.seq_carried.add(index);
+                    }
                     if (called) {
                         // setval sets currval but not lastval's sequence.
                         const last = session.last;
@@ -12263,6 +12350,8 @@ pub fn Database(comptime config: Config) type {
             acl: Cell = .null_value,
             /// An index's access method (0: btree).
             access: u32 = 0,
+            /// relpersistence: 'p' permanent, 't' temporary (F531).
+            temporary: bool = false,
         };
 
         fn classRow(sink: *X.RowSink, oid: u32, name: []const u8, namespace: u32, kind: u8, columns: usize, properties: ClassProperties) Error!void {
@@ -12278,7 +12367,7 @@ pub fn Database(comptime config: Config) type {
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
                 intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
-                intCell(0), intCell(0), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
+                intCell(0), intCell(0), .{ .pg_internal_char = if (properties.temporary) 't' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner), intCell(0), .{ .float4 = -1 },
@@ -12297,6 +12386,7 @@ pub fn Database(comptime config: Config) type {
                 .acl = if (include_acl) try self.relationAcl(table.oid, snapshot) else .null_value,
                 // Every table and view has a row type (records lane).
                 .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
+                .temporary = self.temporaryNamespace(table.namespace),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
@@ -12583,6 +12673,12 @@ pub fn Database(comptime config: Config) type {
                         try sink.add(&.{ intCell(found.oid), nameCell(schema.name.slice()), intCell(owner),
                             if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot) else .null_value });
                     }
+                    // Temporary schemas (F531), kept once claimed like
+                    // PostgreSQL's pg_temp_N: the bootstrap superuser's, no ACL.
+                    for (&self.temp_spaces) |*space| {
+                        if (space.oid == 0) continue;
+                        try sink.add(&.{ intCell(space.oid), nameCell(space.slice()), intCell(CO.bootstrap_role), .null_value });
+                    }
                 },
                 else => try self.relationSchemaViewRows(session_values, snapshot, pool, view, sink, relations[0..count]),
             }
@@ -12867,7 +12963,7 @@ pub fn Database(comptime config: Config) type {
                     const seq = &self.seqs[found.slot];
                     switch (view) {
                         .pg_class => try classRow(sink, seq.oid, seq.name.slice(), seq.namespace, 'S', 3,
-                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot) else .null_value }),
+                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -12884,10 +12980,10 @@ pub fn Database(comptime config: Config) type {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl));
-                        if (S.keyed(table)) try classRow(sink, S.primaryIndexOid(table), pkey.slice(), table.namespace, 'i', primary_columns.len, .{ .owner = self.catalog_objects.owner(table.oid, snapshot) });
+                        if (S.keyed(table)) try classRow(sink, S.primaryIndexOid(table), pkey.slice(), table.namespace, 'i', primary_columns.len, .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .temporary = self.temporaryNamespace(table.namespace) });
                         for (table.indexes[0..table.index_count]) |*index| {
                             if (index.oid == 0) continue;
-                            try classRow(sink, index.oid, index.name.slice(), table.namespace, 'i', index.key_count + index.include_count, .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = if (index.hash) catalog_module.hash_access_method else 0 });
+                            try classRow(sink, index.oid, index.name.slice(), table.namespace, 'i', index.key_count + index.include_count, .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = if (index.hash) catalog_module.hash_access_method else 0, .temporary = self.temporaryNamespace(table.namespace) });
                         }
                     },
                     .pg_index => {
@@ -14040,7 +14136,10 @@ pub fn Database(comptime config: Config) type {
             // so a lock wait parks before anything is written.
             if (create.plan != ast.none) try self.lockSources(slot);
             try self.checkRelationTypeName(slot, create.namespace, create.name.slice(), snap);
-            if (self.catalog.creator(create.name.slice(), snap)) |owner| {
+            const temporary = self.temporaryNamespace(create.namespace);
+            try self.checkPersistence(create, temporary, snap);
+            // Nobody else creates in a temporary schema (F531).
+            if (if (temporary) self.catalog.creatorIn(create.namespace, create.name.slice(), snap) else self.catalog.creator(create.name.slice(), snap)) |owner| {
                 var waits: L.Set = .{};
                 waits.add(owner);
                 tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
@@ -14059,10 +14158,16 @@ pub fn Database(comptime config: Config) type {
             const columns = create.columns[0..create.count];
             var destination: ?usize = null;
             for (0..2) |attempt| {
-                for (&self.tables, 0..) |*table, index| if (!table.live and S.createBankFits(table, columns, create.extras.index_count)) {
+                // Temporary tables take the last free bank: replay never
+                // sees them, so permanent tables keep the first-fit banks
+                // they get on replay (F531).
+                for (0..config.tables) |position| {
+                    const index = if (temporary) config.tables - 1 - position else position;
+                    const table = &self.tables[index];
+                    if (table.live or !S.createBankFits(table, columns, create.extras.index_count)) continue;
                     destination = index;
                     break;
-                };
+                }
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
@@ -14367,11 +14472,15 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
             var destination: ?usize = null;
+            // A temporary table's copy takes the last free bank (F531).
+            const temporary = self.temporaryNamespace(source.namespace);
             for (0..2) |attempt| {
-                for (&self.tables, 0..) |*table, index| if (!table.live) {
+                for (0..config.tables) |position| {
+                    const index = if (temporary) config.tables - 1 - position else position;
+                    if (self.tables[index].live) continue;
                     destination = index;
                     break;
-                };
+                }
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
@@ -14400,6 +14509,8 @@ pub fn Database(comptime config: Config) type {
             S.reset(copy, source.oid, alter.name, alter.columns[0..alter.count]);
             copy.namespace = source.namespace;
             S.setConstraints(copy, alter.constraints[0..alter.constraint_count]);
+            // Foreign keys reference tables of the same persistence (42P16, F531).
+            try self.checkReferencePersistence(copy.constraints[0..copy.constraint_count], copy.oid, self.temporaryNamespace(copy.namespace));
             // ADD FOREIGN KEY ... REFERENCES the table itself (ddl-dml).
             for (copy.constraints[0..copy.constraint_count]) |*constraint| {
                 if (constraint.kind == .foreign and constraint.ref_oid == 0) constraint.ref_oid = copy.oid;
@@ -14848,6 +14959,7 @@ pub fn Database(comptime config: Config) type {
             const sequence = &self.seqs[sequence_index];
             if (value < sequence.last_value or (value == sequence.last_value and sequence.is_called)) return;
             try Q.set(sequence, value, true);
+            if (self.temporaryNamespace(sequence.namespace)) return;
             self.txs[slot].seq_dirty.add(sequence_index);
             self.seq_carried.add(sequence_index);
         }
@@ -16923,6 +17035,8 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             var row_scratch: S.VersionRowScratch = undefined;
             for (tx.writes[0..tx.write_len]) |entry| {
+                // Temporary objects are never durable (F531, B11 wave 5).
+                if (self.temporaryWrite(entry)) continue;
                 switch (entry.kind) {
                     .insert, .update => {
                         const table = &self.tables[entry.table];
@@ -17180,6 +17294,19 @@ pub fn Database(comptime config: Config) type {
             const builder = self.raiseWith(err).message("could not serialize access due to read/write dependencies among transactions", .{}).hint("The transaction might succeed if retried.", .{});
             if (detail) |text| _ = builder.detail("{s}", .{text});
             return err;
+        }
+
+        /// INSERT / UPDATE / DELETE / MERGE of a temporary table run in a
+        /// READ ONLY transaction (PostgreSQL, F531); its DDL does not.
+        fn temporaryTarget(self: *const Self, bound: *const B.Bound) bool {
+            const table = switch (bound.*) {
+                .insert => |*insert| insert.table,
+                .update => |*update| update.table,
+                .delete => |*delete| delete.table,
+                .merge => |*merge| merge.table,
+                else => return false,
+            };
+            return self.temporaryNamespace(self.tables[table].namespace);
         }
 
         fn readOnlyCheck(bound: *const B.Bound, plans: *const B.Plans) Error!void {
@@ -17873,16 +18000,483 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Session end: its cursors, LISTEN registration, session-level
-        /// advisory locks and prepared statements go.
+        /// advisory locks, prepared statements and temporary relations go.
         pub fn endSession(self: *Self) void {
             const state = self.sessionState();
             self.cursors.closeSession(state.id);
             self.notify.removeListener(state.id);
             self.locks.releaseAdvisoryAll(state.id);
+            self.releaseTemporarySchema(state);
             self.wake_epoch +%= 1;
             const id = state.id;
             state.* = .{};
             state.id = id;
+        }
+
+        // ---- temporary relations (B11 wave 5, F531) -----------------------
+        //
+        // A session's temporary tables, views and sequences live in its own
+        // schema pg_temp_N (TempSpace): ordinary MVCC catalog rows in the
+        // table and sequence slots permanent relations use, private by name
+        // resolution (only the owner's search path and pg_temp qualifier
+        // reach the schema; another session's pg_temp_N is 0A000) and never
+        // durable: no change record, checkpoint image, prepared payload or
+        // replica sees one, and a transaction that wrote only temporary
+        // objects publishes nothing. ON COMMIT actions run in the committing
+        // transaction (preCommit); the session's end drops everything left
+        // in its own transaction.
+
+        pub const TempSpace = struct {
+            /// Owning session id (0: free).
+            session: u64 = 0,
+            /// Namespace OID, allocated at the slot's first claim and kept
+            /// for later sessions (PostgreSQL keeps pg_temp_N too).
+            oid: u32 = 0,
+            /// Its session ended (or the database was copied) before every
+            /// relation in it was dropped: no session may claim it until a
+            /// cleanup transaction empties it.
+            orphaned: bool = false,
+            name: [24]u8 = @splat(0),
+            name_len: u8 = 0,
+
+            pub fn slice(self: *const TempSpace) []const u8 {
+                return self.name[0..self.name_len];
+            }
+        };
+
+        fn currentSession(self: *const Self) *const Sess.State {
+            return self.session_state orelse &self.default_session_state;
+        }
+
+        fn tempSpaceOf(self: *const Self, oid: u32) ?usize {
+            if (oid < change_log.first_oid) return null;
+            for (&self.temp_spaces, 0..) |*space, index| if (space.oid == oid) return index;
+            return null;
+        }
+
+        /// `oid` names a temporary schema (any session's).
+        pub fn temporaryNamespace(self: *const Self, oid: u32) bool {
+            return self.tempSpaceOf(oid) != null;
+        }
+
+        /// The installed session's temporary schema (0: none yet).
+        fn ownTempNamespace(self: *const Self) u32 {
+            const state = self.currentSession();
+            const index = self.tempSpaceOf(state.temp_namespace) orelse return 0;
+            if (state.id == 0 or self.temp_spaces[index].session != state.id) return 0;
+            return state.temp_namespace;
+        }
+
+        /// A temporary schema of another session (pg_is_other_temp_schema).
+        fn otherTempNamespace(self: *const Self, oid: u32) bool {
+            return self.temporaryNamespace(oid) and oid != self.ownTempNamespace();
+        }
+
+        /// The session's temporary schema, claimed on first use (PostgreSQL's
+        /// InitTempTableNamespace): SessionCapacity (54000) when every
+        /// Config.temp_sessions slot is held.
+        fn claimTempNamespace(self: *Self) Error!u32 {
+            const owned = self.ownTempNamespace();
+            if (owned != 0) return owned;
+            const state = self.sessionState();
+            // Schemas a session left behind are emptied first (PostgreSQL
+            // cleans a leftover pg_temp_N when a backend claims it).
+            for (0..config.temp_sessions) |index| self.cleanTemporarySchema(index);
+            var chosen: ?usize = null;
+            for (&self.temp_spaces, 0..) |*space, index| if (space.session == 0 and !space.orphaned) {
+                chosen = index;
+                break;
+            };
+            const index = chosen orelse return error.SessionCapacity;
+            const space = &self.temp_spaces[index];
+            if (space.oid == 0) {
+                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                space.oid = change_log.first_oid + self.oid_counter;
+                self.oid_counter += 1;
+                var number: [20]u8 = undefined;
+                var digits: usize = 0;
+                var value = index + 1;
+                while (true) {
+                    number[number.len - 1 - digits] = @intCast('0' + value % 10);
+                    digits += 1;
+                    value /= 10;
+                    if (value == 0) break;
+                }
+                const prefix = "pg_temp_";
+                @memcpy(space.name[0..prefix.len], prefix);
+                @memcpy(space.name[prefix.len..][0..digits], number[number.len - digits ..]);
+                space.name_len = @intCast(prefix.len + digits);
+            }
+            space.session = state.id;
+            state.temp_namespace = space.oid;
+            return space.oid;
+        }
+
+        /// `pg_temp` (the session's own schema) or `pg_temp_N` names a
+        /// temporary schema: its OID, UndefinedSchema for pg_temp before the
+        /// session has one, UnsupportedStatement (0A000, "cannot access
+        /// temporary tables of other sessions") for another session's; null
+        /// for every other name.
+        fn tempQualifier(self: *const Self, name: []const u8) Error!?u32 {
+            if (name.len < 7 or !std.mem.eql(u8, name[0..7], "pg_temp")) return null;
+            if (name.len == 7) {
+                const own = self.ownTempNamespace();
+                return if (own != 0) own else error.UndefinedSchema;
+            }
+            for (&self.temp_spaces) |*space| {
+                if (space.oid == 0 or !std.mem.eql(u8, space.slice(), name)) continue;
+                if (space.oid != self.ownTempNamespace()) return error.UnsupportedStatement;
+                return space.oid;
+            }
+            return null;
+        }
+
+        fn bindTempQualifier(pointer: *const anyopaque, name: []const u8) Error!?u32 {
+            const self: *const Self = @ptrCast(@alignCast(pointer));
+            return self.tempQualifier(name);
+        }
+
+        /// A relation (table, view, sequence or one of a table's indexes)
+        /// of a temporary schema: rows, DDL and objects that name it are
+        /// never durable. Slots awaiting commit of a drop still count.
+        pub fn temporaryOid(self: *const Self, oid: u32) bool {
+            if (oid < change_log.first_oid) return false;
+            for (&self.tables) |*table| {
+                if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
+                if (table.oid == oid or (S.keyed(table) and S.primaryIndexOid(table) == oid)) return true;
+                for (table.indexes[0..table.index_count]) |*index| if (index.oid == oid) return true;
+            }
+            for (&self.seqs) |*seq| if (seq.live and seq.oid == oid and self.temporaryNamespace(seq.namespace)) return true;
+            return false;
+        }
+
+        /// A catalog object of a temporary relation or schema: grants,
+        /// owners, policies, statistics, comments (also on a temporary
+        /// table's constraints, triggers, rules and policies).
+        pub fn temporaryObject(self: *const Self, object: *const O.Object) bool {
+            return switch (object.kind) {
+                .acl, .relation, .policy => self.temporaryOid(object.target),
+                .statistics, .publication_table => self.temporaryOid(object.target) or self.temporaryOid(object.grantee) or self.temporaryNamespace(object.target),
+                .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
+                .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target),
+                else => false,
+            };
+        }
+
+        /// A constraint, trigger, rule or policy OID of a temporary table.
+        fn temporaryDependent(self: *const Self, oid: u32) bool {
+            for (&self.tables) |*table| {
+                if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
+                if (table.primary_constraint_oid == oid) return true;
+                for (table.constraints[0..table.constraint_count]) |*constraint| if (constraint.oid == oid) return true;
+            }
+            for (&self.objects.triggers) |*item| if (item.live and item.oid == oid and self.temporaryOid(item.table_oid)) return true;
+            for (&self.objects.rules) |*item| if (item.live and item.oid == oid and self.temporaryOid(item.table_oid)) return true;
+            for (&self.catalog_objects.items) |*item| {
+                if (item.used and item.kind == .policy and item.oid == oid and self.temporaryOid(item.target)) return true;
+            }
+            return false;
+        }
+
+        /// A routine-catalog object (trigger or rule) of a temporary table.
+        pub fn temporaryRoutineObject(self: *const Self, class: tg.Class, index: usize) bool {
+            return switch (class) {
+                .routine => false,
+                .trigger => self.temporaryOid(self.objects.triggers[index].table_oid),
+                .rule => self.temporaryOid(self.objects.rules[index].table_oid),
+            };
+        }
+
+        /// A write-set entry that only changes temporary objects: encoded
+        /// nowhere (catalog rows ride on their DDL entry).
+        fn temporaryWrite(self: *const Self, entry: M.Write) bool {
+            return switch (entry.kind) {
+                .insert, .update, .delete, .create_table, .drop_table, .truncate, .refresh_rows, .alter_table => self.temporaryNamespace(self.tables[entry.table].namespace),
+                .create_sequence, .drop_sequence, .alter_sequence => self.temporaryNamespace(self.seqs[entry.table].namespace),
+                .create_object, .drop_object => self.temporaryRoutineObject(@enumFromInt(entry.new), entry.table),
+                .object_insert => self.temporaryObject(&self.catalog_objects.items[entry.new]),
+                .object_delete => self.temporaryObject(&self.catalog_objects.items[entry.old]),
+                .catalog_insert, .catalog_delete => true,
+                else => false,
+            };
+        }
+
+        /// PREPARE TRANSACTION fails (0A000) after the transaction touched
+        /// a temporary object.
+        pub fn touchedTemporaryObjects(self: *const Self, slot: u16) bool {
+            return self.active(slot) and self.touchedTemporary(slot);
+        }
+
+        /// The transaction read or wrote a temporary relation (PostgreSQL's
+        /// XACT_FLAGS_ACCESSEDTEMPNAMESPACE): a lock on one or a write.
+        fn touchedTemporary(self: *const Self, slot: u16) bool {
+            for (&self.tables, 0..) |*table, index| {
+                if (table.live and self.locks.modes[index][slot] != 0 and self.temporaryNamespace(table.namespace)) return true;
+            }
+            const tx = &self.txs[slot];
+            for (tx.writes[0..tx.write_len]) |entry| {
+                if (entry.kind != .catalog_insert and entry.kind != .catalog_delete and self.temporaryWrite(entry)) return true;
+            }
+            return false;
+        }
+
+        /// Relations (tables, views, sequences) of `namespace` visible to
+        /// `snap`, own uncommitted ones included.
+        fn namespaceRelations(self: *const Self, namespace: u32, snap: Snapshot) usize {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            var held: usize = 0;
+            for (relations[0..count]) |found| {
+                const holder = if (found.kind == 'S') self.seqs[found.slot].namespace else self.tables[found.slot].namespace;
+                if (holder == namespace) held += 1;
+            }
+            return held;
+        }
+
+        /// One more relation in a temporary schema: SessionCapacity (54000)
+        /// beyond Config.temp_relations.
+        fn checkTemporaryCapacity(self: *const Self, namespace: u32, snap: Snapshot) Error!void {
+            if (!self.temporaryNamespace(namespace)) return;
+            if (self.namespaceRelations(namespace, snap) >= config.temp_relations) return error.SessionCapacity;
+        }
+
+        /// ON COMMIT actions of the session's temporary tables, as a last
+        /// statement of the committing transaction (PostgreSQL's
+        /// PreCommit_on_commit_actions): DELETE ROWS tables are emptied when
+        /// the transaction touched a temporary relation (0A000 when a table
+        /// outside that set references one), then DROP tables go with their
+        /// dependents. Callers abort the transaction on failure.
+        pub fn preCommit(self: *Self, slot: u16) Error!void {
+            if (!self.active(slot)) return;
+            const state = self.ownSession(slot) orelse return;
+            const namespace = state.temp_namespace;
+            if (namespace == 0 or self.ownTempNamespace() != namespace) return;
+            var pending = false;
+            for (&self.tables) |*table| {
+                if (table.live and !table.pending_drop and table.namespace == namespace and table.on_commit != 0) pending = true;
+            }
+            if (!pending) return;
+            const tx = &self.txs[slot];
+            if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
+            tx.cid +%= 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
+            tx.subs[tx.sub_len] = .{ .statement = true, .write_start = @intCast(tx.write_len), .lock_start = @intCast(tx.lock_len) };
+            tx.sub_len += 1;
+            tx.running_snap = snap;
+            self.commitActions(slot, namespace, snap) catch |err| {
+                self.dropStatement(slot);
+                // A commit never waits: a lock another transaction holds
+                // on a temporary relation is not possible.
+                return if (err == error.WouldBlock) error.LockNotAvailable else err;
+            };
+            tx.running_snap = null;
+            tx.sub_len -= 1;
+        }
+
+        fn commitActions(self: *Self, slot: u16, namespace: u32, snap: Snapshot) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            if (self.touchedTemporary(slot)) {
+                for (relations[0..count]) |found| {
+                    if (found.kind == 'S') continue;
+                    const table = &self.tables[found.slot];
+                    if (table.namespace != namespace or table.on_commit != 1 or table.pending_drop) continue;
+                    // heap_truncate_check_FKs: every referencing table must
+                    // be emptied too.
+                    for (relations[0..count]) |other_found| {
+                        if (other_found.kind == 'S') continue;
+                        const other = &self.tables[other_found.slot];
+                        if (other.pending_drop or (other.namespace == namespace and other.on_commit == 1)) continue;
+                        for (other.constraints[0..other.constraint_count]) |*constraint| {
+                            if (constraint.kind == .foreign and constraint.ref_oid == table.oid) return error.UnsupportedStatement;
+                        }
+                    }
+                }
+                for (relations[0..count]) |found| {
+                    if (found.kind == 'S') continue;
+                    const table = &self.tables[found.slot];
+                    if (table.namespace != namespace or table.on_commit != 1 or table.pending_drop or table.relkind != 'r') continue;
+                    try self.lockTable(slot, found.slot, .access_exclusive);
+                    try self.truncateSlot(slot, found.slot, snap, .truncate);
+                }
+            }
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.namespace != namespace or table.on_commit != 2 or table.pending_drop) continue;
+                _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+        }
+
+        /// Session end: the schema's relations are dropped in a transaction
+        /// of their own (no record: they are temporary) and the slot is
+        /// free again. When that cannot run (no transaction slot) the
+        /// schema stays orphaned: nobody resolves into it, and the next
+        /// claim of a temporary schema cleans it.
+        fn releaseTemporarySchema(self: *Self, state: *Sess.State) void {
+            const namespace = state.temp_namespace;
+            state.temp_namespace = 0;
+            const index = self.tempSpaceOf(namespace) orelse return;
+            const space = &self.temp_spaces[index];
+            if (state.id == 0 or space.session != state.id) return;
+            space.session = 0;
+            space.orphaned = true;
+            self.cleanTemporarySchema(index);
+        }
+
+        /// Drops every relation of an orphaned temporary schema in its own
+        /// transaction; on any failure it stays orphaned.
+        fn cleanTemporarySchema(self: *Self, index: usize) void {
+            const space = &self.temp_spaces[index];
+            if (!space.orphaned or space.session != 0) return;
+            const slot = self.reserveTransaction() catch return;
+            const tx = &self.txs[slot];
+            tx.cid = 1;
+            tx.subs[0] = .{ .statement = true, .write_start = 0, .lock_start = 0 };
+            tx.sub_len = 1;
+            const snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = 1 };
+            tx.running_snap = snap;
+            self.dropTemporaryRelations(slot, space.oid, snap) catch {
+                tx.running_snap = null;
+                tx.pin = null;
+                self.abort(slot);
+                return;
+            };
+            tx.running_snap = null;
+            tx.sub_len = 0;
+            self.publishCommit(slot);
+            space.orphaned = false;
+        }
+
+        fn dropTemporaryRelations(self: *Self, slot: u16, namespace: u32, snap: Snapshot) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.namespace != namespace or table.pending_drop) continue;
+                _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+            for (relations[0..count]) |found| {
+                if (found.kind != 'S') continue;
+                const seq = &self.seqs[found.slot];
+                if (!seq.live or seq.namespace != namespace or seq.pending_drop) continue;
+                try self.dropSequence(slot, found.slot, snap);
+            }
+        }
+
+        /// The name of temporary schema `oid` (pg_temp_N), null for others.
+        pub fn temporarySchemaName(self: *const Self, oid: u32) ?[]const u8 {
+            const index = self.tempSpaceOf(oid) orelse return null;
+            return self.temp_spaces[index].slice();
+        }
+
+        /// Table slots of temporary relations (checkpoint images and catalog
+        /// counters leave them out).
+        pub fn temporaryTables(self: *const Self) [config.tables]bool {
+            var out: [config.tables]bool = @splat(false);
+            for (&self.tables, &out) |*table, *temporary| temporary.* = table.live and self.temporaryNamespace(table.namespace);
+            return out;
+        }
+
+        /// A copied database has no sessions: its temporary schemas are
+        /// orphaned until a claim cleans them.
+        fn copyTempSpaces(self: *Self, source: *const Self) void {
+            self.temp_spaces = source.temp_spaces;
+            for (&self.temp_spaces) |*space| if (space.session != 0) {
+                space.session = 0;
+                space.orphaned = true;
+            };
+        }
+
+        /// pg_temp leads search_path: an unqualified CREATE makes a
+        /// temporary relation (PostgreSQL's activeTempCreationPending).
+        fn tempLeadsPath(self: *const Self, snap: Snapshot) bool {
+            const values = &self.currentSession().values;
+            var items = std.mem.splitSequence(u8, values.search_path.slice(), ", ");
+            while (items.next()) |raw| {
+                var item = raw;
+                if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
+                if (item.len == 0) continue;
+                if (types.same(item, "pg_temp")) return true;
+                if (types.same(item, "public") or types.same(item, "pg_catalog")) return false;
+                const name = if (types.same(item, "$user")) (self.catalog_objects.roleName(self.session.role, snap) orelse continue) else item;
+                if (self.catalog.findSchema(name, snap) != null) return false;
+            }
+            return false;
+        }
+
+        /// Whether a statement creates a relation in the temporary schema:
+        /// TEMP, a pg_temp qualifier or an unqualified name with pg_temp
+        /// leading search_path. The schema is claimed before binding.
+        fn createsTemporary(self: *const Self, source: []const u8, parsed: *const A.Statement, snap: Snapshot) bool {
+            const CreateTarget = struct { temporary: bool, schema: ?ast.Ident };
+            const created: CreateTarget = switch (parsed.*) {
+                .create_table => |*create| .{ .temporary = create.temporary, .schema = create.schema },
+                .create_view => |*create| .{ .temporary = create.temporary, .schema = create.name.schema },
+                .create_sequence => |*create| .{ .temporary = create.temporary, .schema = create.name.schema },
+                else => return false,
+            };
+            if (created.temporary) return true;
+            if (created.schema) |qualifier| return types.same(identName(source, qualifier).slice(), "pg_temp");
+            return self.tempLeadsPath(snap);
+        }
+
+        /// Hands a NOTICE (state 00000) or WARNING (01xxx) to the settings
+        /// provider's warn hook; the text lives until the next statement.
+        fn raiseNotice(self: *Self, state: []const u8, parts: []const []const u8) void {
+            const provider = self.settings_provider orelse return;
+            const warn = provider.warn orelse return;
+            var length: usize = 0;
+            for (parts) |part| {
+                const n = @min(part.len, self.notice_text.len - length);
+                @memcpy(self.notice_text[length..][0..n], part[0..n]);
+                length += n;
+            }
+            warn(provider.context, state, self.notice_text[0..length]);
+        }
+
+        /// Temporary and permanent relations do not mix (F531): foreign
+        /// keys reference tables of the same persistence (42P16), a
+        /// permanent table's INHERITS / PARTITION OF parent is never
+        /// temporary and a temporary partition's parent is temporary
+        /// (42809); a temporary schema holds Config.temp_relations
+        /// relations (54000).
+        fn checkPersistence(self: *const Self, create: *const B.Create, temporary: bool, snap: Snapshot) Error!void {
+            if (temporary) try self.checkTemporaryCapacity(create.namespace, snap);
+            try self.checkReferencePersistence(create.constraints[0..create.constraint_count], 0, temporary);
+            const parent = create.extras.parent;
+            if (parent == 0) return;
+            const parent_temporary = self.temporaryOid(parent);
+            if (!temporary and parent_temporary) return error.WrongObjectType;
+            if (temporary and !parent_temporary and create.extras.partition.bound != .none) return error.WrongObjectType;
+        }
+
+        /// "constraints on permanent tables may reference only permanent
+        /// tables" and the temporary counterpart (42P16).
+        fn checkReferencePersistence(self: *const Self, constraints: []const S.Constraint, own: u32, temporary: bool) Error!void {
+            for (constraints) |*constraint| {
+                if (constraint.kind != .foreign or constraint.ref_oid == 0 or constraint.ref_oid == own) continue;
+                if (self.temporaryOid(constraint.ref_oid) != temporary) return error.InvalidTableDefinition;
+            }
+        }
+
+        /// A view reading a temporary relation is temporary (PostgreSQL's
+        /// NOTICE "view ... will be a temporary view"); named in another
+        /// schema it is 42P16, and a materialized view is 0A000.
+        fn temporaryView(self: *Self, definition: *B.Create, snap: Snapshot) Error!void {
+            if (definition.extras.relkind != 'v' and definition.extras.relkind != 'm') return;
+            if (self.temporaryNamespace(definition.namespace)) return;
+            var reads = false;
+            for (definition.extras.depends[0..definition.extras.depend_count]) |oid| reads = reads or self.temporaryOid(oid);
+            if (!reads) return;
+            if (definition.extras.relkind == 'm') return error.UnsupportedStatement;
+            self.raiseNotice("00000", &.{ "view \"", definition.name.slice(), "\" will be a temporary view" });
+            if (definition.qualified) return error.InvalidTableDefinition;
+            const namespace = self.ownTempNamespace();
+            if (namespace == 0) return error.UnsupportedStatement;
+            if (self.catalog.findIn(namespace, definition.name.slice(), snap) != null) return error.TableExists;
+            definition.namespace = namespace;
         }
 
         pub const SessionUsage = struct { cursors: usize, cursor_rows: usize, listeners: usize, pending_notifications: usize, queued_notifications: u64, advisory_locks: usize, serializable_records: usize };
@@ -18353,6 +18947,8 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
+                .my_temp_schema => return .{ .integer = self.ownTempNamespace() },
+                .other_temp_schema => return .{ .integer = @intFromBool(x >= 0 and x <= 0xffffffff and self.otherTempNamespace(@intCast(x))) },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
                 .current_setting => {
                     const length = self.settingText(slot, a, out) catch |err| {
@@ -18669,13 +19265,28 @@ pub fn Database(comptime config: Config) type {
         pub const routine_path_capacity = config.search_path_schemas;
 
         fn routinePath(self: *const Self, snap: Snapshot, out: *[routine_path_capacity]u32) usize {
+            return self.schemaSearchPath(snap, 0, out);
+        }
+
+        /// The routine path; with a temporary schema `temp` (relation
+        /// lookups, B11 wave 5) it stands where search_path lists pg_temp,
+        /// else first (PostgreSQL's implicit position).
+        fn schemaSearchPath(self: *const Self, snap: Snapshot, temp: u32, out: []u32) usize {
             const values = if (self.session_state) |state| &state.values else &self.default_session_state.values;
             var items = std.mem.splitSequence(u8, values.search_path.slice(), ", ");
             var count: usize = 0;
+            var temp_listed = false;
             while (items.next()) |raw| {
                 var item = raw;
                 if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                if (item.len == 0 or types.same(item, "pg_catalog") or types.same(item, "pg_temp")) continue;
+                if (item.len == 0 or types.same(item, "pg_catalog")) continue;
+                if (types.same(item, "pg_temp")) {
+                    if (temp == 0 or temp_listed or count == out.len) continue;
+                    temp_listed = true;
+                    out[count] = temp;
+                    count += 1;
+                    continue;
+                }
                 const namespace: u32 = if (types.same(item, "public")) catalog_module.public_namespace else blk: {
                     const name = if (types.same(item, "$user")) (self.catalog_objects.roleName(self.session.role, snap) orelse continue) else item;
                     const found = self.catalog.findSchema(name, snap) orelse continue;
@@ -18684,6 +19295,13 @@ pub fn Database(comptime config: Config) type {
                 if (std.mem.indexOfScalar(u32, out[0..count], namespace) != null) continue;
                 if (count == out.len) break;
                 out[count] = namespace;
+                count += 1;
+            }
+            if (temp != 0 and !temp_listed) {
+                if (count == out.len) count -= 1;
+                var position = count;
+                while (position != 0) : (position -= 1) out[position] = out[position - 1];
+                out[0] = temp;
                 count += 1;
             }
             return count;
@@ -18715,12 +19333,20 @@ pub fn Database(comptime config: Config) type {
             return 0;
         }
 
+        pub const relation_path_capacity = routine_path_capacity + 1;
+
+        /// Schemas unqualified relation names search: the routine path and
+        /// the session's temporary schema (F531).
+        fn relationPath(self: *const Self, snap: Snapshot, out: *[relation_path_capacity]u32) usize {
+            return self.schemaSearchPath(snap, self.ownTempNamespace(), out);
+        }
+
         /// The first schema of the search path holding a relation (table,
         /// view, sequence) named `name` that `role` may use (PostgreSQL
         /// skips schemas without USAGE); null when none does.
         fn pathRelation(self: *const Self, role: u32, name: []const u8, snap: Snapshot) Error!?u32 {
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = self.relationPath(snap, &path);
             for (path[0..count]) |namespace| {
                 if (self.catalog.findIn(namespace, name, snap) == null) continue;
                 self.checkNamespaceUsage(role, namespace, snap) catch |err| {
@@ -23916,7 +24542,8 @@ pub fn Database(comptime config: Config) type {
         /// Appends catalog OID counters and every live table's next row ID.
         pub fn encodeCatalogCounters(self: *const Self, record: []u8, used: *usize) Error!void {
             var writer = try change_log.Writer.init(record, used.*);
-            try C.encodeCounters(&writer, change_log.first_oid + self.oid_counter, self.next_constraint_oid, self.next_default_oid, &self.tables);
+            const temporary = self.temporaryTables();
+            try C.encodeDurableCounters(&writer, change_log.first_oid + self.oid_counter, self.next_constraint_oid, self.next_default_oid, &self.tables, &temporary);
             used.* = try writer.finish();
         }
 

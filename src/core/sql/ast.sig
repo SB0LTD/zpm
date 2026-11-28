@@ -245,7 +245,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     casefold,
     // The rest of the family (privileges lane, B11 wave 6).
     has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
-    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege };
+    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
+    // Temporary schemas (B11 wave 5, F531; Database session hook).
+    pg_my_temp_schema, pg_is_other_temp_schema };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -885,7 +887,8 @@ pub fn Ast(comptime config: types.Config) type {
             count: usize = 0,
             constraints: [config.table_constraints]ConstraintDef = undefined,
             constraint_count: usize = 0,
-            /// CREATE TEMP / TEMPORARY (an ordinary table in this engine).
+            /// CREATE [LOCAL | GLOBAL] TEMP / TEMPORARY (B11 wave 5): a
+            /// relation of the session's pg_temp_N schema.
             temporary: bool = false,
             like: ?Like = null,
             inherits: ?TableRef = null,
@@ -899,7 +902,14 @@ pub fn Ast(comptime config: types.Config) type {
             as_columns: [config.columns]Ident = undefined,
             as_column_count: usize = 0,
             with_data: bool = true,
+            /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
+            global_temp: bool = false,
+            /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
+            on_commit: ?OnCommit = null,
         };
+
+        /// A temporary table's ON COMMIT action (F531).
+        pub const OnCommit = enum(u8) { preserve_rows = 0, delete_rows = 1, drop = 2 };
 
         /// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING m]
         /// (element [ASC|DESC] [NULLS FIRST|LAST], ...) [INCLUDE (columns)]
@@ -940,6 +950,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// WITH [LOCAL | CASCADED] CHECK OPTION or WITH (check_option =
             /// ...) (B11 wave 5): 0 none, 1 LOCAL, 2 CASCADED.
             check_option: u8 = 0,
+            /// CREATE [OR REPLACE] TEMP VIEW (F531).
+            temporary: bool = false,
         };
 
         /// MERGE INTO target [AS alias] USING source ON condition WHEN ...
@@ -984,6 +996,8 @@ pub fn Ast(comptime config: types.Config) type {
             if_not_exists: bool = false,
             name: TableRef = .{},
             options: sequence.Options = .{},
+            /// CREATE TEMP SEQUENCE (F531).
+            temporary: bool = false,
         };
 
         pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };

@@ -659,6 +659,12 @@ pub fn Store(comptime Raw: type) type {
                 db.abort(slot);
                 return err;
             };
+            // ON COMMIT actions of temporary tables, inside the committing
+            // transaction (B11 wave 5): a failure rolls it back.
+            if (@hasDecl(@TypeOf(db.*), "preCommit")) db.preCommit(slot) catch |err| {
+                db.abort(slot);
+                return err;
+            };
             if (db.readOnly(slot)) {
                 db.publishCommit(slot);
                 return;
@@ -721,6 +727,8 @@ pub fn Store(comptime Raw: type) type {
         }
 
         fn prepareTransaction(self: *Self, slot: u16, gid: PreparedWal.Gid) !void {
+            // PostgreSQL checks temporary objects first (0A000, B11 wave 5).
+            if (comptime @hasDecl(Raw, "touchedTemporaryObjects")) if (self.database.touchedTemporaryObjects(slot)) return error.UnsupportedStatement;
             if (self.prepared_limit == 0 or self.prepare_fn == null) return error.ObjectNotInPrerequisiteState;
             const index = try self.freePrepared(&gid);
             if (self.prepared_check) |check| try check(self, &gid, .prepare);
@@ -1046,8 +1054,11 @@ pub fn Store(comptime Raw: type) type {
             fn detachedIdentity(self: *const Connection) bool {
                 // A search_path over user schemas resolves names on the
                 // serialized path (ddl-dml, wave 4).
+                // A session with a temporary schema resolves names into it
+                // on the serialized path (B11 wave 5).
                 if (comptime has_engine_session) return self.engine_session.values.role == 0 and self.engine_session.sessionUser() == 10 and
-                    self.engine_session.values.simplePath();
+                    self.engine_session.values.simplePath() and
+                    (if (comptime @hasField(@TypeOf(self.engine_session), "temp_namespace")) self.engine_session.temp_namespace == 0 else true);
                 return true;
             }
             /// No global Raw.session installation or mutable zone lookup hook.

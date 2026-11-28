@@ -103,8 +103,10 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             // Roles, schemas and tables precede all routines. Functions
             // precede triggers so every dependency can be validated normally.
             inline for (routine_classes) |class| {
-                for (&@field(db.objects, class.field)) |*item| {
+                for (&@field(db.objects, class.field), 0..) |*item, index| {
                     if (!item.live or !item.stamp.visible(snap)) continue;
+                    // Triggers and rules of temporary tables are never durable.
+                    if (db.temporaryRoutineObject(routineClass(class.op), index)) continue;
                     var bytes: [RC.payload_bytes]u8 = undefined;
                     var payload: RC.Payload = .{ .buffer = &bytes };
                     switch (class.op) {
@@ -125,7 +127,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const passes: usize = if (objects.defaultAcl(kind)) 2 else 1;
             for (0..passes) |pass| {
                 for (&db.catalog_objects.items) |*object| {
-                    if (object.kind != kind or !O.visible(object, snap)) continue;
+                    if (object.kind != kind or !O.visible(object, snap) or db.temporaryObject(object)) continue;
                     if (passes == 2 and (object.oid == 0) != (pass == 1)) continue;
                     var writer = try change_log.Writer.init(scratch, 0);
                     try writer.op(.object_create);
@@ -195,15 +197,15 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const snap: storage.Snapshot = .{ .csn = db.csn };
             var image: CatalogImage = .{ .pages = if (db.large_pages) |*pages| pages.committed_count else 0 };
             for (&db.catalog_objects.items) |*object| {
-                if (!O.visible(object, snap)) continue;
+                if (!O.visible(object, snap) or db.temporaryObject(object)) continue;
                 if (object.kind == .comment and object.grantee != objects.class_large_object)
                     return error.SnapshotUnsupportedState;
                 const position = std.mem.indexOfScalar(objects.Kind, &catalog_kinds, object.kind) orelse return error.SnapshotUnsupportedState;
                 image.counts[position] += 1;
             }
             inline for (routine_classes, 0..) |class, index| {
-                for (&@field(db.objects, class.field)) |*item|
-                    if (item.live and item.stamp.visible(snap)) { image.routines[index] += 1; };
+                for (&@field(db.objects, class.field), 0..) |*item, slot|
+                    if (item.live and item.stamp.visible(snap) and !db.temporaryRoutineObject(routineClass(class.op), slot)) { image.routines[index] += 1; };
             }
             // RSBASE10 has no layout for user casts (B11 wave 5).
             for (&db.objects.casts) |*item| {
@@ -231,7 +233,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var first_bank: usize = 0;
             var with_defaults = false;
             for (&db.tables, 0..) |*table, bank| {
-                if (!S.committedTable(table)) continue;
+                // Temporary tables are never durable (B11 wave 5).
+                if (!durableTable(db, table)) continue;
                 if (!C.supportsBaseImage(table) or !liveNamespace(db, table.namespace)) return error.SnapshotUnsupportedState;
                 for (table.columns[0..table.column_count]) |*column| {
                     with_defaults = with_defaults or column.default_kind != .none;
@@ -240,13 +243,26 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 // vacant compatible bank would change first-fit placement
                 // on restore and could change where WAL suffix DDL lands.
                 for (db.tables[0..bank]) |*earlier| {
-                    if (!S.committedTable(earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], 0))
+                    if (!durableTable(db, earlier) and S.createBankFits(earlier, table.columns[0..table.column_count], 0))
                         return error.SnapshotUnsupportedState;
                 }
                 if (count == 0) first_bank = bank;
                 count += 1;
             }
             return .{ .count = count, .first_bank = first_bank, .with_defaults = with_defaults };
+        }
+
+        /// A committed table of a permanent schema.
+        fn durableTable(db: *const Database, table: *const S.Table) bool {
+            return S.committedTable(table) and !db.temporaryNamespace(table.namespace);
+        }
+
+        fn routineClass(op: change_log.Op) routine_catalog.Class {
+            return switch (op) {
+                .create_routine => .routine,
+                .create_trigger => .trigger,
+                else => .rule,
+            };
         }
 
         fn liveNamespace(db: *const Database, oid: u32) bool {
@@ -270,7 +286,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             const Bits = std.StaticBitSet(config.columns);
             var linked: [config.tables]Bits = @splat(.empty);
             for (&db.seqs) |*seq| {
-                if (!seq.live or seq.dead_csn != 0) continue;
+                if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
                 if (seq.owner == 0) {
                     if (seq.owner_column != 0) return false;
                     continue;
@@ -285,7 +301,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 }
             }
             for (&db.tables, &linked) |*table, *set| {
-                if (!S.committedTable(table)) continue;
+                if (!durableTable(db, table)) continue;
                 for (table.columns[0..table.column_count], 0..) |*column, index| {
                     if ((column.default_kind == .identity_always or column.default_kind == .identity_by_default) and
                         !set.isSet(index)) return false;
@@ -311,7 +327,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var sequence_count: usize = 0;
             var with_defaults = selected.with_defaults;
             for (&db.seqs) |*seq| {
-                if (!seq.live or seq.dead_csn != 0) continue;
+                if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
                 if (seq.pending_create or seq.pending_drop or !liveNamespace(db, seq.namespace))
                     return error.SnapshotUnsupportedState;
                 with_defaults = with_defaults or seq.owner != 0;
@@ -357,7 +373,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     }
                 }
                 for (&db.tables, 0..) |*table, bank| {
-                    if (!S.committedTable(table)) continue;
+                    if (!durableTable(db, table)) continue;
                     var table_header: [table_header_size]u8 = undefined;
                     writeTableHeader(&table_header, bank, table);
                     try sink.appendAll(&table_header);
@@ -365,7 +381,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 }
             }
             if (sequence_count != 0) for (&db.seqs) |*seq| {
-                if (!seq.live or seq.dead_csn != 0) continue;
+                if (!seq.live or seq.dead_csn != 0 or db.temporaryNamespace(seq.namespace)) continue;
                 var state = try change_log.Writer.init(scratch, 0);
                 var automatic = false;
                 if (seq.namespace != catalog.public_namespace and seq.owner != 0) {
@@ -385,7 +401,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 if (catalog_image.hasRoutines()) try writeRoutineObjects(db, sink, scratch);
             }
             var counters = try change_log.Writer.init(scratch, 0);
-            try C.encodeCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, &db.tables);
+            const temporary = db.temporaryTables();
+            try C.encodeDurableCounters(&counters, change_log.first_oid + db.oid_counter, db.next_constraint_oid, db.next_default_oid, &db.tables, &temporary);
             try appendPart(sink, .catalog_counters, scratch[0..try counters.finish()]);
         }
 
