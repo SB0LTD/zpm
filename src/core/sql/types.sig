@@ -1410,8 +1410,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     create_cast, drop_cast,
     // B11 wave 6 (collations lane).
     create_collation, alter_collation, drop_collation,
-    // B11 wave 6 (privileges lane): ALTER VIEW / MATERIALIZED VIEW OWNER TO.
-    alter_view, alter_materialized_view };
+    // B11 wave 6 (privileges lane): ALTER VIEW / MATERIALIZED VIEW OWNER TO,
+    // DROP OWNED, REASSIGN OWNED.
+    alter_view, alter_materialized_view, drop_owned, reassign_owned };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

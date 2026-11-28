@@ -292,6 +292,8 @@ const database_catalog: sql.DatabaseCatalogProvider = .{ .capacity = 1, .row = &
 /// ACL catalogs the replica must answer like the primary.
 const state_probes = [_][]const u8{
     "SELECT datacl::text FROM pg_database",
+    "SELECT polname, polroles::text FROM pg_policy ORDER BY polname",
+    "SELECT lomowner, lomacl::text FROM pg_largeobject_metadata ORDER BY oid",
     "SELECT lanname, lanacl::text FROM pg_language ORDER BY lanname",
     "SELECT proname, proacl::text FROM pg_proc WHERE proacl IS NOT NULL ORDER BY proname",
     "SELECT relname, relowner FROM pg_class WHERE relowner <> 10 ORDER BY relname",

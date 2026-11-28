@@ -656,6 +656,14 @@ pub const LargeObjectDefaults = struct {
     revoke: bool = false,
     grant: Grant = .{},
 };
+/// DROP OWNED BY roles [CASCADE | RESTRICT] and REASSIGN OWNED BY roles TO
+/// role (privileges lane, wave 6).
+pub const Owned = struct {
+    roles: [list_capacity]Grantee = @splat(.{}),
+    count: usize = 0,
+    new_owner: Grantee = .{},
+    cascade: bool = false,
+};
 pub const CreateEnum = struct { name: Qualified, labels: Span };
 pub const CreateComposite = struct { name: Qualified, fields: Span };
 pub const DropTypes = struct { names: [list_capacity]Qualified = @splat(.{}), count: usize = 0, if_exists: bool = false,
@@ -723,6 +731,8 @@ pub const Statement = union(enum) {
     create_collation: CreateCollation,
     alter_collation: AlterCollation,
     drop_collation: DropTypes,
+    drop_owned: Owned,
+    reassign_owned: Owned,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -814,7 +824,23 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         }
         return null;
     }
+    if (dialect == .postgres and try p.take("reassign")) {
+        try p.expect("owned");
+        var out: Owned = .{};
+        try p.ownedRoles(&out);
+        try p.expect("to");
+        out.new_owner = try p.grantee();
+        try p.finish();
+        return .{ .reassign_owned = out };
+    }
     if (try p.take("drop")) {
+        if (dialect == .postgres and try p.take("owned")) {
+            var out: Owned = .{};
+            try p.ownedRoles(&out);
+            out.cascade = try p.dropBehavior();
+            try p.finish();
+            return .{ .drop_owned = out };
+        }
         if (dialect == .postgres and try p.take("statistics")) return .{ .drop_statistics = try p.dropQualifiedList() };
         if (dialect == .postgres and try p.take("collation")) return .{ .drop_collation = try p.dropQualifiedList() };
         if (try p.take("domain")) return .{ .drop_domain = try p.dropQualifiedList() };
@@ -1414,6 +1440,17 @@ const Parser = struct {
     /// ALTER TABLE ... {ENABLE|DISABLE|FORCE|NO FORCE} ROW LEVEL SECURITY
     /// or OWNER TO; null for every other ALTER TABLE.
     /// `[IF EXISTS] name OWNER TO role`; null for any other form.
+    /// `BY role [, ...]` of DROP / REASSIGN OWNED.
+    fn ownedRoles(self: *Parser, out: *Owned) Error!void {
+        try self.expect("by");
+        while (true) {
+            if (out.count == list_capacity) return error.ProgramLimitExceeded;
+            out.roles[out.count] = try self.grantee();
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+    }
+
     fn relationOwner(self: *Parser, relkind: u8) Error!?Statement {
         var out: TableSecurity = .{ .action = .owner, .relkind = relkind };
         out.if_exists = self.ifExists() catch return null;
