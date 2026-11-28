@@ -4762,12 +4762,14 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// `role` holds ADMIN OPTION on `group` (or is a superuser).
+        /// is_admin_of_role: `role` is a superuser or has the privileges of
+        /// a role holding ADMIN OPTION on `group` (never on itself).
         fn roleAdmin(self: *const Self, role: u32, group: u32, snap: Snapshot) bool {
             if (self.catalog_objects.superuser(role, snap)) return true;
+            if (role == group) return false;
             for (&self.catalog_objects.items) |*row| {
-                if (row.kind == .member and row.target == group and row.grantee == role and
-                    row.grant_flags & CO.member_admin != 0 and O.visible(row, snap)) return true;
+                if (row.kind == .member and row.target == group and row.grant_flags & CO.member_admin != 0 and O.visible(row, snap) and
+                    (row.grantee == role or self.catalog_objects.memberOf(role, row.grantee, true, snap))) return true;
             }
             return false;
         }
@@ -7142,7 +7144,7 @@ pub fn Database(comptime config: Config) type {
             const superuser = actor & CO.role_superuser != 0;
             if (!superuser and actor & CO.role_createrole == 0) return error.InsufficientPrivilege;
             const flags = (CO.role_inherit | spec.set) & ~spec.clear;
-            if (!superuser and (flags & CO.role_superuser != 0 or flags & ~actor & (CO.role_replication | CO.role_bypassrls) != 0)) return error.InsufficientPrivilege;
+            if (!superuser and (flags & CO.role_superuser != 0 or flags & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0)) return error.InsufficientPrivilege;
             var role: O.Object = .{ .kind = .role, .flags = flags, .grant_flags = @bitCast(spec.connlimit) };
             try role.setName(name.slice());
             if (self.catalog_objects.pendingConflict(&role, snap)) |other| return self.objectPark(slot, other);
@@ -7153,13 +7155,28 @@ pub fn Database(comptime config: Config) type {
                 if (!self.roleAdmin(self.session.role, groups[index], snap)) return error.InsufficientPrivilege;
                 if (self.catalog_objects.superuser(groups[index], snap) and !superuser) return error.InsufficientPrivilege;
             }
-            try self.reserveWrites(slot, 1 + spec.in_count);
+            // PostgreSQL 16+: a creator that is no superuser administers the
+            // new role (granted by the bootstrap superuser), and with
+            // createrole_self_grant also grants it to itself.
+            const self_grant = try selfGrantOptions(self.sessionState().values.createrole_self_grant.slice());
+            const implicit: usize = if (superuser) 0 else 1 + @as(usize, @intFromBool(self_grant.inherit or self_grant.set));
+            try self.reserveWrites(slot, 1 + spec.in_count + implicit);
             const index = try self.objectInsert(slot, &role, true, snap);
             const oid = self.catalog_objects.items[index].oid;
             for (groups[0..spec.in_count]) |group| {
                 const grantor = if (superuser) CO.bootstrap_role else self.session.role;
                 var member: O.Object = .{ .kind = .member, .target = group, .grantee = oid, .flags = CO.membershipFlags(flags & CO.role_inherit != 0, true), .owner = grantor, .sub = @bitCast(grantor) };
                 _ = try self.objectInsert(slot, &member, true, snap);
+            }
+            if (implicit == 0) return;
+            const creator = self.session.role;
+            var admin: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(false, false),
+                .grant_flags = CO.member_admin, .owner = CO.bootstrap_role, .sub = @bitCast(CO.bootstrap_role) };
+            _ = try self.objectInsert(slot, &admin, true, snap);
+            if (implicit == 2) {
+                var own: O.Object = .{ .kind = .member, .target = oid, .grantee = creator, .flags = CO.membershipFlags(self_grant.inherit, self_grant.set),
+                    .owner = creator, .sub = @bitCast(creator) };
+                _ = try self.objectInsert(slot, &own, true, snap);
             }
         }
 
@@ -7179,8 +7196,13 @@ pub fn Database(comptime config: Config) type {
             const actor = self.actorFlags(snap);
             const superuser = actor & CO.role_superuser != 0;
             if (!superuser) {
-                if (current.flags & CO.role_superuser != 0 or actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)) return error.InsufficientPrivilege;
-                if (spec.set & CO.role_superuser != 0 or spec.set & ~actor & (CO.role_replication | CO.role_bypassrls) != 0) return error.InsufficientPrivilege;
+                // PostgreSQL 16+: SUPERUSER needs a superuser either way;
+                // CREATEDB, REPLICATION and BYPASSRLS (set or cleared) need
+                // the actor to hold them.
+                const named = spec.set | spec.clear;
+                if (current.flags & CO.role_superuser != 0 or named & CO.role_superuser != 0) return error.InsufficientPrivilege;
+                if (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+                if (named & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0) return error.InsufficientPrivilege;
             }
             var next = current.*;
             if (spec.rename) {
@@ -7254,7 +7276,9 @@ pub fn Database(comptime config: Config) type {
 
         /// DROP ROLE: never the current, session or bootstrap user (55006 /
         /// 2BP01); 2BP01 while it owns objects, holds grants or is named by
-        /// a policy. Its memberships and comment go with it.
+        /// a policy. Its memberships and comment go with it; a membership
+        /// it granted blocks it unless the membership names a dropped role
+        /// (PostgreSQL 16's two passes).
         fn dropRoles(self: *Self, slot: u16, source: []const u8, drop: *const CO.Drop, snap: Snapshot) Error!void {
             var roles: [CO.list_capacity]u32 = undefined;
             var count: usize = 0;
@@ -7271,9 +7295,15 @@ pub fn Database(comptime config: Config) type {
                 // required by the database system (2BP01).
                 if (oid == CO.bootstrap_role or CO.predefinedRole(oid)) return error.DependentObjects;
                 if (!superuser and (actor & CO.role_createrole == 0 or self.catalog_objects.superuser(oid, snap) or !self.roleAdmin(self.session.role, oid, snap))) return error.InsufficientPrivilege;
-                var known = false;
-                for (roles[0..count]) |seen| known = known or seen == oid;
-                if (known) continue;
+                if (std.mem.indexOfScalar(u32, roles[0..count], oid) != null) continue;
+                roles[count] = oid;
+                count += 1;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .member or !O.visible(o, snap)) continue;
+                if (std.mem.indexOfScalar(u32, roles[0..count], o.target) != null or std.mem.indexOfScalar(u32, roles[0..count], o.grantee) != null) writes += 1;
+            }
+            for (roles[0..count]) |oid| {
                 if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
                 var latest = snap;
                 latest.csn = self.csn;
@@ -7311,9 +7341,9 @@ pub fn Database(comptime config: Config) type {
                     if (!O.visible(o, snap)) continue;
                     switch (o.kind) {
                         .member => {
-                            if (o.target == oid or o.grantee == oid) {
-                                writes += 1;
-                            } else if (o.owner == oid) return error.DependentObjects;
+                            const removed = std.mem.indexOfScalar(u32, roles[0..count], o.target) != null or
+                                std.mem.indexOfScalar(u32, roles[0..count], o.grantee) != null;
+                            if (!removed and o.owner == oid) return error.DependentObjects;
                         },
                         .comment => if (o.grantee == CO.class_authid and o.target == oid) {
                             writes += 1;
@@ -7330,8 +7360,6 @@ pub fn Database(comptime config: Config) type {
                         else => {},
                     }
                 }
-                roles[count] = oid;
-                count += 1;
                 writes += 1;
             }
             try self.reserveWrites(slot, writes);
@@ -15550,7 +15578,9 @@ pub fn Database(comptime config: Config) type {
             tx.deferrable = deferrable;
         }
 
-        const SettingKind = enum { search_path, check_function_bodies, row_security, synchronize_seqscans, restrict_nonsystem_relation_kind, default_transaction_isolation, default_transaction_read_only, default_transaction_deferrable, transaction_isolation, transaction_read_only, transaction_deferrable, custom, role, session_authorization, quote_all_identifiers, default_text_search_config };
+        const SettingKind = enum { search_path, check_function_bodies, row_security, synchronize_seqscans, restrict_nonsystem_relation_kind, default_transaction_isolation, default_transaction_read_only, default_transaction_deferrable, transaction_isolation, transaction_read_only, transaction_deferrable, custom, role, session_authorization, quote_all_identifiers, default_text_search_config,
+            // Privileges lane (B11 wave 6).
+            createrole_self_grant };
 
         const SettingDescriptor = struct {
             kind: SettingKind,
@@ -15581,6 +15611,7 @@ pub fn Database(comptime config: Config) type {
             return switch (kind) {
                 .search_path => values.search_path.slice(),
                 .default_text_search_config => values.text_search_config.slice(),
+                .createrole_self_grant => values.createrole_self_grant.slice(),
                 .check_function_bodies => onOff(values.check_function_bodies),
                 .quote_all_identifiers => onOff(values.quote_all_identifiers),
                 .restrict_nonsystem_relation_kind => values.restriction_text.slice(),
@@ -15633,6 +15664,25 @@ pub fn Database(comptime config: Config) type {
                     .null_value, .null_value, boolCell(false),
                 });
             }
+        }
+
+        /// check_createrole_self_grant: comma-separated `set` / `inherit`
+        /// (any case, blanks around each; 22023 otherwise).
+        const SelfGrant = struct { inherit: bool = false, set: bool = false };
+
+        fn selfGrantOptions(value: []const u8) Error!SelfGrant {
+            var out: SelfGrant = .{};
+            if (std.mem.trim(u8, value, " \t\n\r").len == 0) return out;
+            var items = std.mem.splitScalar(u8, value, ',');
+            while (items.next()) |item| {
+                const word = std.mem.trim(u8, item, " \t\n\r");
+                if (std.ascii.eqlIgnoreCase(word, "set")) {
+                    out.set = true;
+                } else if (std.ascii.eqlIgnoreCase(word, "inherit")) {
+                    out.inherit = true;
+                } else return error.InvalidSettingValue;
+            }
+            return out;
         }
 
         fn settingKind(name: []const u8) ?SettingKind {
@@ -15803,6 +15853,10 @@ pub fn Database(comptime config: Config) type {
             switch (which) {
                 .search_path => try searchPath(value, kind, &into.search_path),
                 .default_text_search_config => try into.text_search_config.set(try text_search_module.settingValue(value)),
+                .createrole_self_grant => {
+                    _ = try selfGrantOptions(value);
+                    try into.createrole_self_grant.set(value);
+                },
                 .check_function_bodies => into.check_function_bodies = parseBool(value) orelse return error.InvalidSettingValue,
                 .row_security => into.row_security = parseBool(value) orelse return error.InvalidSettingValue,
                 .synchronize_seqscans => into.synchronize_seqscans = parseBool(value) orelse return error.InvalidSettingValue,
@@ -15833,6 +15887,7 @@ pub fn Database(comptime config: Config) type {
             switch (which) {
                 .search_path => into.search_path = source.search_path,
                 .default_text_search_config => into.text_search_config = source.text_search_config,
+                .createrole_self_grant => into.createrole_self_grant = source.createrole_self_grant,
                 .check_function_bodies => into.check_function_bodies = source.check_function_bodies,
                 .row_security => into.row_security = source.row_security,
                 .synchronize_seqscans => into.synchronize_seqscans = source.synchronize_seqscans,
