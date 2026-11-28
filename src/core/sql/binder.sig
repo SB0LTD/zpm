@@ -6828,25 +6828,52 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        fn boundFor(context: *const Context, entry: *const S.Table, column: u16, id: u16) bool {
-            return indexBound(context, id, 0) and storedTag(entry, column, context.node(id).ty);
+        /// One key element of an ordered index: a plain column, or an
+        /// expression element bound in the statement's pool (`expr`, B11
+        /// wave 6) whose values the index's key program orders.
+        const KeyElement = struct { column: u16, expr: u16 = none };
+
+        fn plainElement(column: u16) KeyElement {
+            return .{ .column = column };
         }
 
-        /// `column = bound` (either side): the bound.
-        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, column: u16) ?u16 {
+        /// Whether `id` is the element's column or expression, through
+        /// value-preserving casts.
+        fn elementSide(context: *const Context, id: u16, element: KeyElement) bool {
+            if (element.expr == none) return (indexedColumn(context, id) orelse return false) == element.column;
+            var n = context.node(id);
+            var at = id;
+            var depth: usize = 0;
+            while (n.kind == .cast and !sameIndexExpr(context, at, element.expr, 0)) : (depth += 1) {
+                if (depth == 4) return false;
+                const inner = context.node(n.a);
+                if (!keepingCast(inner.ty, n.ty, n.typmod)) return false;
+                at = n.a;
+                n = inner;
+            }
+            return sameIndexExpr(context, at, element.expr, 0);
+        }
+
+        fn boundFor(context: *const Context, entry: *const S.Table, element: KeyElement, id: u16) bool {
+            if (!indexBound(context, id, 0)) return false;
+            if (element.expr == none) return storedTag(entry, element.column, context.node(id).ty);
+            return V.cellTag(types.dataTypeOf(context.node(element.expr).ty)) == V.cellTag(types.dataTypeOf(context.node(id).ty));
+        }
+
+        /// `element = bound` (either side): the bound.
+        fn equalityBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?u16 {
             const n = context.node(term);
             if (n.kind != .binary or n.op != .eq) return null;
             for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
-                const side = indexedColumn(context, pair[0]) orelse continue;
-                if (side == column and boundFor(context, entry, column, pair[1])) return pair[1];
+                if (elementSide(context, pair[0], element) and boundFor(context, entry, element, pair[1])) return pair[1];
             }
             return null;
         }
 
         const RangeBound = struct { bound: u16, low: bool, inclusive: bool };
 
-        /// `column < bound` and the like (either side), as a value bound.
-        fn rangeBound(context: *const Context, entry: *const S.Table, term: u16, column: u16) ?RangeBound {
+        /// `element < bound` and the like (either side), as a value bound.
+        fn rangeBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) ?RangeBound {
             const n = context.node(term);
             if (n.kind != .binary) return null;
             switch (n.op) {
@@ -6854,33 +6881,49 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return null,
             }
             for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }, 0..) |pair, flipped| {
-                const side = indexedColumn(context, pair[0]) orelse continue;
-                if (side != column or !boundFor(context, entry, column, pair[1])) continue;
+                if (!elementSide(context, pair[0], element) or !boundFor(context, entry, element, pair[1])) continue;
                 const less = (n.op == .lt or n.op == .le) == (flipped == 0);
                 return .{ .bound = pair[1], .low = !less, .inclusive = n.op == .le or n.op == .ge };
             }
             return null;
         }
 
-        fn nullTest(context: *const Context, term: u16, column: u16, kind: ast.Test) bool {
+        fn nullTest(context: *const Context, term: u16, element: KeyElement, kind: ast.Test) bool {
             const n = context.node(term);
             if (n.kind != .test_op or n.test_kind != kind) return false;
-            const side = indexedColumn(context, n.a) orelse return false;
-            return side == column;
+            return elementSide(context, n.a, element);
         }
 
-        fn listBound(context: *const Context, entry: *const S.Table, term: u16, column: u16) bool {
+        fn listBound(context: *const Context, entry: *const S.Table, term: u16, element: KeyElement) bool {
             const n = context.node(term);
             if (n.kind != .in_list or n.negated) return false;
-            const side = indexedColumn(context, n.a) orelse return false;
-            if (side != column) return false;
+            if (!elementSide(context, n.a, element)) return false;
             var item = n.b;
             var count: usize = 0;
             while (item != none) : (item = context.node(item).next) {
                 count += 1;
-                if (count > index_list_capacity or !boundFor(context, entry, column, item)) return false;
+                if (count > index_list_capacity or !boundFor(context, entry, element, item)) return false;
             }
             return count != 0;
+        }
+
+        /// The key elements of ordered index `index`: expression elements
+        /// are bound from their stored text when the index orders them (a
+        /// compiled key program); else they stay unusable (`expr` none,
+        /// column expression_key).
+        fn keyElements(context: *const Context, table: usize, index: *const S.Index, out: *[config.columns]KeyElement) void {
+            for (index.keyColumns(), 0..) |column, i| out[i] = plainElement(column);
+            if (!index.ordersExpressions()) return;
+            var parts = std_split(index.expressions.slice());
+            for (index.keyColumns(), 0..) |column, i| {
+                if (column != S.expression_key) continue;
+                const part = parts.next() orelse return;
+                out[i].expr = bindIndexText(context, part, table, false) catch return;
+            }
+        }
+
+        fn usableElement(element: KeyElement) bool {
+            return element.column != S.expression_key or element.expr != none;
         }
 
         /// An integer literal (through casts and unary minus).
@@ -6913,6 +6956,19 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => return x.typmod == y.typmod and sameIndexExpr(context, x.a, y.a, depth + 1),
                 .unary, .not_op => return sameIndexExpr(context, x.a, y.a, depth + 1),
                 .binary, .and_op, .or_op => return sameIndexExpr(context, x.a, y.a, depth + 1) and sameIndexExpr(context, x.b, y.b, depth + 1),
+                // Calls and COALESCE (B11 wave 6: expression index elements).
+                .function, .coalesce => {
+                    if (x.func != y.func or x.integer != y.integer or x.typmod != y.typmod or x.planned_null != y.planned_null) return false;
+                    if (x.kind == .function and !ast.immutableBuiltin(x.func)) return false;
+                    if (!sameIndexExpr(context, x.a, y.a, depth + 1) or !sameIndexExpr(context, x.c, y.c, depth + 1)) return false;
+                    var i = x.b;
+                    var j = y.b;
+                    while (i != none and j != none) : ({
+                        i = context.node(i).next;
+                        j = context.node(j).next;
+                    }) if (!sameIndexExpr(context, i, j, depth + 1)) return false;
+                    return i == none and j == none;
+                },
                 .in_list => {
                     if (!sameIndexExpr(context, x.a, y.a, depth + 1)) return false;
                     var i = x.b;
@@ -7045,17 +7101,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// included: the keys (after elements fixed by equality) must be
         /// every remaining key element, all forward or all reversed. Null
         /// when it does not; else whether the walk runs backward.
-        fn orderWalk(context: *const Context, index: *const S.Index, path: *const IndexPath, out: *const Select) ?bool {
+        fn orderWalk(context: *const Context, index: *const S.Index, elements: *const [config.columns]KeyElement, path: *const IndexPath, out: *const Select) ?bool {
             if (out.order_count == 0 or path.list != none) return null;
             var element: usize = path.eq_count;
             var backward: ?bool = null;
             for (out.order[0..out.order_count]) |*key| {
-                const n = context.node(key.expr);
-                if (n.kind != .column or n.level != 0 or n.relation != 0) return null;
+                // A column key, or an expression element's expression.
                 var fixed = false;
-                for (index.keys[0..path.eq_count]) |column| fixed = fixed or column == n.column;
+                for (elements[0..path.eq_count]) |fixed_element| fixed = fixed or (usableElement(fixed_element) and orderSide(context, key.expr, fixed_element));
                 if (fixed) continue;
-                if (element >= index.key_count or index.keys[element] != n.column) return null;
+                if (element >= index.key_count or !usableElement(elements[element]) or !orderSide(context, key.expr, elements[element])) return null;
                 const option = index.options[element];
                 const nulls_first = key.nulls_first orelse (config.nulls_first_ascending != key.descending);
                 const same_order = key.descending == (option & 1 != 0);
@@ -7069,22 +7124,32 @@ pub fn Binder(comptime config: types.Config) type {
             return backward orelse false;
         }
 
+        /// An ORDER BY key that is exactly key element `element` (a plain
+        /// column, no cast: the sort compares the column's own values).
+        fn orderSide(context: *const Context, id: u16, element: KeyElement) bool {
+            if (element.expr != none) return sameIndexExpr(context, id, element.expr, 0);
+            const n = context.node(id);
+            return n.kind == .column and n.level == 0 and n.relation == 0 and n.column == element.column;
+        }
+
         /// The index path of ordered index `which` for these WHERE
         /// conjuncts, or null when it narrows nothing.
         fn indexPathFor(context: *const Context, table: usize, which: usize, terms: []const u16, select: ?*const Select) ?IndexPath {
             const entry = &context.tables[table];
             const index = &entry.indexes[which];
             var path: IndexPath = .{ .which = @intCast(which) };
-            for (index.keyColumns()) |column| {
-                if (column == S.expression_key) break;
+            var elements: [config.columns]KeyElement = undefined;
+            keyElements(context, table, index, &elements);
+            for (elements[0..index.key_count]) |element| {
+                if (!usableElement(element)) break;
                 var found = false;
                 for (terms) |term| {
-                    if (equalityBound(context, entry, term, column)) |bound| {
+                    if (equalityBound(context, entry, term, element)) |bound| {
                         path.eq[path.eq_count] = bound;
                         found = true;
                         break;
                     }
-                    if (nullTest(context, term, column, .is_null)) {
+                    if (nullTest(context, term, element, .is_null)) {
                         path.eq[path.eq_count] = none;
                         found = true;
                         break;
@@ -7093,15 +7158,15 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!found) break;
                 path.eq_count += 1;
             }
-            if (path.eq_count < index.key_count and index.keys[path.eq_count] != S.expression_key) {
-                const column = index.keys[path.eq_count];
+            if (path.eq_count < index.key_count and usableElement(elements[path.eq_count])) {
+                const column = elements[path.eq_count];
                 for (terms) |term| if (listBound(context, entry, term, column)) {
                     path.list = term;
                     break;
                 };
                 if (path.list == none) for (terms) |term| {
                     const n = context.node(term);
-                    if (n.kind == .between and !n.negated and !n.symmetric and (indexedColumn(context, n.a) orelse 0xffff) == column and
+                    if (n.kind == .between and !n.negated and !n.symmetric and elementSide(context, n.a, column) and
                         boundFor(context, entry, column, n.b) and boundFor(context, entry, column, n.c))
                     {
                         path.ranged = true;
@@ -7131,7 +7196,7 @@ pub fn Binder(comptime config: types.Config) type {
             path.unique_lookup = index.unique and path.eq_count == index.key_count;
             // A query plan's FROM item: only the narrowing walk.
             const out = select orelse return if (narrows) path else null;
-            if (orderWalk(context, index, &path, out)) |backward| {
+            if (orderWalk(context, index, &elements, &path, out)) |backward| {
                 path.ordered = true;
                 path.backward = backward;
             }
@@ -7158,7 +7223,7 @@ pub fn Binder(comptime config: types.Config) type {
             const column = entry.indexes[which].keys[0];
             if (column == S.expression_key) return null;
             for (terms) |term| {
-                const bound = equalityBound(context, entry, term, column) orelse continue;
+                const bound = equalityBound(context, entry, term, plainElement(column)) orelse continue;
                 var path: IndexPath = .{ .which = @intCast(which), .eq_count = 1, .hash = true };
                 path.eq[0] = bound;
                 return path;
@@ -7562,6 +7627,25 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Binds a stored expression text (index element or predicate) over
         /// the table row: immutable (42P17), no subquery or aggregate.
+        /// The bound expression elements of index `index` of table slot
+        /// `table` (B11 wave 6: the engine compiles them into the index's
+        /// key program): roots[e] bound from sources[e], in key order.
+        /// Binding errors propagate (ALTER COLUMN TYPE re-binds them, as
+        /// PostgreSQL re-parses the index definition: 42883 when an
+        /// expression no longer resolves).
+        pub fn bindKeyExpressions(context: *const Context, table: usize, index: *const S.Index, sources: *[config.columns][]const u8, roots: *[config.columns]u16) Error!usize {
+            var parts = std_split(index.expressions.slice());
+            var count: usize = 0;
+            for (index.keyColumns()) |column| {
+                if (column != S.expression_key) continue;
+                const part = parts.next() orelse return error.InvalidObjectDefinition;
+                sources[count] = part;
+                roots[count] = try bindIndexText(context, part, table, false);
+                count += 1;
+            }
+            return count;
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;

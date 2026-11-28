@@ -14222,6 +14222,7 @@ pub fn Database(comptime config: Config) type {
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
+            _ = try self.compileKeyPrograms(index, snap, true);
             try self.assignConstraintOids(table, null);
             try C.assignDefaultOids(table.columns[0..table.column_count], &.{}, &.{}, &self.next_default_oid);
             // A foreign key to the table itself takes its OID now.
@@ -14559,6 +14560,11 @@ pub fn Database(comptime config: Config) type {
                 if (constraint.kind == .foreign and constraint.ref_oid == 0) constraint.ref_oid = copy.oid;
             }
             S.setExtras(copy, &alter.extras);
+            // Expression elements bind against the new columns (ALTER
+            // COLUMN TYPE re-binds them, wave 6) into each index's key
+            // program before any tree is built.
+            _ = try self.compileKeyPrograms(index, snap, true);
+            if (alter.command == .create_index and copy.index_count != 0) try S.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
             try self.assignConstraintOids(copy, source);
             try C.assignDefaultOids(copy.columns[0..copy.column_count], source.columns[0..source.column_count], alter.sources[0..alter.count], &self.next_default_oid);
@@ -14574,7 +14580,7 @@ pub fn Database(comptime config: Config) type {
                 try self.rewriteRows(slot, copy, source, alter, snap);
                 // Every ordered index entry of the rewritten rows within
                 // index_key_bytes (54000) before the trees are rebuilt.
-                for (copy.indexes[0..copy.index_count]) |*ordered| if (!S.keysFit(copy, ordered)) return error.IndexCapacity;
+                for (copy.indexes[0..copy.index_count]) |*ordered| try S.keysAdmit(copy, ordered);
                 S.finishRelayout(copy);
             } else S.copyRelayout(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
             copy.live = true;
@@ -24681,6 +24687,46 @@ pub fn Database(comptime config: Config) type {
             table.live = true;
             table.pending_create = false;
             _ = try self.catalog.create(index, table, .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+            self.replayKeyPrograms(index);
+        }
+
+        /// Replay (B11 wave 6): a logged definition carries expression
+        /// texts, not key programs; compile them as the primary did and
+        /// rebuild the slot's trees in that order. An expression that does
+        /// not bind here leaves its index unordered by it (no lookup uses
+        /// it), never the record unapplied.
+        fn replayKeyPrograms(self: *Self, index: usize) void {
+            self.workspace.nodes.reset();
+            const changed = self.compileKeyPrograms(index, storage.committed_view, false) catch false;
+            self.workspace.nodes.reset();
+            if (changed) S.rebuildSecondary(&self.tables[index]);
+        }
+
+        /// Compiles the expression elements of every ordered index of table
+        /// slot `table_index` into its key program (B11 wave 6,
+        /// index_key.sig), bound against the slot's current columns.
+        /// `strict` (CREATE / ALTER) reports a binding error, as
+        /// PostgreSQL's re-parse of an index definition does; otherwise the
+        /// index keeps no program. True when any index has or had one (its
+        /// trees must be built in the new order).
+        noinline fn compileKeyPrograms(self: *Self, table_index: usize, snap: Snapshot, strict: bool) Error!bool {
+            const table = &self.tables[table_index];
+            var changed = false;
+            for (table.indexes[0..table.index_count]) |*index| {
+                const before = index.program.ready();
+                index.program = .{};
+                defer changed = changed or before or index.program.ready();
+                if (index.hash or index.expressions.len == 0) continue;
+                var context = self.bindContext(index.expressions.slice(), .standard, snap);
+                var sources: [config.columns][]const u8 = undefined;
+                var roots: [config.columns]u16 = undefined;
+                const count = B.bindKeyExpressions(&context, table_index, index, &sources, &roots) catch |err| {
+                    if (strict) return err;
+                    continue;
+                };
+                _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);
+            }
+            return changed;
         }
 
         /// Replay hook: committed catalog rows for a sequence slot.
@@ -24701,6 +24747,7 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             _ = self.catalog.drop(index, old_count, storage.committed_view, .{ .epoch = self.epoch }, self.cid, csn, &changes);
             _ = try self.catalog.create(index, &self.tables[index], .{ .epoch = self.epoch }, self.cid, csn, csn, &changes);
+            self.replayKeyPrograms(index);
         }
 
         /// Replay hook: a committed CREATE SCHEMA in schema slot `index`.

@@ -1,0 +1,341 @@
+//! Index-key programs (B11 wave 6, planner lane; Layer 0).
+//!
+//! An ordered index orders its expression elements (`CREATE INDEX ON t
+//! (lower(email))`, `((a + b))`) by their values. Storage computes those
+//! values at every maintenance point (insert, reclamation, rebuild, replay)
+//! where no statement pool exists, so each index keeps its expression
+//! elements as one small postfix program compiled from the bound
+//! expression. Storage runs it on a version row.
+//!
+//! The program covers an immutable subset whose every operation calls the
+//! same kernel the expression evaluator (expr.sig) calls, so a program
+//! value equals the evaluator's value of the same bound expression:
+//! - column references of the indexed table;
+//! - integer, boolean, NULL and text constants;
+//! - casts among int2, int4, int8, numeric, text, varchar and bpchar
+//!   (Io.cast; none of them reads a session setting);
+//! - unary minus and + - * / % over integers and numeric (expr.arithmetic,
+//!   Io.arithmetic, Io.negate);
+//! - `||` of text with text or integers (Io.appendCell);
+//! - lower() and upper() (functions_string.mapCase);
+//! - COALESCE, evaluated lazily as the evaluator does.
+//! An expression outside it compiles to no program: the index then keeps
+//! expression elements out of its order, as before this lane, and the
+//! planner does not use them.
+//!
+//! A program value's error (22003 integer out of range, 22012 division by
+//! zero, 54000 text capacity) is raised where the row is admitted to the
+//! index (storage.admitVersion, CREATE INDEX, ALTER COLUMN TYPE); a stored
+//! version always evaluates. Inside the tree an error would order as NULL,
+//! so the order stays a total order whatever happens.
+const types = @import("types.sig");
+const ast = @import("ast.sig");
+const lexer = @import("lexer.sig");
+const expr = @import("expr.sig");
+const value_module = @import("value.sig");
+const strings = @import("functions_string.sig");
+const Error = types.Error;
+const none = ast.none;
+
+pub fn Keys(comptime config: types.Config) type {
+    const V = types.Values(config);
+    const Io = value_module.Io(config);
+    return struct {
+        /// Ops of one index's program (Config.index_key_ops) and expression
+        /// elements a program covers (Config.index_key_expressions).
+        pub const op_capacity: usize = config.index_key_ops;
+        pub const element_capacity: usize = config.index_key_expressions;
+        /// Integer and text constants of one program.
+        pub const integer_capacity: usize = 4;
+        pub const text_capacity: usize = 32;
+        /// Values a program holds at once while it runs.
+        pub const stack_capacity: usize = 4;
+
+        comptime {
+            if (op_capacity > 255 or element_capacity > 255) @compileError("index_key_ops and index_key_expressions must stay below 256");
+        }
+
+        pub const Tag = enum(u8) {
+            null_value,
+            column,
+            integer,
+            boolean,
+            text,
+            cast,
+            arithmetic,
+            negate,
+            concat,
+            lower,
+            upper,
+            /// COALESCE: a non-NULL top jumps to `arg`; else it is dropped.
+            skip_present,
+        };
+
+        pub const Op = struct {
+            tag: Tag = .null_value,
+            op: ast.Op = .add,
+            /// Result type (arithmetic, negate, cast target).
+            ty: ast.Type = .unknown,
+            /// Cast source type.
+            from: ast.Type = .unknown,
+            /// Column, constant index, text offset << 8 | length, jump target.
+            arg: u16 = 0,
+            typmod: i32 = -1,
+        };
+
+        pub const Program = struct {
+            /// Expression elements compiled (0: no program).
+            elements: u8 = 0,
+            /// First op of each element.
+            starts: [element_capacity]u8 = @splat(0),
+            len: u8 = 0,
+            ops: [op_capacity]Op = @splat(.{}),
+            integers: [integer_capacity]i64 = @splat(0),
+            integer_len: u8 = 0,
+            text: [text_capacity]u8 = @splat(0),
+            text_len: u8 = 0,
+
+            /// Whether the program orders the index's expression elements.
+            pub fn ready(self: *const Program) bool {
+                return self.elements != 0;
+            }
+        };
+
+        /// The value of expression element `element` of `row` (a version
+        /// row in column order).
+        pub noinline fn eval(program: *const Program, element: usize, row: []const V.Cell) Error!V.Cell {
+            var stack: [stack_capacity]V.Cell = undefined;
+            var top: usize = 0;
+            var at: usize = program.starts[element];
+            const end: usize = if (element + 1 < program.elements) program.starts[element + 1] else program.len;
+            const session = &value_module.default_session;
+            while (at < end) : (at += 1) {
+                const op = &program.ops[at];
+                switch (op.tag) {
+                    .null_value => {
+                        stack[top] = .null_value;
+                        top += 1;
+                    },
+                    .column => {
+                        stack[top] = if (op.arg < row.len) row[op.arg] else .null_value;
+                        top += 1;
+                    },
+                    .integer => {
+                        stack[top] = .{ .integer = program.integers[op.arg] };
+                        top += 1;
+                    },
+                    .boolean => {
+                        stack[top] = .{ .boolean = op.arg != 0 };
+                        top += 1;
+                    },
+                    .text => {
+                        const offset: usize = op.arg >> 8;
+                        const length: usize = op.arg & 0xff;
+                        var text: V.Text = .{ .len = length };
+                        @memcpy(text.bytes[0..length], program.text[offset..][0..length]);
+                        stack[top] = .{ .text = text };
+                        top += 1;
+                    },
+                    .cast => stack[top - 1] = try Io.cast(stack[top - 1], op.from, op.ty, op.typmod, session),
+                    .arithmetic => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else if (left.* == .integer and right.* == .integer and value_module.integral(op.ty)) {
+                            left.* = .{ .integer = try expr.arithmetic(op.op, op.ty, left.integer, right.integer) };
+                        } else left.* = try Io.arithmetic(op.op, left, right, op.ty, session);
+                    },
+                    .negate => {
+                        const value = &stack[top - 1];
+                        if (value.* != .null_value) value.* = try Io.negate(value, op.ty);
+                    },
+                    .concat => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else {
+                            var text: V.Text = .{};
+                            try Io.appendCell(&text, left, true, session);
+                            try Io.appendCell(&text, right, true, session);
+                            left.* = .{ .text = text };
+                        }
+                    },
+                    .lower, .upper => {
+                        const value = &stack[top - 1];
+                        if (value.* != .null_value) {
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            var result: V.Text = .{};
+                            var out: strings.Out = .{ .bytes = &result.bytes };
+                            try strings.mapCase(input, if (op.tag == .lower) .lower else .upper, &out, null);
+                            result.len = out.len;
+                            value.* = .{ .text = result };
+                        }
+                    },
+                    .skip_present => {
+                        if (stack[top - 1] != .null_value) {
+                            at = @as(usize, op.arg) - 1;
+                            continue;
+                        }
+                        top -= 1;
+                    },
+                }
+            }
+            return if (top == 1) stack[0] else error.InvalidChangeRecord;
+        }
+
+        /// The value inside the tree: an evaluation error orders as NULL
+        /// (admission keeps it from any stored version).
+        pub fn orderValue(program: *const Program, element: usize, row: []const V.Cell) V.Cell {
+            return eval(program, element, row) catch .null_value;
+        }
+
+        /// Compiles the bound roots of an index's expression elements, in
+        /// key order (`sources[e]` is the text root `e` was parsed from).
+        /// False when any element is outside the subset or over a capacity:
+        /// `out` is then left empty.
+        pub fn compile(pool: anytype, sources: []const []const u8, roots: []const u16, out: *Program) bool {
+            out.* = .{};
+            if (roots.len == 0 or roots.len > element_capacity) return false;
+            var builder: Builder = .{ .out = out };
+            for (roots, sources, 0..) |root, source, element| {
+                out.starts[element] = out.len;
+                var depth: usize = 0;
+                if (!builder.emit(pool, source, root, &depth, 0) or depth != 1) {
+                    out.* = .{};
+                    return false;
+                }
+            }
+            out.elements = @intCast(roots.len);
+            return true;
+        }
+
+        fn keyType(ty: ast.Type) bool {
+            return switch (ty) {
+                .int2, .int4, .int8, .numeric, .text, .varchar, .bpchar => true,
+                else => false,
+            };
+        }
+
+        fn arithmeticType(ty: ast.Type) bool {
+            return switch (ty) {
+                .int2, .int4, .int8, .numeric => true,
+                else => false,
+            };
+        }
+
+        const Builder = struct {
+            out: *Program,
+
+            fn push(self: *Builder, op: Op) bool {
+                if (self.out.len == op_capacity) return false;
+                self.out.ops[self.out.len] = op;
+                self.out.len += 1;
+                return true;
+            }
+
+            fn grow(depth: *usize, by: usize) bool {
+                depth.* += by;
+                return depth.* <= stack_capacity;
+            }
+
+            fn emit(self: *Builder, pool: anytype, source: []const u8, id: u16, depth: *usize, nesting: usize) bool {
+                if (id == none or nesting > 16) return false;
+                const n = &pool.nodes[id];
+                if (n.domain_cast or n.flat_record_cast or n.date_bound or n.enum_cast or n.planned_null) return false;
+                switch (n.kind) {
+                    .null_literal => return self.push(.{ .tag = .null_value }) and grow(depth, 1),
+                    .bool_literal => return self.push(.{ .tag = .boolean, .arg = @intFromBool(n.boolean) }) and grow(depth, 1),
+                    .int_literal => {
+                        if (self.out.integer_len == integer_capacity) return false;
+                        self.out.integers[self.out.integer_len] = n.integer;
+                        self.out.integer_len += 1;
+                        return self.push(.{ .tag = .integer, .arg = self.out.integer_len - 1 }) and grow(depth, 1);
+                    },
+                    .text_literal => {
+                        if (n.ty != .text and n.ty != .unknown) return false;
+                        const length: usize = n.text.len;
+                        if (length > text_capacity - self.out.text_len) return false;
+                        lexer.decodeQuoted(source, n.text, self.out.text[self.out.text_len..][0..length]);
+                        const offset: u16 = self.out.text_len;
+                        self.out.text_len += @intCast(length);
+                        return self.push(.{ .tag = .text, .arg = offset << 8 | @as(u16, @intCast(length)) }) and grow(depth, 1);
+                    },
+                    .column => {
+                        if (n.level != 0 or n.relation != 0 or n.column >= config.columns) return false;
+                        return self.push(.{ .tag = .column, .arg = n.column }) and grow(depth, 1);
+                    },
+                    .cast => {
+                        const from = pool.nodes[n.a].ty;
+                        if (n.typmod == ast.mysql_integer_cast_typmod or !keyType(from) or !keyType(n.cast_type)) return false;
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                        return self.push(.{ .tag = .cast, .from = from, .ty = n.cast_type, .typmod = n.typmod });
+                    },
+                    .unary => {
+                        if (n.op != .neg and n.op != .pos) return false;
+                        if (!arithmeticType(n.ty) or !self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                        return n.op == .pos or self.push(.{ .tag = .negate, .ty = n.ty });
+                    },
+                    .binary => switch (n.op) {
+                        .add, .sub, .mul, .div, .mod => {
+                            if (!arithmeticType(n.ty) or !arithmeticType(pool.nodes[n.a].ty) or !arithmeticType(pool.nodes[n.b].ty)) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .arithmetic, .op = n.op, .ty = n.ty });
+                        },
+                        .concat => {
+                            if (n.ty != .text) return false;
+                            for ([_]u16{ n.a, n.b }) |side| if (!keyType(pool.nodes[side].ty)) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .concat, .ty = .text });
+                        },
+                        else => return false,
+                    },
+                    .function => {
+                        const tag: Tag = switch (n.func) {
+                            .lower => .lower,
+                            .upper => .upper,
+                            else => return false,
+                        };
+                        const argument = n.b;
+                        if (argument == none or pool.nodes[argument].next != none) return false;
+                        switch (pool.nodes[argument].ty) {
+                            .text, .varchar, .bpchar => {},
+                            else => return false,
+                        }
+                        if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
+                        return self.push(.{ .tag = tag, .ty = .text });
+                    },
+                    .coalesce => {
+                        if (!keyType(n.ty)) return false;
+                        var jumps: [stack_capacity * 4]u8 = undefined;
+                        var jump_count: usize = 0;
+                        var item = n.b;
+                        const base = depth.*;
+                        while (item != none) : (item = pool.nodes[item].next) {
+                            if (pool.nodes[item].ty != n.ty and pool.nodes[item].kind != .null_literal) return false;
+                            if (!self.emit(pool, source, item, depth, nesting + 1) or depth.* != base + 1) return false;
+                            if (pool.nodes[item].next == none) break;
+                            if (jump_count == jumps.len) return false;
+                            jumps[jump_count] = self.out.len;
+                            jump_count += 1;
+                            if (!self.push(.{ .tag = .skip_present })) return false;
+                            depth.* -= 1;
+                        }
+                        if (depth.* != base + 1) return false;
+                        for (jumps[0..jump_count]) |at| self.out.ops[at].arg = self.out.len;
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+        };
+    };
+}

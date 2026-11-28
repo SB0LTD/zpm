@@ -26,6 +26,7 @@
 //! slots get a fresh generation, so a stale RowRef never resolves.
 const types = @import("types.sig");
 const character = @import("character.sig");
+const index_key = @import("index_key.sig");
 const mem = @import("std").mem;
 const Error = types.Error;
 
@@ -85,6 +86,7 @@ pub const committed_view: Snapshot = .{ .csn = 0xffffffffffffffff };
 
 pub fn Storage(comptime config: types.Config) type {
     const V = types.Values(config);
+    const KeyPrograms = index_key.Keys(config);
     return struct {
         pub const versions_capacity: usize = if (config.versions_per_table == 0) config.rows_per_table * 2 else config.versions_per_table;
         pub const row_index_capacity: usize = pow2(config.rows_per_table * 2);
@@ -579,6 +581,8 @@ pub fn Storage(comptime config: types.Config) type {
         }
         /// Key element that is an expression (its text is in `expressions`).
         pub const expression_key: u8 = 0xff;
+        /// Compiled expression elements of ordered indexes (B11 wave 6).
+        pub const Keys = KeyPrograms;
 
         /// CREATE [UNIQUE] INDEX stores the key elements, INCLUDE columns and
         /// partial predicate. A btree index (the default) keeps a B+tree of
@@ -606,11 +610,38 @@ pub fn Storage(comptime config: types.Config) type {
             /// including definitions logged before access methods were
             /// recorded, is an ordered (btree) index.
             hash: bool = false,
+            /// The expression elements compiled to an index-key program (B11
+            /// wave 6, index_key.sig): when ready, an ordered index orders
+            /// them by value. Derived from `expressions` by the engine
+            /// whenever a definition is installed; never logged.
+            program: KeyPrograms.Program = .{},
 
             pub fn keyColumns(self: *const Index) []const u8 {
                 return self.keys[0..self.key_count];
             }
+
+            /// Whether the tree orders the expression elements by value.
+            pub fn ordersExpressions(self: *const Index) bool {
+                return self.program.ready();
+            }
         };
+
+        /// Ordinal of key element `element` among the expression elements.
+        fn expressionOrdinal(index: *const Index, element: usize) usize {
+            var ordinal: usize = 0;
+            for (index.keys[0..element]) |column| {
+                if (column == expression_key) ordinal += 1;
+            }
+            return ordinal;
+        }
+
+        /// The expression element values of an ordered index for one row
+        /// (zero values when it orders none); errors propagate.
+        pub fn expressionValues(index: *const Index, cells: []const V.Cell, out: *[KeyPrograms.element_capacity]V.Cell) Error!usize {
+            if (!index.ordersExpressions()) return 0;
+            for (0..index.program.elements) |element| out[element] = try KeyPrograms.eval(&index.program, element, cells);
+            return index.program.elements;
+        }
 
         /// PARTITION BY strategy of a partitioned table ('p') and the bound
         /// of a partition (`parent` != 0 with relkind 'r').
@@ -1175,6 +1206,16 @@ pub fn Storage(comptime config: types.Config) type {
             return bytes;
         }
 
+        /// Entry bytes including the expression element values (B11 wave
+        /// 6); an expression's error propagates.
+        fn keyBytes(index: *const Index, cells: []const V.Cell) Error!usize {
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            const count = try expressionValues(index, cells, &values);
+            var bytes = entryBytes(index, cells);
+            for (values[0..count]) |*value| bytes += cellBytes(value);
+            return bytes;
+        }
+
         /// Whether every allocated version of `table` fits an ordered
         /// index entry of `index` (CREATE INDEX over existing rows).
         pub fn keysFit(table: *const Table, index: *const Index) bool {
@@ -1182,27 +1223,54 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             for (0..table.version_high) |version| {
                 if (table.versions[version].rowLink() == 0) continue;
-                if (entryBytes(index, versionValues(table, version, &row_scratch)) > config.index_key_bytes) return false;
+                const cells = versionValues(table, version, &row_scratch);
+                const bytes = keyBytes(index, cells) catch entryBytes(index, cells);
+                if (bytes > config.index_key_bytes) return false;
             }
             return true;
+        }
+
+        /// CREATE INDEX and ALTER COLUMN TYPE over existing rows (B11 wave
+        /// 6): every entry within index_key_bytes (54000), and every
+        /// expression element value of a version no committed transaction
+        /// deleted evaluates (its error, e.g. 22012, fails the statement
+        /// as PostgreSQL's index build does). A dead version's error orders
+        /// as NULL; no snapshot reads it.
+        pub fn keysAdmit(table: *const Table, index: *const Index) Error!void {
+            if (index.hash) return;
+            var row_scratch: VersionRowScratch = undefined;
+            for (0..table.version_high) |version| {
+                const entry = &table.versions[version];
+                if (entry.rowLink() == 0) continue;
+                const cells = versionValues(table, version, &row_scratch);
+                const bytes = keyBytes(index, cells) catch |err| blk: {
+                    if (entry.deletionCsn() == 0) return err;
+                    break :blk entryBytes(index, cells);
+                };
+                if (bytes > config.index_key_bytes) return error.IndexCapacity;
+            }
         }
 
         /// Whether one row's entry fits ordered index `index` (replay of an
         /// ALTER COLUMN TYPE rewrite, ddl-alter).
         pub fn entryFits(index: *const Index, cells: []const V.Cell) bool {
-            return index.hash or entryBytes(index, cells) <= config.index_key_bytes;
+            if (index.hash) return true;
+            const bytes = keyBytes(index, cells) catch return false;
+            return bytes <= config.index_key_bytes;
         }
 
         /// Ordered index admission of a new version (before it is created):
         /// the entry's key and INCLUDE bytes stay within index_key_bytes
-        /// (IndexCapacity, 54000). Nodes need no check: indexRoom keeps the
-        /// entries within the count the arena holds in its worst case, and
-        /// an insert allocates only nodes of the resulting tree.
+        /// (IndexCapacity, 54000), and its expression element values
+        /// evaluate (B11 wave 6: their error fails the write). Nodes need no
+        /// check: indexRoom keeps the entries within the count the arena
+        /// holds in its worst case, and an insert allocates only nodes of
+        /// the resulting tree.
         pub fn admitVersion(table: *const Table, cells: []const V.Cell) Error!void {
             if (comptime !index_storage) return;
             for (table.indexes[0..table.index_count]) |*index| {
                 if (index.hash) continue;
-                if (entryBytes(index, cells) > config.index_key_bytes) return error.IndexCapacity;
+                if (try keyBytes(index, cells) > config.index_key_bytes) return error.IndexCapacity;
             }
         }
 
@@ -1513,8 +1581,13 @@ pub fn Storage(comptime config: types.Config) type {
             const index = &table.indexes[which];
             const a = borrowVersionRow(table, left, &left_scratch);
             const b = borrowVersionRow(table, right, &right_scratch);
+            var ordinal: usize = 0;
             for (index.keyColumns(), index.options[0..index.key_count]) |column, option| {
-                if (column == expression_key) continue;
+                if (column == expression_key) {
+                    if (index.ordersExpressions() and expressionRowsOrder(index, ordinal, a, b, option) != 0) return false;
+                    ordinal += 1;
+                    continue;
+                }
                 if (elementOrder(&a[column], &b[column], option) != 0) return false;
             }
             return true;
@@ -1555,8 +1628,31 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn rowKey(index: *const Index, row: *const VersionRow) u64 {
-            if (index.key_count == 0 or index.keys[0] == expression_key) return opaque_key;
+            if (index.key_count == 0) return opaque_key;
+            if (index.keys[0] == expression_key) {
+                if (!index.ordersExpressions()) return opaque_key;
+                return expressionKey(index, row);
+            }
             return abbreviate(&row[index.keys[0]], index.options[0]);
+        }
+
+        // Expression element values (B11 wave 6) are computed in their own
+        // frames, so the walk and maintenance frames stay small.
+
+        noinline fn expressionKey(index: *const Index, row: *const VersionRow) u64 {
+            const value = KeyPrograms.orderValue(&index.program, 0, row);
+            return abbreviate(&value, index.options[0]);
+        }
+
+        noinline fn expressionOrder(index: *const Index, ordinal: usize, row: *const VersionRow, probe: *const V.Cell, option: u8) i8 {
+            const value = KeyPrograms.orderValue(&index.program, ordinal, row);
+            return elementOrder(&value, probe, option);
+        }
+
+        noinline fn expressionRowsOrder(index: *const Index, ordinal: usize, a: *const VersionRow, b: *const VersionRow, option: u8) i8 {
+            const x = KeyPrograms.orderValue(&index.program, ordinal, a);
+            const y = KeyPrograms.orderValue(&index.program, ordinal, b);
+            return elementOrder(&x, &y, option);
         }
 
         /// A position in the order: a version's own entry, or a probe of the
@@ -1571,22 +1667,36 @@ pub fn Storage(comptime config: types.Config) type {
             sentinel: i8 = 0,
             slot: u32 = 0,
             version: u32 = 0,
+            /// A version target's expression element values (B11 wave 6),
+            /// in caller-owned storage.
+            values: ?[*]const V.Cell = null,
 
             fn cell(self: *const Target, index: *const Index, i: usize) *const V.Cell {
-                if (self.row) |row| return &row[index.keys[i]];
+                if (self.row) |row| {
+                    const column = index.keys[i];
+                    if (column == expression_key) return &self.values.?[expressionOrdinal(index, i)];
+                    return &row[column];
+                }
                 if (self.tail) |tail| if (i + 1 == self.count) return tail;
                 return &self.cells[i];
             }
         };
 
         fn probeKey(index: *const Index, target: *const Target) u64 {
-            if (target.count == 0 or index.keys[0] == expression_key) return opaque_key;
+            if (target.count == 0 or (index.keys[0] == expression_key and !index.ordersExpressions())) return opaque_key;
             return abbreviate(target.cell(index, 0), index.options[0]);
         }
 
-        fn versionTarget(table: *const Table, index: *const Index, version: u32, scratch: *VersionRowScratch) Target {
+        /// The target of a version's own entry; `values` holds its
+        /// expression element values while the target is in use.
+        fn versionTarget(table: *const Table, index: *const Index, version: u32, scratch: *VersionRowScratch, values: *[KeyPrograms.element_capacity]V.Cell) Target {
             const row = borrowVersionRow(table, version, scratch);
-            return .{ .row = row, .count = index.key_count, .key = rowKey(index, row), .slot = table.versions[version].rowSlot(), .version = version };
+            var target: Target = .{ .row = row, .count = index.key_count, .key = rowKey(index, row), .slot = table.versions[version].rowSlot(), .version = version };
+            if (index.ordersExpressions()) {
+                for (0..index.program.elements) |element| values[element] = KeyPrograms.orderValue(&index.program, element, row);
+                target.values = values;
+            }
+            return target;
         }
 
         /// Order of entry (version, cached key) against a target.
@@ -1594,9 +1704,16 @@ pub fn Storage(comptime config: types.Config) type {
             if (target.count != 0) {
                 if (key != target.key) return if (key < target.key) -1 else 1;
                 const row = borrowVersionRow(table, version, scratch);
+                var ordinal: usize = 0;
                 for (0..target.count) |i| {
                     const column = index.keys[i];
-                    if (column == expression_key) continue;
+                    if (column == expression_key) {
+                        if (!index.ordersExpressions()) continue;
+                        const order = expressionOrder(index, ordinal, row, target.cell(index, i), index.options[i]);
+                        ordinal += 1;
+                        if (order != 0) return order;
+                        continue;
+                    }
                     const order = elementOrder(&row[column], target.cell(index, i), index.options[i]);
                     if (order != 0) return order;
                 }
@@ -1729,7 +1846,8 @@ pub fn Storage(comptime config: types.Config) type {
             const run = runOf(table, which);
             var target_scratch: VersionRowScratch = undefined;
             var scratch: VersionRowScratch = undefined;
-            const target = versionTarget(table, index, version, &target_scratch);
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            const target = versionTarget(table, index, version, &target_scratch, &values);
             const meta = nodeAt(run, 0);
             meta[meta_entries] += 1;
             if (meta[meta_root] == 0) {
@@ -1821,7 +1939,8 @@ pub fn Storage(comptime config: types.Config) type {
             if (meta[meta_root] == 0) return;
             var target_scratch: VersionRowScratch = undefined;
             var scratch: VersionRowScratch = undefined;
-            const target = versionTarget(table, index, version, &target_scratch);
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            const target = versionTarget(table, index, version, &target_scratch, &values);
             var path: Path = undefined;
             var depth: usize = 0;
             const leaf = descend(table, index, run, &target, &path, &depth, &scratch);
@@ -1987,7 +2106,8 @@ pub fn Storage(comptime config: types.Config) type {
                     const version = entryRef(n, i);
                     if (version >= table.version_high or table.versions[version].rowLink() == 0) return false;
                     if (entryMin(n, i) != version) return false;
-                    const own = versionTarget(table, index, version, &target_scratch);
+                    var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+                    const own = versionTarget(table, index, version, &target_scratch, &values);
                     if (own.key != entryKey(n, i)) return false;
                     if (last) |before| {
                         if (compareEntry(table, index, before, rowKey(index, borrowVersionRow(table, before, &scratch)), &own, &scratch) >= 0) return false;

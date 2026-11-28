@@ -387,8 +387,169 @@ fn conflictArbiters() !void {
     try valid(&with, "oc");
 }
 
+// ---- expression indexes ----------------------------------------------------
+
+const x_rows = "SELECT id, email, a, b, v FROM x ORDER BY id";
+
+/// Expression elements ordered by their values: equality, ranges, IN,
+/// IS NULL, ORDER BY with LIMIT, a plain-column prefix, parameters, UPDATE
+/// and DELETE, admission errors, replay and every maintenance path.
+fn expressionIndexes() !void {
+    try both("CREATE TABLE x (id INT PRIMARY KEY, email TEXT, a INT, b INT, v VARCHAR(20))");
+    try both("INSERT INTO x SELECT g, CASE WHEN g % 17 = 0 THEN NULL WHEN g % 2 = 0 THEN 'User' || (g % 40) || '@Example.COM' ELSE 'user' || (g % 40) || '@example.com' END, " ++
+        "CASE WHEN g % 13 = 0 THEN NULL ELSE g % 9 END, g % 5, 'v' || (g % 11) FROM generate_series(1, 240) g");
+    try primary("CREATE INDEX x_lower ON x (lower(email))");
+    try primary("CREATE INDEX x_ab ON x ((a + b))");
+    try primary("CREATE INDEX x_mix ON x (b, (a * 2) DESC)");
+    try primary("CREATE INDEX x_up ON x (upper(v) DESC NULLS LAST)");
+    try valid(&with, "x");
+    // Checked against native PostgreSQL 18.7.
+    for ([_][2][]const u8{
+        .{ "SELECT id FROM x WHERE lower(email) = 'user7@example.com' ORDER BY id", "7;47;87;127;167;207" },
+        .{ "SELECT id FROM x WHERE lower(email) > 'user38' AND lower(email) < 'user4' ORDER BY id", "3;38;39;43;78;79;83;118;123;158;159;163;198;199;203;239" },
+        .{ "SELECT id, a, b FROM x WHERE (a + b) = 5 ORDER BY id", "5|5|0;12|3|2;19|1|4;31|4|1;38|2|3;50|5|0;57|3|2;64|1|4;76|4|1;83|2|3;95|5|0;102|3|2;109|1|4;121|4|1;128|2|3;140|5|0;147|3|2;154|1|4;166|4|1;173|2|3;185|5|0;192|3|2;199|1|4;211|4|1;218|2|3;230|5|0;237|3|2" },
+        .{ "SELECT id FROM x WHERE (a + b) IS NULL ORDER BY id", "13;26;39;52;65;78;91;104;117;130;143;156;169;182;195;208;221;234" },
+        .{ "SELECT id, a FROM x WHERE b = 3 AND a * 2 < 6 ORDER BY id", "18|0;28|1;38|2;63|0;73|1;83|2;108|0;118|1;128|2;153|0;163|1;173|2;198|0;218|2" },
+        .{ "SELECT id, email FROM x ORDER BY lower(email), id LIMIT 7", "40|User0@Example.COM;80|User0@Example.COM;120|User0@Example.COM;160|User0@Example.COM;200|User0@Example.COM;240|User0@Example.COM;10|User10@Example.COM" },
+        .{ "SELECT id, email FROM x ORDER BY lower(email) DESC, id LIMIT 7", "17|NULL;34|NULL;51|NULL;68|NULL;85|NULL;102|NULL;119|NULL" },
+        .{ "SELECT count(*), sum(id) FROM x WHERE a + b IN (0, 12)", "10|1345" },
+    }) |case| try expect(&with, case[0], case[1]);
+    for ([_][]const u8{
+        "SELECT id FROM x WHERE lower(email) = 'user7@example.com'",
+        "SELECT id, email FROM x WHERE lower(email) IN ('user8@example.com', 'user9@example.com', 'none')",
+        "SELECT id FROM x WHERE lower(email) > 'user38' AND lower(email) < 'user4'",
+        "SELECT id FROM x WHERE lower(email) IS NULL",
+        "SELECT id, email FROM x WHERE lower(email) >= 'user39' ORDER BY lower(email), id",
+        "SELECT id, a, b FROM x WHERE (a + b) = 5",
+        "SELECT id FROM x WHERE a + b > 10",
+        "SELECT id FROM x WHERE a + b BETWEEN 2 AND 3",
+        "SELECT id FROM x WHERE a + b IN (0, 12)",
+        "SELECT id FROM x WHERE (a + b) IS NULL",
+        "SELECT id FROM x WHERE a + b = 4::bigint",
+        "SELECT id, a FROM x WHERE b = 3 AND a * 2 = 8",
+        "SELECT id, a FROM x WHERE b = 3 AND a * 2 < 6",
+        "SELECT id, v FROM x WHERE upper(v) = 'V3'",
+        "SELECT id, v FROM x WHERE upper(v) BETWEEN 'V2' AND 'V5'",
+    }) |source| try agreeIndexed(source, true);
+    // ORDER BY the expression walks the tree; LIMIT stops the walk.
+    for ([_][]const u8{
+        "SELECT id, email FROM x ORDER BY lower(email) LIMIT 7",
+        "SELECT id, email FROM x ORDER BY lower(email) DESC LIMIT 7",
+        "SELECT id, a, b FROM x ORDER BY a + b DESC LIMIT 9",
+        "SELECT id, a FROM x WHERE b = 2 ORDER BY a * 2 DESC",
+        "SELECT id, v FROM x ORDER BY upper(v) DESC NULLS LAST LIMIT 5",
+    }) |source| try agreeIndexed(source, true);
+    _ = try query(&with, "SELECT id, email FROM x ORDER BY lower(email) LIMIT 3", &text_buffer);
+    try check(indexScans(&with) == 1 and indexEntries(&with) <= 16);
+    try explains(&with, "SELECT id FROM x WHERE lower(email) = 'user7@example.com'", "Bitmap Heap Scan");
+    try explains(&with, "SELECT id, email FROM x ORDER BY lower(email) LIMIT 7", "Limit");
+    try explains(&with, "SELECT id, a FROM x WHERE b = 2 ORDER BY a * 2 DESC", "Index Scan");
+    // Not the indexed expression: scans.
+    for ([_][]const u8{
+        "SELECT id FROM x WHERE upper(email) = 'USER7@EXAMPLE.COM'",
+        "SELECT id FROM x WHERE b + a = 5",
+        "SELECT id FROM x WHERE lower(email) LIKE 'user1%'",
+        "SELECT id FROM x WHERE a * 2 = 8",
+        "SELECT id FROM x ORDER BY lower(email) DESC NULLS LAST LIMIT 3",
+    }) |source| try agreeIndexed(source, false);
+    // Parameters bind as bounds.
+    try both("PREPARE xp(text) AS SELECT id FROM x WHERE lower(email) = $1");
+    try agreeIndexed("EXECUTE xp('user12@example.com')", true);
+    try both("DEALLOCATE xp");
+    // UPDATE / DELETE through the expression; new versions take their place.
+    try modify("UPDATE x SET email = upper(email) WHERE lower(email) = 'user21@example.com' RETURNING id, email", true, x_rows);
+    try modify("UPDATE x SET b = b + 1 WHERE a + b = 9 RETURNING id, a, b", true, x_rows);
+    try modify("DELETE FROM x WHERE lower(email) BETWEEN 'user30' AND 'user31' RETURNING id", true, x_rows);
+    try agreeIndexed("SELECT id, email FROM x WHERE lower(email) = 'user21@example.com'", true);
+    try valid(&with, "x");
+    // A value the expression cannot compute fails the write (PostgreSQL
+    // evaluates index expressions as the row enters the index): 22003.
+    try rejects(&with, "INSERT INTO x VALUES (1000, 'big', 2147483647, 1, 'w')", error.IntegerOverflow);
+    try rejects(&with, "UPDATE x SET a = 2147483647 WHERE id = 1", error.IntegerOverflow);
+    // CREATE INDEX evaluates every live row (22012), and creates nothing.
+    try rejects(&with, "CREATE INDEX x_div ON x ((100 / b))", error.DivisionByZero);
+    try expect(&with, "SELECT count(*) FROM pg_indexes WHERE tablename = 'x'", "5");
+    // Writers in open transactions, rollback and savepoints.
+    const w1 = try with.begin();
+    const w2 = try without.begin();
+    var left: [4096]u8 = undefined;
+    var right: [4096]u8 = undefined;
+    for ([_][]const u8{
+        "INSERT INTO x VALUES (500, 'NEW@example.com', 4, 4, 'q'), (501, 'new@EXAMPLE.com', NULL, 2, 'Q')",
+        "UPDATE x SET email = 'moved@example.com' WHERE lower(email) = 'user5@example.com'",
+        "SELECT id, email FROM x WHERE lower(email) IN ('new@example.com', 'moved@example.com') ORDER BY id",
+        "SELECT id FROM x WHERE lower(email) = 'user5@example.com'",
+        "SELECT id, a, b FROM x WHERE a + b = 8 ORDER BY id",
+    }) |source| {
+        const got = try statementOn(&with, w1, source, &left);
+        try same(got, try statementOn(&without, w2, source, &right));
+    }
+    // Other snapshots see none of it.
+    try agree("SELECT id FROM x WHERE lower(email) = 'new@example.com'");
+    try agree("SELECT id FROM x WHERE lower(email) = 'user5@example.com'");
+    with.abort(w1);
+    without.abort(w2);
+    try valid(&with, "x");
+    try agree(x_rows);
+    // Reclamation of dead versions keeps the trees valid.
+    try both("UPDATE x SET email = email || '.' WHERE id % 3 = 0");
+    _ = with.vacuum();
+    _ = without.vacuum();
+    try valid(&with, "x");
+    try agreeIndexed("SELECT id, email FROM x WHERE lower(email) >= 'user1' AND lower(email) < 'user2' ORDER BY lower(email), id", true);
+    try expect(&with, "SELECT count(*), sum(id * coalesce(a, 7)), sum(id * b), sum(length(coalesce(email, 'zz')) * id) FROM x", "234|120018|60251|480769");
+    // The replica rebuilt its trees in the same order and plans the same.
+    try replicated(x_rows);
+    try valid(&replica, "x");
+    try replicated("SELECT id, email FROM x WHERE lower(email) = 'user7@example.com'");
+    try check(indexScans(&replica) != 0);
+    try replicated("SELECT id, a, b FROM x ORDER BY a + b, id LIMIT 12");
+}
+
+/// ALTER COLUMN TYPE re-binds index expressions over the column (as
+/// PostgreSQL re-parses the index definition): 42883 when one no longer
+/// resolves; otherwise the index is rebuilt in the new type's order.
+/// RENAME and DROP COLUMN keep the expressions bound.
+fn expressionAlter() !void {
+    try rejects(&with, "ALTER TABLE x ALTER COLUMN email TYPE int USING length(email)", error.UndefinedFunction);
+    try rejects(&with, "ALTER TABLE x ALTER COLUMN a TYPE text", error.UndefinedFunction);
+    try agreeIndexed("SELECT id FROM x WHERE lower(email) = 'user7@example.com'", true);
+    try both("ALTER TABLE x ALTER COLUMN a TYPE bigint");
+    try both("ALTER TABLE x ALTER COLUMN b TYPE numeric");
+    try valid(&with, "x");
+    try valid(&replica, "x");
+    for ([_][]const u8{
+        "SELECT id, a, b FROM x WHERE a + b = 5",
+        "SELECT id, a, b FROM x WHERE a + b > 9.5",
+        "SELECT id, a, b FROM x ORDER BY a + b DESC LIMIT 6",
+        "SELECT id, a FROM x WHERE b = 3 AND a * 2 = 8",
+    }) |source| try agreeIndexed(source, true);
+    try replicated("SELECT id, a, b FROM x WHERE a + b = 5");
+    // Checked against native PostgreSQL 18.7.
+    for ([_][2][]const u8{
+        .{ "SELECT id, a, b FROM x WHERE a + b = 5 ORDER BY id", "5|5|0;12|3|2;19|1|4;31|4|1;38|2|3;50|5|0;57|3|2;64|1|4;76|4|1;83|2|3;95|5|0;102|3|2;109|1|4;121|4|1;128|2|3;140|5|0;147|3|2;154|1|4;166|4|1;173|2|3;185|5|0;192|3|2;199|1|4;211|4|1;218|2|3;237|3|2" },
+        .{ "SELECT count(*), sum(id) FROM x WHERE a + b > 9.5", "47|5882" },
+        .{ "SELECT id, a, b FROM x ORDER BY a + b DESC NULLS LAST, id LIMIT 6", "44|8|4;89|8|4;134|8|4;179|8|4;224|8|4;8|8|3" },
+        .{ "SELECT id, a FROM x WHERE b = 3 AND a * 2 = 8 ORDER BY id", "58|4;103|4;148|4;193|4;238|4" },
+    }) |case| try expect(&with, case[0], case[1]);
+    try both("ALTER TABLE x RENAME COLUMN email TO mail");
+    try agreeIndexed("SELECT id FROM x WHERE lower(mail) = 'user7@example.com'", true);
+    try both("ALTER TABLE x ALTER COLUMN v TYPE text");
+    try agreeIndexed("SELECT id, v FROM x WHERE upper(v) = 'V4'", true);
+    try expect(&with, "SELECT id, v FROM x WHERE upper(v) = 'V4' ORDER BY id", "4|v4;15|v4;26|v4;37|v4;48|v4;59|v4;81|v4;92|v4;103|v4;114|v4;125|v4;136|v4;147|v4;158|v4;169|v4;180|v4;191|v4;202|v4;213|v4;224|v4;235|v4");
+    try both("ALTER TABLE x DROP COLUMN b");
+    try expect(&with, "SELECT indexname FROM pg_indexes WHERE tablename = 'x' ORDER BY 1", "x_lower;x_pkey;x_up");
+    try agreeIndexed("SELECT id FROM x WHERE lower(mail) = 'user8@example.com'", true);
+    try expect(&with, "SELECT id FROM x WHERE lower(mail) = 'user8@example.com' ORDER BY id", "8;88;128;208");
+    try valid(&with, "x");
+    try valid(&replica, "x");
+    try replicated("SELECT id, mail, a, v FROM x ORDER BY id");
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try expressionIndexes();
+    try expressionAlter();
     try dmlPaths();
     try dmlConcurrent();
     try dmlTriggersAndFamilies();
