@@ -1367,6 +1367,8 @@ pub fn Ast(comptime config: types.Config) type {
             table: TableRef = .{},
             actions: [config.columns]AlterAction = undefined,
             count: usize = 0,
+            /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
+            only: bool = false,
         };
 
         pub const Statement = union(enum) {

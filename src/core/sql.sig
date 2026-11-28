@@ -3979,6 +3979,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     try self.alterTable(slot, &definition, snap);
+                    if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -4087,6 +4088,27 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return count;
+        }
+
+        /// ALTER COLUMN TYPE through an inheritance parent or a partitioned
+        /// table (wave 6 planner), as PostgreSQL's recursion: every
+        /// descendant is bound again with the statement (USING over the
+        /// member's own columns; members share the root's column prefix)
+        /// and rewritten the same way, inside the statement.
+        noinline fn familyAlterType(self: *Self, slot: u16, source: []const u8, root: usize, snap: Snapshot) Error!void {
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root, snap, &members);
+            for (members[1..count]) |member| {
+                const top = try P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = .standard, .dialect = self.dialect });
+                var statement_copy = top.command;
+                var context = self.bindContext(source, .standard, snap);
+                context.family_target = member;
+                var bound: B.Bound = undefined;
+                try B.bindInto(&context, &statement_copy, &bound);
+                if (bound != .alter_table) return error.UnsupportedStatement;
+                try self.checkPrivileges(&bound, snap);
+                try self.alterTable(slot, &bound.alter_table, snap);
+            }
         }
 
         /// Parses and binds `original` again with `member` as its target

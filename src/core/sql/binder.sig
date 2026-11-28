@@ -357,6 +357,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Views reading the table are checked column by column by the
             /// engine (dropped or retyped columns they use).
             view_check: bool = false,
+            /// ALTER COLUMN TYPE on an inheritance parent or a partitioned
+            /// table (wave 6 planner): the engine binds the statement again
+            /// for every descendant and alters it the same way.
+            family_type: bool = false,
         };
 
         /// CREATE SCHEMA name [AUTHORIZATION role] (ddl-dml, wave 4).
@@ -13522,16 +13526,20 @@ pub fn Binder(comptime config: types.Config) type {
         /// column itself) with an assignment cast (42804 when none exists).
         /// Constraints, indexes and the default over the column are checked
         /// again over the rewritten rows; views using it are 0A000 (engine).
-        fn bindAlterType(context: *const Context, entry: *const S.Table, index: usize, out: *AlterTable, change: anytype) Error!void {
+        fn bindAlterType(context: *const Context, entry: *const S.Table, index: usize, out: *AlterTable, change: anytype, alter: *const Ast.AlterTable) Error!void {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
             const position = alterColumn(out, toName(context, change.column).slice()) orelse return error.ColumnNotFound;
             const origin = out.sources[position];
-            // A column added by this statement has no rows to convert.
-            if (origin == 0xff) return error.UnsupportedStatement;
+            // A column added by this statement: PostgreSQL resolves ALTER
+            // TYPE before ADD COLUMN runs, so it does not exist yet (42703).
+            if (origin == 0xff) return error.ColumnNotFound;
             // "cannot alter type of column twice" (0A000).
             if (out.rewrites[position] != none) return error.UnsupportedStatement;
-            // Inheritance members recurse in PostgreSQL (outside the subset).
-            if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+            // Inheritance (wave 6 planner): "cannot alter inherited column"
+            // (42P16) outside the parent's recursion; "cannot alter column
+            // because it is part of the partition key" (42P16).
+            if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin)) return error.InvalidTableDefinition;
+            if (entry.relkind == 'p' and entry.partition.strategy != .none and entry.partition.key == origin) return error.InvalidTableDefinition;
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot specify USING when altering type of generated column" (42611).
@@ -13579,6 +13587,14 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk try columnNode(&sub, &scope, 0, origin);
             };
             const converted = try assignment(&sub, id, &target);
+            // A parent recurses into every descendant (the engine binds the
+            // statement for each); ONLY is "type of inherited column must be
+            // changed in child tables too" (42P16).
+            if (context.family_target == null and hasChildren(context, entry.oid)) {
+                if (alter.only) return error.InvalidTableDefinition;
+                for (alter.actions[0..alter.count]) |*action| if (action.* != .alter_type) return error.UnsupportedStatement;
+                out.family_type = true;
+            }
             out.rewrites[position] = converted;
             out.rewrite_spans[position] = span;
             // The default must still be assignable (42804).
@@ -13616,6 +13632,17 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+        }
+
+        /// Whether column `column` of child table `entry` comes from its
+        /// parent (PostgreSQL's attinhcount > 0): the parent has a column
+        /// of that name.
+        fn inheritedColumn(context: *const Context, entry: *const S.Table, column: usize) bool {
+            const parent = visibleOid(context, entry.parent) orelse return false;
+            const name = entry.columns[column].name.slice();
+            const columns = context.tables[parent].columns[0..context.tables[parent].column_count];
+            for (columns) |*other| if (types.same(other.name.slice(), name)) return true;
+            return false;
         }
 
         /// The visible table slot with OID `oid`.
@@ -13734,12 +13761,18 @@ pub fn Binder(comptime config: types.Config) type {
                 if (alter.if_exists) return .{ .noop = .alter_table };
                 return described;
             };
-            const index = found.slot;
-            if (alter.count == 1) switch (alter.actions[0]) {
+            // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
+            const index = context.family_target orelse found.slot;
+            const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
+            if (alter.count == 1 and context.family_target == null) switch (alter.actions[0]) {
                 .attach_partition => |*attach| return bindAttach(context, index, attach.table, &attach.bound),
                 .detach_partition => |*detach| return bindDetach(context, index, detach.table),
                 else => {},
             };
+            // A partitioned table takes ALTER COLUMN TYPE (it recurses into
+            // its partitions); other changes keep their relkind check.
+            var type_only = alter.count != 0;
+            for (alter.actions[0..alter.count]) |*action| type_only = type_only and action.* == .alter_type;
             var only_legacy_options = true;
             var sets_defaults = alter.count != 0;
             var has_legacy_options = false;
@@ -13752,7 +13785,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (has_legacy_options and context.dialect != .postgres) return error.UnsupportedStatement;
             if (has_legacy_options and only_legacy_options) {
-                switch (found.kind) {
+                switch (kind) {
                     'r', 'p', 'm', 'f' => {},
                     else => return error.WrongObjectType,
                 }
@@ -13766,9 +13799,9 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 return .{ .legacy_attribute_options = .{ .table = index, .validation = validation } };
             }
-            if (found.kind != 'r') return error.WrongObjectType;
+            if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
-            if (entry.relkind != 'r') return error.WrongObjectType;
+            if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
             for (entry.columns[0..entry.column_count]) |column| if (column.default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
             var out = alterOf(context, index, .alter_table);
@@ -14075,7 +14108,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 // ddl-alter (wave 5): ALTER COLUMN TYPE, column storage
                 // options and ALTER CONSTRAINT [NOT] DEFERRABLE.
-                .alter_type => |*change| try bindAlterType(context, entry, index, &out, change),
+                .alter_type => |*change| try bindAlterType(context, entry, index, &out, change, alter),
                 .column_option => |*option| try checkColumnOption(context, out.columns[0..out.count], option),
                 .alter_deferrable => |*timing| {
                     // PostgreSQL 18 changes the timing of foreign keys only

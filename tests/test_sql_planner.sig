@@ -19,7 +19,7 @@ const std = @import("std");
 const sql = @import("sql");
 
 fn profile() sql.Config {
-    return .{ .tables = 8, .columns = 6, .rows_per_table = 400, .versions_per_table = 1600, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .expr_nodes = 1024, .predicates = 16, .index_fanout = 8, .result_rows = 400, .work_rows = 800, .tx_writes = 1200, .table_indexes = 6 };
+    return .{ .tables = 16, .columns = 6, .rows_per_table = 400, .versions_per_table = 1600, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .expr_nodes = 1024, .predicates = 16, .index_fanout = 8, .result_rows = 400, .work_rows = 800, .tx_writes = 1200, .table_indexes = 6 };
 }
 
 const DB = sql.Database(profile());
@@ -546,8 +546,88 @@ fn expressionAlter() !void {
     try replicated("SELECT id, mail, a, v FROM x ORDER BY id");
 }
 
+// ---- ALTER COLUMN TYPE on families and new columns ---------------------------
+
+fn rejectsBoth(source: []const u8, wanted: anyerror) !void {
+    try rejects(&with, source, wanted);
+    try rejects(&without, source, wanted);
+}
+
+/// ALTER COLUMN TYPE recurses from an inheritance parent or a partitioned
+/// table into every descendant (USING over each member's own row, each
+/// member's indexes re-bound and rebuilt, one op 105 rewrite per member);
+/// ONLY on a parent, an inherited column of a child and a partition key
+/// column are 42P16; a column added by the same statement is 42703.
+/// Checked against native PostgreSQL 18.7.
+fn alterFamilies() !void {
+    try both("CREATE TABLE ip (id INT, a INT, t TEXT)");
+    try both("CREATE TABLE ic (x INT) INHERITS (ip)");
+    try both("CREATE TABLE ic2 (y INT) INHERITS (ic)");
+    try both("INSERT INTO ip VALUES (1, 10, 'p'), (2, 20, 'qq')");
+    try both("INSERT INTO ic VALUES (3, 30, 'rrr', 1)");
+    try both("INSERT INTO ic2 VALUES (4, 40, 'ssss', 2, 3)");
+    try both("CREATE INDEX ic_a ON ic (a)");
+    try both("CREATE INDEX ic2_t ON ic2 (lower(t))");
+    const types_a = "SELECT table_name, data_type FROM information_schema.columns WHERE column_name = 'a' AND table_name IN ('ip', 'ic', 'ic2') ORDER BY table_name";
+    try rejectsBoth("ALTER TABLE ONLY ip ALTER COLUMN a TYPE bigint", error.InvalidTableDefinition);
+    try rejectsBoth("ALTER TABLE ic ALTER COLUMN a TYPE bigint", error.InvalidTableDefinition);
+    try expect(&with, types_a, "ic|integer;ic2|integer;ip|integer");
+    try both("ALTER TABLE ip ALTER COLUMN a TYPE bigint");
+    try expect(&with, types_a, "ic|bigint;ic2|bigint;ip|bigint");
+    try replicated(types_a);
+    try both("ALTER TABLE ip ALTER COLUMN a TYPE text USING a::text || '!'");
+    try expect(&with, "SELECT id, a, t FROM ip ORDER BY id", "1|10!|p;2|20!|qq;3|30!|rrr;4|40!|ssss");
+    // ic2's index expression lower(t) no longer resolves (42883): the
+    // whole recursion fails and nothing changes.
+    try rejectsBoth("ALTER TABLE ip ALTER COLUMN t TYPE int USING length(t)", error.UndefinedFunction);
+    try expect(&with, "SELECT id, a, t FROM ip ORDER BY id", "1|10!|p;2|20!|qq;3|30!|rrr;4|40!|ssss");
+    // A child's own column recurses into its children.
+    try both("ALTER TABLE ic ALTER COLUMN x TYPE bigint USING x * 100");
+    try expect(&with, "SELECT table_name, data_type FROM information_schema.columns WHERE column_name = 'x' AND table_name IN ('ic', 'ic2') ORDER BY table_name", "ic|bigint;ic2|bigint");
+    try expect(&with, "SELECT id, x FROM ic ORDER BY id", "3|100;4|200");
+    try rejectsBoth("ALTER TABLE ic2 ALTER COLUMN x TYPE int", error.InvalidTableDefinition);
+    try both("ALTER TABLE ic2 ALTER COLUMN y TYPE text");
+    try expect(&with, "SELECT id, a, t, x, y FROM ic2", "4|40!|ssss|200|3");
+    try rejectsBoth("ALTER TABLE ip ALTER COLUMN a TYPE int", error.TypeMismatch);
+    try both("ALTER TABLE ip ALTER COLUMN a TYPE int USING length(a)");
+    try expect(&with, "SELECT id, a FROM ip WHERE a = 3 ORDER BY id", "1|3;2|3;3|3;4|3");
+    try agreeIndexed("SELECT id, a FROM ONLY ic WHERE a = 3", true);
+    try agreeIndexed("SELECT id FROM ic2 WHERE lower(t) = 'ssss'", true);
+    try valid(&with, "ic");
+    try valid(&with, "ic2");
+    try replicated("SELECT id, a, t FROM ip ORDER BY id");
+    try replicated("SELECT id, a, t, x, y FROM ic2");
+    try valid(&replica, "ic2");
+    // Partitioned tables recurse into their partitions.
+    try both("CREATE TABLE pt (k INT, v INT) PARTITION BY RANGE (k)");
+    try both("CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)");
+    try both("CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20)");
+    try both("INSERT INTO pt VALUES (1, 1), (15, 2)");
+    try rejectsBoth("ALTER TABLE ONLY pt ALTER COLUMN v TYPE bigint", error.InvalidTableDefinition);
+    try rejectsBoth("ALTER TABLE pt1 ALTER COLUMN v TYPE bigint", error.InvalidTableDefinition);
+    try rejectsBoth("ALTER TABLE pt ALTER COLUMN k TYPE bigint", error.InvalidTableDefinition);
+    try both("ALTER TABLE pt ALTER COLUMN v TYPE bigint");
+    const types_v = "SELECT table_name, data_type FROM information_schema.columns WHERE column_name = 'v' AND table_name IN ('pt', 'pt1', 'pt2') ORDER BY table_name";
+    try expect(&with, types_v, "pt|bigint;pt1|bigint;pt2|bigint");
+    try both("ALTER TABLE pt ALTER COLUMN v TYPE text USING (v * 7)::text");
+    try expect(&with, "SELECT k, v FROM pt ORDER BY k", "1|7;15|14");
+    try expect(&with, "SELECT k, v FROM pt2", "15|14");
+    try both("INSERT INTO pt VALUES (5, 'five')");
+    try expect(&with, "SELECT k, v FROM pt ORDER BY k", "1|7;5|five;15|14");
+    try replicated(types_v);
+    try replicated("SELECT k, v FROM pt ORDER BY k");
+    // A column the same statement adds does not exist yet for ALTER TYPE.
+    try both("CREATE TABLE s1 (id INT)");
+    try both("INSERT INTO s1 VALUES (1)");
+    try rejectsBoth("ALTER TABLE s1 ADD COLUMN c INT DEFAULT 5, ALTER COLUMN c TYPE text", error.ColumnNotFound);
+    try rejectsBoth("ALTER TABLE s1 ADD COLUMN d INT, ALTER COLUMN d TYPE bigint USING d + 1", error.ColumnNotFound);
+    try rejectsBoth("ALTER TABLE s1 ALTER COLUMN e TYPE text, ADD COLUMN e INT", error.ColumnNotFound);
+    try expect(&with, "SELECT * FROM s1", "1");
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try alterFamilies();
     try expressionIndexes();
     try expressionAlter();
     try dmlPaths();

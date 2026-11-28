@@ -1097,7 +1097,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// DEFAULT | SET NOT NULL | DROP NOT NULL. Other forms are 0A000.
         fn alterTable(self: *Self) Error!Ast.AlterTable {
             var out: Ast.AlterTable = .{ .if_exists = try self.ifExists() };
-            _ = try self.takeWord("ONLY");
+            out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
             _ = try self.takeSymbol(.star);
             // ATTACH / DETACH PARTITION stand alone (gram.y partition_cmd).
