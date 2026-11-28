@@ -18057,7 +18057,7 @@ pub fn Database(comptime config: Config) type {
             /// relation in it was dropped: no session may claim it until a
             /// cleanup transaction empties it.
             orphaned: bool = false,
-            name: [24]u8 = @splat(0),
+            name: [32]u8 = @splat(0),
             name_len: u8 = 0,
 
             pub fn slice(self: *const TempSpace) []const u8 {
@@ -24433,6 +24433,9 @@ pub fn Database(comptime config: Config) type {
                 result.clear(0);
                 return;
             }
+            // A described CREATE TEMP binds in the session's temporary
+            // schema too (claimed as the execution would, F531).
+            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace();
             var statement_copy = parsed;
             // Describing checks no privileges (execution does), as parse analysis.
             const expanded = try expandRelations(self, &self.workspace, source, snap, &statement_copy, CO.bootstrap_role, &self.session);

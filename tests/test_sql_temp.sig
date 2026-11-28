@@ -859,6 +859,32 @@ fn checkpointAndCopy() !void {
     try expectRows(&restored, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
 }
 
+const routine_scenario = [_]Step{
+        // Temporary relations created by routines
+        .{ 0, "CREATE FUNCTION make_scratch() RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE TEMP TABLE scratch (n int); INSERT INTO scratch VALUES (1), (2); RETURN (SELECT count(*) FROM scratch); END $$", "C:CREATE FUNCTION" },
+        .{ 0, "SELECT make_scratch()", "T:make_scratch;2 C:SELECT 1" },
+        .{ 0, "SELECT make_scratch()", "E:42P07" },
+        .{ 0, "SELECT relpersistence, count(*) FROM pg_class WHERE relname = 'scratch' GROUP BY 1", "T:relpersistence,count;t|1 C:SELECT 1" },
+        .{ 1, "SELECT make_scratch()", "T:make_scratch;2 C:SELECT 1" },
+        .{ 1, "SELECT n FROM scratch ORDER BY n", "T:n;1;2 C:SELECT 2" },
+        .{ 0, "\\mark", "" },
+        .{ 0, "DO $$ BEGIN CREATE TEMP TABLE do_tmp AS SELECT 2 AS k; INSERT INTO do_tmp VALUES (3); END $$", "C:DO" },
+        .{ 0, "SELECT k FROM do_tmp ORDER BY k", "T:k;2;3 C:SELECT 2" },
+        .{ 0, "\\unchanged", "" },
+        .{ 0, "CREATE PROCEDURE fill_scratch(v int) LANGUAGE sql AS $$ INSERT INTO scratch VALUES (v) $$", "C:CREATE PROCEDURE" },
+        .{ 0, "CALL fill_scratch(7)", "C:CALL" },
+        .{ 0, "SELECT n FROM scratch ORDER BY n", "T:n;1;2;7 C:SELECT 3" },
+};
+
+/// Temporary relations created and used by PL/pgSQL functions, DO blocks
+/// and SQL procedures, per session and never durable.
+fn temporaryRoutines() !void {
+    try reset();
+    try steps(&routine_scenario);
+    try journalLacks(&.{ "do_tmp" });
+    try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
+}
+
 // ---- DML gaps: RETURNING subqueries, multi-column IN, three-part names
 
 const dml_scenario = [_]Step{
@@ -929,6 +955,7 @@ pub fn main() !void {
     try otherSessions();
     try sessionEnd();
     try checkpointAndCopy();
+    try temporaryRoutines();
     try dmlGaps();
     std.debug.print("temp contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }
