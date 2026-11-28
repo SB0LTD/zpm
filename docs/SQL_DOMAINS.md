@@ -67,6 +67,21 @@ record on a replica.
   domain CHECK constraints naming it (CASCADE: the constraint alone);
   RESTRICT is 2BP01. Replay checks a domain's user collation is live.
 
+- **Messages** (with the wave-6 messages lane): `value for domain d
+  violates check constraint "c"` (23514; the domain being coerced to,
+  format_type_be's spelling, with the schema, datatype and constraint
+  fields; a base domain's constraint names the outer domain) and `domain
+  d does not allow null values` (23502, schema and datatype). A domain's
+  NOT NULL holds as the value is coerced, before the row's NOT NULL pass,
+  as native. ALTER DOMAIN validation: `column "c" of table "t" contains
+  values that violate the new constraint` / `contains null values` with
+  the table and column fields. DROP DOMAIN / TYPE without CASCADE is
+  `cannot drop type d because other objects depend on it` with every
+  dependent in DETAIL and the HINT; CASCADE sends `drop cascades to ...`
+  (one line, or the count with the lines in DETAIL). Dependents follow
+  findDependentObjects' order: creation order, the array type's columns
+  first, a domain's own dependents before it.
+
 ## Enums
 
 - Enum values are a value type (`enum_value`, typmod the enum type's OID)
@@ -124,4 +139,3 @@ record on a replica.
   array type, not the base domain's array type.
 - CREATE TABLE AS and views keep a domain column's base type, not the
   domain.
-- The error message does not carry the constraint name.

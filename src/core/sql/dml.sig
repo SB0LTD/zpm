@@ -220,7 +220,12 @@ pub fn Dml(comptime config: types.Config) type {
         /// store() with a NULL kept for the NOT NULL check of the whole
         /// row (ExecConstraints names the first such column and the row).
         fn storeNullable(column: *const V.Column, evaluated: V.Cell, session: *const value.Session) Error!V.Cell {
-            if (evaluated == .null_value) return .null_value;
+            if (evaluated == .null_value) {
+                // A domain's NOT NULL holds as the value is coerced
+                // (CoerceToDomain), before the row's pass (domains lane).
+                if (column.domain != 0) try value.checkDomain(session, column.domain, &evaluated);
+                return .null_value;
+            }
             return store(column, evaluated, session);
         }
 

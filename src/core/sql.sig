@@ -7146,6 +7146,7 @@ pub fn Database(comptime config: Config) type {
                 if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return error.InsufficientPrivilege;
                 doomed.set(index);
             }
+            const named = doomed;
             // Domains over a doomed type go with it (CASCADE) or keep it.
             var changed = true;
             while (changed) {
@@ -7160,11 +7161,11 @@ pub fn Database(comptime config: Config) type {
                         if (doomed_oid == base or doomed_oid +% 1 == base) break true;
                     } else false;
                     if (!depends) continue;
-                    if (!drop.cascade) return error.DependentObjects;
                     doomed.set(index);
                     changed = true;
                 }
             }
+            if (!drop.cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
             // A composite type another composite type's field uses (records
             // lane), unless the same statement drops that one too.
             var composites: [CO.list_capacity]usize = undefined;
@@ -7186,8 +7187,9 @@ pub fn Database(comptime config: Config) type {
                     return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             const columns = self.typedColumns(&doomed);
+            if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            if (drop.cascade) self.noteTypeCascade(&named, snap);
             if (columns != 0) {
-                if (!drop.cascade) return error.DependentObjects;
                 try self.dropTypedColumns(slot, &doomed, snap);
             }
             const after = if (columns != 0) self.routineSnapshot(slot, true) else snap;
@@ -7197,6 +7199,111 @@ pub fn Database(comptime config: Config) type {
             // Their constraints and USAGE grants go with them.
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, after);
+        }
+
+        /// The type a column's dependency names: its domain (or domain
+        /// array type), enum or composite type (or their array types).
+        fn columnTypeOid(column: *const V.Column) u32 {
+            if (column.domain != 0) return column.domain;
+            if (column.typmod <= 0) return 0;
+            const element = column.data_type == .enum_value or column.data_type == .record;
+            const array = types.elementData(column.data_type) == .enum_value or types.elementData(column.data_type) == .record;
+            if (!element and !array) return 0;
+            return @as(u32, @intCast(column.typmod)) + @intFromBool(array);
+        }
+
+        /// reportDependentObjects' lines for DROP DOMAIN / TYPE: CASCADE's
+        /// `drop cascades to ...` NOTICE lines, or RESTRICT's 2BP01 DETAIL.
+        const DependentLines = enum { cascade, restrict };
+
+        /// findDependentObjects' order below type `oid` (domains lane):
+        /// dependents in creation order (OIDs), its array type's (created
+        /// with it) first; a domain's own dependents come before the domain,
+        /// a table's columns in attnum order.
+        noinline fn typeDependents(self: *Self, oid: u32, array: bool, depth: usize, mode: DependentLines, lines: *usize, snap: Snapshot) void {
+            if (depth > domain_chain) return;
+            var buffer: [type_text_bytes]u8 = undefined;
+            var other: [type_text_bytes]u8 = undefined;
+            var last: u32 = 0;
+            while (true) {
+                var key: u32 = std.math.maxInt(u32);
+                var kind: enum { none, array_type, domain, table } = .none;
+                var at: usize = 0;
+                if (!array and oid +% 1 > last and oid +% 1 < key) {
+                    key = oid +% 1;
+                    kind = .array_type;
+                }
+                for (&self.catalog_objects.items, 0..) |*o, index| {
+                    if (o.kind != .domain or o.domain.version == 1 or o.domain.base_oid != oid or o.oid <= last or o.oid >= key or !O.visible(o, snap)) continue;
+                    key = o.oid;
+                    kind = .domain;
+                    at = index;
+                }
+                for (&self.tables, 0..) |*table, index| {
+                    if (!table.live or table.pending_drop or table.oid <= last or table.oid >= key) continue;
+                    for (table.columns[0..table.column_count]) |*column| if (columnTypeOid(column) == oid) {
+                        key = table.oid;
+                        kind = .table;
+                        at = index;
+                        break;
+                    };
+                }
+                last = key;
+                const type_name = self.typeText(oid, "", &other);
+                switch (kind) {
+                    .none => return,
+                    .array_type => self.typeDependents(oid +% 1, true, depth + 1, mode, lines, snap),
+                    .domain => {
+                        const object = &self.catalog_objects.items[at];
+                        self.typeDependents(object.oid, false, depth + 1, mode, lines, snap);
+                        const name = self.typeText(object.oid, object.name.slice(), &buffer);
+                        switch (mode) {
+                            .cascade => self.noteCascade("type {s}", .{name}),
+                            .restrict => {
+                                if (lines.* != 0) self.messages.append(.detail, "\n");
+                                self.messages.appendPrint(.detail, "type {s} depends on type {s}", .{ name, type_name });
+                            },
+                        }
+                        lines.* += 1;
+                    },
+                    .table => {
+                        const table = &self.tables[at];
+                        for (table.columns[0..table.column_count]) |*column| {
+                            if (columnTypeOid(column) != oid) continue;
+                            switch (mode) {
+                                .cascade => self.noteCascade("column {s} of {f}", .{ column.name.slice(), self.relationLabel(table) }),
+                                .restrict => {
+                                    if (lines.* != 0) self.messages.append(.detail, "\n");
+                                    self.messages.appendPrint(.detail, "column {s} of {f} depends on type {s}", .{ column.name.slice(), self.relationLabel(table), type_name });
+                                },
+                            }
+                            lines.* += 1;
+                        }
+                    },
+                }
+            }
+        }
+
+        /// DROP DOMAIN / TYPE ... CASCADE: the NOTICE lines (`flushCascade`
+        /// sends them) for every named type's dependents.
+        noinline fn noteTypeCascade(self: *Self, named: *const std.StaticBitSet(O.capacity), snap: Snapshot) void {
+            var lines: usize = 0;
+            var iterator = named.iterator(.{});
+            while (iterator.next()) |index| self.typeDependents(self.catalog_objects.items[index].oid, false, 0, .cascade, &lines, snap);
+        }
+
+        /// DROP DOMAIN / TYPE without CASCADE (2BP01): every dependent in
+        /// DETAIL, as reportDependentObjects.
+        noinline fn dropTypesRestricted(self: *Self, named: *const std.StaticBitSet(O.capacity), snap: Snapshot) Error {
+            const first = named.findFirstSet() orelse return error.DependentObjects;
+            const dropped = &self.catalog_objects.items[first];
+            var buffer: [type_text_bytes]u8 = undefined;
+            _ = self.raiseWith(error.DependentObjects).message("cannot drop type {s} because other objects depend on it", .{self.typeText(dropped.oid, dropped.name.slice(), &buffer)})
+                .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+            var lines: usize = 0;
+            var iterator = named.iterator(.{});
+            while (iterator.next()) |index| self.typeDependents(self.catalog_objects.items[index].oid, false, 0, .restrict, &lines, snap);
+            return error.DependentObjects;
         }
 
         /// How many columns of live tables have a type of `doomed`.
@@ -7410,7 +7517,7 @@ pub fn Database(comptime config: Config) type {
             var chain: [domain_chain]usize = undefined;
             const count = try self.domainChain(index, snap, &chain);
             if (cell.* == .null_value) for (chain[0..count]) |position| {
-                if (self.catalog_objects.items[position].domain.not_null) return error.NotNullViolation;
+                if (self.catalog_objects.items[position].domain.not_null) return self.domainNullFailure(index);
             };
             // A domain over a domain's array type: its elements first.
             const base_oid = self.catalog_objects.items[chain[count - 1]].domain.baseOid();
@@ -7422,16 +7529,50 @@ pub fn Database(comptime config: Config) type {
                 const object = &self.catalog_objects.items[chain[at]];
                 const domain = object.domain;
                 if (domain.version == 1) {
-                    if (cell.* == .integer and !domain.comparison.accepts(cell.integer, domain.bound)) return error.CheckViolation;
+                    if (cell.* == .integer and !domain.comparison.accepts(cell.integer, domain.bound)) return self.legacyDomainCheckFailure(index, chain[at]);
                     continue;
                 }
-                try self.checkDomainConstraints(object.oid, &domain, cell, snap);
+                try self.checkDomainConstraints(index, object.oid, &domain, cell, snap);
             }
+        }
+
+        /// ExecEvalConstraintNotNull's 23502 for the domain being coerced
+        /// to (object `index`), with its datatype field.
+        noinline fn domainNullFailure(self: *Self, index: usize) Error {
+            const object = &self.catalog_objects.items[index];
+            var buffer: [type_text_bytes]u8 = undefined;
+            return self.raiseWith(error.NotNullViolation).message("domain {s} does not allow null values", .{self.typeText(object.oid, object.name.slice(), &buffer)})
+                .schema(self.namespaceName(object.target)).datatype(object.name.slice()).raise();
+        }
+
+        /// ExecEvalConstraintCheck's 23514: the domain being coerced to
+        /// (object `index`; a base domain's constraint names it too) and the
+        /// constraint, with the datatype and constraint fields.
+        noinline fn domainCheckFailure(self: *Self, index: usize, constraint: []const u8) Error {
+            const object = &self.catalog_objects.items[index];
+            var buffer: [type_text_bytes]u8 = undefined;
+            return self.raiseWith(error.CheckViolation).message("value for domain {s} violates check constraint \"{s}\"", .{ self.typeText(object.oid, object.name.slice(), &buffer), constraint })
+                .schema(self.namespaceName(object.target)).datatype(object.name.slice()).constraint(constraint).raise();
+        }
+
+        /// A version-1 domain's CHECK is `<domain>_check` (as its upgrade
+        /// names it).
+        noinline fn legacyDomainCheckFailure(self: *Self, index: usize, owner: usize) Error {
+            const name = domainConstraintName(self.catalog_objects.items[owner].name.slice(), "check", 0) catch return error.CheckViolation;
+            return self.domainCheckFailure(index, name.slice());
+        }
+
+        /// format_type_be's spelling of type `oid` (qualified when another
+        /// schema of the path hides it, quoted as needed), else `fallback`.
+        const type_text_bytes = 4 * config.name_bytes + 16;
+        fn typeText(self: *Self, oid: u32, fallback: []const u8, out: *[type_text_bytes]u8) []const u8 {
+            const len = (postgresTypeName(@ptrCast(self), oid, out) catch null) orelse return fallback;
+            return out[0..len];
         }
 
         /// The domain's own CHECK and NOT NULL constraints in name order
         /// (PostgreSQL sorts them by name).
-        fn checkDomainConstraints(self: *Self, oid: u32, domain: *const CO.Domain, cell: *const Cell, snap: Snapshot) Error!void {
+        fn checkDomainConstraints(self: *Self, outer: usize, oid: u32, domain: *const CO.Domain, cell: *const Cell, snap: Snapshot) Error!void {
             var previous: Name = .{};
             var first = true;
             while (true) {
@@ -7447,10 +7588,10 @@ pub fn Database(comptime config: Config) type {
                 previous = self.catalog_objects.items[position].name;
                 const constraint = &self.catalog_objects.items[position];
                 if (constraint.flags & CO.domain_constraint_not_null != 0) {
-                    if (cell.* == .null_value) return error.NotNullViolation;
+                    if (cell.* == .null_value) return self.domainNullFailure(outer);
                     continue;
                 }
-                if (!try self.domainCheckHolds(constraint.textSlice(), domain, oid, cell, snap)) return error.CheckViolation;
+                if (!try self.domainCheckHolds(constraint.textSlice(), domain, oid, cell, snap)) return self.domainCheckFailure(outer, constraint.name.slice());
             }
         }
 
@@ -7671,11 +7812,23 @@ pub fn Database(comptime config: Config) type {
                             if (cell != .array) continue;
                             var reader = V.Arrays.Reader.init(cell.array.slice());
                             var element: Cell = undefined;
-                            while (reader.next(&element)) try self.domainValueHolds(oid, domain, text, &element, latest);
-                        } else try self.domainValueHolds(oid, domain, text, &cell, latest);
+                            while (reader.next(&element)) self.domainValueHolds(oid, domain, text, &element, latest) catch |err| return self.domainValidationFailure(err, table, position);
+                        } else self.domainValueHolds(oid, domain, text, &cell, latest) catch |err| return self.domainValidationFailure(err, table, position);
                     }
                 }
             }
+        }
+
+        /// validateDomainCheckConstraint / validateDomainNotNullConstraint:
+        /// the column whose stored values fail (23514 / 23502).
+        noinline fn domainValidationFailure(self: *Self, err: Error, table: *const S.Table, position: usize) Error {
+            const column = table.columns[position].name.slice();
+            const builder = switch (err) {
+                error.CheckViolation => self.raiseWith(err).message("column \"{s}\" of table \"{s}\" contains values that violate the new constraint", .{ column, table.name.slice() }),
+                error.NotNullViolation => self.raiseWith(err).message("column \"{s}\" of table \"{s}\" contains null values", .{ column, table.name.slice() }),
+                else => return err,
+            };
+            return builder.schema(self.namespaceName(table.namespace)).table(table.name.slice()).column(column).raise();
         }
 
         fn domainValueHolds(self: *Self, oid: u32, domain: *const CO.Domain, text: ?[]const u8, cell: *const Cell, snap: Snapshot) Error!void {

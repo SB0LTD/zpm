@@ -755,15 +755,32 @@ fn wireContracts() !void {
     try check(std.mem.eql(i64, &(try field(description, 3)), &.{ mood, 4, -1 }));
     try check(std.mem.eql(i64, &(try field(description, 4)), &.{ mood_array, -1, -1 }));
     try check(std.mem.eql(u8, try frame(selected, 'D'), "\x00\x05\x00\x00\x00\x011\x00\x00\x00\x03abc\x00\x00\x00\x03{2}\x00\x00\x00\x05happy\x00\x00\x00\x05{sad}"));
-    const invalid = try wireQuery(&session, &connection, "INSERT INTO t(a) VALUES (0)");
-    try check(std.mem.indexOf(u8, try frame(invalid, 'E'), "C23514\x00") != null);
-    const missing = try wireQuery(&session, &connection, "SELECT NULL::code");
-    try check(std.mem.indexOf(u8, try frame(missing, 'E'), "C23502\x00") != null);
+    // Messages (wave 6 messages lane; native PostgreSQL 18.7): the domain
+    // and its constraint, with the schema, datatype and constraint fields.
+    const invalid = try frame(try wireQuery(&session, &connection, "INSERT INTO t(a) VALUES (0)"), 'E');
+    try check(std.mem.indexOf(u8, invalid, "C23514\x00Mvalue for domain pos violates check constraint \"pos_check\"\x00") != null);
+    try check(std.mem.indexOf(u8, invalid, "spublic\x00dpos\x00npos_check\x00") != null);
+    const missing = try frame(try wireQuery(&session, &connection, "SELECT NULL::code"), 'E');
+    try check(std.mem.indexOf(u8, missing, "C23502\x00Mdomain code does not allow null values\x00") != null);
+    try check(std.mem.indexOf(u8, missing, "spublic\x00dcode\x00") != null);
     const unsafe = try wireQuery(&session, &connection, "SELECT 'nope'::mood");
     try check(std.mem.indexOf(u8, try frame(unsafe, 'E'), "C22P02\x00") != null);
     try check(std.mem.eql(u8, try frame(try wireQuery(&session, &connection, "ALTER DOMAIN pos ADD CHECK (VALUE < 100) NOT VALID"), 'C'), "ALTER DOMAIN\x00"));
     try check(std.mem.eql(u8, try frame(try wireQuery(&session, &connection, "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'"), 'C'), "ALTER TYPE\x00"));
-    try check(std.mem.eql(u8, try frame(try wireQuery(&session, &connection, "DROP DOMAIN pos CASCADE"), 'C'), "DROP DOMAIN\x00"));
+    for ([_][]const u8{ "CREATE DOMAIN maybe AS INT", "CREATE TABLE w(z INT, v maybe)", "INSERT INTO w VALUES (1, NULL)" }) |command| _ = try frame(try wireQuery(&session, &connection, command), 'C');
+    const nulls = try frame(try wireQuery(&session, &connection, "ALTER DOMAIN maybe SET NOT NULL"), 'E');
+    try check(std.mem.indexOf(u8, nulls, "C23502\x00Mcolumn \"v\" of table \"w\" contains null values\x00") != null);
+    try check(std.mem.indexOf(u8, nulls, "spublic\x00tw\x00cv\x00") != null);
+    // DROP without CASCADE lists every dependent (the array type's
+    // columns first); CASCADE sends one NOTICE.
+    const restricted = try frame(try wireQuery(&session, &connection, "DROP DOMAIN pos"), 'E');
+    try check(std.mem.indexOf(u8, restricted, "C2BP01\x00Mcannot drop type pos because other objects depend on it\x00" ++
+        "Dcolumn c of table t depends on type pos[]\ncolumn a of table t depends on type pos\x00HUse DROP ... CASCADE to drop the dependent objects too.\x00") != null);
+    const enum_restricted = try frame(try wireQuery(&session, &connection, "DROP TYPE mood"), 'E');
+    try check(std.mem.indexOf(u8, enum_restricted, "Dcolumn n of table t depends on type mood[]\ncolumn m of table t depends on type mood\x00") != null);
+    const cascaded = try wireQuery(&session, &connection, "DROP DOMAIN pos CASCADE");
+    try check(std.mem.indexOf(u8, try frame(cascaded, 'N'), "Mdrop cascades to 2 other objects\x00Ddrop cascades to column c of table t\ndrop cascades to column a of table t\x00") != null);
+    try check(std.mem.eql(u8, try frame(cascaded, 'C'), "DROP DOMAIN\x00"));
 }
 
 pub fn main(init: std.process.Init) !void {
