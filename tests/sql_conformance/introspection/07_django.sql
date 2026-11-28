@@ -126,7 +126,8 @@ SELECT * FROM "parent" LIMIT 1;
             ) s2
             GROUP BY indexname, indisunique, indisprimary, amname, exprdef, attoptions;
 
--- Django 5.1.4 (psycopg 3.2.3, client-side binding) DatabaseIntrospection.get_constraints
+-- Django 5.1.4 (psycopg 3.2.3, client-side binding) DatabaseIntrospection.get_constraints (no outer ORDER BY: rows compare as sets)
+-- @unordered
             SELECT
                 c.conname,
                 array(

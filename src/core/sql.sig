@@ -15048,6 +15048,9 @@ pub fn Database(comptime config: Config) type {
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
+            // A primary key's index owns the next OID (pg_class relkind i);
+            // the constraints take the OIDs after it.
+            self.oid_counter += S.oidWidth(table);
             try self.assignConstraintOids(table, null);
             try C.assignDefaultOids(table.columns[0..table.column_count], &.{}, &.{}, &self.next_default_oid);
             // A foreign key to the table itself takes its OID now.
@@ -15056,8 +15059,6 @@ pub fn Database(comptime config: Config) type {
             }
             table.live = true;
             table.pending_create = true;
-            // A primary key's index owns the next OID (pg_class relkind i).
-            self.oid_counter += S.oidWidth(table);
             tx.push(.{ .kind = .create_table, .table = @intCast(index) }) catch unreachable;
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.create(index, table, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
@@ -20857,11 +20858,13 @@ pub fn Database(comptime config: Config) type {
             return oid;
         }
 
+        /// Constraint OIDs come from the database OID counter (B11 wave 6,
+        /// catalog lane): PostgreSQL's single OID counter keeps a
+        /// constraint's OID apart from every relation's, and clients join
+        /// pg_description to pg_constraint on the OID alone. Definitions
+        /// logged with the former separate counter keep their OIDs.
         fn takeConstraintOid(self: *Self) Error!u32 {
-            if (self.next_constraint_oid == 0xffffffff) return error.TableCapacity;
-            const oid = self.next_constraint_oid;
-            self.next_constraint_oid += 1;
-            return oid;
+            return self.takeOid();
         }
 
         fn assignConstraintOids(self: *Self, table: *S.Table, previous: ?*const S.Table) Error!void {

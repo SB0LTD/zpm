@@ -250,7 +250,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     pg_my_temp_schema, pg_is_other_temp_schema,
     // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
     // catalog lane).
-    pg_type_is_visible, pg_get_functiondef };
+    pg_type_is_visible, pg_get_functiondef,
+    // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
+    // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
+    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.

@@ -2889,6 +2889,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
             return if (definition.primary_index_oid == 0) 0 else definition.primary_index_oid + 1 - first_oid;
         }
 
+        /// Constraint OIDs share the database OID counter (B11 wave 6): a
+        /// replayed definition advances it past them. OIDs of the former
+        /// separate constraint counter are below the table's own.
+        fn constraintHighWater(definition: *const Definition) u32 {
+            var high: u32 = if (definition.primary_constraint_oid >= first_oid) definition.primary_constraint_oid + 1 - first_oid else 0;
+            for (definition.constraints[0..definition.constraint_count]) |*constraint| {
+                if (constraint.oid >= first_oid) high = @max(high, constraint.oid + 1 - first_oid);
+            }
+            return high;
+        }
+
         fn indexOidWidth(extras: *const S.Extras) u32 {
             var high: u32 = 0;
             for (extras.indexes[0..extras.index_count]) |*index| high = @max(high, index.oid + 1 - first_oid);
@@ -2997,7 +3008,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             S.initSummary(table, csn);
                             try db.replayCreate(index, csn);
                             // Creates arrive in any OID order: keep the maximum.
-                            db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition));
+                            db.oid_counter = @max(db.oid_counter, definition.oid + S.oidWidth(table) - first_oid, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
                             break;
                         };
                     },
@@ -3054,7 +3065,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         } else S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);
                         table.primary_constraint_oid = definition.primary_constraint_oid;
                         table.primary_index_oid = definition.primary_index_oid;
-                        db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition));
+                        db.oid_counter = @max(db.oid_counter, indexOidWidth(&definition.extras), explicitPrimaryHighWater(&definition), constraintHighWater(&definition));
                         S.rebuildCommitted(table, csn);
                         try db.replayAlter((@intFromPtr(table) - @intFromPtr(&db.tables[0])) / @sizeOf(S.Table), old_count, csn);
                     },

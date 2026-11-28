@@ -2042,6 +2042,18 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = .json;
                     n.constant = listConstant(context, n.b);
                 },
+                // VARIADIC "any": an untyped literal is text; an object
+                // takes key / value pairs (22023 for an odd count).
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
+                    const object = n.func == .json_build_object or n.func == .jsonb_build_object;
+                    if (object and count % 2 != 0) return error.InvalidParameterValue;
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) {
+                        if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
+                    }
+                    n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
+                    n.constant = listConstant(context, n.b);
+                },
                 .to_json, .to_jsonb => {
                     if (count != 1) return error.UndefinedFunction;
                     // anyelement: an untyped literal is 42804.
@@ -2294,6 +2306,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "jsonb_strip_nulls", .func = .jsonb_strip_nulls }, .{ .name = "jsonb_pretty", .func = .jsonb_pretty },
                 .{ .name = "to_json", .func = .to_json },           .{ .name = "to_jsonb", .func = .to_jsonb },
                 .{ .name = "row_to_json", .func = .row_to_json },
+                .{ .name = "json_build_object", .func = .json_build_object },
+                .{ .name = "jsonb_build_object", .func = .jsonb_build_object },
+                .{ .name = "json_build_array", .func = .json_build_array },
+                .{ .name = "jsonb_build_array", .func = .jsonb_build_array },
                 .{ .name = "jsonb_path_exists", .func = .jsonb_path_exists }, .{ .name = "jsonb_path_match", .func = .jsonb_path_match },
                 .{ .name = "jsonb_path_query_array", .func = .jsonb_path_query_array }, .{ .name = "jsonb_path_query_first", .func = .jsonb_path_query_first },
                 // The *_tz variants differ only in datetime comparisons (wave 4).
@@ -3278,7 +3294,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
                 .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
-                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => try typeJsonFunction(context, n, count),
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op,
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => try typeJsonFunction(context, n, count),
                 .greatest, .least => {
                     if (count == 0) return error.Syntax;
                     var target: ast.Type = .unknown;

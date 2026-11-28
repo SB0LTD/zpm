@@ -1653,6 +1653,32 @@ pub fn Eval(comptime config: types.Config) type {
             }
         }
 
+        /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
+        /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
+        /// a NULL key is 22004.
+        fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const object = n.func == .json_build_object or n.func == .jsonb_build_object;
+            const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
+            var buffer: [JB.buffer_bytes]u8 = undefined;
+            var out: @import("json_build.sig").Out = .{ .bytes = &buffer };
+            try out.byte(if (object) '{' else '[');
+            var item = n.b;
+            var position: usize = 0;
+            while (item != none) : ({
+                item = node(ctx, item).next;
+                position += 1;
+            }) {
+                const cell = try eval(ctx, item);
+                const key = object and position % 2 == 0;
+                if (position != 0) try out.append(if (object and !key) " : " else ", ");
+                if (key and cell == .null_value) return error.NullValueNotAllowed;
+                try JB.append(&out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+            }
+            try out.byte(if (object) '}' else ']');
+            return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
+        }
+
         fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             const first = try eval(ctx, n.b);
             if (first == .null_value) return .null_value;
@@ -1950,6 +1976,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .xml_call => return xml_eval.XmlEval(config, @This()).call(ctx, n),
                 .xmltable, .xmltable_namespace, .xmltable_column => return error.UnsupportedStatement,
                 .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => return json_eval.JsonEval(config, @This()).call(ctx, n),
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => return jsonBuild(ctx, n),
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.

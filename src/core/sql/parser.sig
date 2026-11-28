@@ -6409,12 +6409,15 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.complex = true;
                 return self.pool.add(.{ .kind = .exists_subquery, .integer = query_index });
             }
-            const name = try self.identifier();
+            // KEY is an unreserved word in PostgreSQL: a column name here
+            // (B11 wave 6, catalog lane; Django reads `idx.key`).
+            const name = if (self.mode == .standard and self.current.kind == .word and self.current.keyword == .key) try self.label() else try self.identifier();
             if (self.isSymbol(.lparen)) return self.functionCall(name);
             if (try self.takeSymbol(.dot)) {
                 if (self.mode == .standard and try self.takeSymbol(.star)) return self.pool.add(.{ .kind = .column, .star = true, .qualifier = name });
                 var qualifier = name;
-                var column = try self.identifier();
+                // After a dot any word is a column label (ColLabel).
+                var column = if (self.mode == .standard and self.current.kind == .word) try self.label() else try self.identifier();
                 if (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.lparen)) {
                     const call = try self.functionCall(column);
                     self.pool.nodes[call].qualifier = name;

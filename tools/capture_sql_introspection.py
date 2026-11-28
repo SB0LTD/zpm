@@ -19,8 +19,9 @@ OID is replaced by `<kind:name>`. The contract does the same on ZPM.
 ZPM's bootstrap superuser is `ramsql` where the oracle connects as
 `postgres`: a DataRow cell that is exactly the oracle user's name is
 rewritten to `ramsql`. Roles named `w6c_*` that a script creates are
-dropped after it. A statement preceded by `-- @unordered` compares its
-rows as a multiset even when it has ORDER BY (its order is not total).
+dropped after it. Rows compare in order when the statement has its own
+(top-level) ORDER BY; a statement preceded by `-- @unordered` compares
+its rows as a multiset even then (its order is not total).
 
 Writes tests/test_sql_introspection_cases.sig. Development tool; Python
 stdlib only (the wire client of verify_feature_oracle.py).
@@ -50,6 +51,28 @@ OID_MAP = (
     "UNION ALL SELECT oid, 'nsp:' || nspname FROM pg_catalog.pg_namespace WHERE oid >= 16384 "
     "UNION ALL SELECT oid, 'con:' || conname FROM pg_catalog.pg_constraint WHERE oid >= 16384 "
     "UNION ALL SELECT oid, 'trigger:' || tgname FROM pg_catalog.pg_trigger WHERE oid >= 16384")
+
+
+def top_level_order_by(source):
+    """True when ORDER BY appears outside parentheses and literals (the
+    statement's own ordering, not a subquery's or an aggregate's)."""
+    depth, quote, at = 0, None, 0
+    upper = source.upper()
+    while at < len(source):
+        char = source[at]
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+        elif depth == 0 and upper.startswith('ORDER BY', at) and (at == 0 or not upper[at - 1].isalnum()):
+            return True
+        at += 1
+    return False
 
 
 def statements(text):
@@ -184,7 +207,7 @@ def main():
                 recorder.load_map()
                 for source, unordered in statements(path.read_text(encoding='utf8')):
                     result = recorder.canonical(source)
-                    ordered = not unordered and re.search(r'\bORDER BY\b', source, re.I) is not None
+                    ordered = not unordered and top_level_order_by(source)
                     recorded.append((source, result['head'], result['rows'], ordered))
                     # DDL in a script can add objects later statements name.
                     recorder.load_map()
