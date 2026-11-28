@@ -44,7 +44,9 @@ record on a replica.
   domain or a routine uses (2BP01); CASCADE drops the dependent domains
   and columns (`ALTER TABLE ... DROP COLUMN ... CASCADE` as commands of the
   statement), also for enums and composite types and under DROP SCHEMA
-  CASCADE.
+  CASCADE. DROP OWNED drops the roles' domains and enums the same way;
+  without CASCADE another role's column of one, or domain over one, is
+  2BP01. REASSIGN OWNED moves a domain with its array type.
 - **Catalogs**: pg_type (typbasetype, typtypmod, typnotnull, typcategory,
   typlen, typcollation, typdefault), pg_constraint (contypid, contype `c` /
   `n`, convalidated), pg_attribute (atttypid the domain, atttypmod -1),
