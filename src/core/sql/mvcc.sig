@@ -32,6 +32,11 @@ pub fn Mvcc(comptime config: types.Config) type {
     return struct {
         pub const write_capacity: usize = if (config.tx_writes == 0) @max(config.rows_per_table * 2, 64) else config.tx_writes;
         pub const sub_capacity: usize = config.savepoints + 1;
+        /// Config.external_write_sets (capacity lane, B12 wave 7): every
+        /// slot's write set is a caller-bound runtime slice (bindWriteSets);
+        /// otherwise it is an inline array of write_capacity entries.
+        pub const WriteStore = if (config.external_write_sets) []Write else [write_capacity]Write;
+        const write_store_default: WriteStore = if (config.external_write_sets) &.{} else undefined;
 
         /// `truncate`: the table's latest committed rows and our earlier
         /// writes were marked deleted in place with xmax = (this transaction,
@@ -79,7 +84,7 @@ pub fn Mvcc(comptime config: types.Config) type {
             epoch: u32 = 0,
             /// Command id of the most recent statement.
             cid: u32 = 0,
-            writes: [write_capacity]Write = undefined,
+            writes: WriteStore = write_store_default,
             write_len: usize = 0,
             subs: [sub_capacity]Sub = undefined,
             sub_len: usize = 0,
@@ -150,7 +155,7 @@ pub fn Mvcc(comptime config: types.Config) type {
             }
 
             pub fn push(self: *Tx, entry: Write) Error!void {
-                if (self.write_len == write_capacity) return error.WriteSetCapacity;
+                if (self.write_len >= self.writes.len) return error.WriteSetCapacity;
                 self.writes[self.write_len] = entry;
                 self.write_len += 1;
             }
@@ -400,29 +405,30 @@ pub fn Mvcc(comptime config: types.Config) type {
         }
 
         /// Reclaims up to reclaim_budget superseded versions of a published
-        /// transaction that no pinned snapshot can still see.
-        pub fn reclaim(db: anytype, slot: usize, horizon: u64) void {
+        /// transaction that no pinned snapshot can still see: none of the
+        /// horizon's snapshot points falls in a version's lifetime (RB-13).
+        /// Large-object pages keep the oldest-snapshot rule.
+        pub fn reclaim(db: anytype, slot: usize, horizon: storage.Horizon) void {
             const tx = &db.txs[slot];
+            const oldest = horizon.points[0];
             var budget: usize = S.reclaim_budget;
             for (tx.writes[0..tx.write_len]) |entry| {
                 // A published TRUNCATE frees its table's dead versions at once.
                 if (entry.kind == .truncate or entry.kind == .refresh_rows) {
                     const table = &db.tables[entry.table];
-                    if (table.live and table.dead_csn == 0) _ = S.vacuum(table, horizon);
+                    if (table.live and table.dead_csn == 0) _ = S.vacuumIntervals(table, horizon, 0, table.version_high);
                     continue;
                 }
                 if (budget == 0) break;
                 if (entry.kind == .large_object_page) {
-                    db.large_pages.?.reclaimPrevious(entry.old, horizon);
+                    db.large_pages.?.reclaimPrevious(entry.old, oldest);
                     budget -= 1;
                     continue;
                 }
                 if (entry.kind != .update and entry.kind != .delete) continue;
                 const table = &db.tables[entry.table];
                 if (!table.live or table.dead_csn != 0) continue;
-                const version = &table.versions[entry.old];
-                const deletion_csn = version.deletionCsn();
-                if (version.rowLink() == 0 or deletion_csn == 0 or deletion_csn > horizon) continue;
+                if (!S.reclaimableAt(table, entry.old, horizon)) continue;
                 S.reclaimVersion(table, entry.old);
                 budget -= 1;
             }

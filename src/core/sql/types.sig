@@ -84,6 +84,13 @@ pub const Config = struct {
     /// 64); RAMSQL sets 4096. Exceeding it is WriteSetCapacity (53200) with
     /// the statement rolled back.
     tx_writes: usize = 0,
+    /// Write sets are a caller-bound runtime budget (capacity lane, B12
+    /// wave 7): Database.bindWriteSets carves `entries` per transaction slot
+    /// from caller memory (writeSetBytes counts it), so a server sizes them
+    /// from its startup options instead of tx_writes. Until bound every
+    /// write is WriteSetCapacity (53200). tx_writes still sizes replay's
+    /// large-object page overlay.
+    external_write_sets: bool = false,
     /// Statement-scoped expression node pool inside Database.workspace.
     expr_nodes: usize = 512,
     /// Maximum parser nesting depth.

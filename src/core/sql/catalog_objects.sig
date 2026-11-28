@@ -2588,6 +2588,27 @@ pub fn Objects(comptime config: types.Config) type {
             return error.TableCapacity;
         }
 
+        /// Catalog object versions no snapshot point can see (capacity
+        /// lane, RB-21): one long snapshot keeps only what it can read.
+        pub fn vacuumIntervals(self: *Self, horizon: storage.Horizon) usize {
+            var freed: usize = 0;
+            for (&self.items) |*o| if (o.used and o.xmax.epoch != 0 and o.xmax_csn != 0 and o.xmin_csn != 0 and
+                !horizon.sees(o.xmin_csn, o.xmax_csn))
+            {
+                o.* = .{};
+                freed += 1;
+            };
+            return freed;
+        }
+
+        /// A free entry, reclaiming versions no snapshot point sees first.
+        pub fn allocateAt(self: *Self, horizon: storage.Horizon) Error!usize {
+            for (&self.items, 0..) |*o, index| if (!o.used) return index;
+            _ = self.vacuumIntervals(horizon);
+            for (&self.items, 0..) |*o, index| if (!o.used) return index;
+            return error.TableCapacity;
+        }
+
         pub fn vacuum(self: *Self, horizon: u64) usize {
             var freed: usize = 0;
             for (&self.items) |*o| if (o.used and o.xmax.epoch != 0 and o.xmax_csn != 0 and o.xmax_csn <= horizon) {
