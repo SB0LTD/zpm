@@ -3494,6 +3494,11 @@ pub fn Objects(comptime config: types.Config) type {
                 return false;
             }
 
+            /// A live enum type (domains lane: enum table columns).
+            pub fn enumLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.enum_type, oid);
+            }
+
             /// A live domain, or a live domain's array type (domains lane:
             /// domain table columns).
             pub fn domainTypeLive(self: *const Overlay, oid: u32) bool {

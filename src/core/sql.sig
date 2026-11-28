@@ -6881,10 +6881,16 @@ pub fn Database(comptime config: Config) type {
             if (!self.typeUsable(oid, self.session.role, snap)) return error.InsufficientPrivilege;
         }
 
-        /// A composite column's type needs USAGE (BuildDescForRelation,
-        /// ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE).
+        /// A composite, domain or enum column's type needs USAGE
+        /// (BuildDescForRelation, ALTER TABLE ADD COLUMN / ALTER COLUMN
+        /// TYPE); an array column its element type's (domains lane).
         fn columnTypeUsage(self: *const Self, column: *const V.Column, snap: Snapshot) Error!void {
-            if (column.data_type != .record or column.typmod <= 0) return;
+            if (column.domain != 0) {
+                const element = self.catalog_objects.byOid(.domain, column.domain, snap) == null and column.domain > change_log.first_oid;
+                return self.needTypeUsage(if (element) column.domain - 1 else column.domain, snap);
+            }
+            const enum_column = column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value;
+            if ((column.data_type != .record and !enum_column) or column.typmod <= 0) return;
             try self.needTypeUsage(@intCast(column.typmod), snap);
         }
 
@@ -7623,6 +7629,17 @@ pub fn Database(comptime config: Config) type {
         noinline fn validateDomainValues(self: *Self, slot: u16, oid: u32, domain: *const CO.Domain, text: ?[]const u8, snap: Snapshot) Error!void {
             var latest = snap;
             latest.csn = self.csn;
+            // PostgreSQL validates no array of the domain: "cannot alter
+            // type ... because column ... uses it" (0A000), before any row.
+            for (&self.tables, 0..) |*table, index| {
+                if (!table.live) continue;
+                const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
+                if (found.kind == 'S' or found.slot != index) continue;
+                for (table.columns[0..table.column_count]) |*column| {
+                    var array = false;
+                    if (try self.domainColumnOf(column.domain, oid, latest, &array) and array) return error.UnsupportedStatement;
+                }
+            }
             for (&self.tables, 0..) |*table, index| {
                 if (!table.live) continue;
                 const found = self.catalog.findIn(table.namespace, table.name.slice(), latest) orelse continue;
@@ -8204,8 +8221,8 @@ pub fn Database(comptime config: Config) type {
         /// midpoint, renumbering 1..n when the midpoint is no new number)
         /// and a new OID.
         noinline fn addEnumLabel(self: *Self, object: *O.Object, label: []const u8, neighbor: ?usize, before: bool) Error!void {
-            var keys: [O.text_capacity / (1 + CO.enum_label_extra)]u64 = undefined;
-            var orders: [O.text_capacity / (1 + CO.enum_label_extra)]f32 = undefined;
+            var keys: [@max(1, O.text_capacity / (1 + CO.enum_label_extra))]u64 = undefined;
+            var orders: [@max(1, O.text_capacity / (1 + CO.enum_label_extra))]f32 = undefined;
             var count: usize = 0;
             var entries = object.enumEntries();
             while (entries.next()) |entry| : (count += 1) {
@@ -11406,7 +11423,8 @@ pub fn Database(comptime config: Config) type {
                     // A new composite column, or one changing type, needs
                     // USAGE on its type.
                     for (alter.columns[0..alter.count], alter.sources[0..alter.count]) |*column, from| {
-                        if (from != 0xff and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod) continue;
+                        if (from != 0xff and from < table.column_count and table.columns[from].data_type == column.data_type and table.columns[from].typmod == column.typmod and
+                            table.columns[from].domain == column.domain) continue;
                         try self.columnTypeUsage(column, snap);
                     }
                     for (alter.constraints[0..alter.constraint_count]) |*constraint| {
@@ -13857,7 +13875,7 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
-                .pg_type => try self.typeCatalogRows(snapshot, sink),
+                .pg_type => try self.typeCatalogRows(snapshot, pool, sink),
                 .pg_constraint => {
                     try self.relationSchemaViewRows(session_values, snapshot, pool, view, sink, relations[0..count]);
                     try self.domainConstraintRows(snapshot, sink);
@@ -14114,24 +14132,25 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_type: pseudo-types, built-in types and their arrays, user types.
-        noinline fn typeCatalogRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+        noinline fn typeCatalogRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
             for (catalog_module.builtin_pseudo_types) |info| {
-                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.bytes), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage } });
+                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.bytes), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage }, .null_value });
             }
             // Reuse the wide row temporary across type entries.
             // record and _record (pseudo-types; composite lane).
-            try sink.add(&.{ intCell(types.record_oid), nameCell("record"), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'p' }, nameCell("P"), intCell(2287), nameCell(","), nameCell("record_in"), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
-            try sink.add(&.{ intCell(2287), nameCell("_record"), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'p' }, nameCell("P"), intCell(0), nameCell(","), nameCell("array_in"), intCell(0), intCell(types.record_oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+            try sink.add(&.{ intCell(types.record_oid), nameCell("record"), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'p' }, nameCell("P"), intCell(2287), nameCell(","), nameCell("record_in"), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+            try sink.add(&.{ intCell(2287), nameCell("_record"), intCell(catalog_module.catalog_namespace), intCell(-1), .{ .pg_internal_char = 'p' }, nameCell("P"), intCell(0), nameCell(","), nameCell("array_in"), intCell(0), intCell(types.record_oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             for (std.enums.values(DataType)) |data_type| {
-                // void and record are builtin pseudo-type rows above.
-                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record) continue;
+                // void and record are builtin pseudo-type rows above; enum
+                // values are listed by their enum types (domains lane).
+                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record or data_type == .enum_value) continue;
                 const info = types.typeInfo(data_type);
                 const type_collation = intCell(collation.typeCollation(types.typeOfData(data_type)));
                 const kind: u8 = if (types.rangeSubtype(types.typeOfData(data_type)) != null) 'r' else if (@import("sql/multirange.sig").rangeOf(data_type) != null) 'm' else 'b';
-                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.len), .{ .pg_internal_char = kind }, .{ .pg_internal_char = info.category }, intCell(info.array), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(data_type)), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(data_type) } });
+                try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.len), .{ .pg_internal_char = kind }, .{ .pg_internal_char = info.category }, intCell(info.array), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(data_type)), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(data_type) }, .null_value });
                 if (types.arrayData(data_type)) |array_type| {
                     const array_info = types.typeInfo(array_type);
-                    try sink.add(&.{ intCell(array_info.oid), nameCell(array_info.name), intCell(catalog_module.catalog_namespace), intCell(array_info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(array_type)), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(array_type) } });
+                    try sink.add(&.{ intCell(array_info.oid), nameCell(array_info.name), intCell(catalog_module.catalog_namespace), intCell(array_info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(array_type)), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(array_type) }, .null_value });
                 }
             }
             for (&self.catalog_objects.items) |*object| {
@@ -14146,13 +14165,13 @@ pub fn Database(comptime config: Config) type {
                         const composite = domain.base == .record;
                         const category: u8 = if (domain.version == 1) 'N' else if (composite) 'C' else info.category;
                         const typmod: i64 = if (domain.version == 1) -1 else domain.base_typmod;
-                        try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) } });
+                        try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
                     },
-                    .enum_type => try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'p' } }),
-                    .composite_type => try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' } }),
+                    .enum_type => try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
+                    .composite_type => try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
                     else => unreachable,
                 }
-                try sink.add(&.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
+                try sink.add(&.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             }
             try self.tableRowTypeRows(snapshot, sink);
         }
@@ -14175,6 +14194,18 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(array_name[1..][0..kept], table.name.slice()[0..kept]);
                 try sink.add(&.{ intCell(row_types.arrayTypeOf(table.oid)), nameCell(array_name[0 .. kept + 1]), intCell(table.namespace), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(row_type), intCell(owner), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' } });
             }
+        }
+
+        /// pg_type.typdefault of a domain: its DEFAULT deparsed like a
+        /// column default (domains lane), NULL without one.
+        fn domainDefaultCell(object: *const O.Object, pool: *A.Pool) Error!Cell {
+            const text = object.domainDefault();
+            if (text.len == 0) return .null_value;
+            var column: V.Column = .{ .data_type = types.dataTypeOf(object.domain.base), .typmod = object.domain.typmod };
+            if (text.len > column.expression.bytes.len) return error.TextCapacity;
+            @memcpy(column.expression.bytes[0..text.len], text);
+            column.expression.len = text.len;
+            return expressionTextWithPool(pool, &column);
         }
 
         /// Per-relation rows of the schema views (pg_class, pg_index, columns, ...).
