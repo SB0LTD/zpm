@@ -1086,10 +1086,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// (B11 wave 5, composite lane).
         fn compositeColumns(scratch: *const Scratch, definition: *const Definition) Error!void {
             for (definition.columns[0..definition.count]) |*column| {
+                // A user collation of a column is live (B11 wave 6).
+                if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
                 if (column.data_type != .record) continue;
                 if (column.typmod <= 0 or !scratch.object_overlay.compositeLive(@intCast(column.typmod))) return error.ChangeRecordConflict;
             }
         }
+
+
 
         /// Whether a live table has a column of composite type `oid`.
         fn compositeInUse(scratch: *const Scratch, oid: u32) bool {
@@ -2278,6 +2282,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
             var check_schema_owners = false;
             var check_routine_references = false;
             var check_large_object_grants = false;
+            // A collation dropped (or replaced: ALTER COLLATION) by the
+            // record: no live column may name it afterwards (B11 wave 6).
+            var check_collations = false;
             var image_sequence: SequenceDefinition = undefined;
             for (0..count) |part| {
                 const tag = try reader.int(u8);
@@ -2672,6 +2679,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         }
                         // A composite type a live column uses stays (composite lane).
                         if (key.kind == .composite_type and (compositeInUse(scratch, key.oid) or RC.overlayUsesType(&scratch.objects, key.oid))) return error.ChangeRecordConflict;
+                        check_collations = check_collations or key.kind == .collation;
                         try scratch.object_overlay.drop(&key);
                         check_schema_owners = check_schema_owners or key.kind == .role;
                         check_large_object_grants = check_large_object_grants or key.kind == .large_object_acl or key.kind == .builtin_routine_acl;
@@ -2696,6 +2704,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             // Objects never outlive the tables, roles and objects they name.
             try scratch.object_overlay.finish(&object_check);
+            if (check_collations) for (&scratch.tables) |*vt| {
+                if (!vt.live) continue;
+                for (vt.columns[0..vt.column_count]) |*column| {
+                    if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
+                }
+            };
             if (!base_image and check_large_object_grants) try scratch.object_overlay.verifyLargeObjectGrants();
             try scratch.large_pages.finish(db, &scratch.object_overlay);
             if (check_routine_references or check_schema_owners) try RC.finishOverlay(&scratch.objects, &scratch.object_overlay);

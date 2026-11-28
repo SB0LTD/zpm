@@ -192,10 +192,10 @@ methods (datetime(), date(), time[_tz](), timestamp[_tz]()); jsonb
 subscript assignment; JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string
 type; ts_rank, ts_rank_cd, ts_headline, websearch_to_tsquery, querytree,
 tsvector / tsquery comparison and ordering operators and their binary
-wire forms; Snowball configurations other than english. Collations other
-than the C-equivalent built-ins are untouched: column collations need a
-table-definition format change (ddl-dml lane), and pg_collation, COLLATION
-FOR, 42P22 and CREATE COLLATION were not started.
+wire forms; Snowball configurations other than english. Collations were
+completed later: column collations by ddl-alter (wave 5), and CREATE /
+ALTER / DROP COLLATION, COLLATION FOR, implicit derivation with 42P22 and
+the C ctype by the collations lane (wave 6; SQL_TEXT.md "Collations").
 
 Deviations kept on purpose: JSON_SERIALIZE(jsonb) returns the jsonb text
 (PostgreSQL 18.7 returns a corrupt '\x01'); JSON_OBJECT WITH UNIQUE KEYS

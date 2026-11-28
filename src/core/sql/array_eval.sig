@@ -808,6 +808,8 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
             var unknown = false;
             while (reader.next(&cell)) {
                 try ctx.session.checkpoint();
+                // Conflicting implicit collations (B11 wave 6): 42P22.
+                if (n.input_ctype == .indeterminate and left != .null_value and cell != .null_value) return error.IndeterminateCollation;
                 if (E.compareOp(n.op, &left, &cell)) |matched| {
                     if (matched) {
                         found = true;

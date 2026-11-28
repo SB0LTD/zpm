@@ -2483,6 +2483,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_domain => "DROP DOMAIN",
                 .create_type => "CREATE TYPE",
                 .drop_type => "DROP TYPE",
+                .create_collation => "CREATE COLLATION",
+                .alter_collation => "ALTER COLLATION",
+                .drop_collation => "DROP COLLATION",
                 else => null,
             };
         }
@@ -2795,6 +2798,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
     if (equal(name, "InvalidArgumentForXquery")) return "10608";
     if (equal(name, "InternalError")) return "XX000";
     if (equal(name, "CollationMismatch")) return "42P21";
+    if (equal(name, "IndeterminateCollation")) return "42P22";
     if (equal(name, "InvalidRegularExpression")) return "2201B";
     if (equal(name, "InvalidEscapeCharacterUse")) return "2200C";
     if (equal(name, "InvalidTablesampleArgument")) return "2202H";

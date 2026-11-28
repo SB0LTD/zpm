@@ -3862,6 +3862,8 @@ pub fn Exec(comptime config: types.Config) type {
                         if (acc.value == .null_value) {
                             acc.value = input.*;
                         } else {
+                            // No determinable collation (B11 wave 6): 42P22.
+                            if (agg.indeterminate) return error.IndeterminateCollation;
                             const order = V.compare(input, &acc.value);
                             if ((agg.kind == .min and order < 0) or (agg.kind == .max and order > 0)) acc.value = input.*;
                         }
@@ -5865,6 +5867,8 @@ pub fn Exec(comptime config: types.Config) type {
                         for (self.handles(list)) |offset| {
                             try ctx.session.checkpoint();
                             const candidate = &self.work.cells[offset];
+                            // Conflicting implicit collations (B11 wave 6).
+                            if (n.input_ctype == .indeterminate and candidate.* != .null_value) return error.IndeterminateCollation;
                             if (E.compareOp(n.op, &value, candidate)) |matched| {
                                 if (matched) return .{ .boolean = !n.negated };
                             } else {

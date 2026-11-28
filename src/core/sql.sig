@@ -4586,7 +4586,7 @@ pub fn Database(comptime config: Config) type {
             }
             var type_count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
-                if ((!CO.userType(o.kind) and o.kind != .statistics) or o.target != drop.oid or !O.visible(o, current)) continue;
+                if ((!CO.userType(o.kind) and o.kind != .statistics and o.kind != .collation) or o.target != drop.oid or !O.visible(o, current)) continue;
                 if (!drop.cascade) return error.DependentObjects;
                 type_count += 1;
             }
@@ -4641,6 +4641,11 @@ pub fn Database(comptime config: Config) type {
                 }
                 try self.dropObject(slot, .routine, index, current);
             }
+            // Its collations' dependents elsewhere go first (B11 wave 6).
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .collation or o.target != drop.oid or !O.visible(o, current) or o.xmax.epoch != 0) continue;
+                try self.dropCollationDependents(slot, o.oid, true, current);
+            }
             var type_grants: usize = 0;
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind != .type_acl or !O.visible(o, current)) continue;
@@ -4656,7 +4661,11 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.items[type_index].target == drop.oid) self.objectDelete(slot, index, current);
             }
             for (&self.catalog_objects.items, 0..) |*o, index| {
-                if (CO.userType(o.kind) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
+                if ((CO.userType(o.kind) or o.kind == .collation) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
+            }
+            // Comments on its collations go with them (B11 wave 6).
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .collation and o.target == drop.oid and o.xmax.epoch != 0 and o.xmax_csn == 0 and current.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, current);
             }
             schema.pending_drop = true;
             schema.creator = slot;
@@ -5826,6 +5835,18 @@ pub fn Database(comptime config: Config) type {
                     try self.dropTypes(slot, source, drop, false, snap);
                     break :blk .drop_type;
                 },
+                .create_collation => |*create| blk: {
+                    try self.createCollation(slot, source, create, snap);
+                    break :blk .create_collation;
+                },
+                .alter_collation => |*alter| blk: {
+                    try self.alterCollation(slot, source, alter, snap);
+                    break :blk .alter_collation;
+                },
+                .drop_collation => |*drop| blk: {
+                    try self.dropCollations(slot, source, drop, snap);
+                    break :blk .drop_collation;
+                },
                 .create_role => |*spec| blk: {
                     try self.createRole(slot, source, spec, snap);
                     break :blk .create_role;
@@ -6261,6 +6282,567 @@ pub fn Database(comptime config: Config) type {
             for (found[0..count]) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
         }
 
+        // -- collations (B11 wave 6, collations lane) ---------------------------
+        //
+        // User collations are catalog objects of kind 111 (collation.sig
+        // payload), logged by ops 70 / 71 like every catalog object. The
+        // libc locales of the reference cluster (C, POSIX, the C.UTF-8
+        // family, "") and the builtin provider's "C" locale are supported;
+        // ICU and the builtin C.UTF-8 / PG_UNICODE_FAST locales are 0A000.
+
+        /// A collation a DDL statement names: a supported built-in (its
+        /// OID), a built-in this engine refuses, or a user collation (its
+        /// catalog entry).
+        const CollationTarget = union(enum) { builtin: u32, foreign, user: usize };
+
+        /// Looks a collation name up (PostgreSQL's get_collation_oid): a
+        /// qualified name in its schema (3F000 when the schema is missing),
+        /// an unqualified one in pg_catalog first, then on the search path.
+        fn findCollation(self: *const Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!?CollationTarget {
+            const wanted = objectName(source, name.name);
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                path[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                count = 1;
+            } else count = self.routinePath(snap, &path);
+            if (!name.has_schema or path[0] == catalog_module.catalog_namespace) {
+                if (collation.builtinByName(wanted.slice())) |oid| return .{ .builtin = oid };
+                if (collation.foreignBuiltin(wanted.slice())) return .foreign;
+            }
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), snap)) |index| return .{ .user = index };
+            }
+            return null;
+        }
+
+        /// A CREATE COLLATION option value as text: a name (folded as
+        /// written), a string (decoded) or a number (its digits).
+        fn collationOption(source: []const u8, option: CO.CollationOptionValue, out: *[collation.segment_bytes + 2]u8) Error![]const u8 {
+            switch (option.kind) {
+                .name => {
+                    const name = objectName(source, option.name);
+                    if (name.len > out.len) return error.NameCapacity;
+                    @memcpy(out[0..name.len], name.slice());
+                    return out[0..name.len];
+                },
+                .string => {
+                    if (option.string.len > collation.segment_bytes) return error.NameCapacity;
+                    lexer.decodeQuoted(source, option.string, out);
+                    return out[0..option.string.len];
+                },
+                .number => {
+                    const text = source[option.span.start..][0..option.span.len];
+                    if (text.len > out.len) return error.NameCapacity;
+                    @memcpy(out[0..text.len], text);
+                    return out[0..text.len];
+                },
+                // An option without a value (defGetString): 42601.
+                .bare, .absent => return error.Syntax,
+            }
+        }
+
+        /// What CREATE COLLATION stores, validated in DefineCollation's
+        /// order up to (not including) the name check and the locale load.
+        const CollationSpec = struct {
+            flags: u32 = 0,
+            text: [4 * (collation.segment_bytes + 1)]u8 = undefined,
+            text_len: usize = 0,
+            /// A libc locale the reference cluster cannot load (22023
+            /// after the name check).
+            bad_locale: bool = false,
+            /// A version written in the statement: XX000 when the
+            /// collation has none, 01000 when it differs.
+            given_version: bool = false,
+            actual_version: ?[]const u8 = null,
+        };
+
+        noinline fn collationSpec(self: *Self, source: []const u8, create: *const CO.CreateCollation, spec: *CollationSpec, snap: Snapshot) Error!void {
+            const others = create.provider.kind != .absent or create.locale.kind != .absent or create.lc_collate.kind != .absent or
+                create.lc_ctype.kind != .absent or create.deterministic.kind != .absent or create.rules.kind != .absent or create.version.kind != .absent;
+            // FROM with other options, LOCALE with LC_COLLATE / LC_CTYPE (42601).
+            if (create.from_value.kind != .absent and others) return error.Syntax;
+            if (create.locale.kind != .absent and (create.lc_collate.kind != .absent or create.lc_ctype.kind != .absent)) return error.Syntax;
+            var from: ?CO.Qualified = create.from;
+            var from_name: [collation.segment_bytes + 2]u8 = undefined;
+            var from_text: []const u8 = "";
+            if (create.from_value.kind != .absent) {
+                from_text = try collationOption(source, create.from_value, &from_name);
+                from = .{};
+            }
+            if (from) |qualified| {
+                const named_from = if (from_text.len != 0 or create.from_value.kind != .absent) blk: {
+                    // `from = 'name'`: one unqualified name, as written.
+                    if (collation.builtinByName(from_text)) |oid| break :blk @as(?CollationTarget, .{ .builtin = oid });
+                    if (collation.foreignBuiltin(from_text)) break :blk @as(?CollationTarget, .foreign);
+                    var path: [routine_path_capacity]u32 = undefined;
+                    const count = self.routinePath(snap, &path);
+                    for (path[0..count]) |namespace| {
+                        if (self.catalog_objects.byName(.collation, namespace, from_text, snap)) |index| break :blk @as(?CollationTarget, .{ .user = index });
+                    }
+                    break :blk null;
+                } else try self.findCollation(source, qualified, snap);
+                switch (named_from orelse return error.UndefinedObject) {
+                    .foreign => return error.UnsupportedStatement,
+                    .builtin => |oid| {
+                        if (oid == collation.default_oid) return error.InvalidObjectDefinition;
+                        const index = collation.builtinIndex(oid).?;
+                        const builtin_provider = collation.builtin_providers[index] == 'b';
+                        spec.flags = collation.packFlags(builtin_provider, collation.builtin_encodings[index] == -1, collation.builtin_ctypes[index]);
+                        const libc_name = collation.builtin_libc[index];
+                        const values: [4]?[]const u8 = if (builtin_provider)
+                            .{ null, null, collation.builtin_locales[index], collation.builtin_version }
+                        else
+                            .{ libc_name, libc_name, null, collation.libcVersion(libc_name) };
+                        spec.text_len = collation.encodeSegments(&spec.text, values) orelse return error.TextCapacity;
+                    },
+                    .user => |index| {
+                        const source_object = &self.catalog_objects.items[index];
+                        spec.flags = source_object.flags;
+                        const text = source_object.textSlice();
+                        const builtin_provider = spec.flags & 3 == collation.flag_builtin;
+                        const collate = collation.segment(text, 0);
+                        const version: ?[]const u8 = if (builtin_provider) collation.builtin_version else collation.libcVersion(collate.?);
+                        spec.text_len = collation.encodeSegments(&spec.text, .{ collate, collation.segment(text, 1), collation.segment(text, 2), version }) orelse return error.TextCapacity;
+                    },
+                }
+                return;
+            }
+            var provider_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            var provider_text: ?[]const u8 = null;
+            if (create.provider.kind != .absent) provider_text = try collationOption(source, create.provider, &provider_buffer);
+            var deterministic = true;
+            switch (create.deterministic.kind) {
+                .absent, .bare => {},
+                .number => {
+                    const text = source[create.deterministic.span.start..][0..create.deterministic.span.len];
+                    if (types.same(text, "0")) deterministic = false else if (!types.same(text, "1")) return error.Syntax;
+                },
+                else => {
+                    var buffer: [collation.segment_bytes + 2]u8 = undefined;
+                    deterministic = collation.optionBoolean(try collationOption(source, create.deterministic, &buffer)) orelse return error.Syntax;
+                },
+            }
+            var rules_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            if (create.rules.kind != .absent) _ = try collationOption(source, create.rules, &rules_buffer);
+            var version_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            var version: ?[]const u8 = null;
+            if (create.version.kind != .absent) version = try collationOption(source, create.version, &version_buffer);
+            var builtin_provider = false;
+            if (provider_text) |text| {
+                if (types.keyword(text, "builtin")) {
+                    builtin_provider = true;
+                } else if (types.keyword(text, "icu")) {
+                    // ICU locales need ICU's data and order (honest gap).
+                    return error.UnsupportedStatement;
+                } else if (!types.keyword(text, "libc")) return error.InvalidObjectDefinition;
+            }
+            var locale_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            var collate_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            var ctype_buffer: [collation.segment_bytes + 2]u8 = undefined;
+            var locale: ?[]const u8 = null;
+            var collate: ?[]const u8 = null;
+            var ctype: ?[]const u8 = null;
+            if (create.locale.kind != .absent) {
+                locale = try collationOption(source, create.locale, &locale_buffer);
+                if (!builtin_provider) {
+                    collate = locale;
+                    ctype = locale;
+                    locale = null;
+                }
+            }
+            if (create.lc_collate.kind != .absent) collate = try collationOption(source, create.lc_collate, &collate_buffer);
+            if (create.lc_ctype.kind != .absent) ctype = try collationOption(source, create.lc_ctype, &ctype_buffer);
+            var kind: collation.Ctype = .c;
+            if (builtin_provider) {
+                const name = locale orelse return error.InvalidObjectDefinition;
+                switch (collation.builtinLocale(name)) {
+                    .invalid => return error.WrongObjectType,
+                    // The builtin provider's Unicode locales (honest gap).
+                    .unsupported => return error.UnsupportedStatement,
+                    .c => {},
+                }
+                collate = null;
+                ctype = null;
+            } else {
+                if (collate == null or ctype == null) return error.InvalidObjectDefinition;
+            }
+            if (!deterministic) return error.UnsupportedStatement;
+            if (create.rules.kind != .absent) return error.InvalidObjectDefinition;
+            if (!builtin_provider) {
+                const collate_kind = collation.libcLocale(collate.?);
+                const ctype_kind = collation.libcLocale(ctype.?);
+                spec.bad_locale = collate_kind == null or ctype_kind == null;
+                kind = ctype_kind orelse .utf8;
+            }
+            const actual: ?[]const u8 = if (builtin_provider) collation.builtin_version else collation.libcVersion(collate.?);
+            spec.given_version = version != null;
+            spec.actual_version = actual;
+            spec.flags = collation.packFlags(builtin_provider, builtin_provider and collation.builtinEncoding(locale.?) == -1, kind);
+            spec.text_len = collation.encodeSegments(&spec.text, .{ collate, ctype, locale, version orelse actual }) orelse return error.TextCapacity;
+        }
+
+        /// generate_collation_name: the collation's name, qualified with
+        /// its schema when it is not visible on the search path (pg_catalog
+        /// first); null for an unknown OID.
+        fn collationName(self: *Self, oid: u32, out: []u8) ?usize {
+            if (collation.builtinIndex(oid)) |index| {
+                const name = collation.sql_names[index];
+                if (name.len > out.len) return null;
+                @memcpy(out[0..name.len], name);
+                return name.len;
+            }
+            const snap = self.routineSnapshot(self.seq_slot, false);
+            const index = self.catalog_objects.byOid(.collation, oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            const name = object.name.slice();
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            var visible = collation.builtinByName(name) == null and !collation.foreignBuiltin(name);
+            if (visible) {
+                visible = false;
+                for (path[0..count]) |namespace| {
+                    if (self.catalog_objects.byName(.collation, namespace, name, snap)) |found| {
+                        visible = found == index;
+                        break;
+                    }
+                }
+            }
+            var at: usize = 0;
+            if (!visible) {
+                const schema = self.namespaceName(object.target);
+                if (2 * schema.len + 3 > out.len) return null;
+                at = collation.quoteName(schema, out);
+                out[at] = '.';
+                at += 1;
+            }
+            if (2 * name.len + 2 > out.len - at) return null;
+            at += collation.quoteName(name, out[at..]);
+            return at;
+        }
+
+        /// A NOTICE with its SQLSTATE (collation statements).
+        fn collationNotice(self: *Self, state: []const u8, comptime format: []const u8, args: anytype) void {
+            const provider = self.settings_provider orelse return;
+            const notice = provider.notice orelse return;
+            var buffer: [256]u8 = undefined;
+            notice(provider.context, state, std.fmt.bufPrint(&buffer, format, args) catch return);
+        }
+
+        /// CREATE COLLATION (DefineCollation): options, then the name
+        /// (42710, or a 42710 notice with IF NOT EXISTS), then the libc
+        /// locale load (22023) and the version check (XX000 / 01000).
+        noinline fn createCollation(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateCollation, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            var spec: CollationSpec = .{};
+            try self.collationSpec(source, create, &spec, snap);
+            var path: [routine_path_capacity]u32 = undefined;
+            const namespace = if (create.name.has_schema) blk: {
+                const schema = objectName(source, create.name.schema);
+                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+            } else blk: {
+                const count = self.routinePath(snap, &path);
+                if (count == 0) return error.UndefinedSchema;
+                break :blk path[0];
+            };
+            // pg_catalog and the other system schemas hold built-ins only.
+            if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+            try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.oid == namespace and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            }
+            const owner = self.session.role;
+            if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+            var latest = snap;
+            latest.csn = self.csn;
+            if (owner != CO.bootstrap_role and self.catalog_objects.byOid(.role, owner, latest) == null) return error.SerializationFailure;
+            const name = objectName(source, create.name.name);
+            if (name.len == 0) return error.Syntax;
+            if (name.len > config.text_bytes) return error.NameCapacity;
+            var object: O.Object = .{ .kind = .collation, .target = namespace, .owner = owner, .name = name, .flags = spec.flags };
+            if (spec.text_len > O.text_capacity) return error.TextCapacity;
+            @memcpy(object.text[0..spec.text_len], spec.text[0..spec.text_len]);
+            object.text_len = @intCast(spec.text_len);
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.byName(.collation, namespace, name.slice(), latest) != null) {
+                if (!create.if_not_exists) return error.DuplicateObject;
+                if (spec.flags & collation.flag_any_encoding != 0)
+                    self.collationNotice("42710", "collation \"{s}\" already exists, skipping", .{name.slice()})
+                else
+                    self.collationNotice("42710", "collation \"{s}\" for encoding \"UTF8\" already exists, skipping", .{name.slice()});
+                return;
+            }
+            if (spec.bad_locale) return error.InvalidParameterValue;
+            if (spec.given_version) {
+                const actual = spec.actual_version orelse return error.InternalError;
+                const stored = collation.segment(object.textSlice(), 3) orelse "";
+                if (!types.same(stored, actual)) self.privilegeWarning("01000", "collation \"{s}\" has version mismatch", .{name.slice()});
+            }
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// The user collation an ALTER / DROP names, checked for ownership
+        /// (42501) and other writers (waited for).
+        fn ownedCollation(self: *Self, index: usize, snap: Snapshot) Error!void {
+            const object = &self.catalog_objects.items[index];
+            if (object.xmax_csn > snap.csn) return error.SerializationFailure;
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return error.InsufficientPrivilege;
+        }
+
+        /// ALTER COLLATION: RENAME TO, OWNER TO, SET SCHEMA and REFRESH
+        /// VERSION. A change writes a new version of the entry (same OID).
+        /// Built-in collations only refresh their (unchanging) version.
+        noinline fn alterCollation(self: *Self, slot: u16, source: []const u8, alter: *const CO.AlterCollation, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            const named = (try self.findCollation(source, alter.name, snap)) orelse return error.UndefinedObject;
+            const index = switch (named) {
+                .builtin => |oid| {
+                    if (alter.action != .refresh_version) return error.UnsupportedStatement;
+                    if (oid == collation.default_oid) return error.InternalError;
+                    self.collationNotice("00000", "version has not changed", .{});
+                    return;
+                },
+                .foreign => {
+                    if (alter.action != .refresh_version) return error.UnsupportedStatement;
+                    self.collationNotice("00000", "version has not changed", .{});
+                    return;
+                },
+                .user => |found| found,
+            };
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            try self.ownedCollation(index, snap);
+            var latest = snap;
+            latest.csn = self.csn;
+            var next = current.*;
+            switch (alter.action) {
+                .rename => {
+                    const name = objectName(source, alter.new_name);
+                    if (name.len == 0) return error.Syntax;
+                    try bindNamespaceCreate(self, self.session.role, current.target, snap, true);
+                    next.name = name;
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                    // The same name again is taken too (42710).
+                    if (self.catalog_objects.byName(.collation, current.target, name.slice(), latest) != null) return error.DuplicateObject;
+                },
+                .owner => {
+                    const owner = try self.objectRole(source, alter.owner, latest);
+                    if (owner == current.owner) return;
+                    if (!self.privilegedRole(snap)) {
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
+                        try bindNamespaceCreate(self, owner, current.target, snap, true);
+                    }
+                    if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = owner;
+                },
+                .set_schema => {
+                    const schema = objectName(source, alter.new_name);
+                    const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    if (namespace == current.target) return;
+                    if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+                    try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+                    for (&self.schemas) |*entry| {
+                        if (entry.live and entry.oid == namespace and entry.pending_drop and entry.creator != slot) return self.objectPark(slot, entry.creator);
+                    }
+                    next.target = namespace;
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                    if (self.catalog_objects.byName(.collation, namespace, current.name.slice(), latest) != null) return error.DuplicateObject;
+                },
+                .refresh_version => {
+                    const text = current.textSlice();
+                    const actual: ?[]const u8 = if (current.flags & 3 == collation.flag_builtin) collation.builtin_version else collation.libcVersion(collation.segment(text, 0).?);
+                    const stored = collation.segment(text, 3);
+                    const same_version = if (stored) |old| (if (actual) |new| types.same(old, new) else false) else actual == null;
+                    if (same_version) {
+                        self.collationNotice("00000", "version has not changed", .{});
+                        return;
+                    }
+                    self.collationNotice("00000", "changing version from {s} to {s}", .{ stored orelse "", actual orelse "" });
+                    var payload: [4 * (collation.segment_bytes + 1)]u8 = undefined;
+                    const length = collation.encodeSegments(&payload, .{ collation.segment(text, 0), collation.segment(text, 1), collation.segment(text, 2), actual }) orelse return error.TextCapacity;
+                    if (length > O.text_capacity) return error.TextCapacity;
+                    @memcpy(next.text[0..length], payload[0..length]);
+                    next.text_len = @intCast(length);
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// DROP COLLATION [IF EXISTS] name [, ...] [CASCADE | RESTRICT]:
+        /// built-ins are 2BP01; dependents (columns, views, column
+        /// defaults, CHECK constraints and index expressions that use the
+        /// collation) are 2BP01 unless CASCADE, which drops the columns and
+        /// views (the others are 0A000).
+        noinline fn dropCollations(self: *Self, slot: u16, source: []const u8, drop: *const CO.DropTypes, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            var found: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            for (drop.names[0..drop.count]) |name| {
+                const named = self.findCollation(source, name, snap) catch |err| {
+                    if (err == error.UndefinedSchema and drop.if_exists) {
+                        self.collationNotice("00000", "schema does not exist, skipping", .{});
+                        continue;
+                    }
+                    return err;
+                } orelse {
+                    if (!drop.if_exists) return error.UndefinedObject;
+                    self.collationNotice("00000", "collation \"{s}\" does not exist, skipping", .{objectName(source, name.name).slice()});
+                    continue;
+                };
+                const index = switch (named) {
+                    .builtin, .foreign => return error.DependentObjects,
+                    .user => |entry| entry,
+                };
+                const object = &self.catalog_objects.items[index];
+                if (O.pendingOf(object, snap)) |other| return self.objectPark(slot, other);
+                try self.ownedCollation(index, snap);
+                for (found[0..count]) |previous| {
+                    if (previous == index) break;
+                } else {
+                    found[count] = index;
+                    count += 1;
+                }
+            }
+            for (found[0..count]) |index| try self.dropCollationDependents(slot, self.catalog_objects.items[index].oid, drop.cascade, snap);
+            try self.reserveWrites(slot, count);
+            for (found[0..count]) |index| self.objectDelete(slot, index, snap);
+            // Their comments go with them.
+            for (found[0..count]) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
+        }
+
+        /// Stored expression text names user collation `oid` in a COLLATE
+        /// clause (resolved as of now, on the search path).
+        noinline fn textUsesCollation(self: *Self, slot: u16, text: []const u8, query: bool, oid: u32, snap: Snapshot) Error!bool {
+            if (text.len == 0) return false;
+            const mark = try self.nestedEnter(slot);
+            defer self.nestedLeave(slot, mark);
+            const pool = &self.workspace.nodes;
+            if (query) {
+                _ = P.parse(text, pool, .standard) catch return false;
+            } else {
+                pool.reset();
+                var start: usize = 0;
+                // Index expression texts are NUL-separated.
+                while (start <= text.len) {
+                    var end = start;
+                    while (end < text.len and text[end] != 0) end += 1;
+                    if (end > start) _ = P.parseExpressionAt(text, start, end, pool) catch return false;
+                    start = end + 1;
+                }
+            }
+            const context = self.bindContext(text, .standard, snap);
+            for (0..pool.collation_name_len) |name_slot| {
+                const resolved = B.resolveCollationName(&context, @intCast(name_slot)) catch continue;
+                if (resolved == oid) return true;
+            }
+            return false;
+        }
+
+        /// A dependent of a user collation being dropped (pg_depend's
+        /// entries for it): a view or materialized view whose query names
+        /// it, a column that uses it, a generated column, a column default,
+        /// a CHECK constraint or an index whose expression names it.
+        const CollationDependent = struct {
+            kind: enum { view, column, generated, default, check, index },
+            table: usize,
+            item: usize = 0,
+        };
+
+        /// The first dependent of collation `oid` visible under `snap`.
+        noinline fn collationDependent(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!?CollationDependent {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                if (table.pending_drop) continue;
+                if (table.relkind == 'v' or table.relkind == 'm') {
+                    // A view column stores its derived collation too.
+                    var stored = false;
+                    for (table.columns[0..table.column_count]) |*column| stored = stored or column.collation == oid;
+                    if (stored or try self.textUsesCollation(slot, table.query.slice(), true, oid, snap)) return .{ .kind = .view, .table = found.slot };
+                    continue;
+                }
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if (column.collation == oid) return .{ .kind = .column, .table = found.slot, .item = position };
+                    if (column.default_kind == .default or column.default_kind == .generated) {
+                        if (try self.textUsesCollation(slot, column.expression.slice(), false, oid, snap))
+                            return .{ .kind = if (column.default_kind == .generated) .generated else .default, .table = found.slot, .item = position };
+                    }
+                }
+                for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
+                    if (constraint.kind != .check) continue;
+                    if (try self.textUsesCollation(slot, constraint.expression.slice(), false, oid, snap)) return .{ .kind = .check, .table = found.slot, .item = position };
+                }
+                for (table.indexes[0..table.index_count], 0..) |*index, position| {
+                    if (try self.textUsesCollation(slot, index.expressions.slice(), false, oid, snap) or
+                        try self.textUsesCollation(slot, index.predicate.slice(), false, oid, snap)) return .{ .kind = .index, .table = found.slot, .item = position };
+                }
+            }
+            return null;
+        }
+
+        /// The dependents of a user collation being dropped: RESTRICT is
+        /// 2BP01; CASCADE drops them one command at a time (views as DROP
+        /// does, the rest through ALTER TABLE / DROP INDEX), PostgreSQL's
+        /// "drop cascades to" set.
+        noinline fn dropCollationDependents(self: *Self, slot: u16, oid: u32, cascade: bool, snap: Snapshot) Error!void {
+            var current = snap;
+            current.csn = self.csn;
+            var rounds: usize = 0;
+            while (rounds <= config.tables * (config.columns + config.table_constraints + config.table_indexes)) : (rounds += 1) {
+                const dependent = (try self.collationDependent(slot, oid, current)) orelse return;
+                if (!cascade) return error.DependentObjects;
+                const table = &self.tables[dependent.table];
+                switch (dependent.kind) {
+                    .view => _ = try self.dropTable(slot, dependent.table, true, current),
+                    .column, .generated => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " DROP COLUMN ", null, " CASCADE" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),
+                    .default => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " ALTER COLUMN ", null, " DROP DEFAULT" }, &.{ table.name.slice(), table.columns[dependent.item].name.slice() }, table.namespace),
+                    .check => try self.collationCommand(slot, &.{ "ALTER TABLE ONLY ", null, " DROP CONSTRAINT ", null }, &.{ table.name.slice(), table.constraints[dependent.item].name.slice() }, table.namespace),
+                    .index => try self.collationCommand(slot, &.{ "DROP INDEX ", null }, &.{table.indexes[dependent.item].name.slice()}, table.namespace),
+                }
+                current = self.routineSnapshot(slot, true);
+            }
+            return error.UnsupportedStatement;
+        }
+
+        /// Runs one DDL command of a DROP COLLATION ... CASCADE: `parts`
+        /// with each null replaced by the next of `names` quoted (the first
+        /// one qualified with `namespace`).
+        noinline fn collationCommand(self: *Self, slot: u16, comptime parts: []const ?[]const u8, names: []const []const u8, namespace: u32) Error!void {
+            var text: [6 * config.name_bytes + 96]u8 = undefined;
+            var at: usize = 0;
+            var next: usize = 0;
+            inline for (parts) |part| {
+                if (part) |literal| {
+                    if (literal.len > text.len - at) return error.NameCapacity;
+                    @memcpy(text[at..][0..literal.len], literal);
+                    at += literal.len;
+                } else {
+                    if (next == 0) {
+                        const schema = self.namespaceName(namespace);
+                        if (2 * schema.len + 3 > text.len - at) return error.NameCapacity;
+                        at += collation.quoteName(schema, text[at..]);
+                        text[at] = '.';
+                        at += 1;
+                    }
+                    const name = names[next];
+                    next += 1;
+                    if (2 * name.len + 2 > text.len - at) return error.NameCapacity;
+                    at += collation.quoteName(name, text[at..]);
+                }
+            }
+            const statement_text = text[0..at];
+            const result = self.routine_result orelse return error.UnsupportedStatement;
+            const snap = self.routineSnapshot(slot, true);
+            var parsed = try P.parse(statement_text, &self.workspace.nodes, .standard);
+            try self.body(slot, statement_text, &parsed, snap, result, .{ .mode = .standard });
+        }
+
         // -- roles ---------------------------------------------------------
 
         /// CREATE ROLE: superusers, or CREATEROLE roles for roles without
@@ -6456,7 +7038,7 @@ pub fn Database(comptime config: Config) type {
                                 if (listed == oid) return error.DependentObjects;
                             }
                         },
-                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object => if (o.owner == oid) return error.DependentObjects,
+                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object, .collation => if (o.owner == oid) return error.DependentObjects,
                         else => {},
                     }
                 }
@@ -7663,6 +8245,21 @@ pub fn Database(comptime config: Config) type {
                     if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_policy;
                     key.target = self.catalog_objects.items[index].oid;
+                },
+                // B11 wave 6: built-in collations belong to the bootstrap role.
+                .collation => {
+                    key.grantee = CO.class_collation;
+                    switch ((try self.findCollation(source, comment.object, snap)) orelse return error.UndefinedObject) {
+                        .builtin => |oid| {
+                            if (!privileged) return error.InsufficientPrivilege;
+                            key.target = oid;
+                        },
+                        .foreign => return error.UnsupportedStatement,
+                        .user => |index| {
+                            if (!privileged and !self.catalog_objects.memberOf(role, self.catalog_objects.items[index].owner, true, snap)) return error.InsufficientPrivilege;
+                            key.target = self.catalog_objects.items[index].oid;
+                        },
+                    }
                 },
                 .fdw, .server, .publication => {
                     const kind: CO.Kind = switch (comment.target) {
@@ -10288,11 +10885,26 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
             if (view == .pg_collation) {
-                for (collation.names, collation.oids) |name, oid| {
-                    const native_provider: u8 = switch (oid) { 100 => 'd', 962 => 'b', else => 'c' };
-                    // ucs_basic and C.utf8 (ddl-alter) belong to UTF8 (6).
-                    const encoding: i64 = if (oid == 962 or oid == 12359) 6 else -1;
-                    try sink.add(&.{ intCell(oid), nameCell(name), intCell(catalog_module.catalog_namespace), intCell(CO.bootstrap_role), .{ .pg_internal_char = native_provider }, boolCell(true), intCell(encoding) });
+                for (collation.names, collation.oids, 0..) |name, oid, index| {
+                    const provider = collation.builtin_providers[index];
+                    const libc = provider == 'c';
+                    const builtin_provider = provider == 'b';
+                    try sink.add(&.{ intCell(oid), nameCell(name), intCell(catalog_module.catalog_namespace), intCell(CO.bootstrap_role), .{ .pg_internal_char = provider }, boolCell(true), intCell(collation.builtin_encodings[index]),
+                        if (libc) try objectTextCell(collation.builtin_libc[index]) else .null_value, if (libc) try objectTextCell(collation.builtin_libc[index]) else .null_value,
+                        if (builtin_provider) try objectTextCell(collation.builtin_locales[index]) else .null_value, .null_value,
+                        if (builtin_provider) try objectTextCell(collation.builtin_versions[index]) else .null_value });
+                }
+                // User collations (B11 wave 6).
+                for (&self.catalog_objects.items) |*object| {
+                    if (object.kind != .collation or !O.visible(object, snapshot)) continue;
+                    const text = object.textSlice();
+                    var cells: [5]Cell = @splat(.null_value);
+                    for ([_]usize{ 0, 1, 2, 4 }, [_]usize{ 0, 1, 2, 3 }) |cell, segment| {
+                        if (collation.segment(text, segment)) |value_text| cells[cell] = try objectTextCell(value_text);
+                    }
+                    const provider: u8 = if (object.flags & 3 == collation.flag_builtin) 'b' else 'c';
+                    try sink.add(&.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(object.owner), .{ .pg_internal_char = provider }, boolCell(true),
+                        intCell(if (object.flags & collation.flag_any_encoding != 0) -1 else 6), cells[0], cells[1], cells[2], cells[3], cells[4] });
                 }
                 return true;
             }
@@ -10551,10 +11163,63 @@ pub fn Database(comptime config: Config) type {
 
         fn writeIndexKey(table: *const S.Table, column: u8, expressions: *[]const u8, text: *CatalogTextWriter) void {
             if (column == S.expression_key) {
+                const element = takeIndexExpression(expressions);
+                // `column COLLATE name` prints as written and `(expr)
+                // COLLATE name` as `((expr)) COLLATE name`, PostgreSQL's
+                // indcollation display (B11 wave 6).
+                if (indexCollateAt(element)) |at| {
+                    if (element[0] != '(') {
+                        text.add(element);
+                    } else {
+                        text.add("(");
+                        text.add(element[0..at]);
+                        text.add(")");
+                        text.add(element[at..]);
+                    }
+                    return;
+                }
                 text.add("(");
-                text.add(takeIndexExpression(expressions));
+                text.add(element);
                 text.add(")");
             } else text.ident(table.columns[column].name.slice());
+        }
+
+        /// Where ` COLLATE ` follows a stored index element's leading column
+        /// name or parenthesized expression, if it does.
+        fn indexCollateAt(element: []const u8) ?usize {
+            var at: usize = 0;
+            if (element.len != 0 and element[0] == '(') {
+                var depth: usize = 0;
+                var quoted: u8 = 0;
+                while (at < element.len) : (at += 1) {
+                    const byte = element[at];
+                    if (quoted != 0) {
+                        if (byte == quoted) quoted = 0;
+                        continue;
+                    }
+                    if (byte == '\'' or byte == '"') quoted = byte;
+                    if (byte == '(') depth += 1;
+                    if (byte == ')') {
+                        depth -= 1;
+                        if (depth == 0) {
+                            at += 1;
+                            break;
+                        }
+                    }
+                }
+            } else if (element.len != 0 and element[0] == '"') {
+                at = 1;
+                while (at < element.len and element[at] != '"') at += 1;
+                at += 1;
+            } else {
+                while (at < element.len and (types.letter(element[at]) or types.digit(element[at]) or element[at] == '_' or element[at] >= 0x80)) at += 1;
+            }
+            if (at == 0 or at > element.len) return null;
+            const rest = element[at..];
+            var space: usize = 0;
+            while (space < rest.len and rest[space] == ' ') space += 1;
+            if (space == 0 or rest.len < space + 8 or !types.keyword(rest[space..][0..7], "collate") or rest[space + 7] != ' ') return null;
+            return at;
         }
 
         fn postgresIndexDefinition(ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize {
@@ -15455,6 +16120,7 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const slot = self.seq_slot;
             switch (kind) {
+                .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
                 .current_setting => {

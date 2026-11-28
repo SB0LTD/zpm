@@ -179,10 +179,24 @@ fn encodeTo(cp: u32, out: *Out) Error!void {
 /// a character after a non-alphanumeric one and lower-cases the others.
 /// Every input byte is one work checkpoint.
 pub fn mapCase(text: []const u8, mode: Case, out: *Out, control: Control) Error!void {
+    return mapCaseCtype(text, mode, false, out, control);
+}
+
+/// mapCase under a collation's ctype (B11 wave 6): `c_ctype` is the C ctype
+/// of "C", "POSIX" and ucs_basic (asc_tolower / asc_toupper / asc_initcap:
+/// non-ASCII bytes are copied and are never word characters).
+pub fn mapCaseCtype(text: []const u8, mode: Case, c_ctype: bool, out: *Out, control: Control) Error!void {
     var in_word = false;
     var at: usize = 0;
     while (at < text.len) {
         const lead = text[at];
+        if (c_ctype and lead >= 0x80) {
+            try tick(control);
+            try out.byte(lead);
+            in_word = false;
+            at += 1;
+            continue;
+        }
         if (lead < 0x80) {
             try tick(control);
             const mapped = switch (mode) {

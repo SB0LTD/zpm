@@ -76,11 +76,18 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             var result: V.Text = .{};
             var out: strings.Out = .{ .bytes = &result.bytes };
             const count = argumentCount(ctx, n);
+            // Functions that need a collation (B11 wave 6): conflicting
+            // implicit collations are 42P22 when they run.
+            switch (n.func) {
+                .lower, .upper, .initcap, .casefold, .strpos, .starts_with, .replace, .split_part => if (n.input_ctype == .indeterminate) return error.IndeterminateCollation,
+                else => {},
+            }
+            const ascii = n.input_ctype == .c;
             switch (n.func) {
                 .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, &out, control),
-                .lower => try strings.mapCase(textOf(&cells[0]), .lower, &out, control),
-                .upper => try strings.mapCase(textOf(&cells[0]), .upper, &out, control),
-                .initcap => try strings.mapCase(textOf(&cells[0]), .initcap, &out, control),
+                .lower, .casefold => try strings.mapCaseCtype(textOf(&cells[0]), .lower, ascii, &out, control),
+                .upper => try strings.mapCaseCtype(textOf(&cells[0]), .upper, ascii, &out, control),
+                .initcap => try strings.mapCaseCtype(textOf(&cells[0]), .initcap, ascii, &out, control),
                 .char_length => return .{ .integer = @intCast(try strings.charLength(textOf(&cells[0]), control)) },
                 .octet_length => return .{ .integer = @intCast(textOf(&cells[0]).len) },
                 .bit_length => return .{ .integer = @as(i64, @intCast(textOf(&cells[0]).len)) * 8 },

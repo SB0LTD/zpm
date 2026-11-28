@@ -8,6 +8,7 @@ const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const sequence = @import("sequence.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const collation = @import("collation.sig");
 const Error = types.Error;
 
 /// Absent child / end of a sibling list.
@@ -231,7 +232,14 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // path name marker (the row path's AS name) for the uniqueness check.
     json_table_nested, json_table_path_name,
     // querytree(tsquery): the query without its ! parts (wave 5).
-    ts_querytree };
+    ts_querytree,
+    // COLLATION FOR (expr) / pg_collation_for (B11 wave 6, collations):
+    // `integer` holds the argument's collation OID (0: none, -1: a type
+    // without collations, 42804 when it runs).
+    pg_collation_for,
+    // casefold(text) (PostgreSQL 18; B11 wave 6): lower() under the
+    // libc provider, so it follows the input collation's ctype.
+    casefold };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -336,7 +344,7 @@ pub fn immutableFunction(func: Func) bool {
 pub fn immutableBuiltin(func: Func) bool {
     return switch (func) {
         .quote_ident, .quote_literal => true,
-        .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
@@ -372,7 +380,7 @@ pub fn strictFunction(func: Func) bool {
         .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
-        .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
@@ -602,11 +610,40 @@ pub const Node = struct {
     /// keys: an index into Pool.windows whose `order` keys hold them (B11).
     order: u16 = none,
     within_group: bool = false,
-    /// Explicit collation (collation.sig): set by a COLLATE clause on this
-    /// node (`collate_clause`) or derived by the binder from its inputs.
-    collation: u8 = 0,
+    /// Collation (collation.sig): a COLLATE clause on this node
+    /// (`collate_clause`: a built-in OID, or a Pool.collation_names slot
+    /// while `collation_state` is pending) or the binder's derivation from
+    /// its inputs (an OID with its strength).
+    collation: u32 = 0,
     collate_clause: bool = false,
+    collation_state: collation.State = .none,
+    /// The ctype of the collation the node's inputs derive (PostgreSQL's
+    /// inputcollid): what upper / lower / initcap, ILIKE and regular
+    /// expressions follow, or indeterminate (42P22 when one runs).
+    input_ctype: collation.Ctype = .utf8,
 };
+
+/// A COLLATE clause of a column definition or ALTER COLUMN TYPE (wave 6
+/// collations): state none (no clause), explicit (a built-in OID in
+/// `value`), pending (a Pool.collation_names slot) or unsupported.
+pub const CollateClause = struct { state: collation.State = .none, value: u32 = 0 };
+
+/// A collation name a COLLATE clause wrote that the binder resolves
+/// through the catalog (user collations). `inner` is the slot of a COLLATE
+/// clause this one wraps (`x COLLATE a COLLATE b`): it is resolved first, as
+/// PostgreSQL checks every clause; `builtin` / `unsupported` stand for a
+/// built-in outer clause over such an inner one.
+pub const CollationName = struct {
+    schema: Ident = .{},
+    name: Ident = .{},
+    inner: u32 = no_inner_collation,
+    builtin: u32 = 0,
+    unsupported: bool = false,
+};
+pub const no_inner_collation: u32 = 0xffff_ffff;
+
+/// Collation names one statement may write (54001 beyond).
+pub const collation_name_capacity: usize = 16;
 
 /// The member layout of an aggregate_input node (its `integer`): value
 /// argument count in bits 0..3, sort key count in bits 4..11, then per key
@@ -665,6 +702,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// The first identifier the lexer clipped to NAMEDATALEN - 1
             /// bytes, as written (the 42622 notice).
             truncated: ?Span = null,
+            /// Collation names of COLLATE clauses the binder resolves
+            /// (wave 6 collations).
+            collation_names: [collation_name_capacity]CollationName = undefined,
+            collation_name_len: usize = 0,
 
             pub fn reset(self: *Pool) void {
                 self.window_len=0;
@@ -675,6 +716,15 @@ pub fn Ast(comptime config: types.Config) type {
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
                 self.catalog_ref_len = 0;
+                self.collation_name_len = 0;
+            }
+
+            /// Records a collation name; its slot (54001 past the capacity).
+            pub fn addCollationName(self: *Pool, name: CollationName) Error!u32 {
+                if (self.collation_name_len == collation_name_capacity) return error.StatementTooComplex;
+                self.collation_names[self.collation_name_len] = name;
+                self.collation_name_len += 1;
+                return @intCast(self.collation_name_len - 1);
             }
 
             /// Records a catalog qualifier (54001 past the capacity).
@@ -735,9 +785,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// it to a composite type; B11 wave 5, composite lane).
             user_type: Ident = .{},
             user_type_schema: Ident = .{},
-            /// COLLATE clause (ddl-alter, wave 5): a collation.lookup value,
-            /// 0 when none was written.
-            collation: u8 = 0,
+            /// COLLATE clause (ddl-alter, wave 5; user collations wave 6).
+            collation: CollateClause = .{},
             /// CONSTRAINT name NOT NULL (ddl-alter): the constraint's name.
             not_null_name: ?Ident = null,
         };
@@ -1245,9 +1294,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
-            /// (ddl-alter, wave 5). `collation` is a collation.lookup value
-            /// (0: no clause); `using` is the expression's source span.
-            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: u8 = 0, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{} },
+            /// (ddl-alter, wave 5). `collation` is the COLLATE clause;
+            /// `using` is the expression's source span.
+            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{} },
             /// ALTER [COLUMN] c SET STATISTICS n / SET STORAGE s / SET
             /// COMPRESSION m (ddl-alter): checked, nothing is stored.
             column_option: struct { column: Ident, option: ColumnOption, value: i64 = 0 },

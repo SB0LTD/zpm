@@ -1691,6 +1691,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "indeterminate_datatype", .state = "42P18", .err = error.IndeterminateDatatype },
             .{ .name = "windowing_error", .state = "42P20", .err = error.WindowingError },
             .{ .name = "collation_mismatch", .state = "42P21", .err = error.CollationMismatch },
+            .{ .name = "indeterminate_collation", .state = "42P22", .err = error.IndeterminateCollation },
             .{ .name = "object_not_in_prerequisite_state", .state = "55000", .err = error.ObjectNotInPrerequisiteState },
             .{ .name = "object_not_in_prerequisite_state", .state = "55000", .err = error.SequenceNotReady },
             .{ .name = "object_in_use", .state = "55006", .err = error.ObjectInUse },

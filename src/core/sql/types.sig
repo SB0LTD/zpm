@@ -634,6 +634,9 @@ pub const Error = error{
     /// SQLSTATE 22031: a jsonpath datetime method's input is not a string
     /// or matches no datetime format.
     InvalidArgumentForSqlJsonDatetimeFunction,
+    /// SQLSTATE 42P22: conflicting implicit collations reach a comparison
+    /// or a ctype function (B11 wave 6, collations).
+    IndeterminateCollation,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -1401,7 +1404,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     create_foreign_data_wrapper, drop_foreign_data_wrapper, create_server, drop_server, create_publication, drop_publication, create_extension, explain, create_domain, drop_domain, vacuum, analyze, create_type, drop_type, create_statistics, alter_statistics, drop_statistics, alter_schema, alter_large_object,
     prepare_transaction, commit_prepared, rollback_prepared, alter_function, alter_procedure,
     // B11 wave 5 (composite lane).
-    create_cast, drop_cast };
+    create_cast, drop_cast,
+    // B11 wave 6 (collations lane).
+    create_collation, alter_collation, drop_collation };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
