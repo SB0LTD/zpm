@@ -34,6 +34,7 @@ const bit_string = @import("bit_string.sig");
 const array_module = @import("array.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const stack_guard = @import("stack_guard.sig");
+const index_catalog = @import("index_catalog.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 const Symbol = lexer.Symbol;
@@ -948,9 +949,16 @@ pub fn Parser(comptime config: types.Config) type {
             _ = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
             if (try self.takeWord("USING")) {
-                // btree (the default) and hash indexes; other built-in
-                // methods are 0A000, unknown ones 42704.
-                out.hash = try self.accessMethod(false);
+                // btree (the default), hash, and the catalog-only gin,
+                // gist, brin and spgist (B11 wave 7); unknown ones 42704.
+                const ident = try self.identifier();
+                var buffer: [64]u8 = undefined;
+                const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
+                if (types.same(method, "hash")) {
+                    out.hash = true;
+                } else if (index_catalog.methodByName(method)) |known| {
+                    out.method = @intFromEnum(known);
+                } else return error.UndefinedObject;
             }
             try self.expectSymbol(.lparen);
             while (true) {
@@ -988,6 +996,14 @@ pub fn Parser(comptime config: types.Config) type {
                             element.expression = try self.storedSpan(open_at);
                         }
                     }
+                }
+                // An operator class name (B11 wave 7): `[schema.]name`;
+                // opclass parameters are 0A000.
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen) and !self.isWord("ASC") and !self.isWord("DESC") and !self.isWord("NULLS")) {
+                    var name = try self.identifier();
+                    if (try self.takeSymbol(.dot)) name = try self.identifier();
+                    element.opclass = name;
+                    if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
                 }
                 if (try self.takeWord("DESC")) element.descending = true else _ = try self.takeWord("ASC");
                 if (try self.takeWord("NULLS")) {
@@ -3526,6 +3542,8 @@ pub fn Parser(comptime config: types.Config) type {
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
+                    // The inference WHERE of a partial unique index (B11 wave 7).
+                    conflict.index_where = try self.where();
                 } else if (try self.takeWord("ON")) {
                     try self.expectWord("CONSTRAINT");
                     conflict.constraint = try self.identifier();

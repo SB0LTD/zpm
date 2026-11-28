@@ -21,6 +21,12 @@
 //! - lower() and upper() under their input collation's ctype
 //!   (functions_string.mapCaseCtype);
 //! - COALESCE, evaluated lazily as the evaluator does.
+//! B11 wave 7 (functions lane) adds btrim / ltrim / rtrim of one
+//! argument, md5(text) and jsonb ->> / -> (a constant key or position),
+//! and a partial index's predicate (U-10: unique partial indexes): column
+//! references, constants, casts, comparisons of two operands of the same
+//! type (= <> < <= > >=), IS [NOT] NULL, NOT, AND and OR under SQL's
+//! three-valued logic; a row is in the predicate when it evaluates true.
 //! An expression outside it compiles to no program: the index then keeps
 //! expression elements out of its order, as before this lane, and the
 //! planner does not use them.
@@ -36,6 +42,7 @@ const lexer = @import("lexer.sig");
 const expr = @import("expr.sig");
 const value_module = @import("value.sig");
 const strings = @import("functions_string.sig");
+const functions_builtin = @import("functions_builtin.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -71,6 +78,19 @@ pub fn Keys(comptime config: types.Config) type {
             upper,
             /// COALESCE: a non-NULL top jumps to `arg`; else it is dropped.
             skip_present,
+            // B11 wave 7 (functions lane).
+            /// IS NULL (`arg` 0) / IS NOT NULL (`arg` 1).
+            is_null,
+            not_op,
+            and_op,
+            or_op,
+            /// `op` = <> < <= > >= of the top two values.
+            compare,
+            /// btrim (`arg` 0), ltrim (1), rtrim (2) of spaces.
+            trim,
+            md5,
+            /// jsonb `op` (arrow / arrow_text) of the top two values.
+            json_get,
         };
 
         pub const Op = struct {
@@ -96,6 +116,10 @@ pub fn Keys(comptime config: types.Config) type {
             integer_len: u8 = 0,
             text: [text_capacity]u8 = @splat(0),
             text_len: u8 = 0,
+            /// A partial index's predicate (B11 wave 7): ops
+            /// [predicate_start, len) after the elements' ops.
+            has_predicate: bool = false,
+            predicate_start: u8 = 0,
 
             /// Whether the program orders the index's expression elements.
             pub fn ready(self: *const Program) bool {
@@ -106,10 +130,21 @@ pub fn Keys(comptime config: types.Config) type {
         /// The value of expression element `element` of `row` (a version
         /// row in column order).
         pub noinline fn eval(program: *const Program, element: usize, row: []const V.Cell) Error!V.Cell {
+            const end: usize = if (element + 1 < program.elements) program.starts[element + 1] else if (program.has_predicate) program.predicate_start else program.len;
+            return run(program, program.starts[element], end, row);
+        }
+
+        /// Whether `row` is in the index's predicate (true without one).
+        pub fn predicateHolds(program: *const Program, row: []const V.Cell) Error!bool {
+            if (!program.has_predicate) return true;
+            const value = try run(program, program.predicate_start, program.len, row);
+            return value == .boolean and value.boolean;
+        }
+
+        fn run(program: *const Program, start: usize, end: usize, row: []const V.Cell) Error!V.Cell {
             var stack: [stack_capacity]V.Cell = undefined;
             var top: usize = 0;
-            var at: usize = program.starts[element];
-            const end: usize = if (element + 1 < program.elements) program.starts[element + 1] else program.len;
+            var at: usize = start;
             const session = &value_module.default_session;
             while (at < end) : (at += 1) {
                 const op = &program.ops[at];
@@ -188,9 +223,117 @@ pub fn Keys(comptime config: types.Config) type {
                         }
                         top -= 1;
                     },
+                    .is_null => {
+                        const absent = stack[top - 1] == .null_value;
+                        stack[top - 1] = .{ .boolean = if (op.arg == 0) absent else !absent };
+                    },
+                    .not_op => {
+                        if (stack[top - 1] == .boolean) stack[top - 1] = .{ .boolean = !stack[top - 1].boolean };
+                    },
+                    .and_op, .or_op => {
+                        top -= 1;
+                        const left = stack[top - 1];
+                        const right = stack[top];
+                        const decisive = op.tag == .or_op;
+                        // false AND x = false, true OR x = true; NULL else.
+                        if ((left == .boolean and left.boolean == decisive) or (right == .boolean and right.boolean == decisive)) {
+                            stack[top - 1] = .{ .boolean = decisive };
+                        } else if (left == .null_value or right == .null_value) {
+                            stack[top - 1] = .null_value;
+                        } else stack[top - 1] = .{ .boolean = !decisive };
+                    },
+                    .compare => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else {
+                            const order = V.compare(left, right);
+                            left.* = .{ .boolean = switch (op.op) {
+                                .eq => order == 0,
+                                .ne => order != 0,
+                                .lt => order < 0,
+                                .le => order <= 0,
+                                .gt => order > 0,
+                                else => order >= 0,
+                            } };
+                        }
+                    },
+                    .trim => {
+                        const value = &stack[top - 1];
+                        if (value.* != .null_value) {
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            const trimmed = try strings.trim(input, " ", op.arg != 2, op.arg != 1, null);
+                            var result: V.Text = .{ .len = trimmed.len };
+                            @memcpy(result.bytes[0..trimmed.len], trimmed);
+                            value.* = .{ .text = result };
+                        }
+                    },
+                    .md5 => {
+                        const value = &stack[top - 1];
+                        if (value.* != .null_value) {
+                            var digest: [64]u8 = undefined;
+                            const input = switch (value.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => value.text.slice(),
+                            };
+                            const length = functions_builtin.digest(.md5, input, &digest);
+                            var result: V.Text = .{};
+                            var out: strings.Out = .{ .bytes = &result.bytes };
+                            try functions_builtin.hexEncode(digest[0..length], &out);
+                            result.len = out.len;
+                            value.* = .{ .text = result };
+                        }
+                    },
+                    .json_get => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else {
+                            const J = Io.Documents;
+                            const bytes = left.jsonb.slice();
+                            const found = if (right.* == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
+                            if (found) |position| {
+                                if (op.op == .arrow_text) {
+                                    var text: V.Text = .{};
+                                    var out: J.Text = .{ .bytes = &text.bytes };
+                                    if (try J.renderText(bytes, position, &out)) {
+                                        text.len = out.len;
+                                        left.* = .{ .text = text };
+                                    } else left.* = .null_value;
+                                } else {
+                                    var text: V.Text = .{};
+                                    text.len = J.copyValue(bytes, position, &text.bytes).len;
+                                    left.* = .{ .jsonb = text };
+                                }
+                            } else left.* = .null_value;
+                        }
+                    },
                 }
             }
             return if (top == 1) stack[0] else error.InvalidChangeRecord;
+        }
+
+        /// Compiles a partial index's bound predicate after the elements
+        /// (B11 wave 7); false (and no predicate) outside the subset.
+        pub fn compilePredicate(pool: anytype, source: []const u8, root: u16, out: *Program) bool {
+            const mark = out.*;
+            var builder: Builder = .{ .out = out, .predicate = true };
+            out.predicate_start = out.len;
+            var depth: usize = 0;
+            if (!builder.emit(pool, source, root, &depth, 0) or depth != 1) {
+                out.* = mark;
+                out.has_predicate = false;
+                return false;
+            }
+            out.has_predicate = true;
+            return true;
         }
 
         /// The value inside the tree: an evaluation error orders as NULL
@@ -226,6 +369,15 @@ pub fn Keys(comptime config: types.Config) type {
             };
         }
 
+        /// Types whose predicate comparisons V.compare orders as their
+        /// operators do (B11 wave 7).
+        fn comparableType(ty: ast.Type) bool {
+            return switch (ty) {
+                .int2, .int4, .int8, .numeric, .text, .varchar, .boolean, .date, .timestamp, .timestamptz, .uuid, .oid => true,
+                else => false,
+            };
+        }
+
         fn arithmeticType(ty: ast.Type) bool {
             return switch (ty) {
                 .int2, .int4, .int8, .numeric => true,
@@ -235,6 +387,8 @@ pub fn Keys(comptime config: types.Config) type {
 
         const Builder = struct {
             out: *Program,
+            /// Compiling a predicate: boolean operations are allowed.
+            predicate: bool = false,
 
             fn push(self: *Builder, op: Op) bool {
                 if (self.out.len == op_capacity) return false;
@@ -262,7 +416,7 @@ pub fn Keys(comptime config: types.Config) type {
                         return self.push(.{ .tag = .integer, .arg = self.out.integer_len - 1 }) and grow(depth, 1);
                     },
                     .text_literal => {
-                        if (n.ty != .text and n.ty != .unknown) return false;
+                        if (n.ty != .text and n.ty != .unknown and !(self.predicate and n.ty == .varchar)) return false;
                         const length: usize = n.text.len;
                         if (length > text_capacity - self.out.text_len) return false;
                         lexer.decodeQuoted(source, n.text, self.out.text[self.out.text_len..][0..length]);
@@ -273,6 +427,24 @@ pub fn Keys(comptime config: types.Config) type {
                     .column => {
                         if (n.level != 0 or n.relation != 0 or n.column >= config.columns) return false;
                         return self.push(.{ .tag = .column, .arg = n.column }) and grow(depth, 1);
+                    },
+                    // Predicates (B11 wave 7).
+                    .test_op => {
+                        if (!self.predicate or (n.test_kind != .is_null and n.test_kind != .is_not_null)) return false;
+                        if (pool.nodes[n.a].kind == .row_constructor or pool.nodes[n.a].ty == .record) return false;
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                        return self.push(.{ .tag = .is_null, .arg = @intFromBool(n.test_kind == .is_not_null) });
+                    },
+                    .not_op => {
+                        if (!self.predicate or pool.nodes[n.a].ty != .boolean) return false;
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
+                        return self.push(.{ .tag = .not_op });
+                    },
+                    .and_op, .or_op => {
+                        if (!self.predicate or pool.nodes[n.a].ty != .boolean or pool.nodes[n.b].ty != .boolean) return false;
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                        depth.* -= 1;
+                        return self.push(.{ .tag = if (n.kind == .and_op) .and_op else .or_op });
                     },
                     .cast => {
                         const from = pool.nodes[n.a].ty;
@@ -299,9 +471,48 @@ pub fn Keys(comptime config: types.Config) type {
                             depth.* -= 1;
                             return self.push(.{ .tag = .concat, .ty = .text });
                         },
+                        // Comparisons in a predicate (B11 wave 7): operands of
+                        // one type whose order V.compare gives.
+                        .eq, .ne, .lt, .le, .gt, .ge => {
+                            const left_ty = pool.nodes[n.a].ty;
+                            if (!self.predicate or left_ty != pool.nodes[n.b].ty or !comparableType(left_ty)) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .compare, .op = n.op, .ty = .boolean });
+                        },
+                        // jsonb ->> / -> with a text or integer key (B11 wave 7);
+                        // -> only inside another element.
+                        .arrow, .arrow_text => {
+                            if (pool.nodes[n.a].ty != .jsonb) return false;
+                            if (n.op == .arrow and nesting == 0) return false;
+                            const key_ty = pool.nodes[n.b].ty;
+                            if (key_ty != .text and key_ty != .int4 and key_ty != .int2 and key_ty != .unknown) return false;
+                            if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                            depth.* -= 1;
+                            return self.push(.{ .tag = .json_get, .op = n.op, .ty = n.ty });
+                        },
                         else => return false,
                     },
                     .function => {
+                        // B11 wave 7: btrim / ltrim / rtrim of one argument
+                        // and md5(text).
+                        if (n.func == .btrim or n.func == .ltrim or n.func == .rtrim or
+                            (n.func == .builtin_immutable and functions_builtin.of(n) == .md5))
+                        {
+                            const argument = n.b;
+                            if (argument == none or pool.nodes[argument].next != none) return false;
+                            switch (pool.nodes[argument].ty) {
+                                .text, .varchar, .bpchar => {},
+                                else => return false,
+                            }
+                            if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
+                            if (n.func == .builtin_immutable) return self.push(.{ .tag = .md5, .ty = .text });
+                            return self.push(.{ .tag = .trim, .ty = .text, .arg = switch (n.func) {
+                                .btrim => 0,
+                                .ltrim => 1,
+                                else => 2,
+                            } });
+                        }
                         const tag: Tag = switch (n.func) {
                             .lower => .lower,
                             .upper => .upper,

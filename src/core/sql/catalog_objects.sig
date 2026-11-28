@@ -122,6 +122,10 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// A user collation (pg_collation row): oid, namespace (`target`),
     /// owner, name, flags and locale segments (collation.sig).
     collation = 111,
+    // Functions lane (B11 wave 7): kind 107 matches the lane's range.
+    /// An installed extension (pg_extension row): oid, schema (`target`),
+    /// owner, name (the extension's), `flags` its version ordinal.
+    extension = 107,
     _ };
 
 /// Kind numbers of the domains lane (B11 wave 6).
@@ -2487,6 +2491,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint => a.oid == b.oid and a.target == b.target,
+                .extension => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -3042,6 +3047,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                // B11 wave 7 (functions lane): oid, schema.
+                .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -3104,6 +3111,9 @@ pub fn Objects(comptime config: types.Config) type {
             const check_ok = if (o.flags & policy_check != 0) o.split != o.text_len else o.split == o.text_len;
             const valid = switch (o.kind) {
                 .role => has_name and o.owner == 0 and o.flags & ~role_attributes == 0 and o.role_count == 0 and o.text_len == 0,
+                // A known built-in extension and its version ordinal.
+                .extension => has_name and o.owner != 0 and o.role_count == 0 and o.text_len == 0 and o.split == 0 and o.grant_flags == 0 and
+                    @import("extensions.sig").known(o.name.slice(), o.flags),
                 .member => !has_name and o.owner != 0 and
                     (o.flags == 0 or (o.flags & member_configured != 0 and o.flags & ~(member_configured | member_inherit | member_set) == 0)) and
                     o.grant_flags <= member_admin and o.role_count == 0 and o.text_len == 0 and o.target != o.grantee and

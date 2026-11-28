@@ -122,6 +122,7 @@ const range_eval_module = @import("sql/range_eval.sig");
 const ruleutils_module = @import("sql/ruleutils.sig");
 const ruleutils_types = @import("sql/ruleutils_types.sig");
 const index_catalog = @import("sql/index_catalog.sig");
+const extensions_module = @import("sql/extensions.sig");
 const session_module = @import("sql/session.sig");
 const guc_catalog = @import("sql/guc_catalog.sig");
 const ssi_module = @import("sql/ssi.sig");
@@ -14162,6 +14163,13 @@ pub fn Database(comptime config: Config) type {
         /// A composite type's fields for record I/O (B11 wave 5, composite
         /// lane), under the latest committed catalog and the statement's
         /// own changes.
+        /// pg_index.indclass of pg_trgm's gin_trgm_ops / gist_trgm_ops
+        /// (B11 wave 7, functions lane): assigned by CREATE EXTENSION
+        /// pg_trgm (extensions.sig); 0 when it is not installed.
+        fn trgmClassOid(self: *const Self, method: index_catalog.Method) u32 {
+            return extensions_module.trgmClassOid(&self.catalog_objects, method == .gist, self.seq_snap);
+        }
+
         fn compositeLayoutHook(ptr: *anyopaque, oid: u32) ?[]const u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             var snap = self.seq_snap;
@@ -15502,7 +15510,7 @@ pub fn Database(comptime config: Config) type {
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
-                            try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = if (entry.hash()) catalog_module.hash_access_method else 0, .temporary = self.temporaryNamespace(table.namespace) });
+                            try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
                         }
                     },
                     .pg_index => {
@@ -15616,6 +15624,22 @@ pub fn Database(comptime config: Config) type {
 
             fn hash(self: *const IndexEntry) bool {
                 return if (self.index) |index| index.hash else false;
+            }
+
+            /// pg_class.relam (0: btree; B11 wave 7 adds gin and the rest).
+            fn accessMethod(self: *const IndexEntry) u32 {
+                const index = self.index orelse return 0;
+                if (!index.hash and index.method == 0) return 0;
+                return index_catalog.methodOid(@enumFromInt(index.method), index.hash);
+            }
+
+            /// The access method and operator class of key `position`.
+            fn method(self: *const IndexEntry) index_catalog.Method {
+                return if (self.index) |index| @enumFromInt(index.method) else .btree;
+            }
+
+            fn opclass(self: *const IndexEntry, position: usize) index_catalog.Opclass {
+                return if (self.index) |index| @enumFromInt(index.opclasses[position]) else .default;
             }
 
             fn width(self: *const IndexEntry) usize {
@@ -15787,7 +15811,7 @@ pub fn Database(comptime config: Config) type {
                 const key = self.indexKey(table, column, &expressions);
                 keys[position] = if (key.attribute) |attribute| @as(i64, attribute) + 1 else 0;
                 collations[position] = key.collation;
-                classes[position] = if (entry.hash()) index_catalog.hashClass(key.data_type) else index_catalog.btreeClass(key.data_type);
+                classes[position] = index_catalog.classOid(entry.method(), entry.hash(), entry.opclass(position), types.typeOfData(key.data_type), self.trgmClassOid(entry.method()));
                 options[position] = entry.option(position);
                 if (key.attribute == null) expression_writer.add(" ");
             }
@@ -15916,12 +15940,17 @@ pub fn Database(comptime config: Config) type {
             }
             text.ident(table.name.slice());
             text.add(" USING ");
-            text.ident(if (index) |secondary| (if (secondary.hash) "hash" else "btree") else "btree");
+            text.ident(if (index) |secondary| index_catalog.methodName(@enumFromInt(secondary.method), secondary.hash) else "btree");
             text.add(" (");
             var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
             for (keys, 0..) |column, position| {
                 if (position != 0) text.add(", ");
                 self.writeIndexKey(table, column, &expressions, pretty, true, text);
+                // A non-default operator class (B11 wave 7).
+                if (index) |secondary| if (secondary.opclasses[position] != 0) {
+                    text.add(" ");
+                    text.add(index_catalog.opclassName(@enumFromInt(secondary.opclasses[position])));
+                };
                 if (index) |secondary| {
                     const descending = secondary.options[position] & 1 != 0;
                     const nulls_first = secondary.options[position] & 2 != 0;
@@ -17788,6 +17817,8 @@ pub fn Database(comptime config: Config) type {
             // write: one outside the key-program subset is 0A000.
             for (copy.indexes[0..copy.index_count]) |*created| {
                 if (created.unique and created.expressions.len != 0 and !created.ordersExpressions()) return error.UnsupportedStatement;
+                // So does a unique partial index's predicate (B11 wave 7).
+                if (created.unique and created.predicate.len != 0 and !created.program.has_predicate) return error.UnsupportedStatement;
             }
             if (alter.command == .create_index and copy.index_count != 0) try S.keysAdmit(source, &copy.indexes[copy.index_count - 1]);
             if (S.keyed(copy)) copy.primary_index_oid = source.primary_index_oid;
@@ -29041,22 +29072,34 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[table_index];
             var changed = false;
             for (table.indexes[0..table.index_count], 0..) |*index, which| {
-                const before = index.program.ready();
+                const before = index.program.ready() or index.program.has_predicate;
                 index.program = .{};
-                defer changed = changed or before or index.program.ready();
-                if (index.hash or index.expressions.len == 0) continue;
-                var context = self.bindContext(index.expressions.slice(), .standard, snap);
-                var sources: [config.columns][]const u8 = undefined;
-                var roots: [config.columns]u16 = undefined;
-                const count = B.bindKeyExpressions(&context, table_index, index, &sources, &roots) catch |err| {
-                    if (!strictness.replay) {
-                        if (index.unique or strictness.created == which) return err;
-                        const used = B.keyExpressionColumns(&context, index, table.columns[0..table.column_count]);
-                        for (used, strictness.retyped) |uses, retyped| if (uses and retyped) return err;
-                    }
-                    continue;
-                };
-                _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);
+                defer changed = changed or before or index.program.ready() or index.program.has_predicate;
+                if (index.hash) continue;
+                if (index.expressions.len != 0) expressions: {
+                    var context = self.bindContext(index.expressions.slice(), .standard, snap);
+                    var sources: [config.columns][]const u8 = undefined;
+                    var roots: [config.columns]u16 = undefined;
+                    const count = B.bindKeyExpressions(&context, table_index, index, &sources, &roots) catch |err| {
+                        if (!strictness.replay) {
+                            if (index.unique or strictness.created == which) return err;
+                            const used = B.keyExpressionColumns(&context, index, table.columns[0..table.column_count]);
+                            for (used, strictness.retyped) |uses, retyped| if (uses and retyped) return err;
+                        }
+                        break :expressions;
+                    };
+                    _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);
+                }
+                // A unique partial index evaluates its predicate at every
+                // write (B11 wave 7, functions lane).
+                if (index.unique and index.predicate.len != 0) {
+                    var context = self.bindContext(index.predicate.slice(), .standard, snap);
+                    const root = B.bindKeyPredicate(&context, table_index, index) catch |err| {
+                        if (!strictness.replay) return err;
+                        continue;
+                    };
+                    _ = S.Keys.compilePredicate(&self.workspace.nodes, index.predicate.slice(), root, &index.program);
+                }
             }
             return changed;
         }

@@ -975,7 +975,9 @@ pub fn Ast(comptime config: types.Config) type {
         /// (element [ASC|DESC] [NULLS FIRST|LAST], ...) [INCLUDE (columns)]
         /// [NULLS [NOT] DISTINCT] [WHERE predicate]. An element is a column
         /// (`column`) or an expression (`expression` source span).
-        pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null };
+        pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null,
+            /// The element's operator class name (B11 wave 7, functions lane).
+            opclass: ?Ident = null };
         pub const CreateIndex = struct {
             unique: bool = false,
             /// CREATE INDEX CONCURRENTLY (ddl-dml, wave 4): never inside a
@@ -993,6 +995,9 @@ pub fn Ast(comptime config: types.Config) type {
             predicate_node: u16 = none,
             /// USING hash (B11 wave 5); btree otherwise.
             hash: bool = false,
+            /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
+            /// an index_catalog.Method; 0 btree or hash).
+            method: u8 = 0,
         };
 
         /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name
@@ -1111,6 +1116,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (lower(email))` infers a unique expression index).
             expressions: [config.columns]u16 = undefined,
             expression_count: usize = 0,
+            /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
+            /// functions lane): infers a partial unique index it implies.
+            index_where: u16 = none,
         };
 
         pub const Insert = struct {

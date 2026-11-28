@@ -147,6 +147,11 @@ pub const access_methods = [_]struct { oid: u32, name: []const u8, kind: u8, han
     .{ .oid = heap_access_method, .name = "heap", .kind = 't', .handler = 3, .handler_name = "heap_tableam_handler", .result = 269 },
     .{ .oid = btree_access_method, .name = "btree", .kind = 'i', .handler = 330, .handler_name = "bthandler", .result = 325 },
     .{ .oid = hash_access_method, .name = "hash", .kind = 'i', .handler = 331, .handler_name = "hashhandler", .result = 325 },
+    // B11 wave 7 (functions lane): catalog-only index methods.
+    .{ .oid = 783, .name = "gist", .kind = 'i', .handler = 332, .handler_name = "gisthandler", .result = 325 },
+    .{ .oid = 2742, .name = "gin", .kind = 'i', .handler = 333, .handler_name = "ginhandler", .result = 325 },
+    .{ .oid = 3580, .name = "brin", .kind = 'i', .handler = 335, .handler_name = "brinhandler", .result = 325 },
+    .{ .oid = 4000, .name = "spgist", .kind = 'i', .handler = 334, .handler_name = "spghandler", .result = 325 },
 };
 pub const internal_type_oid: u32 = 2281;
 pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: i16, input: []const u8, storage: u8 = 'p' }{

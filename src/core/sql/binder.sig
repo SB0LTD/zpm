@@ -37,6 +37,7 @@ const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
 const JS = @import("json_sets.sig");
+const IC = @import("index_catalog.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -232,7 +233,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The unique index whose key columns are exactly `used` (42P10 when
         /// none); deferrable constraints are not arbiters (42809).
-        fn inferArbiter(entry: *const S.Table, used: *const [config.columns]bool) Error!Arbiter {
+        fn inferArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, where: u16) Error!Arbiter {
             if (entry.primary_column) |primary| {
                 var exact = true;
                 for (used, 0..) |flag, column| exact = exact and flag == (column == primary);
@@ -246,9 +247,70 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
                 if (!index.unique or !sameColumnSet(index.keyColumns(), used)) continue;
+                // A partial index arbitrates when the WHERE implies it.
+                if (index.predicate.len != 0 and !try conflictPredicateImplied(context, table, index, where)) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
+        }
+
+        /// Whether the inference WHERE `where` (bound over the table)
+        /// implies partial index `index`'s predicate: each of the
+        /// predicate's AND-ed conjuncts equals one of the WHERE's (B11 wave
+        /// 7; PostgreSQL's predicate_implied_by proves more).
+        fn conflictPredicateImplied(context: *const Context, table: usize, index: *const S.Index, where: u16) Error!bool {
+            if (where == none) return false;
+            const text = index.predicate.slice();
+            const root = try bindIndexText(context, text, table, true);
+            var wanted: [index_conjuncts]u16 = undefined;
+            var have: [index_conjuncts]u16 = undefined;
+            const wanted_count = collectConjuncts(context, root, &wanted);
+            const have_count = collectConjuncts(context, where, &have);
+            if (wanted_count == 0 or wanted_count == wanted.len or have_count == have.len) return false;
+            for (wanted[0..wanted_count]) |part| {
+                var found = false;
+                for (have[0..have_count]) |candidate| {
+                    if (impliesTerm(context, candidate, part) or samePredicate(context, context.source, candidate, text, part, 0)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        }
+
+        /// sameIndexExpr over two texts (a WHERE in the statement, a stored
+        /// predicate): string constants compare by their decoded values.
+        fn samePredicate(context: *const Context, a_source: []const u8, a: u16, b_source: []const u8, b: u16, depth: usize) bool {
+            if (a == none or b == none) return a == b;
+            if (depth > 32) return false;
+            const x = context.node(a);
+            const y = context.node(b);
+            if (x.kind != y.kind or x.op != y.op or x.ty != y.ty or x.negated != y.negated) return false;
+            switch (x.kind) {
+                .column => return x.column == y.column and x.relation == y.relation and x.level == y.level,
+                .null_literal => return true,
+                .int_literal => return x.integer == y.integer,
+                .bool_literal => return x.boolean == y.boolean,
+                .text_literal => return types.same(E.literalText(a_source, x.text).slice(), E.literalText(b_source, y.text).slice()),
+                .test_op => return x.test_kind == y.test_kind and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
+                .cast => return x.typmod == y.typmod and x.cast_type == y.cast_type and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
+                .unary, .not_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
+                .binary, .and_op, .or_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1) and samePredicate(context, a_source, x.b, b_source, y.b, depth + 1),
+                .function, .coalesce => {
+                    if (x.func != y.func or x.integer != y.integer or x.typmod != y.typmod) return false;
+                    if (x.kind == .function and !ast.immutableBuiltin(x.func)) return false;
+                    var i = x.b;
+                    var j = y.b;
+                    while (i != none and j != none) : ({
+                        i = context.node(i).next;
+                        j = context.node(j).next;
+                    }) if (!samePredicate(context, a_source, i, b_source, j, depth + 1)) return false;
+                    return i == none and j == none;
+                },
+                else => return false,
+            }
         }
 
         /// A unique index whose plain columns are exactly `used` and whose
@@ -257,6 +319,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn inferExpressionArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, expressions: []const u16) Error!Arbiter {
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
                 if (!index.unique or !index.ordersExpressions()) continue;
+                // A partial expression index is not inferred without its
+                // WHERE (B11 wave 7).
+                if (index.predicate.len != 0) continue;
                 var elements: [config.columns]KeyElement = undefined;
                 keyElements(context, table, index, &elements);
                 var plain: usize = 0;
@@ -6095,7 +6160,15 @@ pub fn Binder(comptime config: types.Config) type {
                     const scope = tableScope(context, index);
                     for (conflict.expressions[0..conflict.expression_count]) |id| try typeExpr(context, &scope, id);
                     out.arbiter = try inferExpressionArbiter(context, index, entry, &used, conflict.expressions[0..conflict.expression_count]);
-                } else out.arbiter = try inferArbiter(entry, &used);
+                } else {
+                    // The inference WHERE (B11 wave 7): bound over the table.
+                    if (conflict.index_where != none) {
+                        const scope = tableScope(context, index);
+                        try typeExpr(context, &scope, conflict.index_where);
+                        try booleanArgument(context, conflict.index_where);
+                    }
+                    out.arbiter = try inferArbiter(context, index, entry, &used, conflict.index_where);
+                }
             } else if (conflict.action == .update) return error.Syntax else {
                 out.arbiter = .any;
             }
@@ -8268,6 +8341,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// Binding errors propagate (ALTER COLUMN TYPE re-binds them, as
         /// PostgreSQL re-parses the index definition: 42883 when an
         /// expression no longer resolves).
+        /// A partial index's bound predicate (B11 wave 7, functions lane).
+        pub fn bindKeyPredicate(context: *const Context, table: usize, index: *const S.Index) Error!u16 {
+            return bindIndexText(context, index.predicate.slice(), table, true);
+        }
+
         pub fn bindKeyExpressions(context: *const Context, table: usize, index: *const S.Index, sources: *[config.columns][]const u8, roots: *[config.columns]u16) Error!usize {
             var parts = std_split(index.expressions.slice());
             var count: usize = 0;
@@ -8409,7 +8487,19 @@ pub fn Binder(comptime config: types.Config) type {
                 'p' => return error.UnsupportedStatement,
                 else => return error.WrongObjectType,
             }
-            var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash };
+            var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
+            // gin, gist, brin and spgist (B11 wave 7, functions lane):
+            // catalog-only definitions with PostgreSQL's restrictions.
+            if (create.method != 0) {
+                const am = IC.methodName(@enumFromInt(create.method), false);
+                if (create.unique) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support unique indexes", .{am}).raise();
+                if (create.include_count != 0) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support included columns", .{am}).raise();
+                if (create.method == @intFromEnum(IC.Method.spgist) and create.count > 1) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support multicolumn indexes", .{am}).raise();
+                for (create.elements[0..create.count]) |*element| {
+                    if (element.descending) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support ASC/DESC options", .{am}).raise();
+                    if (element.nulls_first != null) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support NULLS FIRST/LAST options", .{am}).raise();
+                }
+            }
             // PostgreSQL's hash access method (DefineIndex order): no
             // unique, INCLUDE or multicolumn indexes, no ordering options.
             if (create.hash) {
@@ -8421,9 +8511,11 @@ pub fn Binder(comptime config: types.Config) type {
             var expressions: V.Text = .{};
             for (create.elements[0..create.count]) |*element| {
                 var column: u8 = S.expression_key;
+                var key_type: ast.Type = .unknown;
                 if (element.column) |ident| {
                     column = @intCast(try columnIndex(context, entry, ident));
-                    if (entry.columns[column].data_type == .json) return error.UndefinedFunction;
+                    key_type = types.typeOfData(entry.columns[column].data_type);
+                    if (entry.columns[column].data_type == .json and create.method == 0 and element.opclass == null) return error.UndefinedFunction;
                     // PostgreSQL 18: no index over a virtual generated column.
                     if (entry.columns[column].virtual) return error.UnsupportedStatement;
                 } else {
@@ -8436,8 +8528,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (text.len > config.text_bytes - expressions.len) return error.TextCapacity;
                     @memcpy(expressions.bytes[expressions.len..][0..text.len], text);
                     expressions.len += text.len;
-                    _ = try bindIndexText(context, text, index, false);
+                    key_type = context.node(try bindIndexText(context, text, index, false)).ty;
                 }
+                definition.opclasses[definition.key_count] = try resolveOpclass(context, create, element, key_type);
                 definition.keys[definition.key_count] = column;
                 definition.options[definition.key_count] = @as(u8, @intFromBool(element.descending)) | (@as(u8, @intFromBool(element.nulls_first orelse element.descending)) << 1);
                 definition.key_count += 1;
@@ -8456,11 +8549,9 @@ pub fn Binder(comptime config: types.Config) type {
                 definition.predicate.len = text.len;
                 @memcpy(definition.predicate.bytes[0..text.len], text);
             }
-            // A unique index with a predicate needs per-row evaluation at
-            // every write: outside the subset. One over expressions checks
-            // their key-program values (wave 6; 0A000 by the engine when
-            // they compile to none).
-            if (create.unique and definition.predicate.len != 0) return error.UnsupportedStatement;
+            // A unique index checks its expressions' key-program values
+            // (wave 6) and its predicate's (B11 wave 7, functions lane) at
+            // every write: 0A000 by the engine when they compile to none.
             if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
@@ -8475,6 +8566,54 @@ pub fn Binder(comptime config: types.Config) type {
             if (create.unique) out.check_index = out.extras.index_count;
             out.extras.index_count += 1;
             return .{ .alter_table = out };
+        }
+
+        /// The operator class of an index element (B11 wave 7, functions
+        /// lane; PostgreSQL's ResolveOpClass and its messages): a named
+        /// class must exist for the access method and accept the key type;
+        /// without one the type needs a default class (btree keeps its
+        /// earlier rules).
+        fn resolveOpclass(context: *const Context, create: *const Ast.CreateIndex, element: *const Ast.IndexElement, ty: ast.Type) Error!u8 {
+            const method: IC.Method = @enumFromInt(create.method);
+            const am = IC.methodName(method, create.hash);
+            var type_name_buffer: [64]u8 = undefined;
+            const type_name = typeNameText(ty, &type_name_buffer);
+            if (element.opclass) |ident| {
+                const name = toName(context, ident);
+                switch (IC.namedClass(method, create.hash, name.slice(), ty)) {
+                    .class => |opclass| {
+                        // pg_trgm's classes exist once the extension does.
+                        if ((opclass == .gin_trgm or opclass == .gist_trgm) and !extensionInstalled(context, "pg_trgm"))
+                            return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name.slice(), am }).raise();
+                        return @intFromEnum(opclass);
+                    },
+                    .mismatch => return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ name.slice(), type_name }).raise(),
+                    .unknown => return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ name.slice(), am }).raise(),
+                }
+            }
+            if (method != .btree and IC.defaultClass(method, create.hash, ty) == 0)
+                return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"{s}\"", .{ type_name, am }).hint("You must specify an operator class for the index or define a default operator class for the data type.", .{}).raise();
+            return 0;
+        }
+
+        /// format_type of a bound key type (messages).
+        fn typeNameText(ty: ast.Type, out: *[64]u8) []const u8 {
+            const data_type = types.dataTypeOf(ty);
+            if (types.elementData(data_type)) |element| {
+                const base = types.sqlTypeName(element);
+                if (base.len + 2 > out.len) return base;
+                @memcpy(out[0..base.len], base);
+                @memcpy(out[base.len..][0..2], "[]");
+                return out[0 .. base.len + 2];
+            }
+            return types.sqlTypeName(data_type);
+        }
+
+        /// Whether extension `name` is installed (B11 wave 7, functions
+        /// lane: catalog_objects kind extension).
+        fn extensionInstalled(context: *const Context, name: []const u8) bool {
+            const objects = context.composite_types orelse return false;
+            return objects.byName(.extension, 0, name, context.snapshot) != null;
         }
 
         fn bindDropIndex(context: *const Context, drop: *const Ast.Drop) Error!Bound {

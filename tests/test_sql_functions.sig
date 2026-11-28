@@ -9,6 +9,7 @@
 const std=@import("std");const sql=@import("sql");
 const DB=sql.Database(.{.tables=8,.columns=8,.rows_per_table=64,.text_bytes=256,.expr_nodes=1024,.work_rows=128,.result_rows=128,.nulls_first_ascending=false});
 var db:DB=.{};var r:DB.Result=.{};
+var replica:DB=.{};var replay_scratch:DB.ReplayScratch=.{};
 var assertions:usize=0;var failures:usize=0;var section:[]const u8="";
 
 fn fail(source:[]const u8,comptime fmt:[]const u8,args:anytype) void {
@@ -339,6 +340,142 @@ fn jsonSets() void {
     report("json-sets",before);
 }
 
+// ---- U-10: unique partial and expression indexes ---------------------------------
+
+fn uniquePartial() void {
+    const before=begin("unique-partial");
+    setup(&.{
+        "CREATE TABLE pu(id int primary key, email text, deleted_at timestamptz, status text, doc jsonb)",
+        "CREATE UNIQUE INDEX pu_live ON pu(email) WHERE deleted_at IS NULL",
+        "INSERT INTO pu VALUES (1,'a','2020-01-01',NULL,NULL),(2,'a','2020-01-02',NULL,NULL),(3,'a',NULL,NULL,NULL)",
+    });
+    rejects("INSERT INTO pu VALUES (4,'a',NULL,NULL,NULL)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_live\"");
+    rejects("UPDATE pu SET deleted_at = NULL WHERE id = 1",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_live\"");
+    _=run("INSERT INTO pu VALUES (5,'a',NULL,NULL,NULL) ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING");
+    check("on conflict do nothing",r.affected_rows==0);
+    rejects("INSERT INTO pu VALUES (5,'a',NULL,NULL,NULL) ON CONFLICT (email) DO NOTHING",error.InvalidColumnReference,null);
+    _=run("INSERT INTO pu VALUES (5,'a',NULL,NULL,NULL) ON CONFLICT (email) WHERE deleted_at IS NULL DO UPDATE SET status = 'dup'");
+    rows("SELECT id, status FROM pu ORDER BY id",&.{"1|","2|","3|dup"});
+    setup(&.{"UPDATE pu SET deleted_at = '2021-01-01' WHERE id = 3","INSERT INTO pu VALUES (6,'a',NULL,NULL,NULL)"});
+    value("SELECT count(*) FROM pu WHERE deleted_at IS NULL",20,"1");
+    setup(&.{"CREATE UNIQUE INDEX pu_status ON pu(email) WHERE status = 'active' AND deleted_at IS NULL","INSERT INTO pu VALUES (7,'b',NULL,'active',NULL),(8,'b','2020-01-01','active',NULL)"});
+    rejects("INSERT INTO pu VALUES (9,'b',NULL,'active',NULL)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_live\"");
+    setup(&.{"CREATE UNIQUE INDEX pu_doc ON pu((doc->>'k'))","INSERT INTO pu VALUES (10,'c',NULL,NULL,'{\"k\":\"x\"}')"});
+    rejects("INSERT INTO pu VALUES (11,'c','2020-01-01',NULL,'{\"k\":\"x\"}')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_doc\"");
+    setup(&.{"CREATE UNIQUE INDEX pu_trim ON pu(btrim(status)) WHERE id > 100"});
+    rejects("INSERT INTO pu VALUES (101,'d',NULL,' t ',NULL),(102,'d','2020-01-01','t',NULL)",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pu_trim\"");
+    setup(&.{"DROP INDEX pu_trim","DROP INDEX pu_doc"});
+    rejects("CREATE UNIQUE INDEX pu_dup ON pu(email)",error.PrimaryKeyViolation,null);
+    rows("SELECT indexdef FROM pg_indexes WHERE indexname IN ('pu_live','pu_status') ORDER BY 1",&.{"CREATE UNIQUE INDEX pu_live ON public.pu USING btree (email) WHERE (deleted_at IS NULL)","CREATE UNIQUE INDEX pu_status ON public.pu USING btree (email) WHERE ((status = 'active'::text) AND (deleted_at IS NULL))"});
+    // A rolled-back duplicate leaves the index usable; md5 elements.
+    setup(&.{"CREATE TABLE pm(id int, body text)","CREATE UNIQUE INDEX pm_md5 ON pm(md5(body))","INSERT INTO pm VALUES (1,'x')"});
+    rejects("INSERT INTO pm VALUES (2,'x')",error.PrimaryKeyViolation,"duplicate key value violates unique constraint \"pm_md5\"");
+    setup(&.{"INSERT INTO pm VALUES (3,'y')"});
+    value("SELECT count(*) FROM pm",20,"2");
+    // Durability: the change log carries a unique partial index; a
+    // replica rebuilt from it enforces the same predicate.
+    replica=.{};
+    db=.{};
+    for ([_][]const u8{
+        "CREATE TABLE lp(id int primary key, email text, deleted_at date)",
+        "CREATE UNIQUE INDEX lp_live ON lp(email) WHERE deleted_at IS NULL",
+        "INSERT INTO lp VALUES (1,'a',NULL),(2,'a','2020-01-01')",
+    }) |source| {
+        var record:[4096]u8=undefined;var used:usize=0;
+        db.executeChanges(source,&r,&record,&used,null,null) catch |err| {fail(source,"{s}",.{@errorName(err)});continue;};
+        replica.applyChangeRecord(record[0..used],&replay_scratch) catch |err| fail(source,"replay {s}",.{@errorName(err)});
+    }
+    replica.execute("INSERT INTO lp VALUES (3,'a','2021-01-01')",&r) catch |err| fail("replica insert deleted","{s}",.{@errorName(err)});
+    assertions+=1;
+    if(replica.execute("INSERT INTO lp VALUES (4,'a',NULL)",&r)) |_| fail("replica insert live","accepted",.{}) else |err| {
+        if(err!=error.PrimaryKeyViolation) fail("replica insert live","{s}",.{@errorName(err)});
+    }
+    report("unique-partial",before);
+}
+
+// ---- U-07: operator classes and access methods -----------------------------------
+
+fn indexKinds() void {
+    const before=begin("index-kinds");
+    setup(&.{
+        "CREATE TABLE ix(id bigint, username varchar(150), slug text, tags text[], doc jsonb)",
+        "CREATE TABLE iy(id bigint, doc jsonb, tsv tsvector, r int4range)",
+        "CREATE TABLE iz(id bigint, slug text, code char(3), body text, tags text[])",
+        "CREATE INDEX ix_u ON ix(username varchar_pattern_ops)",
+        "CREATE INDEX ix_s ON ix(slug text_pattern_ops DESC)",
+        "CREATE INDEX ix_t ON ix USING gin(tags)",
+        "CREATE INDEX ix_d ON ix USING gin(doc jsonb_path_ops)",
+        "CREATE INDEX iy_d2 ON iy USING gin(doc)",
+        "CREATE INDEX iy_v ON iy USING gin(tsv)",
+        "CREATE INDEX iy_b ON iy USING brin(id)",
+        "CREATE INDEX iy_r ON iy USING gist(r)",
+        "CREATE INDEX iz_sp ON iz USING spgist(slug)",
+        "CREATE INDEX iz_c ON iz(code bpchar_pattern_ops)",
+        "CREATE INDEX iz_z ON iz(slug text_ops)",
+    });
+    rows("SELECT indexname, indexdef FROM pg_indexes WHERE tablename IN ('ix','iy','iz') ORDER BY indexname",&.{
+        "ix_d|CREATE INDEX ix_d ON public.ix USING gin (doc jsonb_path_ops)",
+        "ix_s|CREATE INDEX ix_s ON public.ix USING btree (slug text_pattern_ops DESC)",
+        "ix_t|CREATE INDEX ix_t ON public.ix USING gin (tags)",
+        "ix_u|CREATE INDEX ix_u ON public.ix USING btree (username varchar_pattern_ops)",
+        "iy_b|CREATE INDEX iy_b ON public.iy USING brin (id)",
+        "iy_d2|CREATE INDEX iy_d2 ON public.iy USING gin (doc)",
+        "iy_r|CREATE INDEX iy_r ON public.iy USING gist (r)",
+        "iy_v|CREATE INDEX iy_v ON public.iy USING gin (tsv)",
+        "iz_c|CREATE INDEX iz_c ON public.iz USING btree (code bpchar_pattern_ops)",
+        "iz_sp|CREATE INDEX iz_sp ON public.iz USING spgist (slug)",
+        "iz_z|CREATE INDEX iz_z ON public.iz USING btree (slug)",
+    });
+    rows("SELECT c.relname, c.relam, i.indclass::text FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid IN ('ix'::regclass,'iy'::regclass,'iz'::regclass) ORDER BY 1",&.{
+        "ix_d|2742|10091","ix_s|403|4217","ix_t|2742|10064","ix_u|403|4218",
+        "iy_b|3580|10098","iy_d2|2742|10090","iy_r|783|10078","iy_v|2742|10073",
+        "iz_c|403|4219","iz_sp|4000|10086","iz_z|403|3126",
+    });
+    rows("SELECT oid, amname FROM pg_am WHERE amtype = 'i' ORDER BY oid",&.{"403|btree","405|hash","783|gist","2742|gin","3580|brin","4000|spgist"});
+    rejects("CREATE INDEX iz_e1 ON iz USING gin(body)",error.UndefinedObject,"data type text has no default operator class for access method \"gin\"");
+    rejects("CREATE INDEX iz_e2 ON iz USING gin(body gin_trgm_ops)",error.UndefinedObject,"operator class \"gin_trgm_ops\" does not exist for access method \"gin\"");
+    rejects("CREATE INDEX iz_e3 ON iz(body foo_ops)",error.UndefinedObject,"operator class \"foo_ops\" does not exist for access method \"btree\"");
+    rejects("CREATE UNIQUE INDEX iz_e4 ON iz USING gin(tags)",error.UnsupportedStatement,"access method \"gin\" does not support unique indexes");
+    rejects("CREATE INDEX iz_e5 ON iz USING gin(tags DESC)",error.UnsupportedStatement,"access method \"gin\" does not support ASC/DESC options");
+    rejects("CREATE INDEX iz_e6 ON iz USING gin(tags) INCLUDE (id)",error.UnsupportedStatement,"access method \"gin\" does not support included columns");
+    rejects("CREATE INDEX iz_e7 ON iz USING gist(body)",error.UndefinedObject,"data type text has no default operator class for access method \"gist\"");
+    rejects("CREATE INDEX iz_e8 ON iz(id jsonb_path_ops)",error.UndefinedObject,"operator class \"jsonb_path_ops\" does not exist for access method \"btree\"");
+    rejects("CREATE INDEX iz_e9 ON iz USING brin(tags)",error.UndefinedObject,"data type text[] has no default operator class for access method \"brin\"");
+    rejects("CREATE INDEX iz_e10 ON iz(id text_pattern_ops)",error.TypeMismatch,"operator class \"text_pattern_ops\" does not accept data type bigint");
+    rejects("CREATE INDEX iz_e12 ON iz USING foo(id)",error.UndefinedObject,null);
+    // Queries stay exact over catalog-only indexes (they are never used).
+    setup(&.{"INSERT INTO ix(id, username, slug, tags, doc) VALUES (1,'abc','x','{a,b}','{\"k\":1}'),(2,'abd','y','{c}','{\"k\":2}'),(3,'b','z','{a}',NULL)"});
+    rows("SELECT id FROM ix WHERE tags @> '{a}' ORDER BY id",&.{"1","3"});
+    rows("SELECT id FROM ix WHERE doc @> '{\"k\":2}' ORDER BY id",&.{"2"});
+    rows("SELECT id FROM ix WHERE username LIKE 'ab%' ORDER BY id",&.{"1","2"});
+    // Django's auth migration: a pattern-ops "_like" index beside UNIQUE.
+    setup(&.{"CREATE TABLE auth_user(id serial PRIMARY KEY, username varchar(150) NOT NULL UNIQUE)","CREATE INDEX auth_user_username_6821ab7c_like ON auth_user (username varchar_pattern_ops)"});
+    value("SELECT indexdef FROM pg_indexes WHERE indexname = 'auth_user_username_6821ab7c_like'",25,"CREATE INDEX auth_user_username_6821ab7c_like ON public.auth_user USING btree (username varchar_pattern_ops)");
+    // Durability: method and operator classes replay.
+    replica=.{};
+    db=.{};
+    for ([_][]const u8{
+        "CREATE TABLE lk(id int, s text, t text[])",
+        "CREATE INDEX lk_s ON lk(s text_pattern_ops)",
+        "CREATE INDEX lk_t ON lk USING gin(t)",
+        "INSERT INTO lk VALUES (1,'a','{x}')",
+    }) |source| {
+        var record:[4096]u8=undefined;var used:usize=0;
+        db.executeChanges(source,&r,&record,&used,null,null) catch |err| {fail(source,"{s}",.{@errorName(err)});continue;};
+        replica.applyChangeRecord(record[0..used],&replay_scratch) catch |err| fail(source,"replay {s}",.{@errorName(err)});
+    }
+    replica.execute("SELECT indexdef FROM pg_indexes WHERE tablename='lk' ORDER BY 1",&r) catch |err| fail("replica indexdef","{s}",.{@errorName(err)});
+    assertions+=1;
+    if(r.row_count!=2) fail("replica indexdef","{d} rows",.{r.row_count}) else {
+        var buffer:[DB.Io.format_bytes]u8=undefined;
+        const first=DB.Io.format(&r.rows[0].cells[0],false,&replica.session,&buffer) catch "";
+        if(!std.mem.eql(u8,first,"CREATE INDEX lk_s ON public.lk USING btree (s text_pattern_ops)")) fail("replica indexdef","'{s}'",.{first});
+        const second=DB.Io.format(&r.rows[1].cells[0],false,&replica.session,&buffer) catch "";
+        if(!std.mem.eql(u8,second,"CREATE INDEX lk_t ON public.lk USING gin (t)")) fail("replica indexdef","'{s}'",.{second});
+    }
+    report("index-kinds",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -346,6 +483,8 @@ pub fn main(init:std.process.Init) !void {
     randoms();
     builtinDdl();
     jsonSets();
+    uniquePartial();
+    indexKinds();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);
