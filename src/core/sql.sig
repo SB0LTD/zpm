@@ -14352,6 +14352,16 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_type: pseudo-types, built-in types and their arrays, user types.
         noinline fn typeCatalogRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
+            // Separate noinline parts: in Debug every row literal has its own
+            // wide slot, so only one part's literals sit on the stack.
+            try builtinTypeRows(sink);
+            try self.userTypeRows(snapshot, pool, sink);
+            try self.tableRowTypeRows(snapshot, sink);
+        }
+
+        /// pg_type rows of the pseudo-types and the built-in types with
+        /// their array types.
+        noinline fn builtinTypeRows(sink: *X.RowSink) Error!void {
             for (catalog_module.builtin_pseudo_types) |info| {
                 try sink.add(&.{ intCell(info.oid), nameCell(info.name), intCell(catalog_module.catalog_namespace), intCell(info.bytes), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(info.input), intCell(0), intCell(0), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), intCell(0), .null_value, boolCell(true), .{ .pg_internal_char = info.storage }, .null_value });
             }
@@ -14372,6 +14382,11 @@ pub fn Database(comptime config: Config) type {
                     try sink.add(&.{ intCell(array_info.oid), nameCell(array_info.name), intCell(catalog_module.catalog_namespace), intCell(array_info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell(types.typeInputName(array_type)), intCell(0), intCell(info.oid), intCell(CO.bootstrap_role), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = types.typeStorage(array_type) }, .null_value });
                 }
             }
+        }
+
+        /// pg_type rows of domains, enums and composite types with their
+        /// array types.
+        noinline fn userTypeRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*object| {
                 if (!CO.userType(object.kind) or !O.visible(object, snapshot)) continue;
                 const type_collation = intCell(if (object.kind != .domain) 0 else if (object.domain.collation != 0) object.domain.collation else collation.typeCollation(object.domain.base));
@@ -14392,7 +14407,6 @@ pub fn Database(comptime config: Config) type {
                 }
                 try sink.add(&.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
             }
-            try self.tableRowTypeRows(snapshot, sink);
         }
 
         /// The row type and its array type of every visible table and view

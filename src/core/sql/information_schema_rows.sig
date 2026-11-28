@@ -431,9 +431,13 @@ pub fn Rows(comptime config: types.Config) type {
                         const o = &self.objects().items[index];
                         return .{ .schema = self.namespaceName(o.target), .name = o.arrayName(), .owner = o.owner, .user_defined = true };
                     };
-                    if (column.data_type == .record and column.typmod > 0) if (self.userTypeObject(@intCast(column.typmod))) |o| {
-                        return .{ .schema = self.namespaceName(o.target), .name = o.name.slice(), .owner = o.owner, .user_defined = true };
-                    };
+                    if (column.data_type == .record and column.typmod > 0) {
+                        if (self.userTypeObject(@intCast(column.typmod))) |o| {
+                            return .{ .schema = self.namespaceName(o.target), .name = o.name.slice(), .owner = o.owner, .user_defined = true };
+                        }
+                        // A table's row type (records lane).
+                        if (self.compositeType(@intCast(column.typmod))) |known| return .{ .schema = known.schema, .name = known.name, .user_defined = true };
+                    }
                     // An enum column: its type (an array: its array type).
                     const enum_array = types.elementData(column.data_type) == .enum_value;
                     if ((column.data_type == .enum_value or enum_array) and column.typmod > 0) if (self.userTypeObject(@intCast(column.typmod))) |o| {
