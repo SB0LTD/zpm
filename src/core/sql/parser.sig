@@ -29,6 +29,7 @@ const alpha = @import("alpha.sig");
 const numeric = @import("numeric.sig");
 const sequence = @import("sequence.sig");
 const character = @import("character.sig");
+const interval_text = @import("interval_text.sig");
 const bit_string = @import("bit_string.sig");
 const array_module = @import("array.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -2080,6 +2081,84 @@ pub fn Parser(comptime config: types.Config) type {
             return @min(value, 6);
         }
 
+        /// INTERVAL's `(p)` or field qualifier (gram.y opt_interval): the
+        /// INTERVAL typmod, -1 without one.
+        fn intervalTypmod(self: *Self) Error!i32 {
+            if (self.isSymbol(.lparen)) {
+                try self.advance();
+                const value = try self.intervalPrecision();
+                try self.expectSymbol(.rparen);
+                return try intervalModifier(interval_text.full_range, value);
+            }
+            return self.intervalQualifier();
+        }
+
+        /// The Iconst of INTERVAL(p) / SECOND(p) (a sign is 42601).
+        fn intervalPrecision(self: *Self) Error!i32 {
+            if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
+            const value: i32 = @intCast(self.current.integer);
+            try self.advance();
+            return value;
+        }
+
+        fn intervalFieldMask(token: Token, source: []const u8) ?i32 {
+            if (token.kind != .word) return null;
+            const word = token.raw(source);
+            if (types.keyword(word, "year")) return interval_text.mask_year;
+            if (types.keyword(word, "month")) return interval_text.mask_month;
+            if (types.keyword(word, "day")) return interval_text.mask_day;
+            if (types.keyword(word, "hour")) return interval_text.mask_hour;
+            if (types.keyword(word, "minute")) return interval_text.mask_minute;
+            if (types.keyword(word, "second")) return interval_text.mask_second;
+            return null;
+        }
+
+        /// intervaltypmodin: a negative precision is 22023; above 6 it is
+        /// reduced to 6 (PostgreSQL warns).
+        fn intervalModifier(range: i32, digits: ?i32) Error!i32 {
+            const value = digits orelse return interval_text.typmod(interval_text.full_precision, range);
+            if (value < 0) return error.InvalidParameterValue;
+            return interval_text.typmod(@min(value, interval_text.max_precision), range);
+        }
+
+        /// YEAR | MONTH | DAY | HOUR | MINUTE | SECOND[(p)] | YEAR TO MONTH |
+        /// DAY TO {HOUR | MINUTE | SECOND[(p)]} | HOUR TO {MINUTE |
+        /// SECOND[(p)]} | MINUTE TO SECOND[(p)], or nothing (-1).
+        fn intervalQualifier(self: *Self) Error!i32 {
+            const first = intervalFieldMask(self.current, self.source) orelse return -1;
+            try self.advance();
+            var range = first;
+            var last = first;
+            if (try self.takeRaw("to")) {
+                last = intervalFieldMask(self.current, self.source) orelse return error.Syntax;
+                try self.advance();
+                const M = interval_text;
+                range = switch (first) {
+                    M.mask_year => if (last == M.mask_month) M.mask_year | M.mask_month else return error.Syntax,
+                    M.mask_day => switch (last) {
+                        M.mask_hour => M.mask_day | M.mask_hour,
+                        M.mask_minute => M.mask_day | M.mask_hour | M.mask_minute,
+                        M.mask_second => M.mask_day | M.mask_hour | M.mask_minute | M.mask_second,
+                        else => return error.Syntax,
+                    },
+                    M.mask_hour => switch (last) {
+                        M.mask_minute => M.mask_hour | M.mask_minute,
+                        M.mask_second => M.mask_hour | M.mask_minute | M.mask_second,
+                        else => return error.Syntax,
+                    },
+                    M.mask_minute => if (last == M.mask_second) M.mask_minute | M.mask_second else return error.Syntax,
+                    else => return error.Syntax,
+                };
+            }
+            var digits: ?i32 = null;
+            if (last == interval_text.mask_second and self.isSymbol(.lparen)) {
+                try self.advance();
+                digits = try self.intervalPrecision();
+                try self.expectSymbol(.rparen);
+            }
+            return try intervalModifier(range, digits);
+        }
+
         /// `(n)` of a character type: an unsigned integer constant (a sign
         /// is a syntax error), 1..10485760 (22023 otherwise). Without it,
         /// CHARACTER means CHARACTER(1) and VARCHAR/BPCHAR are unlimited.
@@ -2253,7 +2332,7 @@ pub fn Parser(comptime config: types.Config) type {
                     break :blk .{ .ty = if (zoned) .timestamptz else .timestamp, .typmod = p };
                 },
                 .timestamptz => .{ .ty = .timestamptz, .typmod = try self.precision() },
-                .interval => .{ .ty = .interval },
+                .interval => .{ .ty = .interval, .typmod = try self.intervalTypmod() },
                 .json => .{ .ty = .json },
                 .jsonb => .{ .ty = .jsonb },
                 .regproc => .{ .ty = .regproc },
@@ -4299,6 +4378,7 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.b_expr = outer_b_expr;
             // Fast path for the common bare column (projection lists).
             const niladic = wordIs(self.source, self.current, "current_timestamp") or wordIs(self.source, self.current, "current_date") or
+                wordIs(self.source, self.current, "current_time") or wordIs(self.source, self.current, "localtime") or wordIs(self.source, self.current, "localtimestamp") or
                 (self.mode == .standard and (wordIs(self.source, self.current, "current_user") or wordIs(self.source, self.current, "current_role") or
                 wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "user") or
                 wordIs(self.source, self.current, "current_catalog") or wordIs(self.source, self.current, "current_schema")));
@@ -4730,6 +4810,13 @@ pub fn Parser(comptime config: types.Config) type {
             var left = initial;
             while (self.isWord("AT")) {
                 const after = try self.peek();
+                // `x AT LOCAL`: the session time zone (PostgreSQL 17).
+                if (wordIs(self.source, after, "local")) {
+                    try self.advance();
+                    try self.advance();
+                    left = try self.pool.add(.{ .kind = .at_zone, .a = left, .b = ast.none });
+                    continue;
+                }
                 if (!after.isWord("TIME")) break;
                 try self.advance();
                 try self.advance();
@@ -5895,6 +5982,27 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = inner });
                     }
                 }
+                // INTERVAL '...' [qualifier] and INTERVAL (p) '...' (gram.y
+                // AexprConst): the qualifier follows the literal.
+                if (token.keyword == .interval) {
+                    const after = try self.peek();
+                    if (after.kind == .string or (after.kind == .symbol and after.symbol == .lparen)) {
+                        try self.advance();
+                        var interval_typmod: i32 = -1;
+                        if (self.isSymbol(.lparen)) {
+                            try self.advance();
+                            const value = try self.intervalPrecision();
+                            try self.expectSymbol(.rparen);
+                            interval_typmod = try intervalModifier(interval_text.full_range, value);
+                        }
+                        if (self.current.kind != .string) return error.Syntax;
+                        const literal = self.current;
+                        try self.advance();
+                        if (interval_typmod == -1) interval_typmod = try self.intervalQualifier();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .interval, .typmod = interval_typmod, .a = inner });
+                    }
+                }
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
                 if (typeWord(token)) {
                     const after = try self.peek();
@@ -5981,9 +6089,21 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // SQL-standard niladic functions.
-                if (wordIs(self.source, token, "current_timestamp") or wordIs(self.source, token, "current_date")) {
+                if (wordIs(self.source, token, "current_timestamp") or wordIs(self.source, token, "current_date") or
+                    wordIs(self.source, token, "current_time") or wordIs(self.source, token, "localtime") or wordIs(self.source, token, "localtimestamp"))
+                {
                     const name = try self.identifier();
-                    return self.pool.add(.{ .kind = .function, .name = name });
+                    // CURRENT_TIME[(p)], CURRENT_TIMESTAMP[(p)], LOCALTIME[(p)],
+                    // LOCALTIMESTAMP[(p)]: an Iconst precision above 6 is 6.
+                    var precision_typmod: i32 = -1;
+                    if (!wordIs(self.source, token, "current_date") and self.isSymbol(.lparen)) {
+                        try self.advance();
+                        if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
+                        precision_typmod = @intCast(@min(self.current.integer, 6));
+                        try self.advance();
+                        try self.expectSymbol(.rparen);
+                    }
+                    return self.pool.add(.{ .kind = .function, .name = name, .typmod = precision_typmod });
                 }
                 // current_user / current_role / session_user / user (B11 wave 3).
                 if (self.mode == .standard and (wordIs(self.source, token, "current_user") or wordIs(self.source, token, "current_role") or

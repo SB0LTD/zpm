@@ -222,7 +222,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     has_sequence_privilege, has_type_privilege, pg_has_role,
     // Wave 5 (text-json-time): width_bucket(operand, low, high, count), the
     // hyperbolic functions and the remaining degree-based trigonometry.
-    width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial };
+    width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial,
+    // SQL niladic datetime functions (F051-07/08); the node typmod is the
+    // optional precision, as for CURRENT_TIMESTAMP(p).
+    localtime, localtimestamp, current_time };
 
 /// xml_call variants (xml_eval.sig).
 pub const XmlFn = enum(u8) {
@@ -354,7 +357,7 @@ pub fn strictFunction(func: Func) bool {
         .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .jsonb_typeof, .jsonb_array_length,
         .nextval, .currval, .setval, .lastval, .identity_next, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export,
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
-        .current_timestamp, .current_date, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
+        .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
         .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,

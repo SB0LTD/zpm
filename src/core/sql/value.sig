@@ -1040,7 +1040,7 @@ pub fn Io(comptime config: types.Config) type {
                 .date => .{ .date = try temporal.parseDate(input) },
                 .timestamp => .{ .timestamp = try temporal.parseTimestamp(input, .timestamp, &session.zone, session.resolver) },
                 .timestamptz => .{ .timestamptz = try temporal.parseTimestamp(input, .timestamptz, &session.zone, session.resolver) },
-                .interval => .{ .interval = try temporal.parseInterval(input) },
+                .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
                 .jsonb => try jsonbCellControlled(input, session.control),
                 .varchar, .bpchar => {
                     try character.validateText(input);
@@ -1170,7 +1170,8 @@ pub fn Io(comptime config: types.Config) type {
                 try character.validateText(input);
                 return characterCell(input, ty, typmod, .explicit);
             }
-            return applyTypmodExplicit(try parse(ty, -1, input, session), ty, typmod);
+            // interval_in reads a bare number in the typmod's last field.
+            return applyTypmodExplicit(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod);
         }
 
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
@@ -1212,6 +1213,11 @@ pub fn Io(comptime config: types.Config) type {
                 .numeric => .{ .numeric = try N.applyTypmod(&cell.numeric, typmod) },
                 .timestamp => .{ .timestamp = temporal.roundTimestamp(cell.timestamp, typmod) },
                 .timestamptz => .{ .timestamptz = temporal.roundTimestamp(cell.timestamptz, typmod) },
+                // INTERVAL fields / precision (AdjustIntervalForTypmod).
+                .interval => switch (cell) {
+                    .interval => |value| .{ .interval = try temporal.adjustInterval(value, typmod) },
+                    else => cell,
+                },
                 .varchar => switch (cell) {
                     .text => |*value| try characterCell(value.slice(), .varchar, typmod, .implicit),
                     else => cell,
@@ -1839,11 +1845,68 @@ pub fn Io(comptime config: types.Config) type {
         pub fn atZone(cell: *const V.Cell, zone_name: []const u8, session: *const Session) Error!V.Cell {
             var zone: temporal.Zone = .{};
             try resolveZone(zone_name, session, &zone);
+            return atZoneResolved(cell, &zone, session);
+        }
+
+        /// `x AT LOCAL` / timezone(x): the session time zone (PostgreSQL 17).
+        pub fn atLocal(cell: *const V.Cell, session: *const Session) Error!V.Cell {
+            return atZoneResolved(cell, &session.zone, session);
+        }
+
+        fn atZoneResolved(cell: *const V.Cell, zone: *const temporal.Zone, session: *const Session) Error!V.Cell {
             return switch (cell.*) {
-                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(&zone, value) else value },
-                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(&zone, value) else value },
+                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(zone, value) else value },
+                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(zone, value) else value },
+                // timetz_zone: the zone's offset now (transaction start).
+                .time => |value| timetzAt(.{ .us = value, .zone = try sessionZoneWest(&session.zone, session, value) }, try zoneWestNow(zone, session)),
+                .timetz => |value| timetzAt(value, try zoneWestNow(zone, session)),
                 else => error.UndefinedFunction,
             };
+        }
+
+        /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
+        /// the interval is the offset east of UTC; months or days are 22023.
+        pub fn atZoneInterval(cell: *const V.Cell, span: temporal.Interval, session: *const Session) Error!V.Cell {
+            if (span.months != 0 or span.days != 0) return error.InvalidParameterValue;
+            const east = @divTrunc(span.us, temporal.usecs_per_second);
+            const shift = east * temporal.usecs_per_second;
+            return switch (cell.*) {
+                .timestamp => |value| blk: {
+                    if (!temporal.finiteTimestamp(value)) break :blk .{ .timestamptz = value };
+                    const moved = @subWithOverflow(value, shift);
+                    if (moved[1] != 0 or !temporal.validTimestamp(moved[0])) return error.DatetimeFieldOverflow;
+                    break :blk .{ .timestamptz = moved[0] };
+                },
+                .timestamptz => |value| blk: {
+                    if (!temporal.finiteTimestamp(value)) break :blk .{ .timestamp = value };
+                    const moved = @addWithOverflow(value, shift);
+                    if (moved[1] != 0 or !temporal.validTimestamp(moved[0])) return error.DatetimeFieldOverflow;
+                    break :blk .{ .timestamp = moved[0] };
+                },
+                .time => |value| timetzAt(.{ .us = value, .zone = try sessionZoneWest(&session.zone, session, value) }, -east),
+                .timetz => |value| timetzAt(value, -east),
+                else => error.UndefinedFunction,
+            };
+        }
+
+        /// Seconds west of UTC that `zone` has at the transaction start.
+        fn zoneWestNow(zone: *const temporal.Zone, session: *const Session) Error!i64 {
+            switch (zone.kind) {
+                .utc => return 0,
+                .fixed => return -@as(i64, zone.offset),
+                else => {},
+            }
+            const now = session.transaction_us orelse session.statement_us orelse 0;
+            return -@divFloor(temporal.toLocal(zone, now) - now, temporal.usecs_per_second);
+        }
+
+        /// timetz moved to the zone `west` seconds west of UTC.
+        fn timetzAt(value: time_of_day.TimeTz, west: i64) Error!V.Cell {
+            // The displacement is shown as at most two hour digits.
+            if (west <= -100 * 3600 or west >= 100 * 3600) return error.DatetimeFieldOverflow;
+            var us = value.us + (@as(i64, value.zone) - west) * temporal.usecs_per_second;
+            us = @mod(us, temporal.usecs_per_day);
+            return .{ .timetz = .{ .us = us, .zone = @intCast(west) } };
         }
 
         pub fn resolveZone(name: []const u8, session: *const Session, zone: *temporal.Zone) Error!void {

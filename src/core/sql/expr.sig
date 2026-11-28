@@ -9,10 +9,12 @@
 //! tree, whose depth the parser limits to Config.expr_depth.
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
+const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
 const ast = @import("ast.sig");
 const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
+const time_of_day = @import("time_of_day.sig");
 const datetime_format = @import("datetime_format.sig");
 const float_text = @import("float_text.sig");
 const bytea_module = @import("bytea.sig");
@@ -508,6 +510,13 @@ pub fn Eval(comptime config: types.Config) type {
                     append(&buffer, &at, "time(");
                     number(&buffer, &at, typmod);
                     append(&buffer, &at, if (known == .time) ") without time zone" else ") with time zone");
+                    return textCell(buffer[0..at]);
+                },
+                .interval => if (typmod >= 0) {
+                    // intervaltypmodout: "interval year to month", "interval(3)".
+                    append(&buffer, &at, "interval");
+                    var qualifier: [32]u8 = undefined;
+                    append(&buffer, &at, interval_text.typmodText(@intCast(typmod), &qualifier));
                     return textCell(buffer[0..at]);
                 },
                 .bit, .varbit => if (typmod > 0) {
@@ -1379,16 +1388,29 @@ pub fn Eval(comptime config: types.Config) type {
             return program.search(subject, ctx.session.control);
         }
 
-        fn clockValue(ctx: *const Context, func: ast.Func) Error!V.Cell {
+        fn clockValue(ctx: *const Context, func: ast.Func, typmod: i32) Error!V.Cell {
             const session = ctx.session;
             const value: ?i64 = switch (func) {
-                .now, .transaction_timestamp, .current_timestamp, .current_date => session.transaction_us,
+                .now, .transaction_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => session.transaction_us,
                 .statement_timestamp => session.statement_us,
                 .clock_timestamp => if (session.clock) |clock| clock() else null,
                 else => unreachable,
             };
             const us = value orelse return error.ClockUnavailable;
             if (func == .current_date) return .{ .date = temporal.timestampToDate(temporal.toLocal(&session.zone, us)) };
+            // GetSQLLocalTime / GetSQLLocalTimestamp / GetSQLCurrentTime:
+            // the transaction start in the session zone, rounded to p.
+            const local = temporal.toLocal(&session.zone, us);
+            switch (func) {
+                .localtimestamp => return .{ .timestamp = temporal.roundTimestamp(local, typmod) },
+                .localtime => return .{ .time = time_of_day.round(time_of_day.ofTimestamp(local), typmod) },
+                .current_time => {
+                    const east = @divFloor(local - us, temporal.usecs_per_second);
+                    return .{ .timetz = .{ .us = time_of_day.round(time_of_day.ofTimestamp(local), typmod), .zone = @intCast(-east) } };
+                },
+                .current_timestamp => return .{ .timestamptz = temporal.roundTimestamp(us, typmod) },
+                else => {},
+            }
             return .{ .timestamptz = us };
         }
 
@@ -1670,7 +1692,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
                     return .{ .numeric = try Io.Numerics.round(&argument.numeric, @intCast(scale.integer)) };
                 },
-                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date => return clockValue(ctx, n.func),
+                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
                 .jsonb_typeof, .jsonb_array_length => {
                     const argument = try eval(ctx, n.b);
                     if (argument == .null_value) return .null_value;
@@ -2092,8 +2114,12 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .at_zone => {
                     const value = try eval(ctx, n.a);
+                    if (value == .null_value) return .null_value;
+                    // AT LOCAL / timezone(x): no zone operand.
+                    if (n.b == none) return Io.atLocal(&value, ctx.session);
                     const zone = try eval(ctx, n.b);
-                    if (value == .null_value or zone == .null_value) return .null_value;
+                    if (zone == .null_value) return .null_value;
+                    if (zone == .interval) return Io.atZoneInterval(&value, zone.interval, ctx.session);
                     return Io.atZone(&value, zone.text.slice(), ctx.session);
                 },
                 .function => unreachable,

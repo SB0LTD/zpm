@@ -985,10 +985,17 @@ pub fn Binder(comptime config: types.Config) type {
                         n.integer=date.date;n.date_bound=true;
                     },
                     // Validated now, converted again at evaluation.
-                    else => _ = try Io.parse(target, -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval) n.typmod else -1, text.slice(), context.session),
                 }
             }
             n.ty = if (target == .unknown) .text else target;
+        }
+
+        /// An untyped INTERVAL literal reads a bare number in the unit of
+        /// its typmod's last field (interval_in(text, typmod)): the literal
+        /// keeps the target typmod for coercion and evaluation.
+        fn intervalLiteralTypmod(n: *ast.Node, target: ast.Type, typmod: i32) void {
+            if (target == .interval and typmod >= 0 and n.kind == .text_literal) n.typmod = typmod;
         }
 
         /// Wraps `id` in an implicit/assignment cast to `target` when needed.
@@ -998,6 +1005,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (try userCastConversion(context, id, target, typmod, mode)) |converted| return converted;
             if (target == .record or (n.ty == .record and target != .unknown)) return convertRecord(context, id, target, typmod, mode);
             if (n.ty == .unknown) {
+                intervalLiteralTypmod(n, target, typmod);
                 try coerce(context, id, target);
                 return id;
             }
@@ -1801,6 +1809,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "clock_timestamp", .func = .clock_timestamp },
                 .{ .name = "current_timestamp", .func = .current_timestamp },
                 .{ .name = "current_date", .func = .current_date },
+                .{ .name = "localtime", .func = .localtime },
+                .{ .name = "localtimestamp", .func = .localtimestamp },
+                .{ .name = "current_time", .func = .current_time },
                 .{ .name = "jsonb_typeof", .func = .jsonb_typeof },
                 .{ .name = "jsonb_array_length", .func = .jsonb_array_length },
                 .{ .name = "nextval", .func = .nextval },
@@ -2889,6 +2900,24 @@ pub fn Binder(comptime config: types.Config) type {
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
             // GREATEST/LEAST and SQL-syntax calls (TRIM, POSITION) arrive bound.
             if (n.func == .none) n.func = functionName(context, n);
+            // timezone(zone, x) is x AT TIME ZONE zone; timezone(x) is
+            // x AT LOCAL (PostgreSQL 17).
+            if (n.func == .none and types.keyword(toName(context, n.name).slice(), "timezone") and n.b != none) {
+                const first = n.b;
+                const second = context.node(first).next;
+                if (second == none or context.node(second).next == none) {
+                    if (second == none) {
+                        n.a = first;
+                        n.b = none;
+                    } else {
+                        context.node(first).next = none;
+                        n.a = second;
+                        n.b = first;
+                    }
+                    n.kind = .at_zone;
+                    return typeAtZone(context, scope, n);
+                }
+            }
             var count: usize = 0;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
@@ -2985,9 +3014,15 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = target;
                     n.constant = isConstant(context, argument) and (scale == none or isConstant(context, scale));
                 },
-                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date => {
+                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => {
                     if (count != 0) return error.UndefinedFunction;
-                    n.ty = if (n.func == .current_date) .date else .timestamptz;
+                    n.ty = switch (n.func) {
+                        .current_date => .date,
+                        .localtime => .time,
+                        .localtimestamp => .timestamp,
+                        .current_time => .timetz,
+                        else => .timestamptz,
+                    };
                     // Volatile clocks are still row-independent.
                     n.constant = true;
                 },
@@ -5869,6 +5904,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (try userCastConversion(context, n.a, target, n.typmod, .explicit)) |converted| n.a = converted;
                     const from = context.node(n.a).ty;
                     if (from == .unknown) {
+                        intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         try coerce(context, n.a, target);
                     } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
                     // Typmods are validated at bind time (eval applies them).
@@ -5883,21 +5919,32 @@ pub fn Binder(comptime config: types.Config) type {
                         n.date_bound=true;n.integer=bound.integer;
                     }
                 },
-                .at_zone => {
-                    try typeExpr(context, scope, n.a);
-                    try typeExpr(context, scope, n.b);
-                    var ty = context.node(n.a).ty;
-                    if (ty == .unknown or ty == .date) {
-                        n.a = try convert(context, n.a, .timestamptz, -1, .implicit);
-                        ty = .timestamptz;
-                    }
-                    if (ty != .timestamp and ty != .timestamptz) return error.UndefinedFunction;
-                    try coerce(context, n.b, .text);
-                    if (context.node(n.b).ty != .text) return error.UndefinedFunction;
-                    n.ty = if (ty == .timestamptz) .timestamp else .timestamptz;
-                    n.constant = isConstant(context, n.a) and isConstant(context, n.b);
-                },
+                .at_zone => try typeAtZone(context, scope, n),
             }
+        }
+
+        /// `x AT TIME ZONE zone` (zone text or interval), `x AT LOCAL` and
+        /// timezone([zone,] x): timestamp <-> timestamptz, and time / timetz
+        /// to timetz.
+        fn typeAtZone(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            try typeExpr(context, scope, n.a);
+            if (n.b != none) try typeExpr(context, scope, n.b);
+            var ty = context.node(n.a).ty;
+            if (ty == .unknown or ty == .date) {
+                n.a = try convert(context, n.a, .timestamptz, -1, .implicit);
+                ty = .timestamptz;
+            }
+            n.ty = switch (ty) {
+                .timestamptz => .timestamp,
+                .timestamp => .timestamptz,
+                .time, .timetz => .timetz,
+                else => return error.UndefinedFunction,
+            };
+            if (n.b != none and context.node(n.b).ty != .interval) {
+                n.b = try convert(context, n.b, .text, -1, .implicit);
+                if (context.node(n.b).ty != .text) return error.UndefinedFunction;
+            }
+            n.constant = isConstant(context, n.a) and (n.b == none or isConstant(context, n.b));
         }
 
         /// Types an expression whose untyped result defaults to text.
@@ -6492,6 +6539,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (target == .record) return convert(context, id, .record, column.typmod, .assignment);
             const ty = context.node(id).ty;
             if (ty == .unknown) {
+                intervalLiteralTypmod(context.node(id), target, column.typmod);
                 try coerce(context, id, target);
                 return id;
             }
@@ -6972,7 +7020,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
                 // A subscript keeps the array's typmod (reftypmod).
-                .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function) n.typmod else -1,
+                .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function or
+                    n.func == .current_timestamp or n.func == .current_time or n.func == .localtime or n.func == .localtimestamp) n.typmod else -1,
                 else => -1,
             };
         }
