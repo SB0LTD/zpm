@@ -70,6 +70,10 @@ pub const MAX_ICB = 1024;
 /// An immediate constant buffer read by a relative index: a select over
 /// its entries, up to this many.
 pub const MAX_ICB_SELECT = 256;
+/// Up to this many entries an immediate constant buffer's relative read
+/// is a select chain even when it is placed (Layout.icb): cheaper than a
+/// load.
+const ICB_INLINE = 16;
 
 /// A constant buffer's place in the uniform binding.
 pub const CBuffer = struct {
@@ -109,7 +113,29 @@ pub const Layout = struct {
     /// StructuredBuffer): its memory's binding and its bytes and stride
     /// words (a typed buffer, Buffer<T>, is a texture slot: `texture`)
     tbuffer: *const fn (?*const anyopaque, u32) ?Mem = noMem,
+    /// the shader's immediate constant buffer in the uniform binding: its
+    /// first word, its entries 4 words each as immediateConstants gives
+    /// them (null: none placed: a relative read of it is a select over
+    /// its entries, up to MAX_ICB_SELECT)
+    icb: *const fn (?*const anyopaque) ?u32 = noIcb,
 };
+
+fn noIcb(_: ?*const anyopaque) ?u32 {
+    return null;
+}
+
+/// A shader's immediate constant buffer: its words, 4 an entry (empty: it
+/// has none). The caller puts them in the uniform binding where
+/// Layout.icb says, for a relative read to load.
+pub fn immediateConstants(blob: []const u8) []align(1) const u32 {
+    const c = dxbc.Container.parse(blob) catch return &.{};
+    const p = c.program() catch return &.{};
+    var rd = p.reader();
+    while (rd.next() catch return &.{}) |i| {
+        if (i.op == .customdata and i.nonzero) return i.data;
+    }
+    return &.{};
+}
 
 /// A buffer's or a typed UAV's memory: its binding, and its descriptor's
 /// first word in the uniform binding.
@@ -857,8 +883,20 @@ const Gen = struct {
             return u(g.icb[ix.imm * 4 + comp]);
         }
         if (entries == 0) return u(0);
-        // (a select chain: its code grows with the entries; Final Fantasy
-        // XIV's pixel shaders index 157)
+        // (placed in the uniform binding: one load, the index clamped, an
+        // index past the entries 0; Final Fantasy XIV's pixel shaders
+        // index 157, whose select chains were past the instructions a
+        // program may have)
+        if (entries > ICB_INLINE) if (g.lay.icb(g.lay.ctx)) |word| {
+            const at = k.op2(.iadd, .u32, g.relValue(ix), u(ix.imm));
+            const in = k.cmp(.u32, .lt, r(at), u(@intCast(entries)));
+            const e = k.op2(.imin, .u32, r(at), u(@intCast(entries - 1)));
+            var m = kir.global(g.uni, 32);
+            m.imm = @intCast((word + comp) * 4);
+            const v = k.load(.u32, m, r(k.op2(.shl, .u32, r(e), u(4))));
+            return r(k.sel(.u32, r(in), r(v), u(0)));
+        };
+        // (a select chain: its code grows with the entries)
         if (entries > MAX_ICB_SELECT) {
             _ = g.fail("an immediate constant buffer of {d} entries read by a relative index (at most {d} yet)", .{ entries, MAX_ICB_SELECT });
             return u(0);
