@@ -1240,6 +1240,13 @@ pub fn Store(comptime Raw: type) type {
                 }
             }
 
+            /// The SQLSTATE a PL/pgSQL RAISE gave the failed statement when
+            /// the engine has no error for it (error.RaisedCondition; B11
+            /// wave 6, routines lane).
+            pub fn raisedState(self: *Connection) [5]u8 {
+                return self.db().raisedState();
+            }
+
             /// A codec-level error inside a block fails it like a statement error.
             pub fn failTransaction(self: *Connection) void {
                 if (self.id == 0 or !self.in_transaction or self.failed) return;

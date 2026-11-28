@@ -193,6 +193,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-collations", "tests/test_sql_collations.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-index-external", "tests/test_sql_index_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -299,6 +300,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
     _ = try addContract(ctx, test_sql, "contract-sql-composite-catalog", "tests/test_sql_composite_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 domains lane: domains, enums and arrays of them as column types.
+    _ = try addContract(ctx, test_db, "contract-sql-domains", "tests/test_sql_domains.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     // B11 wave 5 composite lane: composite values, user casts, ProjectSet.
     _ = try addContract(ctx, test_sql, "contract-sql-composite", "tests/test_sql_composite.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 records lane: table row types, nested records, arrays of
@@ -328,6 +334,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // catalog lane): native PostgreSQL 18.7 recordings of the deparse
     // functions, index catalogs and real drivers' catalog queries.
     _ = try addContract(ctx, test_sql, "contract-sql-introspection", "tests/test_sql_introspection.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 6 routines lane: PL/pgSQL cursors and loops, routine
+    // leftovers, rules and views (docs/SQL_ROUTINES.md, "Wave 6").
+    _ = try addContract(ctx, test_sql, "contract-sql-plpgsql", "tests/test_sql_plpgsql.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });

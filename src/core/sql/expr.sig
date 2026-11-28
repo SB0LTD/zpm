@@ -1066,6 +1066,18 @@ pub fn Eval(comptime config: types.Config) type {
             return Io.toText(cell, verbose, session);
         }
 
+        /// CoerceToDomain of a cast's result through the Database (domains
+        /// lane). Without it, only a version-1 domain (`boolean`: its fields
+        /// hold its constraint) checks inline. Out of evalCompound's frame,
+        /// which sits under deep wide-cell call chains.
+        noinline fn coerceToDomain(ctx: *const Context, n: *const ast.Node, converted: *const V.Cell) Error!void {
+            if (ctx.session.domains != null and n.nominal != 0) return value_module.checkDomain(ctx.session, n.nominal, converted);
+            if (!n.boolean) return error.UnsupportedStatement;
+            if (converted.* == .null_value) {
+                if (n.domain_not_null) return error.NotNullViolation;
+            } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
+        }
+
         /// Explicit or assignment cast of a value of type `from`.
         pub fn cast(cell: V.Cell, from: ast.Type, to: ast.Type, typmod: i32, session: *const Session) Error!V.Cell {
             return Io.cast(cell, from, to, typmod, session);
@@ -2305,11 +2317,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const source_typmod = node(ctx, n.a).typmod;
                     if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
                         @import("array.sig").markVector(&converted.array.bytes, false);
-                    if (n.domain_cast) {
-                        if (converted == .null_value) {
-                            if (n.domain_not_null) return error.NotNullViolation;
-                        } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
-                    }
+                    if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },
                 .at_zone => {

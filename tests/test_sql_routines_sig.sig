@@ -293,7 +293,9 @@ fn diagnostics() !void {
     try fails("SELECT nullmsg()", error.NullValueNotAllowed);
     // Definition errors (PostgreSQL compiles the body at CREATE).
     try fails("CREATE FUNCTION usemsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING MESSAGE = 'y'; END$$", error.Syntax);
-    try fails("CREATE FUNCTION unk() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING ERRCODE = 'no_such_condition'; END$$", error.UndefinedObject);
+    // ERRCODE is evaluated when the RAISE runs (B11 wave 6, native 18.7).
+    try run("CREATE FUNCTION unk() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING ERRCODE = 'no_such_condition'; END$$");
+    try fails("SELECT unk()", error.UndefinedObject);
     try fails("CREATE FUNCTION many() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'a %%', 1; END$$", error.Syntax);
     // SQLSTATE / SQLERRM exist only inside a handler (42703).
     try fails("DO $$DECLARE x TEXT; BEGIN x := sqlstate; END$$", error.ColumnNotFound);

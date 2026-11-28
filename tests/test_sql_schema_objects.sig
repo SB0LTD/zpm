@@ -292,7 +292,11 @@ fn secondaryIndexes() !void {
     try run("INSERT INTO t VALUES (8, 9, NULL)");
     try run("UPDATE t SET v = v WHERE id = 3");
     try rejects("CREATE UNIQUE INDEX t_n_key ON t (v) NULLS NOT DISTINCT", error.PrimaryKeyViolation, names, "t_g_idx;t_ix;t_pkey;t_v_key");
-    try rejects("CREATE UNIQUE INDEX t_e_key ON t ((v + 1))", error.UnsupportedStatement, names, "t_g_idx;t_ix;t_pkey;t_v_key");
+    // A unique index over an expression (wave 6 planner) is checked
+    // through its key program; v is unique, so v + 1 is (PostgreSQL 18.7).
+    try run("CREATE UNIQUE INDEX t_e_key ON t ((v + 1))");
+    try expect(names, "t_e_key;t_g_idx;t_ix;t_pkey;t_v_key");
+    try run("DROP INDEX t_e_key");
     try indexAgrees(&db, "t", "t_v_key");
     // A unique index race: the second inserter waits for the first and
     // fails after its commit, or inserts after its abort.

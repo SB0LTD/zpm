@@ -112,6 +112,9 @@ pub const Session = struct {
     /// Client messages (B11 wave 6): where evaluation describes the error
     /// it raises (set by the Database for each statement; null drops it).
     report: ?*messages.Report = null,
+    /// Domain coercion (domains lane, B11 wave 6; set by the Database for
+    /// each statement); null rejects version-2 domains (0A000).
+    domains: ?*const DomainHook = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -122,6 +125,41 @@ pub const Session = struct {
 };
 
 pub const SequenceCall = enum { nextval, currval, setval, lastval, identity, regclass };
+
+/// CoerceToDomain (domains lane, B11 wave 6): the Database checks a value
+/// becoming a value of domain `oid` (or of a domain's array type, element
+/// by element) against its NOT NULL (23502) and CHECK (23514) constraints
+/// through every base domain, and evaluates a domain's DEFAULT.
+pub const DomainHook = struct {
+    ptr: *anyopaque,
+    /// `cell` is a Values(config).Cell of the domain's value type.
+    check: *const fn (ptr: *anyopaque, oid: u32, cell: *const anyopaque) Error!void,
+    /// The DEFAULT of domain `oid` (or its base domains') into `out` (a
+    /// Values(config).Cell); false when it has none.
+    default: *const fn (ptr: *anyopaque, oid: u32, out: *anyopaque) Error!bool,
+    /// enum_out: the label of an enum value (its type and sort key) into
+    /// `out`, returning its length.
+    enum_label: *const fn (ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize,
+    /// enum_in: the sort key of `label` in enum type `type_oid` (22P02
+    /// when it has no such label, 55P04 for a label this transaction added
+    /// to an older type).
+    enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+};
+
+/// A value becoming a value of user type `oid` (a domain or a domain's
+/// array type; 0 or another type: nothing to check).
+pub fn checkDomain(session: *const Session, oid: u32, cell: *const anyopaque) Error!void {
+    if (oid == 0) return;
+    const hook = session.domains orelse return error.UnsupportedStatement;
+    return hook.check(hook.ptr, oid, cell);
+}
+
+/// The DEFAULT of domain `oid` into `out`; false when it has none.
+pub fn domainDefault(session: *const Session, oid: u32, out: *anyopaque) Error!bool {
+    if (oid == 0) return false;
+    const hook = session.domains orelse return error.UnsupportedStatement;
+    return hook.default(hook.ptr, oid, out);
+}
 
 /// `name` is the regclass text (nextval/currval/setval; or `oid` when the
 /// argument is a regclass); identity passes the table slot in `oid` and the
@@ -383,6 +421,13 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    if (from == .refcursor or to == .refcursor) {
+        // refcursor has no pg_cast entries either (B11 wave 6): strings by
+        // I/O conversion only.
+        if (stringType(to)) return context != .implicit;
+        if (stringType(from)) return context == .explicit;
+        return false;
+    }
     if (from == .jsonpath or to == .jsonpath) {
         // jsonpath has no pg_cast entries: strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -563,7 +608,7 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     if (a == .point or b == .point or a == .box or b == .box) return null;
     if (a == .void or b == .void) return null;
     // xml and jsonpath have no comparison operators; tsvector/tsquery have none here.
-    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
+    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
         return if (characterType(other)) .text else null;
@@ -761,6 +806,11 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, &.{ '\\', '0' + (value >> 6), '0' + ((value >> 3) & 7), '0' + (value & 7) }),
                 .record => |*value| try formatRecord(value.slice(), session, buffer),
+                // enum_out: the label, through the Database (domains lane).
+                .enum_value => |label| blk: {
+                    const hook = session.domains orelse return error.UnsupportedStatement;
+                    break :blk buffer[0..try hook.enum_label(hook.ptr, label.type_oid, label.key, buffer)];
+                },
             };
         }
 
@@ -876,8 +926,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Record casts: to and from the string types by I/O conversion,
         /// between records when the target is anonymous or the same type,
-        /// or when its fields have exactly the value's field types.
+        /// or when its fields have exactly the value's field types. Casts to
+        /// an enum pass through here too (domains lane).
         fn castRecord(cell: V.Cell, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
+            if (to == .enum_value) return castEnum(&cell, typmod, session);
             if (cell == .record) {
                 const bytes = cell.record.slice();
                 if (to == .record) {
@@ -1100,7 +1152,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk if (value < 0) value + 4294967296 else value;
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
-                .text, .unknown, .json => blk: {
+                .text, .unknown, .json, .refcursor => blk: {
                     if (ty == .json) try J.validateJsonControlled(input, session.control);
                     break :blk try textCell(input);
                 },
@@ -1180,6 +1232,13 @@ pub fn Io(comptime config: types.Config) type {
                     return parseRecord(input, @intCast(typmod), layout, session);
                 },
                 .pg_internal_char => .{ .pg_internal_char = parseInternalChar(input) },
+                // enum_in: the typmod holds the enum type's OID (domains lane).
+                .enum_value => blk: {
+                    if (typmod <= 0) return error.UnsupportedStatement;
+                    const hook = session.domains orelse return error.UnsupportedStatement;
+                    const type_oid: u32 = @intCast(typmod);
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try hook.enum_key(hook.ptr, type_oid, input) } };
+                },
                 .tsvector, .tsquery => blk: {
                     var out: TS.Out = .{};
                     if (ty == .tsvector) try TS.vectorIn(input, &out) else try TS.queryIn(input, &out);
@@ -1238,6 +1297,8 @@ pub fn Io(comptime config: types.Config) type {
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            // An enum's typmod is its type (domains lane).
+            if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
                 try character.validateText(input);
                 return characterCell(input, ty, typmod, .explicit);
@@ -1258,7 +1319,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion of the explicit-cast kind (truncation, padding).
         pub fn applyTypmodExplicit(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
                 .varchar => switch (cell) {
@@ -1279,7 +1340,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// Length coercion: NUMERIC(p,s) and TIMESTAMP[TZ](p).
         pub fn applyTypmod(cell: V.Cell, ty: Type, typmod: i32) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, false);
             return switch (ty) {
                 .numeric => .{ .numeric = try N.applyTypmod(&cell.numeric, typmod) },
@@ -1372,6 +1433,20 @@ pub fn Io(comptime config: types.Config) type {
             return err;
         }
 
+        /// A cast to an enum (domains lane), out of cast's frame: enum_in of
+        /// a string's text; between enums only the same type (42846).
+        noinline fn castEnum(cell: *const V.Cell, typmod: i32, session: *const Session) Error!V.Cell {
+            switch (cell.*) {
+                .enum_value => |label| {
+                    if (typmod > 0 and label.type_oid != typmod) return error.CannotCoerce;
+                    return cell.*;
+                },
+                .text => |*value| return parse(.enum_value, typmod, value.slice(), session),
+                .bpchar => |*value| return parse(.enum_value, typmod, character.trimmed(value.slice()), session),
+                else => return error.CannotCoerce,
+            }
+        }
+
         /// Explicit, assignment or implicit cast of a value of type `from`.
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
@@ -1421,7 +1496,9 @@ pub fn Io(comptime config: types.Config) type {
                 if (from == to) return applyTypmodExplicit(cell, to, typmod);
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
-            if (cell == .record or to == .record) return castRecord(cell, to, typmod, session);
+            // Records and enums (user types) share one call, so cast's frame
+            // (on deep wide-cell chains) holds one result slot for both.
+            if (cell == .record or to == .record or to == .enum_value) return castRecord(cell, to, typmod, session);
             if (cell == .bpchar and to != .bpchar) {
                 // text(bpchar) drops trailing spaces for the string types;
                 // other targets read bpcharout's padded text (I/O conversion).
@@ -1433,7 +1510,7 @@ pub fn Io(comptime config: types.Config) type {
                 .aclitem => return error.UnsupportedStatement,
                 // void_in ignores its input (I/O conversion from a string).
                 .void => V.Cell{ .text = .{} },
-                .record => unreachable,
+                .record, .enum_value => unreachable,
                 .pg_internal_char => switch (cell) {
                     .integer => |value| blk: {
                         if (value < -128 or value > 127) return error.NumericValueOutOfRange;
@@ -1669,6 +1746,10 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .jsonpath => switch (cell) {
                     .text => |*value| try parse(.jsonpath, -1, value.slice(), session),
+                    else => return error.CannotCoerce,
+                },
+                .refcursor => switch (cell) {
+                    .text => cell,
                     else => return error.CannotCoerce,
                 },
                 .tsvector, .tsquery => switch (cell) {

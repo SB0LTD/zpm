@@ -18,7 +18,7 @@
 //! stay reserved). Payloads (little endian, `name` = len u8 + bytes, `text` =
 //! len u16 + bytes):
 //!   60: oid u32, namespace u32, name, kind u8 ('f' function, 'p' procedure),
-//!       language u8 (0 sql, 1 plpgsql), volatility u8 ('i', 's', 'v'),
+//!       language u8 (0 sql, 1 plpgsql, 3 internal), volatility u8 ('i', 's', 'v'),
 //!       strict u8, arg_count u8, per argument: name, type OID u32, typmod
 //!       i32; return type OID u32 (2278 void, 2279 trigger), return typmod
 //!       i32, body text, optional owner OID u32, and optional EXECUTE ACL
@@ -168,6 +168,92 @@ pub const Reader = struct {
         return self.position == self.bytes.len;
     }
 };
+
+/// Routine.language of LANGUAGE internal (B11 wave 6; 0 sql, 1 plpgsql).
+pub const internal_language: u8 = 3;
+
+/// LANGUAGE internal symbols (PostgreSQL's fmgr_builtins names, as
+/// pg_proc.prosrc spells them) and the SQL body each runs as here:
+/// the routine's arguments are $1, $2, .... A symbol not listed is
+/// 42883 at CREATE. PostgreSQL does not check the signature against
+/// the C function's; here the body is bound with the routine's own
+/// parameter types.
+const Internal = struct { symbol: []const u8, body: []const u8 };
+/// Operators of int2 / int4 / int8 / float4 / float8 (`int4pl`).
+const internal_operators = [_]Internal{
+    .{ .symbol = "pl", .body = "SELECT $1 + $2" },     .{ .symbol = "mi", .body = "SELECT $1 - $2" },
+    .{ .symbol = "mul", .body = "SELECT $1 * $2" },    .{ .symbol = "div", .body = "SELECT $1 / $2" },
+    .{ .symbol = "mod", .body = "SELECT $1 % $2" },    .{ .symbol = "eq", .body = "SELECT $1 = $2" },
+    .{ .symbol = "ne", .body = "SELECT $1 <> $2" },    .{ .symbol = "lt", .body = "SELECT $1 < $2" },
+    .{ .symbol = "le", .body = "SELECT $1 <= $2" },    .{ .symbol = "gt", .body = "SELECT $1 > $2" },
+    .{ .symbol = "ge", .body = "SELECT $1 >= $2" },    .{ .symbol = "abs", .body = "SELECT abs($1)" },
+    .{ .symbol = "um", .body = "SELECT -$1" },         .{ .symbol = "larger", .body = "SELECT greatest($1, $2)" },
+    .{ .symbol = "smaller", .body = "SELECT least($1, $2)" },
+};
+const internal_routines = [_]Internal{
+    .{ .symbol = "numeric_add", .body = "SELECT $1 + $2" }, .{ .symbol = "numeric_sub", .body = "SELECT $1 - $2" },
+    .{ .symbol = "numeric_mul", .body = "SELECT $1 * $2" }, .{ .symbol = "numeric_div", .body = "SELECT $1 / $2" },
+    .{ .symbol = "numeric_mod", .body = "SELECT $1 % $2" }, .{ .symbol = "numeric_eq", .body = "SELECT $1 = $2" },
+    .{ .symbol = "numeric_ne", .body = "SELECT $1 <> $2" }, .{ .symbol = "numeric_lt", .body = "SELECT $1 < $2" },
+    .{ .symbol = "numeric_le", .body = "SELECT $1 <= $2" }, .{ .symbol = "numeric_gt", .body = "SELECT $1 > $2" },
+    .{ .symbol = "numeric_ge", .body = "SELECT $1 >= $2" }, .{ .symbol = "numeric_abs", .body = "SELECT abs($1)" },
+    .{ .symbol = "numeric_uminus", .body = "SELECT -$1" },  .{ .symbol = "numeric_larger", .body = "SELECT greatest($1, $2)" },
+    .{ .symbol = "numeric_smaller", .body = "SELECT least($1, $2)" },
+    .{ .symbol = "texteq", .body = "SELECT $1 = $2" },          .{ .symbol = "textne", .body = "SELECT $1 <> $2" },
+    .{ .symbol = "booleq", .body = "SELECT $1 = $2" },          .{ .symbol = "boolne", .body = "SELECT $1 <> $2" },
+    .{ .symbol = "text_lt", .body = "SELECT $1 < $2" },         .{ .symbol = "text_le", .body = "SELECT $1 <= $2" },
+    .{ .symbol = "text_gt", .body = "SELECT $1 > $2" },         .{ .symbol = "text_ge", .body = "SELECT $1 >= $2" },
+    .{ .symbol = "int4and", .body = "SELECT $1 & $2" },         .{ .symbol = "int4or", .body = "SELECT $1 | $2" },
+    .{ .symbol = "int4xor", .body = "SELECT $1 # $2" },         .{ .symbol = "int4not", .body = "SELECT ~$1" },
+    .{ .symbol = "int4shl", .body = "SELECT $1 << $2" },        .{ .symbol = "int4shr", .body = "SELECT $1 >> $2" },
+    .{ .symbol = "int4inc", .body = "SELECT $1 + 1" },          .{ .symbol = "int8inc", .body = "SELECT $1 + 1" },
+    .{ .symbol = "numeric_sqrt", .body = "SELECT sqrt($1)" },   .{ .symbol = "dsqrt", .body = "SELECT sqrt($1)" },
+    .{ .symbol = "numeric_power", .body = "SELECT power($1, $2)" }, .{ .symbol = "dpow", .body = "SELECT power($1, $2)" },
+    .{ .symbol = "numeric_round", .body = "SELECT round($1, $2)" }, .{ .symbol = "dround", .body = "SELECT round($1)" },
+    .{ .symbol = "numeric_trunc", .body = "SELECT trunc($1, $2)" }, .{ .symbol = "dtrunc", .body = "SELECT trunc($1)" },
+    .{ .symbol = "numeric_ceil", .body = "SELECT ceil($1)" },   .{ .symbol = "dceil", .body = "SELECT ceil($1)" },
+    .{ .symbol = "numeric_floor", .body = "SELECT floor($1)" }, .{ .symbol = "dfloor", .body = "SELECT floor($1)" },
+    .{ .symbol = "drandom", .body = "SELECT random()" },
+    .{ .symbol = "i4tod", .body = "SELECT $1::float8" },        .{ .symbol = "int4_numeric", .body = "SELECT $1::numeric" },
+    .{ .symbol = "int4_bool", .body = "SELECT $1::boolean" },   .{ .symbol = "bool_int4", .body = "SELECT $1::int4" },
+    .{ .symbol = "text_name", .body = "SELECT $1::name" },      .{ .symbol = "name_text", .body = "SELECT $1::text" },
+    .{ .symbol = "text_larger", .body = "SELECT greatest($1, $2)" }, .{ .symbol = "text_smaller", .body = "SELECT least($1, $2)" },
+    .{ .symbol = "btint4cmp", .body = "SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 > $2 THEN 1 ELSE 0 END" },
+    .{ .symbol = "btint8cmp", .body = "SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 > $2 THEN 1 ELSE 0 END" },
+    .{ .symbol = "bttextcmp", .body = "SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 > $2 THEN 1 ELSE 0 END" },
+    .{ .symbol = "textlen", .body = "SELECT length($1)" },      .{ .symbol = "bpcharlen", .body = "SELECT length($1)" },
+    .{ .symbol = "textoctetlen", .body = "SELECT octet_length($1)" }, .{ .symbol = "textcat", .body = "SELECT $1 || $2" },
+    .{ .symbol = "upper", .body = "SELECT upper($1)" },         .{ .symbol = "lower", .body = "SELECT lower($1)" },
+    .{ .symbol = "initcap", .body = "SELECT initcap($1)" },     .{ .symbol = "btrim", .body = "SELECT btrim($1, $2)" },
+    .{ .symbol = "btrim1", .body = "SELECT btrim($1)" },        .{ .symbol = "ltrim1", .body = "SELECT ltrim($1)" },
+    .{ .symbol = "rtrim1", .body = "SELECT rtrim($1)" },        .{ .symbol = "replace_text", .body = "SELECT replace($1, $2, $3)" },
+    .{ .symbol = "text_substr", .body = "SELECT substr($1, $2, $3)" }, .{ .symbol = "text_substr_no_len", .body = "SELECT substr($1, $2)" },
+    .{ .symbol = "textpos", .body = "SELECT strpos($1, $2)" },  .{ .symbol = "md5_text", .body = "SELECT md5($1)" },
+    .{ .symbol = "text_reverse", .body = "SELECT reverse($1)" }, .{ .symbol = "text_left", .body = "SELECT left($1, $2)" },
+    .{ .symbol = "text_right", .body = "SELECT right($1, $2)" }, .{ .symbol = "lpad", .body = "SELECT lpad($1, $2, $3)" },
+    .{ .symbol = "rpad", .body = "SELECT rpad($1, $2, $3)" },   .{ .symbol = "repeat", .body = "SELECT repeat($1, $2)" },
+    .{ .symbol = "split_part", .body = "SELECT split_part($1, $2, $3)" }, .{ .symbol = "to_hex32", .body = "SELECT to_hex($1)" },
+    .{ .symbol = "ascii", .body = "SELECT ascii($1)" },         .{ .symbol = "chr", .body = "SELECT chr($1)" },
+    .{ .symbol = "quote_ident", .body = "SELECT quote_ident($1)" }, .{ .symbol = "quote_literal", .body = "SELECT quote_literal($1)" },
+    .{ .symbol = "now", .body = "SELECT now()" },               .{ .symbol = "timeofday", .body = "SELECT timeofday()" },
+    .{ .symbol = "statement_timestamp", .body = "SELECT statement_timestamp()" }, .{ .symbol = "clock_timestamp", .body = "SELECT clock_timestamp()" },
+    .{ .symbol = "timestamp_part", .body = "SELECT date_part($1, $2)" }, .{ .symbol = "pg_backend_pid", .body = "SELECT pg_backend_pid()" },
+    .{ .symbol = "pg_typeof", .body = "SELECT pg_typeof($1)" }, .{ .symbol = "current_user", .body = "SELECT current_user" },
+    .{ .symbol = "session_user", .body = "SELECT session_user" }, .{ .symbol = "current_database", .body = "SELECT current_database()" },
+    .{ .symbol = "array_length", .body = "SELECT array_length($1, $2)" }, .{ .symbol = "array_upper", .body = "SELECT array_upper($1, $2)" },
+    .{ .symbol = "array_lower", .body = "SELECT array_lower($1, $2)" }, .{ .symbol = "array_ndims", .body = "SELECT array_ndims($1)" },
+};
+
+/// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
+pub fn internalBody(symbol: []const u8) ?[]const u8 {
+    for (internal_routines) |entry| if (std.mem.eql(u8, entry.symbol, symbol)) return entry.body;
+    inline for (.{ "int2", "int4", "int8", "float4", "float8" }) |prefix| {
+        if (symbol.len > prefix.len and std.mem.eql(u8, symbol[0..prefix.len], prefix)) {
+            for (internal_operators) |entry| if (std.mem.eql(u8, entry.symbol, symbol[prefix.len..])) return entry.body;
+        }
+    }
+    return null;
+}
 
 pub fn Catalog(comptime config: types.Config) type {
     if (config.routines > 255 or config.triggers > 255 or config.rules > 255) @compileError("routine capacities must fit write-set slots");
@@ -1059,7 +1145,7 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p') or out.language > 1 or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p') or (out.language > 1 and out.language != internal_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
             out.strict = strict == 1;
             out.arg_count = count;
@@ -1079,6 +1165,8 @@ pub fn Catalog(comptime config: types.Config) type {
             if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid)) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.return_oid != void_oid and out.return_oid != record_oid) return error.InvalidChangeRecord;
             out.body.len = try readText(&reader, &out.body.bytes);
+            // LANGUAGE internal (B11 wave 6): a known built-in symbol.
+            if (out.language == internal_language and internalBody(out.body.slice()) == null) return error.InvalidChangeRecord;
             if (!reader.finished()) {
                 out.owner = try reader.int(u32);
                 if (out.owner == 0) return error.InvalidChangeRecord;
