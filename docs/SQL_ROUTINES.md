@@ -585,7 +585,8 @@ Not covered (open):
 - `(ROW(1,'a')).*` on a constant row constructor works here where
   PostgreSQL raises XX000.
 - DROP TYPE ... CASCADE over columns, routines or casts (0A000); field
-  assignment in UPDATE (`SET d.body = ...`); `FOR r IN SELECT` loops.
+  assignment in UPDATE (`SET d.body = ...`). (`FOR r IN SELECT` loops:
+  wave 6, routines lane.)
 - S211's probe also creates a domain over NUMERIC(10,2) and a function
   returning it: domains support only integer bases with a comparison CHECK
   (0A000), so that probe stays open although CREATE / DROP CAST pass.
@@ -725,8 +726,8 @@ Not covered (open):
   row of NULLs here, where PostgreSQL gives NULL (its `IS NULL` agrees).
 - `(ROW(1,'a')).*` expands the anonymous record where PostgreSQL raises an
   internal error (XX000), which is not copied.
-- `variable.*` of a PL/pgSQL composite variable, FOR r IN query loops
-  (routines lane) and typed tables (CREATE TABLE OF) are not provided.
+- Typed tables (CREATE TABLE OF) are not provided. (`variable.*` and
+  FOR r IN query loops: the routines lane below.)
 - record_image ordering over jsonb, arrays, ranges and nested records.
 - Composite attributes carry no collation (COLLATE on an ALTER TYPE
   attribute is 0A000).
@@ -785,6 +786,13 @@ committed change record, answers the section's probe like the primary.
   non-array 42804, a slice into a non-array variable 42804, an element
   into an array variable 42804 and n past the dimensions 2202E. EXIT /
   CONTINUE with labels work in every loop.
+- **`variable.*`.** A row-typed or composite PL/pgSQL variable's `r.*`
+  and a trigger's `NEW.*` / `OLD.*` expand to their fields in a select
+  list (SELECT INTO, RETURN QUERY, PERFORM, INSERT ... SELECT, derived
+  tables) and in INSERT VALUES rows, as PostgreSQL expands them. A
+  `record` variable's `r.*` is 42809 (PostgreSQL passes it as an
+  unregistered record type) and a scalar's 42P01. `SELECT t.*` without
+  FROM is 42P01 (only `SELECT *` is 42601).
 - **Queries that lock rows.** `SELECT ... FOR UPDATE / SHARE` in PL/pgSQL
   (SELECT INTO, OPEN, FOR) runs on the row-locking select path as a
   top-level SELECT does (it was 0A000); STRICT gives P0002 / P0003.
@@ -883,8 +891,9 @@ Not covered (open):
 - An OPEN without SCROLL / NO SCROLL is scrollable unless its query has
   no FROM or locks rows (PostgreSQL asks the plan); a FOR loop's portal is
   NO SCROLL.
-- `var.*` expansion of a record variable (in a select list or VALUES)
-  and FOREACH over arrays of composite types.
+- FOREACH over arrays of composite types. `t.*` of a FROM table when a
+  PL/pgSQL variable has the same name reads the table (PostgreSQL's
+  variable_conflict = error makes that 42702).
 
 ## Not covered (open)
 
