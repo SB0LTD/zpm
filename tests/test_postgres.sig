@@ -1855,7 +1855,7 @@ fn storeContracts() !void {
     var sb: StoreSession = .{};
     sa.configureBackendKey(7, 0xdeadbeef);
     const ready = try storeStartup(&sa, &a, "-c statement_timeout=1500");
-    const startup_parameters = parameterStatus(ready, "TimeZone", "UTC") and parameterStatus(ready, "DateStyle", "ISO, MDY") and parameterStatus(ready, "IntervalStyle", "postgres") and parameterStatus(ready, "server_version", "16.0");
+    const startup_parameters = parameterStatus(ready, "TimeZone", "UTC") and parameterStatus(ready, "DateStyle", "ISO, MDY") and parameterStatus(ready, "IntervalStyle", "postgres") and parameterStatus(ready, "server_version", "18.7");
     var frames: Frames = .{ .bytes = ready };
     var saw_key = false;
     while (try frames.next()) |f| if (f.tag == 'K') {

@@ -75,7 +75,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
-pub const server_version = "16.0";
+pub const server_version = "18.7";
 pub const version_text = "PostgreSQL " ++ server_version ++ " on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
     @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
 

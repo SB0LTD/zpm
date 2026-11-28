@@ -46,7 +46,11 @@ pub fn classifyStartup(input: []const u8) StartupFrame {
     if (input.len < @min(size, 8)) return .{ .incomplete = @min(size, 8) };
     if (size < 8) return .{ .protocol_violation = size };
     if (input.len < size) return .{ .incomplete = size };
-    return switch (read32(input[4..8])) {
+    const version = read32(input[4..8]);
+    // Protocol 3.x: a newer minor version is negotiated down to 3.0
+    // (NegotiateProtocolVersion), as PostgreSQL does.
+    if (version >> 16 == 3) return .{ .startup = input[8..size] };
+    return switch (version) {
         startup_version => .{ .startup = input[8..size] },
         ssl_code => if (size == 8) .ssl_request else .{ .protocol_violation = size },
         gss_code => if (size == 8) .gss_request else .{ .protocol_violation = size },
@@ -297,7 +301,7 @@ fn inspectRoutedStartup(payload: []const u8, method: StartupMethod) !StartupAdmi
         } else if (equal(param.key, "database")) {
             if (database != null) return error.ProtocolViolation;
             database = param.value;
-        } else if (equal(param.key, "client_encoding") and !equal(param.value, "UTF8") and !equal(param.value, "UTF-8")) {
+        } else if (equal(param.key, "client_encoding") and !clientEncodingAccepted(param.value)) {
             return error.UnsupportedEncoding;
         }
     }
@@ -536,6 +540,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         startup: bool = false,
+        /// The statement or portal name a failed lookup asked for.
+        missing: Name = .{},
+        /// Bytes of a SCRAM client's startup packet kept in copy.sql until
+        /// it authenticates (its settings then apply; RB-30).
+        deferred_startup: usize = 0,
         failed: bool = false,
         waiting_for_command: bool = false,
         oversize_remaining: usize = 0,
@@ -976,10 +985,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 },
                 .cancel => |key| return .{ .consumed = 16, .close = true, .cancel = key },
                 .startup => |parameters| {
-                    const close = self.handshake(db, parameters, &writer) catch |err| blk: {
+                    const minor: u16 = @truncate(read32(input[4..8]));
+                    const close = self.handshake(db, parameters, minor, &writer) catch |err| blk: {
                         if (has_admission and self.routing()) self.admission.rejected = true;
                         writer.at = 0;
-                        try failure(&writer, sqlstate(err), @errorName(err));
+                        try startupFailure(db, &writer, err);
                         break :blk true;
                     };
                     return .{ .consumed = 8 + parameters.len, .written = writer.at, .close = close };
@@ -992,10 +1002,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.backend_secret = secret;
         }
 
-        fn handshake(self: *Self, db: *DB, payload: []const u8, w: *Writer) !bool {
+        /// Every startup-packet key goes to the store (U-01), which applies
+        /// it as PostgreSQL does or refuses it (FATAL).
+        fn applyStartupParameters(db: *DB, payload: []const u8) !void {
+            if (comptime !@hasDecl(DB, "startupParameter")) return;
+            var params: StartupParameters = .{ .reader = .{ .bytes = payload } };
+            while (try params.next()) |param| try db.startupParameter(param.key, param.value);
+        }
+
+        fn handshake(self: *Self, db: *DB, payload: []const u8, minor: u16, w: *Writer) !bool {
             if (has_admission and self.routing()) {
                 const startup_request = try inspectRoutedStartup(payload, if (self.authentication == null) .trusted else .scram);
                 if (payload.len > routed_startup_capacity) return error.ProtocolViolation;
+                try negotiateProtocol(minor, payload, w);
                 if (self.authentication != null) {
                     @memcpy(self.startupScratch()[0..payload.len], payload);
                     self.admission.len = payload.len;
@@ -1017,14 +1036,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (user != null) return error.ProtocolViolation;
                     user = value;
                 }
-                if (equal(key, "client_encoding") and !equal(value, "UTF8") and !equal(value, "UTF-8")) return error.UnsupportedEncoding;
-                if (@hasDecl(DB, "startupParameter")) try db.startupParameter(key, value);
+                if (equal(key, "client_encoding") and !clientEncodingAccepted(value)) return error.UnsupportedEncoding;
             }
             try r.done();
             if (user == null or user.?.len == 0) return error.UserRequired;
+            try negotiateProtocol(minor, payload, w);
             if (self.authentication != null) {
+                // Settings apply once the client has authenticated (RB-30):
+                // keep the packet until SCRAM completes. Before startup the
+                // COPY statement buffer is unused and holds max_packet bytes.
+                if (@hasDecl(DB, "startupParameter")) {
+                    @memcpy(self.copy.sql[0..payload.len], payload);
+                    self.deferred_startup = payload.len;
+                }
                 try self.offerScram(user.?, w);
-            } else try self.authenticationComplete(db, w);
+            } else {
+                try applyStartupParameters(db, payload);
+                try self.authenticationComplete(db, w);
+            }
             return false;
         }
 
@@ -1047,10 +1076,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.invokeAdmission(db, startup_request) catch |err| {
                 self.admission.rejected = true;
                 if (self.authentication) |*auth| auth.state = .failed;
-                try fatal(w, sqlstate(err), @errorName(err));
+                try startupFailure(db, w, err);
                 return false;
             };
             return true;
+        }
+
+        /// FATAL for a refused startup: the store's description of the
+        /// error (an unknown setting's name, a bad value) when it has one.
+        fn startupFailure(db: *DB, w: *Writer, err: anyerror) !void {
+            if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
+                if (db.errorReport(err)) |report| {
+                    const message = report.text(.message);
+                    if (message.len != 0) return fatal(w, report.sqlstate() orelse sqlstate(err), message);
+                }
+            }
+            return fatal(w, sqlstate(err), startupMessage(err));
         }
 
         fn invokeAdmission(self: *Self, db: *DB, request: StartupAdmission) !void {
@@ -1118,6 +1159,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 try w.u32be(12);
                 try w.append(final);
                 w.end(p);
+                const deferred = self.deferred_startup;
+                self.deferred_startup = 0;
+                if (deferred != 0) applyStartupParameters(db, self.copy.sql[0..deferred]) catch |err| {
+                    // Authenticated: AuthenticationOk, then the FATAL
+                    // (PostgreSQL applies startup options in InitPostgres).
+                    const ok = try w.begin('R');
+                    try w.u32be(0);
+                    w.end(ok);
+                    try startupFailure(db, w, err);
+                    auth.state = .failed;
+                    return true;
+                };
                 try self.authenticationComplete(db, w);
             } else return error.AuthenticationFailed;
             return false;
@@ -1131,7 +1184,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // Every reported setting at startup (design §4.7).
                 try reportParameters(db, w, db.takeParameterChanges());
             } else {
-                try parameter(w, "server_version", "16.0");
+                try parameter(w, "server_version", server_version);
                 try parameter(w, "server_encoding", "UTF8");
                 try parameter(w, "client_encoding", "UTF8");
                 try parameter(w, "DateStyle", "ISO, MDY");
@@ -1153,7 +1206,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const names = DB.reportedParameters();
             for (names, 0..) |name, index| {
                 if (mask & (@as(u16, 1) << @intCast(index)) == 0) continue;
-                var buffer: [64]u8 = undefined;
+                var buffer: [if (@hasDecl(DB, "parameter_value_bytes")) DB.parameter_value_bytes else 64]u8 = undefined;
                 try parameter(w, name, db.parameterValue(index, &buffer));
             }
         }
@@ -1218,6 +1271,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn writeError(self: *Self, db: *DB, w: *Writer, err: anyerror) !void {
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
+            }
+            // A protocol-level statement or portal name the client gave.
+            if (err == error.StatementNotFound or err == error.PortalNotFound) {
+                var text: [160]u8 = undefined;
+                const name = self.missing.slice();
+                const message = if (err == error.PortalNotFound)
+                    std.fmt.bufPrint(&text, "portal \"{s}\" does not exist", .{name}) catch "portal does not exist"
+                else if (name.len == 0) "unnamed prepared statement does not exist" else
+                    std.fmt.bufPrint(&text, "prepared statement \"{s}\" does not exist", .{name}) catch "prepared statement does not exist";
+                return failure(w, sqlstate(err), message);
             }
             // A RAISE with its own SQLSTATE (B11 wave 6, routines lane).
             var raised_state: [5]u8 = undefined;
@@ -1455,6 +1518,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 try self.startCopy(db, command_source, w, null, .{ .source = source, .command_start = span.start });
             } else if (!large) {
                 try self.execute(db, command_source);
+                self.discardProtocolState(null);
                 try self.simpleResult(db, w);
             }
             self.simple_batch.position = boundaries.position;
@@ -1514,6 +1578,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         try largeCompletion(w);
                     } else {
                         try self.execute(db, source);
+                        self.discardProtocolState(null);
                         try self.simpleResult(db, w);
                         try self.command(w, source);
                     }
@@ -1629,15 +1694,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const kind = try r.byte();
                     const name = try r.string();
                     try r.done();
+                    // "It is not an error to issue Close against a
+                    // nonexistent statement or portal name."
                     if (kind == 'S') {
-                        const s = try self.statement(name);
-                        s.live = false;
+                        if (self.statement(name)) |s| {
+                            s.live = false;
+                        } else |_| {}
                     } else if (kind == 'P') {
-                        const p = try self.portal(name);
-                        p.live = false;
-                        if (self.active_portal) |active| if (p == &self.portals[active]) {
-                            self.active_portal = null;
-                        };
+                        if (self.portal(name)) |p| {
+                            p.live = false;
+                            if (self.active_portal) |active| if (p == &self.portals[active]) {
+                                self.active_portal = null;
+                            };
+                        } else |_| {}
                     } else return error.ProtocolViolation;
                     try w.empty('3');
                 },
@@ -1678,7 +1747,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                 }
             };
-            return self.executeMode(db, portal_value.source(), true);
+            try self.executeMode(db, portal_value.source(), true);
+            self.discardProtocolState(portal_value);
         }
 
         fn execute(self: *Self, db: *DB, source: []const u8) !void {
@@ -2249,10 +2319,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn statement(self: *Self, name: []const u8) !*Statement {
             for (&self.statements) |*s| if (s.live and equal(s.name.slice(), name)) return s;
+            self.missing.set(name[0..@min(name.len, self.missing.bytes.len)]) catch {};
             return error.StatementNotFound;
         }
         fn portal(self: *Self, name: []const u8) !*Portal {
             for (&self.portals) |*p| if (p.live and equal(p.name.slice(), name)) return p;
+            self.missing.set(name[0..@min(name.len, self.missing.bytes.len)]) catch {};
             return error.PortalNotFound;
         }
         fn parse(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
@@ -2711,7 +2783,32 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_cast => "CREATE CAST",
                 .drop_cast => "DROP CAST",
                 .alter_type => "ALTER TYPE",
+                else => wireCommand(self.result.command),
+            };
+        }
+
+        /// Command tags added after the table above (B12 wave 7).
+        fn wireCommand(tag: anytype) []const u8 {
+            if (comptime !@hasField(@TypeOf(tag), "discard_all")) return "";
+            return switch (tag) {
+                .discard_all => "DISCARD ALL",
+                .discard_temp => "DISCARD TEMP",
+                .discard_plans => "DISCARD PLANS",
+                .discard_sequences => "DISCARD SEQUENCES",
                 else => "",
+            };
+        }
+
+        /// DISCARD ALL drops the session's protocol-level prepared
+        /// statements and portals too (DropAllPreparedStatements,
+        /// PortalHashTableDeleteAll), except the portal running it.
+        fn discardProtocolState(self: *Self, running: ?*const Portal) void {
+            if (comptime !@hasField(DB.Result, "command")) return;
+            if (comptime !@hasField(@TypeOf(self.result.command), "discard_all")) return;
+            if (self.result.command != .discard_all) return;
+            for (&self.statements) |*s| s.live = false;
+            for (&self.portals) |*p| if (running == null or p != running.?) {
+                p.live = false;
             };
         }
         fn isCommand(completed_command: []const u8, source: []const u8, wanted: []const u8) bool {
@@ -2779,6 +2876,54 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try w.byte(0);
             w.end(p);
         }
+    };
+}
+
+/// The PostgreSQL release whose behaviour this wire implements (U-42).
+pub const server_version = "18.7";
+
+/// The newest protocol minor version (3.0); NegotiateProtocolVersion tells
+/// a client that asked for more, or sent `_pq_.` options, what is spoken.
+fn negotiateProtocol(minor: u16, payload: []const u8, w: *Writer) !void {
+    var options: StartupParameters = .{ .reader = .{ .bytes = payload } };
+    var unknown: u32 = 0;
+    while (try options.next()) |param| {
+        if (std.mem.startsWith(u8, param.key, "_pq_.")) unknown += 1;
+    }
+    if (minor == 0 and unknown == 0) return;
+    const p = try w.begin('v');
+    try w.u32be(startup_version & 0xffff);
+    try w.u32be(unknown);
+    options = .{ .reader = .{ .bytes = payload } };
+    while (try options.next()) |param| {
+        if (std.mem.startsWith(u8, param.key, "_pq_.")) try w.string(param.key);
+    }
+    w.end(p);
+}
+
+/// client_encoding values a startup packet may carry (U-04): UTF8 under
+/// any PostgreSQL spelling (`utf-8`, `'UTF8'`, `unicode` ...) and
+/// SQL_ASCII, after clean_encoding_name (letters and digits, any case).
+pub fn clientEncodingAccepted(value: []const u8) bool {
+    var cleaned: [16]u8 = undefined;
+    var length: usize = 0;
+    for (value) |byte| {
+        const folded = lower(byte);
+        if (!((folded >= 'a' and folded <= 'z') or (folded >= '0' and folded <= '9'))) continue;
+        if (length == cleaned.len) return false;
+        cleaned[length] = folded;
+        length += 1;
+    }
+    const name = cleaned[0..length];
+    return equal(name, "utf8") or equal(name, "unicode") or equal(name, "sqlascii");
+}
+
+/// Startup refusals without a store description.
+fn startupMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.UnsupportedEncoding => "conversion between the requested client_encoding and UTF8 is not supported",
+        error.UserRequired => "no PostgreSQL user name specified in startup packet",
+        else => diagnosticMessage(err),
     };
 }
 

@@ -334,6 +334,10 @@ pub const Config = struct {
     /// statement fails.
     index_key_ops: usize = 16,
     index_key_expressions: usize = 2,
+    /// Parameters of one extended-protocol statement whose types Parse
+    /// infers (B12 wave 7 wire lane; the protocol's own maximum). One
+    /// byte each in the Database; more is ProgramLimitExceeded (54000).
+    protocol_parameters: usize = 65535,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -1540,7 +1544,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 6 (records lane).
     alter_type,
     // B11 wave 6 (domains lane).
-    alter_domain };
+    alter_domain,
+    // B12 wave 7 (wire lane): DISCARD ALL / TEMP / PLANS / SEQUENCES.
+    discard_all, discard_temp, discard_plans, discard_sequences };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

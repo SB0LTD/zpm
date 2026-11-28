@@ -2292,6 +2292,9 @@ pub fn Database(comptime config: Config) type {
         random_state: u64 = 0,
         param_values: [config.statement_parameters]Cell = undefined,
         active_params: ?*const B.Parameters = null,
+        /// Types of an extended-protocol statement's parameters while
+        /// Parse binds it (U-02, wave 7 wire lane).
+        parameter_types: [config.protocol_parameters]Type = undefined,
         statement_implicit: bool = false,
         /// Settings before the running statement's first set_config (a
         /// failed statement restores them).
@@ -14474,11 +14477,13 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const session = self.sequence_session orelse &self.default_sequences;
             if (kind == .lastval) {
-                if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last)) return error.SequenceNotReady;
+                if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last))
+                    return self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
                 // SELECT or USAGE on the sequence (privileges lane).
                 const last = try self.sequenceByOid(session.last);
                 if (self.sequencePrivileges(last, self.session.role, self.seq_snap) & (CO.priv_select | CO.priv_usage) == 0) return self.denied("permission denied for sequence {s}", .{self.seqs[last].name.slice()});
-                return session.currval(session.last) orelse error.SequenceNotReady;
+                return session.currval(session.last) orelse
+                    self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
             }
             if (kind == .regclass) return self.regclassOid(name, called);
             const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByName(name);
@@ -14527,7 +14532,8 @@ pub fn Database(comptime config: Config) type {
                     session.record(seq.oid, out.value, LiveOids{ .db = self });
                     return out.value;
                 },
-                .currval => return session.currval(seq.oid) orelse error.SequenceNotReady,
+                .currval => return session.currval(seq.oid) orelse
+                    self.raiseWith(error.SequenceNotReady).message("currval of sequence \"{s}\" is not yet defined in this session", .{seq.name.slice()}).raise(),
                 .setval => {
                     try Q.set(seq, amount, called);
                     session.forget(seq.oid);
@@ -20853,6 +20859,21 @@ pub fn Database(comptime config: Config) type {
         /// is null outside a transaction block (SET LOCAL then has no
         /// effect, as PostgreSQL warns).
         fn setSetting(self: *Self, slot: ?u16, local: bool, name: []const u8, kind: SettingValueKind, value: []const u8) Error!void {
+            self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
+        }
+
+        /// PostgreSQL's texts for a refused SET (guc.c), unless the
+        /// failure was already described.
+        fn settingFailure(self: *Self, err: Error, name: []const u8, value: []const u8) Error {
+            if (self.messages.active and self.messages.err == err) return err;
+            return switch (err) {
+                error.UndefinedSetting => self.raiseWith(err).message("unrecognized configuration parameter \"{s}\"", .{name}).raise(),
+                error.InvalidSettingValue => self.raiseWith(err).message("invalid value for parameter \"{s}\": \"{s}\"", .{ name, value }).raise(),
+                else => err,
+            };
+        }
+
+        fn setSettingRaw(self: *Self, slot: ?u16, local: bool, name: []const u8, kind: SettingValueKind, value: []const u8) Error!void {
             const which = settingKind(name) orelse {
                 if (self.settings_provider) |provider| {
                     if (try provider.set(provider.context, name, value, local, kind == .default)) return;
@@ -21020,7 +21041,7 @@ pub fn Database(comptime config: Config) type {
         /// SHOW name: one text column named after the setting.
         fn showSetting(self: *Self, slot: ?u16, name: []const u8, result: *Result) Error!void {
             var text: Text = .{};
-            text.len = try self.settingText(slot, name, &text.bytes);
+            text.len = self.settingText(slot, name, &text.bytes) catch |err| return self.settingFailure(err, name, "");
             if (comptime config.external_results) if (result.rows.len == 0) return error.RowCapacity;
             const length = @min(name.len, config.name_bytes);
             result.clear(0);
@@ -21058,15 +21079,18 @@ pub fn Database(comptime config: Config) type {
             return self.setSetting(slot, local, name, kind, value);
         }
 
-        /// Engine settings safe to configure before a connection authenticates.
+        /// An engine setting from the startup packet or its `options`
+        /// (U-01, wave 7 wire lane): applied once the client authenticated,
+        /// as PostgreSQL's process_startup_options, with the value read as
+        /// configuration text (search_path=a,b is two schemas). Roles and
+        /// the running transaction's modes are not startup settings here.
         pub fn sessionStartupSetting(self: *Self, name: []const u8, value: []const u8) Error!bool {
             const setting = settingKind(name) orelse return false;
             switch (setting) {
-                .check_function_bodies, .row_security, .synchronize_seqscans, .restrict_nonsystem_relation_kind, .quote_all_identifiers,
-                .default_transaction_read_only, .default_transaction_deferrable => {},
-                else => return false,
+                .role, .session_authorization, .transaction_isolation, .transaction_read_only, .transaction_deferrable => return false,
+                else => {},
             }
-            try self.setSetting(null, false, name, .string, value);
+            try self.setSetting(null, false, name, .configuration_text, value);
             const state = self.sessionState();
             const bit = settingOriginBit(setting);
             state.values.session_settings &= ~bit;
@@ -21949,7 +21973,8 @@ pub fn Database(comptime config: Config) type {
                     } else {
                         var name: ControlText = .{};
                         try decodeIdent(source, deallocate.name, &name);
-                        const index = state.findPrepared(name.slice()) orelse return error.StatementNotFound;
+                        const index = state.findPrepared(name.slice()) orelse
+                            return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
                         state.prepared[index].used = false;
                     }
                     self.outcome = .{ .command = .deallocate };
@@ -21983,7 +22008,53 @@ pub fn Database(comptime config: Config) type {
                     try self.notify.enqueue(slot, tx.epoch, depth, tx.cid, channel.slice(), payload.slice(), state.pid);
                     self.outcome = .{ .command = .notify };
                 },
+                .discard => |what| try self.discardSession(slot, what, snap),
             }
+        }
+
+        /// DISCARD (U-12, wave 7 wire lane; PostgreSQL's DiscardCommand).
+        /// TEMP drops the session's temporary relations in this
+        /// transaction (the schema stays claimed); SEQUENCES forgets
+        /// currval / lastval and preallocated values; PLANS has no cached
+        /// plan to drop (plans are bound per statement). ALL, outside a
+        /// transaction block only, is CLOSE ALL, SET SESSION AUTHORIZATION
+        /// DEFAULT, RESET ALL, DEALLOCATE ALL, UNLISTEN *, the session's
+        /// advisory locks released, then TEMP and SEQUENCES; the caller
+        /// resets its own settings and protocol-level statements.
+        fn discardSession(self: *Self, slot: u16, what: ast.DiscardTarget, snap: Snapshot) Error!void {
+            const state = self.sessionState();
+            switch (what) {
+                .plans => {},
+                .sequences => self.discardSequences(),
+                .temp => if (state.temp_namespace != 0) try self.dropTemporaryRelations(slot, state.temp_namespace, snap),
+                .all => {
+                    // PreventInTransactionBlock: a top-level statement only.
+                    if (!self.statement_implicit and self.statement_control == null)
+                        return self.raiseWith(error.ActiveSqlTransaction).message("DISCARD ALL cannot run inside a transaction block", .{}).raise();
+                    self.cursors.closeSession(state.id);
+                    try self.resetSettings(slot);
+                    state.values.authorization = 0;
+                    state.values.role = 0;
+                    state.base.authorization = 0;
+                    state.base.role = 0;
+                    for (&state.prepared) |*entry| entry.used = false;
+                    try state.pushListen(.unlisten_all, "", self.txs[slot].userSavepoints());
+                    self.locks.releaseAdvisoryAll(state.id);
+                    if (state.temp_namespace != 0) try self.dropTemporaryRelations(slot, state.temp_namespace, snap);
+                    self.discardSequences();
+                },
+            }
+            self.outcome = .{ .command = switch (what) {
+                .all => .discard_all,
+                .temp => .discard_temp,
+                .plans => .discard_plans,
+                .sequences => .discard_sequences,
+            } };
+        }
+
+        fn discardSequences(self: *Self) void {
+            const session = self.sequence_session orelse &self.default_sequences;
+            session.* = .{};
         }
 
         /// LOCK TABLE: each listed table (and, without ONLY, its
@@ -22246,7 +22317,8 @@ pub fn Database(comptime config: Config) type {
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, command.name, &name);
-            const index = state.findPrepared(name.slice()) orelse return error.StatementNotFound;
+            const index = state.findPrepared(name.slice()) orelse
+                return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
             const prepared = &state.prepared[index];
             // "wrong number of parameters for prepared statement" (42601).
             if (command.count != prepared.count) return error.Syntax;
@@ -22290,7 +22362,7 @@ pub fn Database(comptime config: Config) type {
                 .current_setting => {
                     const length = self.settingText(slot, a, out) catch |err| {
                         if (err == error.UndefinedSetting and flags & 1 != 0) return .{ .null_value = true };
-                        return err;
+                        return self.settingFailure(err, a, "");
                     };
                     return .{ .len = length };
                 },
@@ -28468,6 +28540,27 @@ pub fn Database(comptime config: Config) type {
         /// output columns.
         pub fn describe(self: *Self, source: []const u8, result: *Result) Error!void {
             return self.describeIn(null, source, result);
+        }
+
+        /// Parse analysis of an extended-protocol statement (U-02, wave 7
+        /// wire lane), as PostgreSQL's parse_variable_parameters: `oids`
+        /// holds the client's type OID of each $n, 0 when unspecified; a 0
+        /// takes the type the statement gives the parameter (a comparison,
+        /// an assignment, a cast, a function argument, LIMIT), else text.
+        /// A declared OID this engine has no type for binds as unknown and
+        /// stays as declared. `result` describes the statement's rows.
+        pub fn describeParameters(self: *Self, slot: ?u16, source: []const u8, oids: []u32, result: *Result) Error!void {
+            if (oids.len > self.parameter_types.len) return self.raiseWith(error.ProgramLimitExceeded).message("too many parameters: {d} (at most {d})", .{ oids.len, self.parameter_types.len }).raise();
+            const list = self.parameter_types[0..oids.len];
+            for (oids, list) |oid, *ty| ty.* = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
+            var params: B.Parameters = .{ .count = oids.len, .inferred = list };
+            self.active_params = &params;
+            defer self.active_params = null;
+            try self.describeIn(slot, source, result);
+            for (oids, list) |*oid, ty| {
+                if (oid.* != 0) continue;
+                oid.* = if (ty == .unknown) types.typeOid(.text) else types.typeOid(types.dataTypeOf(ty));
+            }
         }
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {

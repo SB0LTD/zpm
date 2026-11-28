@@ -702,8 +702,8 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                 }
 
-                /// The wire's server_version (16.0) in initdb's format.
-                const dbms_version = "16.00.0000";
+                /// The wire's server_version (18.7) in initdb's format.
+                const dbms_version = "18.07.0000";
 
                 // ---- schemata -----------------------------------------------
 

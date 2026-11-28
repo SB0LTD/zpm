@@ -548,6 +548,174 @@ fn xsdZone(out: *Out, tz_west: i32) void {
     }
 }
 
+/// IntervalStyle (U-05, wave 7 wire lane): EncodeInterval's four styles.
+pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, iso_8601 };
+
+/// interval_out under `style` (EncodeInterval).
+pub fn formatIntervalStyle(value: Interval, style: IntervalStyle, buffer: []u8) []const u8 {
+    return switch (style) {
+        .postgres => formatInterval(value, buffer),
+        .postgres_verbose => formatIntervalVerbose(value, buffer),
+        .sql_standard => formatIntervalSqlStandard(value, buffer),
+        .iso_8601 => formatIntervalIso(value, buffer),
+    };
+}
+
+/// interval2itm: every time field carries the sign of the time part.
+const IntervalFields = struct { year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, fsec: i64 };
+
+fn intervalFields(value: Interval) IntervalFields {
+    const time = value.us;
+    return .{
+        .year = @divTrunc(@as(i64, value.months), 12),
+        .mon = @rem(@as(i64, value.months), 12),
+        .mday = value.days,
+        .hour = @divTrunc(time, usecs_per_hour),
+        .min = @divTrunc(@rem(time, usecs_per_hour), usecs_per_minute),
+        .sec = @divTrunc(@rem(time, usecs_per_minute), usecs_per_second),
+        .fsec = @rem(time, usecs_per_second),
+    };
+}
+
+/// AppendSeconds: |sec| (two digits when `fill`), then |fsec| without
+/// trailing zeros.
+fn appendSeconds(out: *Out, sec: i64, fsec: i64, fill: bool) void {
+    out.number(@abs(sec), if (fill) 2 else 1);
+    if (fsec == 0) return;
+    out.byte('.');
+    var digits: [6]u8 = undefined;
+    var rest: u64 = @abs(fsec);
+    var index: usize = 6;
+    while (index > 0) {
+        index -= 1;
+        digits[index] = @intCast('0' + rest % 10);
+        rest /= 10;
+    }
+    var length: usize = 6;
+    while (length > 0 and digits[length - 1] == '0') length -= 1;
+    out.text(digits[0..length]);
+}
+
+/// IntervalStyle iso_8601: P..Y..M..DT..H..M..S.
+fn formatIntervalIso(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    const f = intervalFields(value);
+    if (f.year == 0 and f.mon == 0 and f.mday == 0 and f.hour == 0 and f.min == 0 and f.sec == 0 and f.fsec == 0) {
+        out.text("PT0S");
+        return out.slice();
+    }
+    out.byte('P');
+    const date_parts = [_]struct { value: i64, unit: u8 }{ .{ .value = f.year, .unit = 'Y' }, .{ .value = f.mon, .unit = 'M' }, .{ .value = f.mday, .unit = 'D' } };
+    for (date_parts) |part| if (part.value != 0) {
+        out.signed(part.value);
+        out.byte(part.unit);
+    };
+    if (f.hour != 0 or f.min != 0 or f.sec != 0 or f.fsec != 0) out.byte('T');
+    const time_parts = [_]struct { value: i64, unit: u8 }{ .{ .value = f.hour, .unit = 'H' }, .{ .value = f.min, .unit = 'M' } };
+    for (time_parts) |part| if (part.value != 0) {
+        out.signed(part.value);
+        out.byte(part.unit);
+    };
+    if (f.sec != 0 or f.fsec != 0) {
+        if (f.sec < 0 or f.fsec < 0) out.byte('-');
+        appendSeconds(&out, f.sec, f.fsec, false);
+        out.byte('S');
+    }
+    return out.slice();
+}
+
+/// IntervalStyle sql_standard: a year-month or day-time literal, or
+/// explicitly signed fields when the value mixes them or signs.
+fn formatIntervalSqlStandard(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    var f = intervalFields(value);
+    const has_negative = f.year < 0 or f.mon < 0 or f.mday < 0 or f.hour < 0 or f.min < 0 or f.sec < 0 or f.fsec < 0;
+    const has_positive = f.year > 0 or f.mon > 0 or f.mday > 0 or f.hour > 0 or f.min > 0 or f.sec > 0 or f.fsec > 0;
+    const has_year_month = f.year != 0 or f.mon != 0;
+    const has_day_time = f.mday != 0 or f.hour != 0 or f.min != 0 or f.sec != 0 or f.fsec != 0;
+    const standard = !(has_negative and has_positive) and !(has_year_month and has_day_time);
+    if (has_negative and standard) {
+        out.byte('-');
+        f = .{ .year = -f.year, .mon = -f.mon, .mday = -f.mday, .hour = -f.hour, .min = -f.min, .sec = -f.sec, .fsec = -f.fsec };
+    }
+    if (!has_negative and !has_positive) {
+        out.byte('0');
+    } else if (!standard) {
+        out.byte(if (f.year < 0 or f.mon < 0) '-' else '+');
+        out.number(@abs(f.year), 1);
+        out.byte('-');
+        out.number(@abs(f.mon), 1);
+        out.byte(' ');
+        out.byte(if (f.mday < 0) '-' else '+');
+        out.number(@abs(f.mday), 1);
+        out.byte(' ');
+        out.byte(if (f.hour < 0 or f.min < 0 or f.sec < 0 or f.fsec < 0) '-' else '+');
+        out.number(@abs(f.hour), 1);
+        out.byte(':');
+        out.number(@abs(f.min), 2);
+        out.byte(':');
+        appendSeconds(&out, f.sec, f.fsec, true);
+    } else if (has_year_month) {
+        out.signed(f.year);
+        out.byte('-');
+        out.signed(f.mon);
+    } else {
+        if (f.mday != 0) {
+            out.signed(f.mday);
+            out.byte(' ');
+        }
+        out.signed(f.hour);
+        out.byte(':');
+        out.number(@abs(f.min), 2);
+        out.byte(':');
+        appendSeconds(&out, f.sec, f.fsec, true);
+    }
+    return out.slice();
+}
+
+/// IntervalStyle postgres_verbose: `@ 1 year 2 mons ... ago`.
+fn formatIntervalVerbose(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    const f = intervalFields(value);
+    var is_zero = true;
+    var is_before = false;
+    out.byte('@');
+    const parts = [_]struct { value: i64, unit: []const u8 }{
+        .{ .value = f.year, .unit = "year" }, .{ .value = f.mon, .unit = "mon" }, .{ .value = f.mday, .unit = "day" },
+        .{ .value = f.hour, .unit = "hour" }, .{ .value = f.min, .unit = "min" },
+    };
+    for (parts) |part| {
+        if (part.value == 0) continue;
+        var shown = part.value;
+        // The first nonzero field decides "ago"; later ones print relative to it.
+        if (is_zero) {
+            is_before = shown < 0;
+            shown = if (shown < 0) -shown else shown;
+        } else if (is_before) shown = -shown;
+        out.byte(' ');
+        out.signed(shown);
+        out.byte(' ');
+        out.text(part.unit);
+        if (shown != 1) out.byte('s');
+        is_zero = false;
+    }
+    if (f.sec != 0 or f.fsec != 0) {
+        out.byte(' ');
+        if (f.sec < 0 or (f.sec == 0 and f.fsec < 0)) {
+            if (is_zero) {
+                is_before = true;
+            } else if (!is_before) out.byte('-');
+        } else if (is_before) out.byte('-');
+        appendSeconds(&out, f.sec, f.fsec, false);
+        out.text(" sec");
+        if (@abs(f.sec) != 1 or f.fsec != 0) out.byte('s');
+        is_zero = false;
+    }
+    if (is_zero) out.text(" 0");
+    if (is_before) out.text(" ago");
+    return out.slice();
+}
+
 /// IntervalStyle postgres (EncodeInterval).
 pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
     var out: Out = .{ .bytes = buffer };

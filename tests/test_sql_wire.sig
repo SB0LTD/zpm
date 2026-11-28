@@ -1,0 +1,462 @@
+//! PostgreSQL drivers and poolers over the wire (B12 wave 7, wire lane).
+//!
+//! Byte-level wire checks over store connections: what mainstream drivers
+//! (libpq, pgJDBC, Npgsql, asyncpg, psycopg, node-postgres, pgx) and
+//! PgBouncer send at startup, during setup and on reset, and how the
+//! server answers. Every exchange reduces to a line of frames:
+//! `R:code`, `S:name=value`, `K`, `Z:status`, `T:name/oid,...`, `;cells`,
+//! `C:tag`, `E:severity:sqlstate:message`, `N:sqlstate:message`,
+//! `v:minor:options`, `t:oids`, and the bare tags `1 2 3 n s I`.
+//! Expectations follow native PostgreSQL 18.7 (database w7_wire).
+const std = @import("std");
+const sql = @import("sql");
+const pg = @import("postgres");
+const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 512,
+    .expr_nodes = 2048, .work_rows = 256, .result_rows = 128, .relations = 8, .subqueries = 32, .ctes = 8,
+    .schemas = 8, .transactions = 8, .predicates = 32, .routines = 16, .catalog_objects = 64, .cursors = 8, .sequences = 8 });
+const Store = @import("db_store").Store(DB);
+const Session = pg.Session(Store.Connection);
+
+var assertions: usize = 0;
+var store: Store = .{};
+var conn: Store.Connection = undefined;
+var wire: Session = undefined;
+var output: [Session.responseCapacity()]u8 = undefined;
+var packet: [70000]u8 = undefined;
+var reduced: [16384]u8 = undefined;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("wire contract failed at assertion {d}\n", .{assertions});
+        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
+        return error.WireContractFailed;
+    }
+}
+
+var failures: usize = 0;
+
+/// A mismatch is reported and counted; main fails at the end, so one run
+/// shows every difference.
+fn expect(got: []const u8, wanted: []const u8) !void {
+    assertions += 1;
+    if (std.mem.eql(u8, got, wanted)) return;
+    failures += 1;
+    std.debug.print("wire mismatch at assertion {d}: got\n  {s}\nwanted\n  {s}\n", .{ assertions, got, wanted });
+}
+
+fn be32(bytes: []const u8) u32 {
+    return (@as(u32, bytes[0]) << 24) | (@as(u32, bytes[1]) << 16) | (@as(u32, bytes[2]) << 8) | bytes[3];
+}
+
+fn be16(bytes: []const u8) u16 {
+    return (@as(u16, bytes[0]) << 8) | bytes[1];
+}
+
+fn put32(bytes: []u8, value: u32) void {
+    bytes[0] = @truncate(value >> 24);
+    bytes[1] = @truncate(value >> 16);
+    bytes[2] = @truncate(value >> 8);
+    bytes[3] = @truncate(value);
+}
+
+/// A frontend message being built in `packet` (several may follow).
+const Builder = struct {
+    at: usize = 0,
+    start: usize = 0,
+
+    fn begin(self: *Builder, tag: u8) void {
+        packet[self.at] = tag;
+        self.start = self.at + 1;
+        self.at += 5;
+    }
+    fn bytes(self: *Builder, value: []const u8) void {
+        @memcpy(packet[self.at..][0..value.len], value);
+        self.at += value.len;
+    }
+    fn string(self: *Builder, value: []const u8) void {
+        self.bytes(value);
+        packet[self.at] = 0;
+        self.at += 1;
+    }
+    fn int16(self: *Builder, value: u16) void {
+        packet[self.at] = @truncate(value >> 8);
+        packet[self.at + 1] = @truncate(value);
+        self.at += 2;
+    }
+    fn int32(self: *Builder, value: u32) void {
+        put32(packet[self.at..][0..4], value);
+        self.at += 4;
+    }
+    fn end(self: *Builder) void {
+        put32(packet[self.start..][0..4], @intCast(self.at - self.start));
+    }
+    fn query(self: *Builder, source: []const u8) void {
+        self.begin('Q');
+        self.string(source);
+        self.end();
+    }
+    /// Parse with the given parameter type OIDs (0: unspecified).
+    fn parse(self: *Builder, name: []const u8, source: []const u8, oids: []const u32) void {
+        self.begin('P');
+        self.string(name);
+        self.string(source);
+        self.int16(@intCast(oids.len));
+        for (oids) |oid| self.int32(oid);
+        self.end();
+    }
+    /// Bind with text parameters (null: NULL) and text results.
+    fn bind(self: *Builder, portal: []const u8, statement: []const u8, values: []const ?[]const u8) void {
+        self.begin('B');
+        self.string(portal);
+        self.string(statement);
+        self.int16(0);
+        self.int16(@intCast(values.len));
+        for (values) |value| {
+            if (value) |text| {
+                self.int32(@intCast(text.len));
+                self.bytes(text);
+            } else self.int32(0xffffffff);
+        }
+        self.int16(0);
+        self.end();
+    }
+    fn describe(self: *Builder, kind: u8, name: []const u8) void {
+        self.begin('D');
+        self.bytes(&.{kind});
+        self.string(name);
+        self.end();
+    }
+    fn execute(self: *Builder, portal: []const u8, rows: u32) void {
+        self.begin('E');
+        self.string(portal);
+        self.int32(rows);
+        self.end();
+    }
+    fn close(self: *Builder, kind: u8, name: []const u8) void {
+        self.begin('C');
+        self.bytes(&.{kind});
+        self.string(name);
+        self.end();
+    }
+    fn sync(self: *Builder) void {
+        self.begin('S');
+        self.end();
+    }
+};
+
+/// Reduces backend frames to one comparable line.
+fn reduce(bytes: []const u8) ![]const u8 {
+    var used: usize = 0;
+    const put = struct {
+        fn call(at: *usize, value: []const u8) void {
+            const n = @min(value.len, reduced.len - at.*);
+            @memcpy(reduced[at.*..][0..n], value[0..n]);
+            at.* += n;
+        }
+    }.call;
+    var at: usize = 0;
+    var digits: [16]u8 = undefined;
+    while (at + 5 <= bytes.len) {
+        const kind = bytes[at];
+        const n = be32(bytes[at + 1 ..][0..4]);
+        if (n < 4 or at + 1 + n > bytes.len) return error.MalformedFrame;
+        const body = bytes[at + 5 .. at + 1 + n];
+        at += 1 + n;
+        if (used != 0) put(&used, " ");
+        switch (kind) {
+            'R' => {
+                put(&used, "R:");
+                put(&used, try std.fmt.bufPrint(&digits, "{d}", .{be32(body[0..4])}));
+            },
+            'S' => {
+                const name_end = std.mem.indexOfScalar(u8, body, 0) orelse return error.MalformedFrame;
+                put(&used, "S:");
+                put(&used, body[0..name_end]);
+                put(&used, "=");
+                put(&used, body[name_end + 1 .. body.len - 1]);
+            },
+            'K' => put(&used, "K"),
+            'Z' => {
+                put(&used, "Z:");
+                put(&used, body[0..1]);
+            },
+            'T' => {
+                put(&used, "T:");
+                var offset: usize = 2;
+                for (0..be16(body[0..2])) |column| {
+                    const end = std.mem.indexOfScalarPos(u8, body, offset, 0) orelse return error.MalformedFrame;
+                    if (column != 0) put(&used, ",");
+                    put(&used, body[offset..end]);
+                    put(&used, "/");
+                    put(&used, try std.fmt.bufPrint(&digits, "{d}", .{be32(body[end + 7 ..][0..4])}));
+                    offset = end + 19;
+                }
+            },
+            'D' => {
+                put(&used, ";");
+                var offset: usize = 2;
+                for (0..be16(body[0..2])) |cell| {
+                    if (cell != 0) put(&used, "|");
+                    const size: i32 = @bitCast(be32(body[offset..][0..4]));
+                    offset += 4;
+                    if (size < 0) put(&used, "\\N") else {
+                        put(&used, body[offset..][0..@intCast(size)]);
+                        offset += @intCast(size);
+                    }
+                }
+            },
+            'C' => {
+                put(&used, "C:");
+                put(&used, body[0 .. body.len - 1]);
+            },
+            'E', 'N' => {
+                put(&used, if (kind == 'E') "E:" else "N:");
+                var severity: []const u8 = "";
+                var code: []const u8 = "";
+                var message: []const u8 = "";
+                var offset: usize = 0;
+                while (offset < body.len and body[offset] != 0) {
+                    const end = std.mem.indexOfScalarPos(u8, body, offset + 1, 0) orelse return error.MalformedFrame;
+                    const value = body[offset + 1 .. end];
+                    switch (body[offset]) {
+                        'S' => severity = value,
+                        'C' => code = value,
+                        'M' => message = value,
+                        else => {},
+                    }
+                    offset = end + 1;
+                }
+                if (kind == 'E') {
+                    put(&used, severity);
+                    put(&used, ":");
+                }
+                put(&used, code);
+                put(&used, ":");
+                put(&used, message);
+            },
+            'v' => {
+                put(&used, "v:");
+                put(&used, try std.fmt.bufPrint(&digits, "{d}", .{be32(body[0..4])}));
+                put(&used, ":");
+                var offset: usize = 8;
+                for (0..be32(body[4..8])) |index| {
+                    const end = std.mem.indexOfScalarPos(u8, body, offset, 0) orelse return error.MalformedFrame;
+                    if (index != 0) put(&used, ",");
+                    put(&used, body[offset..end]);
+                    offset = end + 1;
+                }
+            },
+            't' => {
+                put(&used, "t:");
+                for (0..be16(body[0..2])) |index| {
+                    if (index != 0) put(&used, ",");
+                    put(&used, try std.fmt.bufPrint(&digits, "{d}", .{be32(body[2 + 4 * index ..][0..4])}));
+                }
+            },
+            else => put(&used, &.{kind}),
+        }
+    }
+    return reduced[0..used];
+}
+
+var line_bytes: [16384]u8 = undefined;
+
+/// Sends `packet[0..length]` and reduces the replies (all input consumed).
+fn send(length: usize) ![]const u8 {
+    var consumed: usize = 0;
+    var used: usize = 0;
+    while (consumed < length) {
+        const reply = try wire.handle(&conn, packet[consumed..length], &output);
+        if (reply.consumed == 0 and reply.written == 0) return error.Stalled;
+        consumed += reply.consumed;
+        const part = try reduce(output[0..reply.written]);
+        if (part.len != 0) {
+            if (used != 0) {
+                line_bytes[used] = ' ';
+                used += 1;
+            }
+            @memcpy(line_bytes[used..][0..part.len], part);
+            used += part.len;
+        }
+        if (reply.close) break;
+    }
+    return line_bytes[0..used];
+}
+
+fn query(source: []const u8) ![]const u8 {
+    var b: Builder = .{};
+    b.query(source);
+    return send(b.at);
+}
+
+/// A StartupMessage with `pairs` (protocol 3.`minor`).
+fn startupWith(minor: u16, pairs: []const []const u8) ![]const u8 {
+    conn = .{ .store = &store, .id = 1 };
+    wire = .{};
+    var at: usize = 4;
+    put32(packet[at..], 0x30000 | @as(u32, minor));
+    at += 4;
+    for (pairs) |item| {
+        @memcpy(packet[at..][0..item.len], item);
+        at += item.len;
+        packet[at] = 0;
+        at += 1;
+    }
+    packet[at] = 0;
+    at += 1;
+    put32(packet[0..4], @intCast(at));
+    const reply = try wire.handle(&conn, packet[0..at], &output);
+    try check(reply.consumed == at);
+    return reduce(output[0..reply.written]);
+}
+
+fn startup(pairs: []const []const u8) ![]const u8 {
+    return startupWith(0, pairs);
+}
+
+fn close() void {
+    conn.disconnect();
+}
+
+const default_status = "S:application_name= S:client_encoding=UTF8 S:DateStyle=ISO, MDY S:integer_datetimes=on S:IntervalStyle=postgres S:server_encoding=UTF8 S:server_version=18.7 S:standard_conforming_strings=on S:TimeZone=UTC K Z:I";
+
+/// U-01 / RB-07 / U-04 / U-42: startup-packet settings apply as
+/// PostgreSQL applies them; unknown ones are FATAL 42704.
+fn startupSettings() !void {
+    try expect(try startup(&.{ "user", "app", "database", "w7_wire" }), "R:0 " ++ default_status);
+    try expect(try query("SHOW server_version_num"), "T:server_version_num/25 ;180007 C:SHOW Z:I");
+    close();
+    // pgJDBC: TimeZone, DateStyle, extra_float_digits and currentSchema
+    // (sent as search_path); libpq: PGTZ / PGDATESTYLE; node-postgres:
+    // statement_timeout and lock_timeout.
+    try expect(try startup(&.{ "user", "app", "database", "w7_wire", "client_encoding", "UTF8", "DateStyle", "ISO, DMY", "TimeZone", "EST5EDT",
+        "extra_float_digits", "0", "search_path", "tenant_x,public", "statement_timeout", "5s", "lock_timeout", "250", "application_name", "jdbc",
+        "idle_in_transaction_session_timeout", "1min", "standard_conforming_strings", "on" }),
+        "R:0 S:application_name=jdbc S:client_encoding=UTF8 S:DateStyle=ISO, DMY S:integer_datetimes=on S:IntervalStyle=postgres S:server_encoding=UTF8 S:server_version=18.7 S:standard_conforming_strings=on S:TimeZone=EST5EDT K Z:I");
+    try expect(try query("SHOW search_path"), "T:search_path/25 ;tenant_x, public C:SHOW Z:I");
+    try expect(try query("SHOW statement_timeout"), "T:statement_timeout/25 ;5s C:SHOW Z:I");
+    try expect(try query("SHOW lock_timeout"), "T:lock_timeout/25 ;250ms C:SHOW Z:I");
+    try expect(try query("SHOW idle_in_transaction_session_timeout"), "T:idle_in_transaction_session_timeout/25 ;1min C:SHOW Z:I");
+    try expect(try query("SHOW extra_float_digits"), "T:extra_float_digits/25 ;0 C:SHOW Z:I");
+    try expect(try query("SELECT '2026-11-28'::date::text, 1::float8 / 3, (1::float8 / 3)::text"), "T:text/25,?column?/701,text/25 ;2026-11-28|0.333333333333333|0.333333333333333 C:SELECT 1 Z:I");
+    // currentSchema: an unqualified name resolves in tenant_x.
+    try expect(try query("CREATE SCHEMA tenant_x"), "C:CREATE SCHEMA Z:I");
+    try expect(try query("CREATE TABLE accounts (id int)"), "C:CREATE TABLE Z:I");
+    try expect(try query("SELECT schemaname FROM pg_tables WHERE tablename = 'accounts'"), "T:schemaname/19 ;tenant_x C:SELECT 1 Z:I");
+    // RESET returns to the startup value (PGC_S_CLIENT is the reset value).
+    try expect(try query("SET search_path = public"), "C:SET Z:I");
+    try expect(try query("RESET search_path"), "C:RESET Z:I");
+    try expect(try query("SHOW search_path"), "T:search_path/25 ;tenant_x, public C:SHOW Z:I");
+    close();
+
+    // options: -c and -- items, backslash escapes, '-' in names.
+    try expect(try startup(&.{ "user", "app", "options", "-c search_path=tenant_x --intervalstyle=iso_8601 -cextra-float-digits=2 -c application_name=two\\ words" }),
+        "R:0 S:application_name=two words S:client_encoding=UTF8 S:DateStyle=ISO, MDY S:integer_datetimes=on S:IntervalStyle=iso_8601 S:server_encoding=UTF8 S:server_version=18.7 S:standard_conforming_strings=on S:TimeZone=UTC K Z:I");
+    try expect(try query("SELECT current_schema(), current_setting('extra_float_digits')"), "T:current_schema/19,current_setting/25 ;tenant_x|2 C:SELECT 1 Z:I");
+    close();
+
+    // Unknown parameters are FATAL; placeholders are accepted.
+    try expect(try startup(&.{ "user", "app", "no_such_setting", "1" }), "E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
+    try expect(try startup(&.{ "user", "app", "options", "-c no_such_setting=1" }), "E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
+    try expect(try startup(&.{ "user", "app", "server_version", "9" }), "E:FATAL:55P02:parameter \"server_version\" cannot be changed");
+    try expect(try startup(&.{ "user", "app", "TimeZone", "Nowhere/Zone" }), "E:FATAL:22023:invalid value for parameter \"TimeZone\": \"Nowhere/Zone\"");
+    try expect(try startup(&.{ "user", "app", "replication", "database" }), "E:FATAL:0A000:replication connections are not supported");
+    try expect(try startup(&.{ "user", "app", "replication", "false", "app.tenant", "42" }), "R:0 " ++ default_status);
+    try expect(try query("SELECT current_setting('app.tenant')"), "T:current_setting/25 ;42 C:SELECT 1 Z:I");
+    close();
+
+    // U-04: every spelling of UTF8, and SQL_ASCII (asyncpg sends 'utf-8'
+    // in quotes; Rails `encoding: unicode`).
+    for ([_][]const u8{ "'utf-8'", "utf-8", "unicode", "UTF_8", "utf8" }) |spelling| {
+        try expect(try startup(&.{ "user", "app", "client_encoding", spelling }), "R:0 " ++ default_status);
+        close();
+    }
+    try expect(try startup(&.{ "user", "app", "client_encoding", "SQL_ASCII" }),
+        "R:0 S:application_name= S:client_encoding=SQL_ASCII S:DateStyle=ISO, MDY S:integer_datetimes=on S:IntervalStyle=postgres S:server_encoding=UTF8 S:server_version=18.7 S:standard_conforming_strings=on S:TimeZone=UTC K Z:I");
+    try expect(try query("SET client_encoding = 'utf-8'"), "C:SET S:client_encoding=UTF8 Z:I");
+    try expect(try query("SET client_encoding = unicode"), "C:SET Z:I");
+    try expect(try query("SET client_encoding = latin1"), "E:ERROR:0A000:conversion between LATIN1 and UTF8 is not supported Z:I");
+    try expect(try query("SET client_encoding = nosuch"), "E:ERROR:22023:invalid value for parameter \"client_encoding\": \"nosuch\" Z:I");
+    close();
+    try expect(try startup(&.{ "user", "app", "client_encoding", "LATIN1" }), "E:FATAL:0A000:conversion between the requested client_encoding and UTF8 is not supported");
+
+    // Protocol 3.2 and `_pq_.` options: NegotiateProtocolVersion 3.0.
+    try expect(try startupWith(2, &.{ "user", "app", "_pq_.test_option", "x" }), "v:0:_pq_.test_option R:0 " ++ default_status);
+    close();
+}
+
+/// U-05: IntervalStyle (Rails sets iso_8601 on every connection).
+fn intervalStyles() !void {
+    _ = try startup(&.{ "user", "app" });
+    const values = "SELECT interval '1 year 2 mons 3 days 04:05:06.7', interval '-1 year -2 mons +3 days -04:05:06', interval '0', interval '-0.5 sec', interval '1 mon -1 day'";
+    try expect(try query("SET intervalstyle = iso_8601"), "C:SET S:IntervalStyle=iso_8601 Z:I");
+    try expect(try query("SHOW IntervalStyle"), "T:IntervalStyle/25 ;iso_8601 C:SHOW Z:I");
+    try expect(try query(values), "T:interval/1186,interval/1186,interval/1186,interval/1186,interval/1186 ;P1Y2M3DT4H5M6.7S|P-1Y-2M3DT-4H-5M-6S|PT0S|PT-0.5S|P1M-1D C:SELECT 1 Z:I");
+    try expect(try query("SET intervalstyle = sql_standard"), "C:SET S:IntervalStyle=sql_standard Z:I");
+    try expect(try query(values), "T:interval/1186,interval/1186,interval/1186,interval/1186,interval/1186 ;+1-2 +3 +4:05:06.7|-1-2 +3 -4:05:06|0|-0:00:00.5|+0-1 -1 +0:00:00 C:SELECT 1 Z:I");
+    try expect(try query("SELECT interval '1 year 2 mons', interval '-3 days -04:00:00', interval '1 day'"), "T:interval/1186,interval/1186,interval/1186 ;1-2|-3 4:00:00|1 0:00:00 C:SELECT 1 Z:I");
+    try expect(try query("SET intervalstyle = postgres_verbose"), "C:SET S:IntervalStyle=postgres_verbose Z:I");
+    try expect(try query(values), "T:interval/1186,interval/1186,interval/1186,interval/1186,interval/1186 ;@ 1 year 2 mons 3 days 4 hours 5 mins 6.7 secs|@ 1 year 2 mons -3 days 4 hours 5 mins 6 secs ago|@ 0|@ 0.5 secs ago|@ 1 mon -1 days C:SELECT 1 Z:I");
+    try expect(try query("SELECT interval '00:00:01', interval '-00:00:01', interval '3 days'"), "T:interval/1186,interval/1186,interval/1186 ;@ 1 sec|@ 1 sec ago|@ 3 days C:SELECT 1 Z:I");
+    try expect(try query("SET intervalstyle = bogus"), "E:ERROR:22023:invalid value for parameter \"IntervalStyle\": \"bogus\" Z:I");
+    try expect(try query("RESET intervalstyle"), "C:RESET S:IntervalStyle=postgres Z:I");
+    try expect(try query("SET server_version = '1'"), "E:ERROR:55P02:parameter \"server_version\" cannot be changed Z:I");
+    close();
+}
+
+/// U-12: DISCARD (Npgsql pooled reuse, PgBouncer's server_reset_query).
+fn discard() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("BEGIN"), "C:BEGIN Z:T");
+    try expect(try query("DISCARD ALL"), "E:ERROR:25001:DISCARD ALL cannot run inside a transaction block Z:E");
+    try expect(try query("ROLLBACK"), "C:ROLLBACK Z:I");
+    try expect(try query("CREATE SEQUENCE discard_seq"), "C:CREATE SEQUENCE Z:I");
+    try expect(try query("SELECT nextval('discard_seq')"), "T:nextval/20 ;1 C:SELECT 1 Z:I");
+    try expect(try query("CREATE TEMP TABLE scratch (id int)"), "C:CREATE TABLE Z:I");
+    try expect(try query("PREPARE q AS SELECT 1"), "C:PREPARE Z:I");
+    try expect(try query("SET extra_float_digits = 0"), "C:SET Z:I");
+    try expect(try query("SET application_name = 'pooled'"), "C:SET S:application_name=pooled Z:I");
+    var b: Builder = .{};
+    b.parse("named", "SELECT 2", &.{});
+    b.sync();
+    try expect(try send(b.at), "1 Z:I");
+    try expect(try query("BEGIN; DISCARD TEMP; DISCARD PLANS; DISCARD SEQUENCES; COMMIT"), "C:BEGIN C:DISCARD TEMP C:DISCARD PLANS C:DISCARD SEQUENCES C:COMMIT Z:I");
+    try expect(try query("SELECT count(*) FROM pg_class WHERE relname = 'scratch'"), "T:count/20 ;0 C:SELECT 1 Z:I");
+    try expect(try query("SELECT currval('discard_seq')"), "E:ERROR:55000:currval of sequence \"discard_seq\" is not yet defined in this session Z:I");
+    try expect(try query("DISCARD ALL"), "C:DISCARD ALL S:application_name= Z:I");
+    try expect(try query("EXECUTE q"), "E:ERROR:26000:prepared statement \"q\" does not exist Z:I");
+    try expect(try query("SHOW extra_float_digits"), "T:extra_float_digits/25 ;1 C:SHOW Z:I");
+    b = .{};
+    b.bind("", "named", &.{});
+    b.sync();
+    try expect(try send(b.at), "E:ERROR:26000:prepared statement \"named\" does not exist Z:I");
+    // Extended-protocol DISCARD ALL (Npgsql) at the start of a group.
+    b = .{};
+    b.parse("", "DISCARD ALL", &.{});
+    b.bind("", "", &.{});
+    b.execute("", 0);
+    b.sync();
+    try expect(try send(b.at), "1 2 C:DISCARD ALL Z:I");
+    // Close of a statement or portal that does not exist is not an error.
+    b = .{};
+    b.close('S', "never_prepared");
+    b.close('P', "never_bound");
+    b.sync();
+    try expect(try send(b.at), "3 3 Z:I");
+    close();
+}
+
+pub fn main(init: std.process.Init) !void {
+    store.wall_clock = null;
+    try startupSettings();
+    try intervalStyles();
+    try discard();
+    if (failures != 0) {
+        std.debug.print("{d} wire mismatches\n", .{failures});
+        return error.WireContractFailed;
+    }
+    var report: [256]u8 = undefined;
+    const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"sql-wire\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
+    try std.Io.File.stdout().writeStreamingAll(init.io, line);
+}
