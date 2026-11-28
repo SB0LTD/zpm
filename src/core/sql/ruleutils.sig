@@ -170,6 +170,12 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
             try out.number(typmod);
             return out.add(if (oid == R.TIMESTAMP or oid == R.TIME) ") without time zone" else ") with time zone");
         },
+        R.INTERVAL => if (typmod >= 0) {
+            // intervaltypmodout: "interval year to month", "interval(3)".
+            var qualifier: [64]u8 = undefined;
+            try out.add("interval");
+            return out.add(@import("interval_text.sig").typmodText(@intCast(typmod), &qualifier));
+        },
         R.BIT, R.VARBIT => if (typmod > 0) {
             try out.add(if (oid == R.BIT) "bit(" else "bit varying(");
             try out.number(typmod);
@@ -859,12 +865,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (n.func == .current_database or n.func == .current_schema or n.func == .current_user or n.func == .session_user) return R.NAME;
             if (n.func != .none) return null;
             const name = self.ident(n.name);
-            if (n.qualifier.len != 0) return null;
-            const raw = n.name.span.slice(self.source);
-            // Only the keyword forms (no parentheses) reach here bare.
-            const end = n.name.span.start + n.name.span.len;
-            if (end < self.source.len and self.source[end] == '(') return null;
-            _ = raw;
+            if (n.qualifier.len != 0 or n.name.quoted) return null;
+            // The parser takes CURRENT_TIME[(p)] and friends as bare names.
             if (types.same(name.slice(), "current_date")) return R.DATE;
             if (types.same(name.slice(), "current_timestamp")) return R.TIMESTAMPTZ;
             if (types.same(name.slice(), "localtimestamp")) return R.TIMESTAMP;
@@ -876,6 +878,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn function(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             if (self.valueFunction(n)) |oid| {
+                // `column` keeps the written precision (plus one).
+                n.column = if (n.typmod >= 0) @intCast(n.typmod + 1) else 0;
                 n.integer = 1;
                 return setType(n, oid, -1);
             }
@@ -1358,6 +1362,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             else => "CURRENT_TIME",
                         },
                     });
+                    if (n.column != 0) {
+                        try self.out.byte('(');
+                        try self.out.number(@as(i64, n.column) - 1);
+                        try self.out.byte(')');
+                    }
                     return;
                 }
                 switch (n.func) {
@@ -1954,6 +1963,82 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = owner.old_new };
             try printer.expr(root, false);
+        }
+
+        /// A rule action `INSERT INTO t [(columns)] VALUES (...)` over the
+        /// rule's OLD / NEW (get_insert_query_def): every target column
+        /// listed, each value coerced to its column.
+        pub fn ruleInsert(env: *const Env, pool: *Ast.Pool, source: []const u8, insert: *const Ast.Insert, owner: Owner, flags: Flags, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            if (insert.source != .values or insert.row_count != 1 or insert.conflict != null or insert.returning.count != 0 or insert.overriding != .none) return error.UnsupportedStatement;
+            var target: Relation = .{};
+            const schema = if (insert.schema) |qualifier| self.ident(qualifier) else Name{};
+            if (!env.relation(env.ptr, if (insert.schema != null) schema.slice() else null, self.ident(insert.table).slice(), &target)) return error.UnsupportedStatement;
+            var scope: Scope = .{};
+            var old: Rte = .{ .kind = .old, .relation = owner.relation, .width = owner.relation.width };
+            old.refname.len = 3;
+            @memcpy(old.refname.bytes[0..3], "old");
+            var new: Rte = old;
+            new.kind = .new;
+            @memcpy(new.refname.bytes[0..3], "new");
+            try addRte(&scope, old);
+            try addRte(&scope, new);
+            // The target columns, by name or position.
+            var columns: [config.columns]usize = undefined;
+            var count: usize = 0;
+            var item = self.node(insert.rows).b;
+            while (item != none) : (item = self.node(item).next) {
+                if (count == columns.len) return error.UnsupportedStatement;
+                if (insert.explicit_columns) {
+                    if (count >= insert.column_count) return error.UnsupportedStatement;
+                    const wanted = self.ident(insert.columns[count]);
+                    var scratch: Name = .{};
+                    var found: ?usize = null;
+                    for (0..target.width) |position| {
+                        const rte: Rte = .{ .relation = target, .width = target.width };
+                        if (types.same(self.rteColumn(&rte, position, &scratch).name, wanted.slice())) found = position;
+                    }
+                    columns[count] = found orelse return error.UnsupportedStatement;
+                } else {
+                    if (count >= target.width) return error.UnsupportedStatement;
+                    columns[count] = count;
+                }
+                count += 1;
+            }
+            var slot: *u16 = &self.node(insert.rows).b;
+            var position: usize = 0;
+            while (slot.* != none) : (position += 1) {
+                try self.expr(&scope, slot.*);
+                const column = env.column(env.ptr, &target, columns[position]);
+                try self.coerceAs(slot, column.oid, column.typmod, true);
+                slot = &self.node(slot.*).next;
+            }
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = flags, .scope = &scope, .varprefix = true };
+            if (flags.indent) {
+                printer.indent += indent_std;
+                try out.byte(' ');
+            }
+            try out.add("INSERT INTO ");
+            if (!target.visible) {
+                try printer.quote(target.schema);
+                try out.byte('.');
+            }
+            try printer.quote(target.name);
+            try out.add(" (");
+            for (columns[0..count], 0..) |column, index| {
+                if (index != 0) try out.add(", ");
+                try printer.quote(env.column(env.ptr, &target, column).name);
+            }
+            try out.byte(')');
+            try printer.keyword("VALUES (", -indent_std, indent_std, 2);
+            item = self.node(insert.rows).b;
+            var first = true;
+            while (item != none) : (item = self.node(item).next) {
+                if (!first) try out.add(", ");
+                first = false;
+                try printer.expr(item, false);
+            }
+            try out.byte(')');
         }
 
         /// The result type of expression `source` over `owner` (an index

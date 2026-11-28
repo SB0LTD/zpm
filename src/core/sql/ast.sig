@@ -248,8 +248,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
     // Temporary schemas (B11 wave 5, F531; Database session hook).
     pg_my_temp_schema, pg_is_other_temp_schema,
-    // pg_type_is_visible(oid) (B11 wave 6, catalog lane).
-    pg_type_is_visible };
+    // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
+    // catalog lane).
+    pg_type_is_visible, pg_get_functiondef };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -387,7 +388,7 @@ pub fn strictFunction(func: Func) bool {
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
         .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
-        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,

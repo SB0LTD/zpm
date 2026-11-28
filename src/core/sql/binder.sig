@@ -2307,6 +2307,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "shobj_description", .func = .shobj_description },
                 .{ .name = "pg_get_userbyid", .func = .pg_get_userbyid },
                 .{ .name = "pg_get_function_arguments", .func = .pg_get_function_arguments },
+                .{ .name = "pg_get_functiondef", .func = .pg_get_functiondef },
                 .{ .name = "pg_get_function_identity_arguments", .func = .pg_get_function_identity_arguments },
                 .{ .name = "pg_get_function_result", .func = .pg_get_function_result },
                 .{ .name = "pg_get_function_sqlbody", .func = .pg_get_function_sqlbody },
@@ -3618,7 +3619,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &[_]ast.Type{.oid}, .text, true);
                     n.constant = false;
                 },
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody => {
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, .text, true);
                     n.constant = false;

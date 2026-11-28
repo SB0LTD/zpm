@@ -1662,11 +1662,21 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_get_function_arguments => .function_arguments,
                 .pg_get_function_identity_arguments => .function_identity_arguments,
                 .pg_get_function_result => .function_result,
+                .pg_get_functiondef => .function_definition,
                 else => .function_sqlbody,
             };
             const oid = @import("std").math.cast(u32, first.integer) orelse return error.NumericValueOutOfRange;
             var buffer: [config.text_bytes]u8 = undefined;
-            const used = try get_text(hook.ptr, kind, oid, 0, 0, &buffer) orelse return .null_value;
+            const used = (get_text(hook.ptr, kind, oid, 0, 0, &buffer) catch |err| {
+                // A definition wider than a cell goes to the value region.
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const wide = (get_text(hook.ptr, kind, oid, 0, 0, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                region.used += wide;
+                return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
+            }) orelse return .null_value;
             return textCell(buffer[0..used]);
         }
 
@@ -1818,7 +1828,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody => return functionCatalogValue(ctx, n),
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,

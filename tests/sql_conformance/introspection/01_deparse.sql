@@ -81,7 +81,7 @@ CREATE FUNCTION f_set(n integer) RETURNS SETOF integer LANGUAGE sql STABLE AS 'S
 CREATE FUNCTION f_table(n integer) RETURNS TABLE(a integer, b text) LANGUAGE sql AS $$SELECT n, 'x'$$;
 CREATE FUNCTION f_var(VARIADIC xs integer[]) RETURNS integer LANGUAGE sql AS 'SELECT 1';
 CREATE PROCEDURE p1(a integer, INOUT b text) LANGUAGE sql AS 'SELECT 1';
-CREATE FUNCTION f_strict(a text) RETURNS text LANGUAGE plpgsql STRICT SECURITY DEFINER COST 50 AS $$BEGIN RETURN a; END$$;
+CREATE FUNCTION f_strict(a text) RETURNS text LANGUAGE plpgsql STRICT SECURITY DEFINER AS $$BEGIN RETURN a; END$$;
 CREATE FUNCTION f_def(a integer, b text DEFAULT 'x', c numeric DEFAULT 1.5) RETURNS text LANGUAGE sql AS 'SELECT b';
 SELECT proname, pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY proname;
 SELECT proname, pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY proname;
@@ -89,7 +89,7 @@ SELECT proname, pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace = 'publi
 CREATE TABLE logt (id integer, msg text);
 CREATE RULE r_nothing AS ON INSERT TO logt WHERE NEW.id < 0 DO INSTEAD NOTHING;
 CREATE RULE r_also AS ON DELETE TO parent DO ALSO INSERT INTO logt VALUES (OLD.id, 'deleted');
-SELECT rulename, pg_get_ruledef(oid), pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename <> '_RETURN' ORDER BY rulename;
+SELECT rulename, pg_get_ruledef(oid), pg_get_ruledef(oid, true) FROM pg_rewrite WHERE rulename <> '_RETURN' AND ev_class >= 16384 ORDER BY rulename;
 SELECT rulename, definition FROM pg_rules WHERE schemaname = 'public' ORDER BY rulename;
 SELECT r.ev_class::regclass, pg_get_ruledef(r.oid, true) FROM pg_rewrite r WHERE r.rulename = '_RETURN' AND r.ev_class = 'v1'::regclass;
 

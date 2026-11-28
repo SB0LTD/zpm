@@ -1749,7 +1749,7 @@ pub fn Database(comptime config: Config) type {
                         .nextval,.currval,.setval,.lastval,.identity_next,.lo_create,.lo_creat,.lo_unlink,.lo_from_bytea,.lo_get,.lo_truncate,.lo_truncate64,.lo_import,.lo_export=>return error.UnsupportedStatement,
                         // These catalog lookups use the serialized database hook.
                         .to_regclass,.regclass_in,.regclass_out,.pg_get_serial_sequence,.pg_table_is_visible,.pg_function_is_visible,.pg_type_is_visible,.pg_get_indexdef,.pg_get_constraintdef,.pg_get_triggerdef,.pg_get_viewdef,.pg_partition_ancestors,
-                        .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,
+                        .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
@@ -11178,7 +11178,7 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const snap = self.seq_snap;
             const text: []const u8 = switch (kind) {
-                .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody => return self.functionCatalogText(kind, object, snap, out),
+                .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
@@ -11204,16 +11204,14 @@ pub fn Database(comptime config: Config) type {
             var result: u32 = 0;
             for (catalog_module.builtin_callbacks) |callback| {
                 if (callback.oid != oid) continue;
+                if (kind == .function_definition) return null;
                 args = callback.args;
                 result = callback.result;
                 break;
             } else for (&self.objects.routines) |*routine| {
                 if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
                 if (kind == .function_result and routine.kind == 'p') return null;
-                args = routine.args();
-                names = routine.arg_names[0..routine.arg_count];
-                result = routine.return_oid;
-                break;
+                return self.routineCatalogText(kind, routine, out);
             } else return null;
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             if (kind == .function_result) {
@@ -11228,6 +11226,165 @@ pub fn Database(comptime config: Config) type {
             }
             if (writer.shortened) return error.TextCapacity;
             return writer.len;
+        }
+
+        /// print_function_arguments / print_function_rettype /
+        /// pg_get_functiondef of a user routine (ruleutils.c, B11 wave 6):
+        /// every parameter in declaration order with its mode, name and
+        /// type, input defaults deparsed for the parameter's type.
+        fn routineCatalogText(self: *const Self, kind: value_module.CatalogText, routine: *const RC.Routine, out: []u8) Error!?usize {
+            var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            const procedure = routine.kind == 'p';
+            switch (kind) {
+                .function_arguments => try self.routineArguments(routine, true, &writer),
+                .function_identity_arguments => try self.routineArguments(routine, false, &writer),
+                .function_result => try self.routineResult(routine, &writer),
+                .function_definition => {
+                    writer.add(if (procedure) "CREATE OR REPLACE PROCEDURE " else "CREATE OR REPLACE FUNCTION ");
+                    writer.ident(self.namespaceName(routine.namespace));
+                    writer.add(".");
+                    writer.ident(routine.name.slice());
+                    writer.add("(");
+                    try self.routineArguments(routine, true, &writer);
+                    writer.add(")\n");
+                    if (!procedure) {
+                        writer.add(" RETURNS ");
+                        try self.routineResult(routine, &writer);
+                        writer.add("\n");
+                    }
+                    writer.add(" LANGUAGE ");
+                    writer.add(if (routine.language == 0) "sql" else "plpgsql");
+                    writer.add("\n");
+                    const options = writer.len;
+                    if (routine.volatility == 'i') writer.add(" IMMUTABLE") else if (routine.volatility == 's') writer.add(" STABLE");
+                    if (routine.strict) writer.add(" STRICT");
+                    if (routine.security_definer) writer.add(" SECURITY DEFINER");
+                    if (routine.retset) writer.add(" ROWS 1000");
+                    if (writer.len != options) {
+                        // ROWS 1000 is the default for set-returning functions.
+                        if (routine.retset) writer.len -= " ROWS 1000".len;
+                        if (writer.len != options) writer.add("\n");
+                    }
+                    for (0..routine.setting_count) |index| {
+                        const entry = routine.setting(index);
+                        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                        writer.add(" SET ");
+                        writer.ident(entry[0..eq]);
+                        writer.add(" TO ");
+                        writer.literal(entry[eq + 1 ..]);
+                        writer.add("\n");
+                    }
+                    writer.add("AS ");
+                    const source_text = routine.body.slice();
+                    const tag = if (procedure) "$procedure" else "$function";
+                    var extra: usize = 0;
+                    while (true) : (extra += 1) {
+                        var probe: [32]u8 = undefined;
+                        const delimiter = std.fmt.bufPrint(&probe, "{s}{s}$", .{ tag, "xxxxxxxxxxxxxxxx"[0..@min(extra, 16)] }) catch unreachable;
+                        if (std.mem.indexOf(u8, source_text, delimiter[0 .. delimiter.len - 1]) == null or extra == 16) {
+                            writer.add(delimiter);
+                            writer.add(source_text);
+                            writer.add(delimiter);
+                            break;
+                        }
+                    }
+                    writer.add("\n");
+                },
+                else => return null,
+            }
+            if (writer.shortened) return error.TextCapacity;
+            return writer.len;
+        }
+
+        fn routineArguments(self: *const Self, routine: *const RC.Routine, defaults: bool, writer: *CatalogTextWriter) Error!void {
+            const procedure = routine.kind == 'p';
+            const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
+            var input: usize = 0;
+            var output: usize = 0;
+            var printed: usize = 0;
+            for (0..declared) |position| {
+                const mode: u8 = if (routine.param_count != 0) routine.param_modes[position] else 'i';
+                if (mode == 't') {
+                    output += 1;
+                    continue;
+                }
+                if (printed != 0) writer.add(", ");
+                printed += 1;
+                writer.add(switch (mode) {
+                    'o' => "OUT ",
+                    'b' => "INOUT ",
+                    'v' => "VARIADIC ",
+                    else => if (procedure) "IN " else "",
+                });
+                const is_input = mode != 'o';
+                const name = if (is_input) routine.arg_names[input].slice() else routine.out_names[output].slice();
+                const type_oid = if (is_input) routine.arg_oids[input] else routine.out_oids[output];
+                if (name.len != 0) {
+                    writer.ident(name);
+                    writer.add(" ");
+                }
+                writer.add(try functionTypeName(type_oid));
+                if (is_input) {
+                    if (defaults and input >= routine.arg_count - routine.default_count) {
+                        writer.add(" DEFAULT ");
+                        const source = routine.defaultText(input);
+                        const length = (self.deparseExpressionAlone(source, type_oid, routine.arg_typmods[input], writer.out[writer.len..]) catch {
+                            writer.shortened = true;
+                            return;
+                        }) orelse blk: {
+                            writer.add(source);
+                            break :blk 0;
+                        };
+                        writer.len += length;
+                    }
+                    input += 1;
+                }
+                if (mode == 'o' or mode == 'b') output += 1;
+            }
+        }
+
+        fn routineResult(self: *const Self, routine: *const RC.Routine, writer: *CatalogTextWriter) Error!void {
+            _ = self;
+            var table = false;
+            for (routine.param_modes[0..routine.param_count]) |mode| table = table or mode == 't';
+            if (routine.retset and table) {
+                writer.add("TABLE(");
+                var output: usize = 0;
+                var printed: usize = 0;
+                for (routine.param_modes[0..routine.param_count]) |mode| {
+                    if (mode == 'i' or mode == 'v') continue;
+                    if (mode == 't') {
+                        if (printed != 0) writer.add(", ");
+                        printed += 1;
+                        if (routine.out_names[output].len != 0) {
+                            writer.ident(routine.out_names[output].slice());
+                            writer.add(" ");
+                        }
+                        writer.add(try functionTypeName(routine.out_oids[output]));
+                    }
+                    output += 1;
+                }
+                writer.add(")");
+                return;
+            }
+            if (routine.retset) writer.add("SETOF ");
+            writer.add(try functionTypeName(routine.return_oid));
+        }
+
+        /// A routine parameter's DEFAULT as pg_get_function_arguments shows
+        /// it; null outside the deparser's subset.
+        noinline fn deparseExpressionAlone(self: *const Self, source: []const u8, top: u32, top_typmod: i32, out: []u8) Error!?usize {
+            const pool = @constCast(&self.workspace.nodes);
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const id = P.parseExpression(source, pool) catch return null;
+            const env = self.deparseEnv();
+            var text: ruleutils_module.Out = .{ .buf = out };
+            RU.expression(&env, pool, source, id, .{ .relation = .{} }, top, top_typmod, .{}, &text) catch |err| {
+                if (err == error.TextCapacity) return err;
+                return null;
+            };
+            return text.len;
         }
 
         fn catalogSchemaPath(ptr: *anyopaque, implicit: bool, names: *[value_module.schema_path_names][]const u8) usize {
@@ -14060,6 +14217,33 @@ pub fn Database(comptime config: Config) type {
             return text.len;
         }
 
+        /// A rule's single action, deparsed (an INSERT ... VALUES); null
+        /// for anything else.
+        noinline fn deparseRuleAction(self: *const Self, table: *const S.Table, source: []const u8, pretty: bool, out: []u8) Error!?usize {
+            const pool = @constCast(&self.workspace.nodes);
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            // The nested statement parser (which keeps the running
+            // statement's nodes) ends at a closing parenthesis.
+            var closed: [config.text_bytes + 1]u8 = undefined;
+            if (source.len >= closed.len) return null;
+            @memcpy(closed[0..source.len], source);
+            closed[source.len] = ')';
+            const text_source = closed[0 .. source.len + 1];
+            const parsed = P.parseNested(text_source, 0, pool) catch return null;
+            const insert = switch (parsed) {
+                .insert => |*value| value,
+                else => return null,
+            };
+            const env = self.deparseEnv();
+            var text: ruleutils_module.Out = .{ .buf = out };
+            RU.ruleInsert(&env, pool, text_source, insert, .{ .relation = self.deparseRelationOf(table), .old_new = true }, ruleutils_module.Flags.of(pretty), &text) catch |err| {
+                if (err == error.TextCapacity) return err;
+                return null;
+            };
+            return text.len;
+        }
+
         /// The type of an index expression (indclass, indcollation and
         /// the index attribute); null outside the deparser's subset.
         noinline fn deparseExpressionType(self: *const Self, table: *const S.Table, source: []const u8) ?RU.Column {
@@ -14225,15 +14409,24 @@ pub fn Database(comptime config: Config) type {
             }
             text.ident(table.name.slice());
             if (rule.where.len != 0) {
-                text.add("\n   WHERE (");
-                text.add(rule.where.slice());
-                text.add(")");
+                text.add("\n   WHERE ");
+                if (!self.writeDeparsed(&text, table, rule.where.slice(), ruleutils_types.BOOL, true, pretty)) {
+                    text.add("(");
+                    text.add(rule.where.slice());
+                    text.add(")");
+                }
             }
             if (rule.action.len == 0) {
                 text.add(if (rule.instead) " DO INSTEAD NOTHING;" else " DO NOTHING;");
             } else {
                 // Actions as written (PostgreSQL deparses them).
                 text.add(if (rule.instead) " DO INSTEAD " else " DO ");
+                if (!rule.multiple) if (try self.deparseRuleAction(table, rule.action.slice(), pretty, text.out[text.len..])) |length| {
+                    text.len += length;
+                    text.add(";");
+                    if (text.shortened) return error.TextCapacity;
+                    return text.len;
+                };
                 if (rule.multiple) {
                     text.add("( ");
                     var statements: R.Statements = .{ .source = rule.action.slice() };

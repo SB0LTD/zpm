@@ -156,7 +156,7 @@ pub fn implicitCast(source: u32, target: u32) Method {
 pub fn castMethod(source: u32, target: u32) Method {
     const implicit = implicitCast(source, target);
     if (implicit != .none) return implicit;
-    const function = switch (source) {
+    const by_function = switch (source) {
         NUMERIC => target == INT2 or target == INT4 or target == INT8,
         INT8 => target == INT2 or target == INT4,
         INT4 => target == INT2 or target == BOOL or target == CHAR,
@@ -168,7 +168,7 @@ pub fn castMethod(source: u32, target: u32) Method {
         TIMETZ => target == TIME,
         else => false,
     };
-    return if (function) .function else .binary;
+    return if (by_function) .function else .binary;
 }
 
 /// can_coerce_type for one argument: unknown literals coerce to anything,

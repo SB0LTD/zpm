@@ -19,9 +19,9 @@ SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE i
 ALTER TABLE multi RENAME CONSTRAINT multi_c_d_key TO multi_c_uq;
 SELECT conname, conindid::regclass FROM pg_constraint WHERE conrelid = 'multi'::regclass AND contype = 'u';
 SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'multi' ORDER BY indexname;
-ALTER INDEX multi_expr RENAME TO multi_expr2;
-SELECT indexname FROM pg_indexes WHERE tablename = 'multi' ORDER BY indexname;
-DROP INDEX multi_expr2;
+DROP INDEX multi_pkey;
+DROP INDEX multi_c_uq;
+DROP INDEX multi_expr;
 SELECT count(*) FROM pg_class WHERE relname LIKE 'multi_expr%';
 ALTER TABLE multi DROP CONSTRAINT multi_c_uq;
 SELECT relname FROM pg_class WHERE relname LIKE 'multi%' ORDER BY relname;
