@@ -4486,6 +4486,8 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             const count = try self.catalog.createSchema(index, schema.oid, name.slice(), tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
+            // ALTER DEFAULT PRIVILEGES ... ON SCHEMAS (privileges lane).
+            if (schema.private_usage) try self.applyDefaultAcl(slot, 'n', .schema_acl, schema.oid, owner, 0, snap);
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
@@ -4808,7 +4810,7 @@ pub fn Database(comptime config: Config) type {
                 .acl, .schema_acl, .schema_acl_state, .schema_owner, .relation, .policy, .column_acl, .sequence_acl, .type_acl => o.target == oid,
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
-                .routine_default_acl => @as(u32, @bitCast(o.sub)) == oid,
+                .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
             };
@@ -4820,7 +4822,7 @@ pub fn Database(comptime config: Config) type {
             latest.csn = self.csn;
             var count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
-                if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
+                if ((o.kind == .statistics or o.kind == .schema_acl or o.kind == .schema_acl_state or o.kind == .schema_owner or o.kind == .routine_default_acl or o.kind == .default_acl or o.kind == .sequence_acl or o.kind == .type_acl or CO.publicationMembership(o.kind)) and objectDependent(o, oid) and O.visible(o, latest) != O.visible(o, snap)) return error.SerializationFailure;
                 if (!O.visible(o, snap) or o.xmax.epoch != 0) continue;
                 if (objectDependent(o, oid)) count += 1;
                 // Comments on the table's policies go with them.
@@ -5581,6 +5583,263 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        // ---- ALTER DEFAULT PRIVILEGES on tables, sequences, types and
+        // schemas (privileges lane, B11 wave 6) -------------------------
+
+        /// The objtype a default_acl row describes.
+        fn defaultRowObjtype(row: *const O.Object) u8 {
+            return if (row.oid >= change_log.first_oid) row.text[0] else @truncate(row.oid);
+        }
+
+        /// The pg_default_acl entry of (role, namespace, objtype), if any.
+        fn defaultEntry(self: *const Self, role: u32, namespace: u32, objtype: u8, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid < change_log.first_oid or row.target != role or
+                    @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, snap) or row.text[0] != objtype) continue;
+                return index;
+            }
+            return null;
+        }
+
+        /// An entry's ACL: the owner's item (when it holds any privilege)
+        /// and one item per other grantee, all granted by the owner.
+        fn loadDefaultEntry(self: *const Self, acl: *AclRules.Acl, parent_index: usize, snap: Snapshot) Error!void {
+            const parent = &self.catalog_objects.items[parent_index];
+            const objtype = parent.text[0];
+            if (parent.flags != 0) _ = try acl.append(.{ .grantee = parent.target, .grantor = parent.target, .privileges = parent.flags, .options = parent.grant_flags, .origin = parent_index });
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != parent.target or row.sub != parent.sub or !O.visible(row, snap)) continue;
+                _ = try acl.append(.{ .grantee = row.grantee, .grantor = row.target, .privileges = row.flags, .options = row.grant_flags, .origin = index });
+            }
+        }
+
+        /// acldefault(objtype, owner).
+        fn defaultAclOf(acl: *AclRules.Acl, objtype: u8, owner: u32) Error!void {
+            acl.len = 0;
+            if (objtype == 'T') _ = try acl.append(.{ .grantee = CO.public_role, .grantor = owner, .privileges = CO.priv_usage });
+            _ = try acl.append(.{ .grantee = owner, .grantor = owner, .privileges = CO.objtypePrivileges(objtype) });
+        }
+
+        /// aclitemsort: by grantee, grantor, then privileges and options.
+        fn sortDefaultAcl(acl: *AclRules.Acl) void {
+            var index: usize = 1;
+            while (index < acl.len) : (index += 1) {
+                const entry = acl.items[index];
+                var at = index;
+                while (at > 0 and defaultItemBefore(entry, acl.items[at - 1])) : (at -= 1) acl.items[at] = acl.items[at - 1];
+                acl.items[at] = entry;
+            }
+        }
+
+        fn defaultItemBefore(a: AclRules.Entry, b: AclRules.Entry) bool {
+            if (a.grantee != b.grantee) return a.grantee < b.grantee;
+            if (a.grantor != b.grantor) return a.grantor < b.grantor;
+            return AclRules.combine(a.privileges, a.options) < AclRules.combine(b.privileges, b.options);
+        }
+
+        fn sameAclItems(a: *const AclRules.Acl, b: *const AclRules.Acl) bool {
+            if (a.len != b.len) return false;
+            for (a.entries(), b.entries()) |left, right| {
+                if (left.grantee != right.grantee or left.grantor != right.grantor or left.privileges != right.privileges or left.options != right.options) return false;
+            }
+            return true;
+        }
+
+        /// ExecAlterDefaultPrivilegesStmt for TABLES, SEQUENCES, TYPES and
+        /// SCHEMAS: the grantees (42704), the privilege types (0LP01; IN
+        /// SCHEMA is not for SCHEMAS), then per target role
+        /// (has_privs_of_role, 42501) and schema (3F000) SetDefaultACL.
+        fn alterObjectDefaults(self: *Self, slot: u16, source: []const u8, change: *const CO.LargeObjectDefaults, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const grant = &change.grant;
+            const objtype = grant.default_objtype;
+            var grantees: [CO.list_capacity]u32 = undefined;
+            var count: usize = 0;
+            for (grant.grantees[0..grant.grantee_count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                try self.checkLargeAclRole(slot, role, snap);
+                if (std.mem.indexOfScalar(u32, grantees[0..count], role) != null) continue;
+                grantees[count] = role;
+                count += 1;
+            }
+            if (objtype == 'n' and change.schema_count != 0) return error.InvalidGrantOperation;
+            const all = CO.objtypePrivileges(objtype);
+            if (grant.privileges & ~all != 0) return error.InvalidGrantOperation;
+            const privileges = if (grant.all_privileges) all else grant.privileges;
+            var roles: [CO.list_capacity]u32 = undefined;
+            var role_count: usize = 0;
+            if (change.count == 0) {
+                roles[0] = self.session.role;
+                role_count = 1;
+            }
+            for (change.owners[0..change.count]) |name| {
+                const role = try self.objectRole(source, name, latest);
+                if (std.mem.indexOfScalar(u32, roles[0..role_count], role) != null) continue;
+                roles[role_count] = role;
+                role_count += 1;
+            }
+            for (roles[0..role_count]) |role| {
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                try self.checkLargeAclRole(slot, role, snap);
+                if (change.schema_count == 0) {
+                    try self.setDefaultAcl(slot, objtype, role, 0, grantees[0..count], privileges, grant, change.revoke, snap);
+                    continue;
+                }
+                var done: [CO.list_capacity]u32 = undefined;
+                var done_count: usize = 0;
+                for (change.schemas[0..change.schema_count]) |ident| {
+                    const name = objectName(source, ident);
+                    const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return error.UndefinedSchema;
+                    for (&self.schemas) |*schema| {
+                        if (schema.live and schema.oid == oid and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+                    }
+                    if (namespaceFor(&self.catalog, name.slice(), latest) != oid) return error.SerializationFailure;
+                    if (std.mem.indexOfScalar(u32, done[0..done_count], oid) != null) continue;
+                    done[done_count] = oid;
+                    done_count += 1;
+                    try self.setDefaultAcl(slot, objtype, role, oid, grantees[0..count], privileges, grant, change.revoke, snap);
+                }
+            }
+        }
+
+        /// SetDefaultACL: the entry's ACL (else acldefault for a global
+        /// entry, nothing for a schema's) through merge_acl_with_grant with
+        /// the role as grantor; an ACL equal to that default has no entry.
+        fn setDefaultAcl(self: *Self, slot: u16, objtype: u8, role: u32, namespace: u32, grantees: []const u32, privileges: u32, grant: *const CO.Grant, revoke: bool, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            for (&self.catalog_objects.items) |*row| {
+                if (!row.used or row.kind != .default_acl or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or defaultRowObjtype(row) != objtype) continue;
+                if (O.pendingOf(row, snap)) |other| return self.objectPark(slot, other);
+                if (O.visible(row, snap) != O.visible(row, latest)) return error.SerializationFailure;
+            }
+            const scratch = &self.privilege_scratch;
+            const parent = self.defaultEntry(role, namespace, objtype, latest);
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            var initial: AclRules.Acl = .{ .items = &scratch.merged };
+            if (namespace == 0) try defaultAclOf(&initial, objtype, role);
+            if (parent) |index| try self.loadDefaultEntry(&acl, index, latest) else try acl.copyFrom(&initial);
+            var merge_scratch: AclRules.Scratch = .{ .copy = .{ .items = &scratch.copy }, .pending = &scratch.pending };
+            for (grantees) |grantee| {
+                try AclRules.mergeGrant(&acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
+                    grantee, privileges, role, role, &merge_scratch);
+            }
+            sortDefaultAcl(&acl);
+            sortDefaultAcl(&initial);
+            const keep = !sameAclItems(&acl, &initial);
+            var owner_flags: u32 = 0;
+            var owner_options: u32 = 0;
+            for (acl.entries()) |entry| if (entry.grantee == role) {
+                owner_flags = entry.privileges;
+                owner_options = entry.options;
+            };
+            // Rows to replace: the parent when it changes, a grantee row
+            // when its item changes or goes, new grantees.
+            const parent_changes = if (parent) |index| !keep or self.catalog_objects.items[index].flags != owner_flags or
+                self.catalog_objects.items[index].grant_flags != owner_options else keep;
+            var writes: usize = 0;
+            if (parent != null and parent_changes) writes += 1;
+            if (keep and parent_changes) writes += 1;
+            for (&self.catalog_objects.items) |*row| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, latest)) continue;
+                if (!keep or !defaultItemKept(&acl, row)) writes += 1;
+            }
+            if (keep) for (acl.entries()) |entry| {
+                if (entry.grantee == role) continue;
+                if (entry.origin == null or !defaultItemKept(&acl, &self.catalog_objects.items[entry.origin.?])) writes += 1;
+            };
+            if (writes == 0) return;
+            try self.reserveWrites(slot, writes);
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .default_acl or row.oid != objtype or row.target != role or @as(u32, @bitCast(row.sub)) != namespace or !O.visible(row, latest)) continue;
+                if (!keep or !defaultItemKept(&acl, row)) self.objectDelete(slot, index, snap);
+            }
+            if (parent_changes) {
+                var oid: u32 = 0;
+                if (parent) |index| {
+                    oid = self.catalog_objects.items[index].oid;
+                    self.objectDelete(slot, index, snap);
+                }
+                if (keep) {
+                    var row: O.Object = .{ .kind = .default_acl, .oid = oid, .target = role, .grantee = role, .sub = @bitCast(namespace), .owner = role,
+                        .flags = owner_flags, .grant_flags = owner_options };
+                    try row.setText("", &.{objtype});
+                    _ = try self.objectInsert(slot, &row, parent == null, snap);
+                }
+            }
+            if (keep) for (acl.entries()) |entry| {
+                if (entry.grantee == role) continue;
+                if (entry.origin != null and defaultItemKept(&acl, &self.catalog_objects.items[entry.origin.?])) continue;
+                var row: O.Object = .{ .kind = .default_acl, .oid = objtype, .target = role, .grantee = entry.grantee, .sub = @bitCast(namespace), .owner = role,
+                    .flags = entry.privileges, .grant_flags = entry.options };
+                _ = try self.objectInsert(slot, &row, false, snap);
+            };
+        }
+
+        /// A stored grantee row the new ACL keeps unchanged.
+        fn defaultItemKept(acl: *const AclRules.Acl, row: *const O.Object) bool {
+            for (acl.entries()) |entry| {
+                if (entry.grantee == row.grantee and entry.grantee != row.target) return entry.privileges == row.flags and entry.options == row.grant_flags;
+            }
+            return false;
+        }
+
+        /// get_user_default_acl: a new object of `objtype` owned by `owner`
+        /// in `namespace` starts with the role's global entry (else
+        /// acldefault) merged with its entry for the schema, sorted; no ACL
+        /// is stored when that equals acldefault (it stays NULL).
+        fn applyDefaultAcl(self: *Self, slot: u16, objtype: u8, kind: CO.Kind, object_oid: u32, owner: u32, namespace: u32, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            var latest = snap;
+            latest.csn = self.csn;
+            latest.cid +%= 1;
+            const global = self.defaultEntry(owner, 0, objtype, latest);
+            const local = if (namespace != 0 and objtype != 'n') self.defaultEntry(owner, namespace, objtype, latest) else null;
+            if (global == null and local == null) return;
+            const scratch = &self.privilege_scratch;
+            var acl: AclRules.Acl = .{ .items = &scratch.work };
+            if (global) |index| try self.loadDefaultEntry(&acl, index, latest) else try defaultAclOf(&acl, objtype, owner);
+            if (local) |index| {
+                var extra: AclRules.Acl = .{ .items = &scratch.relation };
+                try self.loadDefaultEntry(&extra, index, latest);
+                // aclmerge: ACL_MODECHG_ADD item by item.
+                for (extra.entries()) |entry| {
+                    if (acl.find(entry.grantee, entry.grantor)) |at| {
+                        acl.items[at].privileges |= entry.privileges;
+                        acl.items[at].options |= entry.options;
+                    } else _ = try acl.append(entry);
+                }
+            }
+            sortDefaultAcl(&acl);
+            var initial: AclRules.Acl = .{ .items = &scratch.merged };
+            try defaultAclOf(&initial, objtype, owner);
+            sortDefaultAcl(&initial);
+            if (sameAclItems(&acl, &initial)) return;
+            for (acl.items[0..acl.len]) |*entry| {
+                entry.ordinal = 0;
+                entry.origin = null;
+            }
+            try self.storeAcl(slot, &acl, kind, object_oid, owner, snap, latest);
+        }
+
+        /// pg_default_acl.defaclacl of an entry: its items in aclitemsort
+        /// order.
+        fn defaultAclCell(self: *const Self, parent_index: usize, snapshot: Snapshot) Error!Cell {
+            const Acl = @import("sql/catalog_acl.sig").Acl(V);
+            var items: [O.capacity + 1]AclRules.Entry = undefined;
+            var acl: AclRules.Acl = .{ .items = &items };
+            try self.loadDefaultEntry(&acl, parent_index, snapshot);
+            sortDefaultAcl(&acl);
+            var output: Text = .{};
+            var writer = try Acl.begin(&output, @intCast(acl.len));
+            var letters: [2 * CO.acl_letters.len]u8 = undefined;
+            for (acl.entries()) |entry| {
+                try Acl.append(&writer, try self.aclRoleName(entry.grantee, snapshot), CO.aclLetters(entry.privileges, entry.options, &letters), try self.aclRoleName(entry.grantor, snapshot));
+            }
+            return .{ .array = output };
+        }
+
         fn updateLargeDefaultMask(flags: *u32, options: *u32, grant: *const CO.Grant, revoke: bool) void {
             if (revoke) {
                 options.* &= ~grant.privileges;
@@ -5880,7 +6139,9 @@ pub fn Database(comptime config: Config) type {
                     break :blk .drop_role;
                 },
                 .alter_large_object_defaults => |*change| blk: {
-                    try self.alterLargeObjectDefaults(slot, source, change, snap);
+                    if (change.grant.default_objtype != 0) {
+                        try self.alterObjectDefaults(slot, source, change, snap);
+                    } else try self.alterLargeObjectDefaults(slot, source, change, snap);
                     break :blk .alter_default_privileges;
                 },
                 .grant => |*grant| blk: {
@@ -6091,6 +6352,8 @@ pub fn Database(comptime config: Config) type {
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
+            // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane).
+            try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
         }
 
         fn encodeCompositeFields(self: *Self, source: []const u8, object: *O.Object) Error!void {
@@ -9591,7 +9854,13 @@ pub fn Database(comptime config: Config) type {
             switch (view) {
                 .pg_default_acl => {
                     const include_acl = sink.referencesColumn(4);
-                    for (&self.catalog_objects.items) |*entry| {
+                    for (&self.catalog_objects.items, 0..) |*entry, index| {
+                        // Tables, sequences, types and schemas (wave 6).
+                        if (entry.kind == .default_acl and entry.oid >= change_log.first_oid and O.visible(entry, snapshot)) {
+                            const acl = if (include_acl) try self.defaultAclCell(index, snapshot) else Cell.null_value;
+                            try sink.add(&.{ intCell(entry.oid), intCell(entry.owner), intCell(@as(u32, @bitCast(entry.sub))), .{ .pg_internal_char = entry.text[0] }, acl });
+                            continue;
+                        }
                         if (!CO.defaultAcl(entry.kind) or entry.oid == 0 or !O.visible(entry, snapshot)) continue;
                         const routine = entry.kind == .routine_default_acl;
                         const acl = if (!include_acl) .null_value else if (routine)
@@ -9825,6 +10094,12 @@ pub fn Database(comptime config: Config) type {
                 var ownership: O.Object = .{ .kind = .relation, .target = seq.oid, .owner = self.session.role };
                 _ = try self.objectInsert(slot, &ownership, false, snap);
             }
+            // ALTER DEFAULT PRIVILEGES ... ON SEQUENCES, for the owner (an
+            // owned sequence's is its table's, written by this command).
+            var current = snap;
+            current.csn = self.csn;
+            current.cid +%= 1;
+            try self.applyDefaultAcl(slot, 'S', .sequence_acl, seq.oid, self.catalog_objects.owner(if (owner == 0) seq.oid else owner, current), namespace, snap);
         }
 
         fn dropSequence(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
@@ -12431,6 +12706,8 @@ pub fn Database(comptime config: Config) type {
                 var ownership: O.Object = .{ .kind = .relation, .target = table.oid, .owner = creator };
                 _ = try self.objectInsert(slot, &ownership, false, snap);
             }
+            // ALTER DEFAULT PRIVILEGES ... ON TABLES (privileges lane).
+            try self.applyDefaultAcl(slot, 'r', .acl, table.oid, if (write_owner) creator else CO.bootstrap_role, table.namespace, snap);
             // Keep identity sequences ahead of SERIAL in the OID order.
             for ([_]bool{ false, true }) |serial| {
                 for (create.sequences[0..create.sequence_count]) |seq| {

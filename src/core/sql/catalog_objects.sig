@@ -547,6 +547,9 @@ pub const Grant = struct {
     cascade: bool = false,
     /// REVOKE INHERIT / SET OPTION FOR role (PostgreSQL 16+).
     revoke_option: RevokeOption = .none,
+    /// ALTER DEFAULT PRIVILEGES ... ON TABLES ('r'), SEQUENCES ('S'),
+    /// TYPES ('T') or SCHEMAS ('n'): pg_default_acl.defaclobjtype.
+    default_objtype: u8 = 0,
 };
 
 pub const RevokeOption = enum(u8) { none, inherit, set };
@@ -1502,7 +1505,7 @@ const Parser = struct {
         out.revoke = try self.take("revoke");
         if (!out.revoke) try self.expect("grant");
         out.grant = try self.grant(out.revoke, true, true);
-        if (out.schema_count != 0 and !out.grant.routine_defaults) return error.InvalidGrantOperation;
+        if (out.schema_count != 0 and !out.grant.routine_defaults and out.grant.default_objtype == 0) return error.InvalidGrantOperation;
         return out;
     }
 
@@ -1566,10 +1569,21 @@ const Parser = struct {
         if (try self.take("on")) {
             out.schema = try self.take("schema");
             out.routine_defaults = defaults and (try self.take("functions") or try self.take("routines"));
-            const large_object = !out.schema and postgres and try self.take("large");
-            if (defaults and !large_object and !out.routine_defaults) return error.UnsupportedStatement;
+            // ALTER DEFAULT PRIVILEGES ... ON TABLES / SEQUENCES / TYPES /
+            // SCHEMAS (privileges lane, wave 6): privilege types are checked
+            // at execution, after the grantees resolve.
+            if (defaults and !out.schema and !out.routine_defaults) {
+                out.default_objtype = if (try self.take("tables")) 'r' else if (try self.take("sequences")) 'S' else if (try self.take("types")) 'T' else if (try self.take("schemas")) 'n' else 0;
+            }
+            const large_object = !out.schema and out.default_objtype == 0 and postgres and try self.take("large");
+            if (defaults and !large_object and !out.routine_defaults and out.default_objtype == 0) return error.UnsupportedStatement;
             if (large_object) try self.expect(if (defaults) "objects" else "object");
-            if (!out.schema and !large_object and !out.routine_defaults) {
+            if (out.default_objtype != 0) {
+                if (out.membership) return error.Syntax;
+                if (!only_privileges and !all) return error.Syntax;
+                out.privileges = privileges;
+                out.all_privileges = all;
+            } else if (!out.schema and !large_object and !out.routine_defaults) {
                 if (postgres and try self.take("sequence")) {
                     out.object = .sequence;
                 } else if (postgres and try self.take("domain")) {
@@ -1593,8 +1607,10 @@ const Parser = struct {
             }
             if (out.schema) out.object = .schema;
             if (!only_privileges and !all) return error.Syntax;
-            if (out.column_count != 0 and (large_object or out.routine_defaults or out.object != .table)) return error.InvalidGrantOperation;
-            if (large_object) {
+            if (out.column_count != 0 and (large_object or out.routine_defaults or out.default_objtype != 0 or out.object != .table)) return error.InvalidGrantOperation;
+            if (out.default_objtype != 0) {
+                // Privileges kept above; no object names follow.
+            } else if (large_object) {
                 if (out.membership) return error.Syntax;
                 if (privileges & ~large_object_privileges != 0) return error.InvalidGrantOperation;
                 out.privileges = if (all) large_object_privileges else privileges;
@@ -1613,7 +1629,7 @@ const Parser = struct {
             } else if (out.object == .table) {
                 _ = try self.take("table");
             }
-            if (!large_object and !out.routine_defaults) {
+            if (!large_object and !out.routine_defaults and out.default_objtype == 0) {
                 // Privilege types are validated per object at execution
                 // (0LP01 after the objects and grantees resolve).
                 out.privileges = privileges;

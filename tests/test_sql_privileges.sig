@@ -294,6 +294,7 @@ const state_probes = [_][]const u8{
     "SELECT datacl::text FROM pg_database",
     "SELECT relname, relowner FROM pg_class WHERE relowner <> 10 ORDER BY relname",
     "SELECT nspname, nspowner FROM pg_namespace ORDER BY nspname",
+    "SELECT oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl::text FROM pg_default_acl ORDER BY oid",
     "SELECT relname, relacl::text FROM pg_class WHERE relacl IS NOT NULL ORDER BY relname",
     "SELECT attrelid, attname, attacl::text FROM pg_attribute WHERE attacl IS NOT NULL ORDER BY attrelid, attnum",
     "SELECT oid, nspname, nspacl::text FROM pg_namespace ORDER BY oid",
@@ -518,6 +519,12 @@ fn craftedRecords() !void {
     try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
     try replayFails(objectRecord(&bytes, 104, 'q', role, 0, 0, role, 2, 0, ""), error.InvalidChangeRecord);
     // A grantee row needs its parent.
+    try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 2, 0, ""), error.ChangeRecordConflict);
+    // One entry per (role, namespace, objtype); an unknown schema.
+    try run("ALTER DEFAULT PRIVILEGES FOR ROLE w5p_r GRANT SELECT ON TABLES TO PUBLIC");
+    const entry = try number("SELECT oid FROM pg_default_acl");
+    try replayFails(objectRecord(&bytes, 104, entry + 1000, role, role, 0, role, 2, 0, "r"), error.ChangeRecordConflict);
+    try replayFails(objectRecord(&bytes, 104, entry + 1000, role, role, 99999, role, 2, 0, "S"), error.ChangeRecordConflict);
     try replayFails(objectRecord(&bytes, 104, 'r', role, 0, 0, role, 2, 0, ""), error.ChangeRecordConflict);
     // Unknown kinds after the lane's range; memberships keyed by grantor.
     try replayFails(objectRecord(&bytes, 105, 0, table, role, 0, 10, 2, 0, ""), error.InvalidChangeRecord);
