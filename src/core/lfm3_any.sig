@@ -87,8 +87,11 @@ pub const Options = struct {
     /// The most positions one attention row reads on the GPU.
     max_span: u32 = 8192,
     /// Tokens one attention launch takes (its scratch: tokens x heads x
-    /// max_span scores).
-    attention_tokens: u32 = 16,
+    /// max_span scores). null: 64 on the RTX 2080 Ti and the interpreter
+    /// (sm_75: a launch of 16 kept too few workgroups in flight to hide
+    /// its loads, and a 64-token call took 44 of each attention kernel),
+    /// else 16.
+    attention_tokens: ?u32 = null,
     /// Reuse the one-token workgroup for prefill, without splitting the
     /// dispatch or changing the model's batch size.
     tiled_attention: bool = true,
@@ -922,7 +925,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             s.act_d = try d.alloc(b * widest / quantized.QK_K * 4, .device);
             s.act_sums = try d.alloc(b * widest / 16 * 2, .device);
             if (plan.attention_layer_count > 0) {
-                const at: u64 = @min(self.options.attention_tokens, self.options.max_batch);
+                const at: u64 = @min(self.attentionTokens(), self.options.max_batch);
                 s.scores = try d.alloc(at * plan.head_count * @as(u64, self.options.max_span) * 4, .device);
                 s.partial = try d.alloc(at * plan.head_count * @as(u64, self.chunks()) * kernels.HEAD_SIZE * 4, .device);
                 const rope_bytes = b * HALF_HEAD * 2 * 4;
@@ -2173,7 +2176,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const heads: u32 = plan.head_count;
             const kv_heads: u32 = ly.kv_head_count;
             const position: u32 = @intCast(c.cpu.position);
-            const at = @min(self.options.attention_tokens, self.options.max_batch);
+            const at = @min(self.attentionTokens(), self.options.max_batch);
             var t0: u32 = r.first;
             while (t0 < r.first + r.count) : (t0 += at) {
                 const tokens = @min(at, r.first + r.count - t0);
@@ -2305,6 +2308,15 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             }
             const gi = best orelse return null;
             return .{ .prog = &progs[gi].?, .groups = @as(u32, 1) << @intCast(gi) };
+        }
+
+        /// Tokens one attention launch takes: Options.attention_tokens.
+        fn attentionTokens(self: *const Self) u32 {
+            if (self.options.attention_tokens) |n| return n;
+            return switch (self.caps.target) {
+                .sm_75, .interp => 64,
+                else => 16,
+            };
         }
 
         /// The fewest tokens a tiled pass takes (0: never): Options.tiled_tokens.
@@ -2482,7 +2494,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             if (plan.feed_forward_size == 0 or plan.feed_forward_size % quantized.QK_K != 0) return error.Unsupported;
             if (plan.queryWidth() % quantized.QK_K != 0) return error.Unsupported;
             if (plan.vocabulary_size == 0 or !plan.output.present()) return error.Unsupported;
-            if (options.max_batch == 0 or options.max_batch > MAX_BATCH or options.attention_tokens == 0 or options.max_run == 0) return error.Unsupported;
+            // (the most launches: the smaller default)
+            const attention_tokens = options.attention_tokens orelse 16;
+            if (options.max_batch == 0 or options.max_batch > MAX_BATCH or attention_tokens == 0 or options.max_run == 0) return error.Unsupported;
             if (options.max_span < kernels.VALUE_CHUNK or options.max_span % kernels.VALUE_CHUNK != 0) return error.Unsupported;
             if (plan.layer_count == 0) return error.Unsupported;
             if (plan.conv_layer_count > 0 and (plan.conv_kernel < kernels.MIN_TAPS or plan.conv_kernel > kernels.MAX_TAPS)) return error.Unsupported;
@@ -2512,8 +2526,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             // (a call of up to WHOLE_TOKENS tokens is one list; a longer
             // pass a list a layer)
             const whole = @min(options.max_batch, WHOLE_TOKENS);
-            if (launchesFor(plan, whole, @min(options.attention_tokens, whole)) > MAX_DISPATCHES) return error.Unsupported;
-            if (options.max_batch > WHOLE_TOKENS and layerLaunchesFor(options.max_batch, options.attention_tokens) > MAX_DISPATCHES) return error.Unsupported;
+            if (launchesFor(plan, whole, @min(attention_tokens, whole)) > MAX_DISPATCHES) return error.Unsupported;
+            if (options.max_batch > WHOLE_TOKENS and layerLaunchesFor(options.max_batch, attention_tokens) > MAX_DISPATCHES) return error.Unsupported;
         }
     };
 }

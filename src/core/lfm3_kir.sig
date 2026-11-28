@@ -3356,8 +3356,54 @@ pub fn attnValues(s: kir.Storage, caps: Caps, hg: u32, tt: u32) Error!kir.Kernel
         // backend's loop branch waits for every load in flight, so one
         // position an iteration waited out a memory round trip each.
         const unroll = valueUnroll(caps, n);
+        // The fast iterations: every row sees all `unroll` positions (each
+        // token's span covers them, no hole), so no clamps, no per-row
+        // tests and no selects, the same adds in the same order. The rest
+        // (a span's ends, a tile's missing tokens, a hole) take the general
+        // iteration below. (Per-row tests kept a predicate a row and
+        // position: more than the RTX's seven, so each was rebuilt from a
+        // register, a 13-cycle wait each, about 9000 cycles an iteration.)
+        var lo_all = tile.rows[0].first;
+        var hi_all = b.umin(R(ce), R(tile.rows[0].last));
+        var all_ok = tile.rows[0].ok;
+        var tr: usize = hg;
+        while (tr < n) : (tr += hg) {
+            lo_all = b.umax(R(lo_all), R(tile.rows[tr].first));
+            hi_all = b.umin(R(hi_all), R(tile.rows[tr].last));
+            all_ok = b.pand(all_ok, tile.rows[tr].ok);
+        }
+        const fast_ok = b.pand(all_ok, b.icmp(.u32, .le, R(b.param(17)), R(b.param(16))));
+        const lo_fast = b.sel(.u32, fast_ok, R(lo_all), U(0xffff_ffff));
+        // each row's scores, less its first position's: + 4 p is position p's
+        var sbase: [MAX_ROWS]V = undefined;
+        for (0..n) |r| sbase[r] = b.sub(R(srow[r]), R(b.shl(R(tile.rows[r].first), 2)));
         b.loop();
         {
+            const fast = b.pand(b.icmp(.u32, .ge, R(p), R(lo_fast)), b.icmp(.u32, .le, R(b.add(R(p), U(unroll - 1))), R(hi_all)));
+            b.if_(fast);
+            {
+                var fv0: [VALUE_UNROLL]V = undefined;
+                var fv1: [VALUE_UNROLL]V = undefined;
+                var fw: [VALUE_UNROLL][MAX_ROWS]V = undefined;
+                const vo = b.add(R(vaddr), R(b.shl(R(p), 8)));
+                for (0..unroll) |u| {
+                    const vw = b.ld(KV, .u32, R(vo), @intCast(u * 256), 5);
+                    fv0[u] = b.half(vw, false);
+                    fv1[u] = b.half(vw, true);
+                }
+                const p4 = b.shl(R(p), 2);
+                for (0..n) |r| {
+                    const wb = b.add(R(sbase[r]), R(p4));
+                    for (0..unroll) |u| fw[u][r] = b.ld(S, .f32, R(wb), @intCast(u * 4), 5);
+                }
+                for (0..unroll) |u| {
+                    for (0..n) |r| {
+                        b.set(acc[r][0], .fadd, .f32, R(acc[r][0]), R(b.fmul(R(fw[u][r]), R(fv0[u]))), NO);
+                        b.set(acc[r][1], .fadd, .f32, R(acc[r][1]), R(b.fmul(R(fw[u][r]), R(fv1[u]))), NO);
+                    }
+                }
+            }
+            b.else_();
             var v0: [VALUE_UNROLL]V = undefined;
             var v1: [VALUE_UNROLL]V = undefined;
             var w: [VALUE_UNROLL][MAX_ROWS]V = undefined;
@@ -3385,6 +3431,7 @@ pub fn attnValues(s: kir.Storage, caps: Caps, hg: u32, tt: u32) Error!kir.Kernel
                     b.set(acc[r][1], .sel, .f32, R(b.fadd(R(acc[r][1]), R(b.fmul(R(w[u][r]), R(v1[u]))))), R(acc[r][1]), R(in[u][r]));
                 }
             }
+            b.endif();
             b.set(p, .iadd, .u32, R(p), U(unroll), NO);
             b.brk(b.icmp(.u32, .gt, R(p), R(ce)));
         }
@@ -4702,6 +4749,9 @@ fn halfOf(bits: u16) f32 {
     return @floatCast(@as(f16, @bitCast(bits)));
 }
 
+/// testAttention also runs the values kernel on this emulated RTX.
+var attention_rtx: ?Rtx.nvidia.chips.Sm = null;
+
 /// lfm3_executor's PrepareTask then AttentionTask,
 /// against prepare, scores, softmax, values and combine.
 /// `sn`: AttnParams' seen, hole_first and hole_end (all 0: causal).
@@ -4832,7 +4882,18 @@ fn testAttention(caps: Caps, heads: u32, kv_heads: u32, context: u32, tokens: u3
     k = try attnSoftmax(testStorage(), caps);
     _ = try runOn(&k, caps, softmaxGroups(ap), &.{sbuf}, &words);
     k = try attnValues(testStorage(), caps, hg, tt);
+    @memset(pbuf, 0);
     _ = try runOn(&k, caps, valueGroups(ap, hg, tt), &.{ T.e[0..kv_bytes], sbuf, pbuf }, &words);
+    if (attention_rtx) |sm| {
+        // the values kernel built for the emulated RTX: the interpreter's partials, bit for bit
+        Rtx.sm = sm;
+        defer Rtx.sm = .sm_120;
+        const rbuf = T.g[512 << 10 ..][0..pbuf.len];
+        @memset(rbuf, 0);
+        var rk = try attnValues(testStorage(), gpu.nvidia_device.emuCapsFor(sm), hg, tt);
+        try runOnRtx(&rk, valueGroups(ap, hg, tt), &.{ T.e[0..kv_bytes], sbuf, rbuf }, &words);
+        try std.testing.expectEqualSlices(u8, pbuf, rbuf);
+    }
     k = try attnCombine(testStorage(), caps);
     _ = try runOn(&k, caps, combineGroups(ap), &.{ pbuf, T.d[0 .. tokens * heads * 4], obuf }, &words);
     const got = f32s(obuf);
@@ -4868,6 +4929,22 @@ test "attention: a launch whose rows all see the same keys (d1's sets), against 
     try std.testing.expect(try testAttention(caps, 4, 2, 1100, 3, 900, 0, 2, 3, .{ 903, 600, 900 }) < 1e-5);
     // the discrete-memory, wide-group caps the RTX has
     try std.testing.expect(try testAttention(caps32(true, 64), 8, 2, 1100, 4, 700, 0, 2, 2, .{ 1000, 0, 0 }) < 1e-5);
+}
+
+test "attention values on the emulated RTX 2080 Ti and 5070: the interpreter's partials to the bit" {
+    defer attention_rtx = null;
+    for ([_]Rtx.nvidia.chips.Sm{ .sm_75, .sm_120 }) |sm| {
+        attention_rtx = sm;
+        // one chunk (its fast iterations and its last, general one): the CPU's bits
+        try std.testing.expect(try testAttention(caps32(false, 32), 8, 2, 300, 3, 37, 0, 4, 2, .{ 0, 0, 0 }) == 0);
+        // several chunks; a sliding window's first positions; decode
+        try std.testing.expect(try testAttention(caps32(true, 64), 4, 2, 1100, 5, 700, 0, 2, 4, .{ 0, 0, 0 }) < 1e-5);
+        try std.testing.expect(try testAttention(caps32(true, 64), 8, 2, 1100, 4, 1050, 64, 4, 2, .{ 0, 0, 0 }) < 1e-5);
+        try std.testing.expect(try testAttention(caps32(true, 64), 8, 2, 1100, 1, 1000, 0, 4, 1, .{ 0, 0, 0 }) < 1e-5);
+        // seen rows: no hole (fast), a hole (general throughout)
+        try std.testing.expect(try testAttention(caps32(false, 32), 8, 2, 300, 5, 0, 0, 4, 2, .{ 40, 0, 0 }) == 0);
+        try std.testing.expect(try testAttention(caps32(false, 32), 4, 2, 1100, 3, 900, 0, 2, 3, .{ 903, 600, 900 }) < 1e-5);
+    }
 }
 
 test "copy: 16-byte words between offsets" {
