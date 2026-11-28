@@ -53,6 +53,24 @@ pub fn allocatable(oid: u32, width: u32) bool {
     return oid < table_type_base and width <= table_type_base - oid;
 }
 
+/// The array type OID over a composite type or row type `typmod` (a
+/// record[] value's typmod), 2287 `_record` for an anonymous record.
+pub fn recordArrayTypeOid(typmod: i32) u32 {
+    if (typmod <= 0) return 2287;
+    const oid: u32 = @intCast(typmod);
+    if (relationOfRowType(oid)) |relation| return arrayTypeOf(relation);
+    // A composite type's array type is the OID after it.
+    return oid + 1;
+}
+
+/// The element type a composite array type OID `oid` names: a table's row
+/// type for its array, else the OID before it (callers check it is a live
+/// composite type).
+pub fn elementOfArrayType(oid: u32) u32 {
+    if (relationOfArrayType(oid)) |relation| return rowTypeOf(relation);
+    return oid - 1;
+}
+
 /// Relation kinds that have a row type (pg_class.reltype != 0).
 pub fn hasRowType(relkind: u8) bool {
     return relkind == 'r' or relkind == 'v' or relkind == 'm' or relkind == 'p' or relkind == 'f';
@@ -61,6 +79,7 @@ pub fn hasRowType(relkind: u8) bool {
 /// The composite field a table column contributes to its row type.
 pub fn columnField(column: anytype) catalog_objects.CompositeField {
     if (column.data_type == .record) return .{ .name = column.name.slice(), .oid = types.recordTypeOid(column.typmod), .typmod = -1 };
+    if (types.elementData(column.data_type) == .record) return .{ .name = column.name.slice(), .oid = recordArrayTypeOid(column.typmod), .typmod = -1 };
     return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
 }
 

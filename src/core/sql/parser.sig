@@ -1168,8 +1168,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (!typeWord(self.current) and !(try self.catalogTypeAhead()) and
                 (self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))) {
                 const named = try self.qualifiedName();
+                const array_of = try self.userArraySuffix();
                 if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = .record, .user_type = named.name, .user_type_schema = named.schema orelse .{} } };
+                var action: Ast.AlterAction = .{ .alter_type = .{ .column = column, .type_name = if (array_of) types.arrayType(.record).? else .record, .user_type = named.name, .user_type_schema = named.schema orelse .{} } };
                 if (try self.takeRaw("using")) {
                     const start = self.tokenStart();
                     _ = try self.expression();
@@ -2799,8 +2800,10 @@ pub fn Parser(comptime config: types.Config) type {
                     // (composite lane); arrays of user types stay open.
                     if (self.tokens.dialect != .postgres) return error.UnsupportedStatement;
                     const named = try self.qualifiedName();
+                    // `name[]`: an array of a composite type (records lane).
+                    const array_of = try self.userArraySuffix();
                     if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-                    column.type_name = .record;
+                    column.type_name = if (array_of) types.arrayType(.record).? else .record;
                     column.user_type = named.name;
                     column.user_type_schema = named.schema orelse .{};
                 } else {
@@ -4928,8 +4931,24 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             const named = try self.qualifiedName();
+            // `name[]` (records lane): `star` marks an array of the user
+            // type; the binder accepts composite types.
+            const array_of = self.tokens.dialect == .postgres and try self.userArraySuffix();
             if (self.isSymbol(.lbracket) or self.isSymbol(.lparen) or self.rawWord("array")) return error.UnsupportedStatement;
-            return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = named.name, .qualifier = named.schema orelse .{} });
+            return self.pool.add(.{ .kind = .cast, .cast_type = .unknown, .a = inner, .name = named.name, .qualifier = named.schema orelse .{}, .star = array_of });
+        }
+
+        /// `[]` / `[n]` after a user type name, repeated (PostgreSQL ignores
+        /// the sizes); whether any was there.
+        fn userArraySuffix(self: *Self) Error!bool {
+            var found = false;
+            while (self.isSymbol(.lbracket)) {
+                try self.advance();
+                if (self.current.kind == .integer) try self.advance();
+                try self.expectSymbol(.rbracket);
+                found = true;
+            }
+            return found;
         }
 
         /// Parses `( expr, ... )` arguments into a list; returns its head.

@@ -1383,6 +1383,13 @@ pub fn Io(comptime config: types.Config) type {
             }
             if ((to == .regtype or to == .regproc) and cell == .text) return parse(to, -1, cell.text.slice(), session);
             if (cell == .array and types.isArray(to)) {
+                // record[] (records lane): elements convert to the composite
+                // type the typmod names (castRecord).
+                if (types.recordArray(to)) {
+                    if (!types.recordArray(from)) return error.CannotCoerce;
+                    if (typmod <= 0) return cell;
+                    return ArrayText.cast(cell.array.slice(), .record, .record, typmod, session);
+                }
                 if (from == to) return applyTypmodExplicit(cell, to, typmod);
                 return ArrayText.cast(cell.array.slice(), types.elementType(from) orelse return error.CannotCoerce, types.elementType(to).?, typmod, session);
             }
@@ -1659,9 +1666,10 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                // Arrays from text by array_in (array -> array is above).
+                // Arrays from text by array_in (array -> array is above); a
+                // record[]'s typmod is its element's composite type.
                 _ => switch (cell) {
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| try parse(to, if (types.recordArray(to)) typmod else -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .bit, .varbit => switch (cell) {

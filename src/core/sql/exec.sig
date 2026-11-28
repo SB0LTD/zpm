@@ -547,6 +547,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// unnest(array [, array ...]) in FROM: the arrays in lockstep,
             /// shorter ones padded with NULL (B11 wave 4: several arrays).
             fn unnestRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                if (p.split_record) return self.unnestRecords(p, ctx);
                 const columns = p.count - @intFromBool(p.ordinality);
                 var readers: [config.columns]V.Arrays.Reader = undefined;
                 var longest: usize = 0;
@@ -568,6 +569,35 @@ pub fn Exec(comptime config: types.Config) type {
                         var element: V.Cell = .null_value;
                         if (!readers[column].next(&element)) element = .null_value;
                         self.work.cells[at + column] = element;
+                    }
+                    if (p.ordinality) self.work.cells[at + columns] = .{ .integer = @as(i64, @intCast(index)) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// unnest of one array of a composite type in FROM (records
+            /// lane): every element's fields are the columns (a NULL
+            /// element: NULLs).
+            fn unnestRecords(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const columns = p.count - @intFromBool(p.ordinality);
+                const slot = try self.cells(1);
+                self.work.cells[slot] = try E.eval(ctx, self.pool.nodes[p.function].b);
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                if (self.work.cells[slot] == .null_value) return self.finish(p, rows);
+                var reader = V.Arrays.Reader.init(self.work.cells[slot].array.slice());
+                var element: V.Cell = undefined;
+                var index: usize = 0;
+                while (reader.next(&element)) : (index += 1) {
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.width);
+                    const target = self.work.cells[at..][0..columns];
+                    @memset(target, .null_value);
+                    if (element == .record) {
+                        var fields = V.Records.Reader.init(element.record.slice());
+                        var field: V.Records.Field = .{};
+                        var column: usize = 0;
+                        while (column < columns and fields.next(&field)) : (column += 1) target[column] = field.cell;
                     }
                     if (p.ordinality) self.work.cells[at + columns] = .{ .integer = @as(i64, @intCast(index)) + 1 };
                     try self.push(&rows, at);

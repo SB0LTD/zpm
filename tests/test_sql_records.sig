@@ -574,6 +574,124 @@ fn limits() !void {
     try expectColumns("SELECT ROW(ROW(1,'a'), 2)::nwrap, (ROW(ROW(1,'a'), 2)::nwrap).p", "row,p", &.{ 0, 1 }, "nwrap,npt", "(\"(1,a)\",2)|(1,a)");
 }
 
+// ---- arrays of composite values ------------------------------------------------
+
+/// Arrays of composite types and table row types: ARRAY[...], array_in /
+/// array_out, columns, subscripts, unnest (one column per field in FROM),
+/// array_agg, comparisons, ANY, array functions, pg_typeof and information_schema.
+fn compositeArrays() !void {
+    try run("CREATE TYPE arr_pt AS (x INT, y TEXT)");
+    try expect("SELECT ARRAY[ROW(1,'a')::arr_pt, ROW(2,'b c')::arr_pt]", "{\"(1,a)\",\"(2,\\\"b c\\\")\"}");
+    try expect("SELECT pg_typeof(ARRAY[ROW(1,'a')::arr_pt])", "arr_pt[]");
+    try expect("SELECT ARRAY[ROW(1,'a')]", "{\"(1,a)\"}");
+    try expect("SELECT pg_typeof(ARRAY[ROW(1,'a')])", "record[]");
+    try expect("SELECT '{\"(1,a)\",\"(2,\\\"b c\\\")\"}'::arr_pt[]", "{\"(1,a)\",\"(2,\\\"b c\\\")\"}");
+    try expect("SELECT ('{\"(1,a)\",\"(2,b)\"}'::arr_pt[])[2]", "(2,b)");
+    try expect("SELECT (('{\"(1,a)\",\"(2,b)\"}'::arr_pt[])[2]).y", "b");
+    try expect("SELECT * FROM unnest('{\"(1,a)\",\"(2,b)\"}'::arr_pt[])", "1|a;2|b");
+    try expect("SELECT unnest('{\"(1,a)\",\"(2,b)\"}'::arr_pt[])", "(1,a);(2,b)");
+    try expect("SELECT * FROM unnest('{\"(1,a)\",\"(2,b)\"}'::arr_pt[]) WITH ORDINALITY", "1|a|1;2|b|2");
+    try expect("SELECT u.x FROM unnest('{\"(1,a)\",\"(2,b)\"}'::arr_pt[]) u", "1;2");
+    try run("CREATE TABLE arr_ta(id INT, ps arr_pt[])");
+    try run("INSERT INTO arr_ta VALUES (1, ARRAY[ROW(1,'a')::arr_pt, NULL]), (2, '{\"(3,c)\"}'), (3, '{}'), (4, NULL)");
+    try expect("SELECT * FROM arr_ta ORDER BY id", "1|{\"(1,a)\",NULL};2|{\"(3,c)\"};3|{};4|NULL");
+    try expect("SELECT id, ps[1], (ps[1]).x, array_length(ps, 1), cardinality(ps) FROM arr_ta ORDER BY id", "1|(1,a)|1|2|2;2|(3,c)|3|1|1;3|NULL|NULL|NULL|0;4|NULL|NULL|NULL|NULL");
+    try expect("SELECT array_agg(p ORDER BY (p).x) FROM (SELECT unnest(ps) AS p FROM arr_ta) s", "{\"(1,a)\",\"(3,c)\",NULL}");
+    try expect("SELECT array_agg(t ORDER BY id) FROM arr_ta t", "{\"(1,\\\"{\\\"\\\"(1,a)\\\"\\\",NULL}\\\")\",\"(2,\\\"{\\\"\\\"(3,c)\\\"\\\"}\\\")\",\"(3,{})\",\"(4,)\"}");
+    try expect("SELECT pg_typeof(array_agg(t)) FROM arr_ta t", "arr_ta[]");
+    try expect("SELECT ARRAY[ROW(1,'a')::arr_pt] = ARRAY[ROW(1,'a')::arr_pt], ARRAY[ROW(1,'a')::arr_pt] < ARRAY[ROW(1,'b')::arr_pt]", "t|t");
+    try expect("SELECT ROW(1,'a')::arr_pt = ANY(ARRAY[ROW(1,'a')::arr_pt])", "t");
+    try expect("SELECT attname, atttypid = '_arr_pt'::regtype, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'arr_ta'::regclass AND attname = 'ps'", "ps|t|arr_pt[]");
+    try expect("SELECT ARRAY[ROW(ROW(1,'a')::arr_pt, 2)]", "{\"(\\\"(1,a)\\\",2)\"}");
+    try expect("SELECT ROW(ARRAY[ROW(1,'a')::arr_pt], 3)", "(\"{\"\"(1,a)\"\"}\",3)");
+    try expect("SELECT array_append(ARRAY[ROW(1,'a')::arr_pt], ROW(2,'b')::arr_pt)", "{\"(1,a)\",\"(2,b)\"}");
+    try expect("SELECT ARRAY(SELECT ROW(g, 'v')::arr_pt FROM generate_series(1,2) g)", "{\"(1,v)\",\"(2,v)\"}");
+    try expect("SELECT ARRAY(SELECT ROW(g, 'v') FROM generate_series(1,2) g)", "{\"(1,v)\",\"(2,v)\"}");
+    try fails("SELECT '{\"(1,a)\"}'::record[]", error.UnsupportedStatement);
+    try expect("SELECT ARRAY[ROW(1,'a')::arr_pt]::text", "{\"(1,a)\"}");
+    try expect("SELECT ps::text FROM arr_ta WHERE id = 1", "{\"(1,a)\",NULL}");
+    try expect("SELECT ARRAY[[ROW(1,'a')::arr_pt],[ROW(2,'b')::arr_pt]]", "{{\"(1,a)\"},{\"(2,b)\"}}");
+    try run("UPDATE arr_ta SET ps[2] = ROW(9,'z') WHERE id = 1");
+    try expect("SELECT ps FROM arr_ta WHERE id = 1", "{\"(1,a)\",\"(9,z)\"}");
+    try run("CREATE TYPE apt AS (x INT, y TEXT)");
+    try run("CREATE TABLE ata(id INT, ps apt[])");
+    try run("INSERT INTO ata VALUES (1, ARRAY[ROW(1,'a')::apt, NULL]), (2, '{\"(3,c)\"}'), (3, '{}'), (4, NULL)");
+    try fails("INSERT INTO ata VALUES (5, ARRAY[ROW(7,'g')])", error.TypeMismatch);
+    try fails("INSERT INTO ata VALUES (7, ARRAY[ROW(1,'a')::apt]), (8, ARRAY[ROW(7,'g')])", error.TypeMismatch);
+    try expect("SELECT * FROM ata ORDER BY id", "1|{\"(1,a)\",NULL};2|{\"(3,c)\"};3|{};4|NULL");
+    try expect("SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'ata' ORDER BY ordinal_position", "id|integer|pg_catalog|int4;ps|ARRAY|public|_apt");
+    try expect("SELECT to_json(ARRAY[ROW(1,'a')::apt]), to_json(ps) FROM ata WHERE id = 1", "[{\"x\":1,\"y\":\"a\"}]|[{\"x\":1,\"y\":\"a\"},null]");
+    try expect("SELECT ps[1] = ROW(1,'a')::apt FROM ata WHERE id = 1", "t");
+    try expect("SELECT id FROM ata WHERE ROW(3,'c')::apt = ANY(ps)", "2");
+    try expect("SELECT ps || ROW(9,'z')::apt FROM ata WHERE id = 2", "{\"(3,c)\",\"(9,z)\"}");
+    try expect("SELECT array_length(ps, 1), cardinality(ps), array_dims(ps), array_ndims(ps) FROM ata WHERE id = 1", "2|2|[1:2]|1");
+    try fails("DROP TYPE apt", error.DependentObjects);
+    try fails("INSERT INTO ata VALUES (6, '{\"(1,2,3)\"}')", error.InvalidTextRepresentation);
+    try fails("INSERT INTO ata VALUES (6, '{\"(x,a)\"}')", error.InvalidTextRepresentation);
+    try fails("INSERT INTO ata VALUES (6, ARRAY[ROW(1,'a',3)])", error.TypeMismatch);
+    try run("CREATE TYPE bpt AS (q INT)");
+    try fails("INSERT INTO ata VALUES (6, ARRAY[ROW(1)::bpt])", error.TypeMismatch);
+    try fails("SELECT ARRAY[ROW(1,'a')::apt, ROW(1)::bpt]", error.CannotCoerce);
+    try fails("SELECT ARRAY[ROW(1,'a')::apt]::bpt[]", error.CannotCoerce);
+    try expect("SELECT '{\"(1,a)\"}'::apt[] = '{\"(1,a)\"}'::apt[], '{\"(1,a)\"}'::apt[] < '{\"(1,b)\"}'::apt[]", "t|t");
+    try run("UPDATE ata SET ps[2] = ROW(9,'z') WHERE id = 1");
+    try expect("SELECT ps FROM ata WHERE id = 1", "{\"(1,a)\",\"(9,z)\"}");
+    try run("UPDATE ata SET ps = array_append(ps, ROW(4,'d')::apt) WHERE id = 2");
+    try expect("SELECT ps FROM ata WHERE id = 2", "{\"(3,c)\",\"(4,d)\"}");
+    try run("CREATE TABLE atb(id INT, w ata)");
+    try run("INSERT INTO atb SELECT 1, ata FROM ata WHERE id = 1");
+    try expect("SELECT * FROM atb", "1|(1,\"{\"\"(1,a)\"\",\"\"(9,z)\"\"}\")");
+    try run("CREATE TYPE cpt AS (inner_ apt, n INT)");
+    try run("CREATE TABLE atc(id INT, cs cpt[])");
+    try run("INSERT INTO atc VALUES (1, ARRAY[ROW(ROW(1,'a'),2)::cpt])");
+    try expect("SELECT * FROM atc", "1|{\"(\\\"(1,a)\\\",2)\"}");
+    try expect("SELECT ps FROM ata ORDER BY ps", "{};{\"(1,a)\",\"(9,z)\"};{\"(3,c)\",\"(4,d)\"};NULL");
+    try expect("SELECT DISTINCT ps FROM ata ORDER BY 1", "{};{\"(1,a)\",\"(9,z)\"};{\"(3,c)\",\"(4,d)\"};NULL");
+    try run("CREATE TABLE trow(a INT, b TEXT)");
+    try run("CREATE TABLE tuse(r trow, rs trow[])");
+    try expect("SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'tuse' ORDER BY ordinal_position", "r|USER-DEFINED|public|trow;rs|ARRAY|public|_trow");
+    try run("INSERT INTO tuse VALUES (ROW(1,'x'), ARRAY[ROW(2,'y')::trow])");
+    try expect("SELECT * FROM tuse", "(1,x)|{\"(2,y)\"}");
+    try expect("SELECT (rs[1]).b FROM tuse", "y");
+    try fails("DROP TABLE trow", error.DependentObjects);
+    try fails("DROP TYPE apt", error.DependentObjects);
+    try sameState(&.{ "SELECT * FROM arr_ta ORDER BY id", "SELECT * FROM ata ORDER BY id", "SELECT * FROM tuse" });
+}
+
+// ---- arrays of records: change log and limits -------------------------------
+
+/// An array of records travels as value tag 21 with element type 2249:
+/// NULLs and tag-57 / tag-49 records, of the column's composite type. A
+/// record's array field holds flat records only (no record-typed field in
+/// its elements): storing one that does not is 0A000, where PostgreSQL
+/// nests without limit, and replay refuses such bytes.
+fn arrayCorruption() !void {
+    var bytes: [4096]u8 = undefined;
+    const element = try typeOid("arr_pt");
+    const used = try captured("INSERT INTO arr_ta VALUES (20, ARRAY[ROW(5,'e')::arr_pt])", &bytes);
+    const head = [_]u8{21} ++ le32(2249) ++ [_]u8{1} ++ le32(1) ++ le32(1);
+    const at = find(bytes[0..used], &head) orelse return error.RecordTagMissing;
+    const first = at + head.len;
+    try check(bytes[first] == 57);
+    // The element's composite type must be the column's.
+    const kept = bytes[first + 1 ..][0..4].*;
+    bytes[first + 1 ..][0..4].* = le32(2249);
+    try rejectRecord(bytes[0..used], error.ChangeRecordConflict);
+    bytes[first + 1 ..][0..4].* = kept;
+    try check(std.mem.eql(u8, &kept, &le32(element)));
+    // A scalar array cannot hold a record.
+    bytes[at + 1 ..][0..4].* = le32(23);
+    try rejectRecord(bytes[0..used], error.InvalidChangeRecord);
+    bytes[at + 1 ..][0..4].* = le32(2249);
+    try replica.applyChangeRecord(bytes[0..used], &scratch);
+    records_applied += 1;
+    try sameState(&.{"SELECT id, ps FROM arr_ta ORDER BY id"});
+    // A table storing an array of records with nested records, as a whole row.
+    try run("CREATE TABLE atd(id INT, w atc)");
+    try fails("INSERT INTO atd SELECT 1, atc FROM atc", error.UnsupportedStatement);
+    try expectColumns("SELECT ps FROM arr_ta WHERE id = 20", "ps", &.{0}, "_arr_pt", "{\"(5,e)\"}");
+}
+
 fn contract() !void {
     try rowTypes();
     try tableTypeUses();
@@ -583,6 +701,8 @@ fn contract() !void {
     try nestedCorruption();
     try recordOperators();
     try limits();
+    try compositeArrays();
+    try arrayCorruption();
 }
 
 pub fn main(init: std.process.Init) !void {

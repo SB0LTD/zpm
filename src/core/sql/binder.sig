@@ -1010,7 +1010,7 @@ pub fn Binder(comptime config: types.Config) type {
                         n.integer=date.date;n.date_bound=true;
                     },
                     // Validated now, converted again at evaluation.
-                    else => _ = try Io.parse(target, if (target == .interval) n.typmod else -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target)) n.typmod else -1, text.slice(), context.session),
                 }
             }
             n.ty = if (target == .unknown) .text else target;
@@ -1035,6 +1035,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A user cast (CREATE CAST) for the pair wins (composite lane).
             if (try userCastConversion(context, id, target, typmod, mode)) |converted| return converted;
             if (target == .record or (n.ty == .record and target != .unknown)) return convertRecord(context, id, target, typmod, mode);
+            if (types.recordArray(target)) return convertRecordArray(context, id, target, typmod, mode);
             if (n.ty == .unknown) {
                 intervalLiteralTypmod(n, target, typmod);
                 try coerce(context, id, target);
@@ -1049,6 +1050,28 @@ pub fn Binder(comptime config: types.Config) type {
             const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target });
             context.node(cast_id).constant = constant;
             castCollation(context, cast_id, id);
+            return cast_id;
+        }
+
+        /// A conversion to an array of composite type `typmod` (records
+        /// lane): an untyped literal is read by array_in, record[] converts
+        /// element by element (another composite type: no cast), a string
+        /// by I/O conversion outside implicit contexts.
+        fn convertRecordArray(context: *const Context, id: u16, target: ast.Type, typmod: i32, mode: value.Context) Error!u16 {
+            const n = context.node(id);
+            if (n.ty == .unknown) {
+                n.typmod = typmod;
+                try coerce(context, id, target);
+                return id;
+            }
+            if (types.recordArray(n.ty)) {
+                if (typmod <= 0 or n.typmod == typmod) return id;
+                // record[] converts to a composite array explicitly only.
+                if (n.typmod > 0 or mode != .explicit) return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
+            } else if (!value.stringType(n.ty) or mode == .implicit) return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
+            const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target });
+            context.node(cast_id).constant = isConstant(context, id);
+            try context.pool.raise(cast_id, id);
             return cast_id;
         }
 
@@ -1538,6 +1561,8 @@ pub fn Binder(comptime config: types.Config) type {
                 n.func = .srf_subscripts;
             }
             n.typmod = -1;
+            // unnest(composite[]): the composite type (records lane).
+            if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -2424,6 +2449,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
                 const result = try typeCollectAggregate(context, &inner, n, kind);
+                const input_typmod = if (n.b != none) outputTypmod(context, n.b) else -1;
                 n.integer = variant;
                 try aggregateInput(context, &inner, n, if (kind == .string_agg or kind == .json_object_agg or kind == .jsonb_object_agg) 2 else 1);
                 if (n.c != none) {
@@ -2437,6 +2463,8 @@ pub fn Binder(comptime config: types.Config) type {
                 n.b = none;
                 n.ty = if (returning_ty != .unknown) returning_ty else result;
                 n.typmod = returning_typmod;
+                // array_agg(composite): an array of that type (records lane).
+                if (returning_ty == .unknown and types.recordArray(result)) n.typmod = input_typmod;
                 n.constant = false;
                 if (scope.saw_aggregate) |flag| flag.* = true;
                 return;
@@ -2479,7 +2507,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.a = n.b;
             n.b = none;
             n.ty = result;
-            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record) context.node(n.a).typmod else -1;
+            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record or types.recordArray(result)) context.node(n.a).typmod else -1;
             n.constant = false;
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
@@ -3364,7 +3392,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regclass => 2205,
                         .regtype => 2206,
                         .regnamespace => 4089,
-                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else types.typeOid(types.dataTypeOf(argument.ty)),
+                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain cast's type is the domain (S071).
                     if (argument.kind == .cast and argument.domain_cast) {
@@ -4041,6 +4069,55 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The composite type the record (or record[]) elements of an ARRAY
+        /// constructor share: the first composite type among them, which
+        /// row constructors take; another composite type is 42804. -1 when
+        /// every element is an anonymous record.
+        fn commonElementTypmod(context: *const Context, n: *ast.Node) Error!i32 {
+            var typmod: i32 = -1;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                const element = context.node(item);
+                if (element.ty == .unknown) continue;
+                if (element.typmod > 0 and element.kind != .row_constructor) {
+                    // Another composite type has no cast to the first (42846).
+                    if (typmod > 0 and typmod != element.typmod) return error.CannotCoerce;
+                    typmod = element.typmod;
+                }
+            }
+            var link: *u16 = &n.b;
+            while (link.* != none) {
+                const id = link.*;
+                const after = context.node(id).next;
+                const element = context.node(id);
+                var converted = id;
+                if (element.ty == .unknown) {
+                    // An untyped literal reads as the composite type (or array).
+                    if (typmod <= 0) return error.UnsupportedStatement;
+                    converted = try convert(context, id, if (types.isArray(n.ty)) n.ty else .record, typmod, .implicit);
+                } else if (element.ty == .record or types.recordArray(element.ty)) {
+                    if (element.kind == .row_constructor and element.typmod <= 0 and typmod > 0) {
+                        converted = try convertRecord(context, id, .record, typmod, .implicit);
+                    } else if (element.kind == .row_constructor) try anonymousFields(context, id);
+                } else return error.TypeMismatch;
+                context.node(converted).next = after;
+                link.* = converted;
+                link = &context.node(converted).next;
+            }
+            return typmod;
+        }
+
+        /// The composite type of a record[] array_append / array_cat / ||
+        /// result (records lane): its operands' (-1 otherwise).
+        fn recordArrayTypmod(context: *const Context, ty: ast.Type, first: u16, second: u16) i32 {
+            if (!types.recordArray(ty)) return -1;
+            for ([_]u16{ first, second }) |operand| {
+                const node = context.node(operand);
+                if ((node.ty == .record or types.recordArray(node.ty)) and node.typmod > 0) return node.typmod;
+            }
+            return -1;
+        }
+
         /// anyarray @> <@ && anyarray: one array type (an untyped side
         /// takes the other's); unknown on both sides is ambiguous.
         fn arrayContainment(context: *const Context, n: *ast.Node) Error!void {
@@ -4097,12 +4174,17 @@ pub fn Binder(comptime config: types.Config) type {
                         if (!types.isArray(common)) return error.TypeMismatch;
                         n.b = try convertList(context, n.b, common);
                         n.ty = common;
+                    } else if (common == .record) {
+                        // An array of composite values (records lane): one
+                        // composite type (row constructors take it) or record[].
+                        n.typmod = try commonElementTypmod(context, n);
+                        n.ty = types.arrayType(.record).?;
                     } else {
                         if (common == .unknown) common = .text;
                         n.b = try convertList(context, n.b, common);
-                        // Arrays of composite values are not provided (composite lane).
-                        n.ty = types.arrayType(common) orelse return if (common == .record) error.UnsupportedStatement else error.UndefinedObject;
+                        n.ty = types.arrayType(common) orelse return error.UndefinedObject;
                     }
+                    if (nested and types.recordArray(n.ty)) n.typmod = try commonElementTypmod(context, n);
                     n.constant = listConstant(context, n.b);
                 },
                 .array_subscript => {
@@ -4190,6 +4272,7 @@ pub fn Binder(comptime config: types.Config) type {
                     context.node(first).next = second;
                     context.node(second).next = none;
                     n.b = first;
+                    n.typmod = recordArrayTypmod(context, n.ty, first, second);
                     n.constant = isConstant(context, first) and isConstant(context, second);
                 },
                 .array_position, .array_positions, .array_width_bucket => {
@@ -5885,6 +5968,7 @@ pub fn Binder(comptime config: types.Config) type {
                             }
                             if (types.isArray(left_ty) or types.isArray(right_ty)) {
                                 n.ty = try arrayConcatTypes(context, &n.a, &n.b, .operator);
+                                n.typmod = recordArrayTypmod(context, n.ty, n.a, n.b);
                                 return;
                             }
                             // record[] || x appends to the array in PostgreSQL (T133).
@@ -6140,6 +6224,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain named anywhere in an expression (S071, B11
                     // wave 5); composite types too (composite lane); enums
                     // only as a projected root.
+                    // `x::name[]` (records lane): an array of a composite type.
+                    if (n.cast_type == .unknown and n.star) return bindCompositeArrayCast(context, scope, id);
                     if (n.cast_type == .unknown and !try bindDomainCast(context, n)) {
                         if (try bindCompositeCast(context, scope, id)) return;
                         return error.UnsupportedStatement;
@@ -6819,6 +6905,8 @@ pub fn Binder(comptime config: types.Config) type {
             const target = types.typeOfData(column.data_type);
             // A composite column (composite lane): its typmod is the type.
             if (target == .record) return convert(context, id, .record, column.typmod, .assignment);
+            // An array of composite values (records lane): its typmod too.
+            if (types.recordArray(target)) return convert(context, id, target, column.typmod, .assignment);
             const ty = context.node(id).ty;
             if (ty == .unknown) {
                 intervalLiteralTypmod(context.node(id), target, column.typmod);
@@ -6923,7 +7011,7 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk .{ .name = "row", .strength = 2 };
                     const inner = figure(context, n.a, buffer);
                     if (inner.strength > 1) break :blk inner;
-                    if (n.domain_cast or n.enum_cast or n.flat_record_cast or (n.cast_type == .record and n.name.len != 0)) {
+                    if (n.domain_cast or n.enum_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {
                         buffer.* = toName(context, n.name);
                         break :blk .{ .name = buffer.slice(), .strength = 1 };
                     }
@@ -7300,8 +7388,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn outputTypmod(context: *const Context, id: u16) i32 {
             const n = context.node(id);
-            // A record's typmod is its composite type OID (composite lane).
-            if (n.ty == .record) return n.typmod;
+            // A record's typmod is its composite type OID (composite lane),
+            // a record[]'s its element's (records lane).
+            if (n.ty == .record or types.recordArray(n.ty)) return n.typmod;
             return switch (n.kind) {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
@@ -7639,6 +7728,27 @@ pub fn Binder(comptime config: types.Config) type {
             const oid = (try compositeNamed(context, n.name, n.qualifier)) orelse return false;
             try bindRecordCast(context, scope, id, @intCast(oid));
             return true;
+        }
+
+        /// `x::composite[]` (records lane): an untyped literal or a string is
+        /// read by array_in with record_in elements, an array of composite
+        /// values converts element by element; other user types' arrays
+        /// stay 0A000.
+        fn bindCompositeArrayCast(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            const n = context.node(id);
+            if (context.dialect != .postgres) return error.UnsupportedStatement;
+            const oid = (try compositeNamed(context, n.name, n.qualifier)) orelse return error.UnsupportedStatement;
+            const array_type = types.arrayType(.record).?;
+            try typeExpr(context, scope, n.a);
+            const inner = context.node(n.a);
+            if (types.recordArray(inner.ty)) {
+                if (inner.typmod > 0 and inner.typmod != @as(i64, oid)) return error.CannotCoerce;
+            } else if (inner.ty != .unknown and !value.stringType(inner.ty)) return error.CannotCoerce;
+            n.cast_type = array_type;
+            n.typmod = @intCast(oid);
+            n.ty = array_type;
+            n.constant = isConstant(context, n.a);
+            n.collation = collation.none;
         }
 
         /// `x::composite` (typmod: its OID, -1 for `record`): a row
@@ -8139,6 +8249,8 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(target);
             if (n.kind != .cast or n.cast_type != .unknown) return null;
             if (context.dialect != .postgres) return error.UnsupportedStatement;
+            // `::name[]` binds in the expression (records lane).
+            if (n.star) return null;
             const user_types = context.user_type_catalog orelse return error.UnsupportedStatement;
             const name = toName(context, n.name);
             // `record` binds as an expression cast (composite lane).
@@ -10979,6 +11091,26 @@ pub fn Binder(comptime config: types.Config) type {
             p.tys[0] = ty;
             p.typmods[0] = -1;
             p.count = 1;
+            // unnest of one array of a composite type: one column per field
+            // (records lane).
+            if (series == .unnest and unnest_count == 1 and ty == .record) {
+                const typmod = context.node(call.b).typmod;
+                p.typmods[0] = typmod;
+                if (typmod > 0) {
+                    var fields = rowFields(context, @intCast(typmod)) orelse return error.UndefinedObject;
+                    var column: usize = 0;
+                    while (fields.next()) |field| : (column += 1) {
+                        if (column + @intFromBool(item.ordinality) >= p.names.len) return error.ColumnCapacity;
+                        const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                        p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
+                        p.tys[column] = typed.ty;
+                        p.typmods[column] = typed.typmod;
+                        p.names[column] = literalName(field.name);
+                    }
+                    p.count = column;
+                    p.split_record = true;
+                }
+            }
             if (series == .unnest and unnest_count > 1) {
                 // Several arrays: every column is named unnest.
                 if (unnest_count > p.names.len) return error.ColumnCapacity;
@@ -12190,7 +12322,7 @@ pub fn Binder(comptime config: types.Config) type {
                             if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
                         try columnAttributes(context, table_name, definition, &column);
                         column.data_type = columnType(context, definition);
-                        if (column.data_type == .record) column.typmod = try compositeColumnTypmod(context, definition);
+                        if (column.data_type == .record or types.elementData(column.data_type) == .record) column.typmod = try compositeColumnTypmod(context, definition);
                         if (column.data_type == .mysql_bigint_unsigned and
                             (context.dialect != .mysql or !types.validTypeTypmod(config, column.data_type, column.typmod) or
                                 definition.default_kind != .none or create.partition_by != .none or create.inherits != null))
@@ -12833,7 +12965,7 @@ pub fn Binder(comptime config: types.Config) type {
             target.data_type = columnType(context, &definition);
             target.typmod = change.typmod;
             // A composite type: its OID is the column typmod (composite lane).
-            if (target.data_type == .record) target.typmod = try compositeColumnTypmod(context, &definition);
+            if (target.data_type == .record or types.elementData(target.data_type) == .record) target.typmod = try compositeColumnTypmod(context, &definition);
             // COLLATE, else the new type's default collation.
             target.collation = 0;
             if (change.collation.state != .none) {
@@ -13080,7 +13212,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
                     try columnAttributes(context, out.name, definition, &column);
                     column.data_type = columnType(context, definition);
-                    if (column.data_type == .record) column.typmod = try compositeColumnTypmod(context, definition);
+                    if (column.data_type == .record or types.elementData(column.data_type) == .record) column.typmod = try compositeColumnTypmod(context, definition);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     switch (definition.default_kind) {
                         // Identity and stored generation need per-row values

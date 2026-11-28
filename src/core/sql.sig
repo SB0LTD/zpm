@@ -509,12 +509,15 @@ pub fn Database(comptime config: Config) type {
             /// typmod -1, as PostgreSQL reports it.
             pub fn recordIdentities(self: *Result) void {
                 for (0..self.column_count) |column| {
-                    if (self.column_types[column] != .record or self.column_typmods[column] <= 0) continue;
+                    const record_array = types.elementData(self.column_types[column]) == .record;
+                    if ((self.column_types[column] != .record and !record_array) or self.column_typmods[column] <= 0) continue;
                     if (!self.has_nominal_types) {
                         @memset(self.nominal_types[0..self.column_count], .{});
                         self.has_nominal_types = true;
                     }
-                    self.nominal_types[column] = .{ .oid = @intCast(self.column_typmods[column]), .len = -1 };
+                    // record[] of a composite type: its array type (records lane).
+                    const oid: u32 = if (record_array) row_types.recordArrayTypeOid(self.column_typmods[column]) else @intCast(self.column_typmods[column]);
+                    self.nominal_types[column] = .{ .oid = oid, .len = -1 };
                     self.column_typmods[column] = -1;
                 }
             }
@@ -6579,7 +6582,7 @@ pub fn Database(comptime config: Config) type {
                     if (dropped_here) continue;
                 }
                 for (table.columns[0..table.column_count]) |*column| {
-                    if (column.data_type == .record and column.typmod == @as(i64, oid)) return true;
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
                 }
             }
             return false;
@@ -6658,7 +6661,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.tables) |*table| {
                 if (!table.live) continue;
                 for (table.columns[0..table.column_count]) |*column| {
-                    if (column.data_type == .record and column.typmod == @as(i64, oid)) return true;
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
                 }
             }
             return false;
@@ -11538,6 +11541,12 @@ pub fn Database(comptime config: Config) type {
                 const object = &self.catalog_objects.items[index];
                 name = object.name.slice();
                 home = object.target;
+            } else if (self.catalog_objects.byOid(.composite_type, oid -% 1, snap)) |index| {
+                // A composite type's array type (records lane).
+                const object = &self.catalog_objects.items[index];
+                name = object.name.slice();
+                home = object.target;
+                array = true;
             } else {
                 // A table's row type or its array (B11 wave 6, records lane).
                 const row_oid = if (row_types.relationOfArrayType(oid)) |relation| row_types.rowTypeOf(relation) else oid;
@@ -12029,9 +12038,11 @@ pub fn Database(comptime config: Config) type {
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
             const info = types.typeInfo(data_type);
-            // A composite column: the type's OID, typmod -1 (composite lane).
-            const type_oid: u32 = if (data_type == .record) types.recordTypeOid(typmod) else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record) -1 else typmod;
+            // A composite column: the type's OID, typmod -1 (composite lane);
+            // an array of one: its array type (records lane).
+            const record_array = types.elementData(data_type) == .record;
+            const type_oid: u32 = if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else info.oid;
+            const attribute_typmod: i32 = if (data_type == .record or record_array) -1 else typmod;
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{

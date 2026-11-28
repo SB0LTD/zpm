@@ -1095,7 +1095,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (definition.columns[0..definition.count]) |*column| {
                 // A user collation of a column is live (B11 wave 6).
                 if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
-                if (column.data_type != .record) continue;
+                if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                 if (column.typmod <= 0 or !rowTypeLive(scratch, @intCast(column.typmod))) return error.ChangeRecordConflict;
             }
         }
@@ -1115,7 +1115,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (&scratch.tables) |*vt| {
                 if (!vt.live) continue;
                 for (vt.columns[0..vt.column_count]) |*column| {
-                    if (column.data_type == .record and column.typmod == @as(i64, oid)) return true;
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
                 }
             }
             return false;
@@ -1482,7 +1482,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 18 => .{ .money = try reader.int(i64) },
                 19 => .{ .pg_lsn = try reader.int(u64) },
                 20 => .{ .xid8 = try reader.int(u64) },
-                21 => try decodeArray(reader),
+                21 => try decodeArray(reader, false),
                 22 => try decodeRange(reader),
                 23 => blk: {
                     const head = try reader.take(3);
@@ -1564,7 +1564,26 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// Value tag 21: a scalar element type, at most six dimensions and
         /// exactly the shape's element count, each NULL or of the element's
         /// cell kind; capacity overflow is ChangeRecordConflict.
-        fn decodeArray(reader: *Reader) Error!V.Cell {
+        /// A non-record field of a record: no record value (tags 57 and 49
+        /// are record fields), and an array of records whose elements are
+        /// flat (records lane), so decoding never recurses past two levels.
+        fn decodeFieldValue(reader: *Reader) Error!V.Cell {
+            if (reader.position >= reader.bytes.len) return error.InvalidChangeRecord;
+            switch (reader.bytes[reader.position]) {
+                57, 49 => return error.InvalidChangeRecord,
+                21 => {
+                    reader.position += 1;
+                    return decodeArray(reader, true);
+                },
+                else => return (try decodeValue(reader)).cell,
+            }
+        }
+
+        /// Value tag 21. An array of records (records lane: element type
+        /// 2249) holds NULLs and tag-57 records, and at the top of a value
+        /// tag-49 ones; a record's array field (`nested`) holds flat records
+        /// only, which V.validate requires of stored values too.
+        fn decodeArray(reader: *Reader, nested: bool) Error!V.Cell {
             const element = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
             if (types.elementData(element) != null) return error.InvalidChangeRecord;
             var shape: array.Shape = .{ .element = element, .ndim = try reader.int(u8) };
@@ -1579,6 +1598,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             while (!writer.complete()) {
                 // Elements are scalars: no nested arrays (and no recursion).
                 if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 21) return error.InvalidChangeRecord;
+                if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 49 and (nested or element != .record)) return error.InvalidChangeRecord;
+                if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 57 and element != .record) return error.InvalidChangeRecord;
                 const item = (try decodeValue(reader)).cell;
                 if (item != .null_value and @as(V.CellTag, item) != V.cellTag(element)) return error.InvalidChangeRecord;
                 writer.append(&item) catch |err| return if (err == error.TextCapacity) error.ChangeRecordConflict else error.InvalidChangeRecord;
@@ -1628,8 +1649,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                 const typmod = try reader.int(i32);
                 if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
-                if (reader.position < reader.bytes.len and reader.bytes[reader.position] == 57) return error.InvalidChangeRecord;
-                const cell = (try decodeValue(reader)).cell;
+                const cell = try decodeFieldValue(reader);
                 if (cell != .null_value and @as(V.CellTag, cell) != V.cellTag(data_type)) return error.InvalidChangeRecord;
                 const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
                 V.validate(&member, &cell) catch return error.InvalidChangeRecord;
@@ -1666,7 +1686,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (data_type == .record or data_type == .void or data_type == .mysql_bigint_unsigned) return error.InvalidChangeRecord;
                     if (!types.validTypeTypmod(config, data_type, typmod)) return error.InvalidChangeRecord;
                     if (tag == 57 or tag == 49) return error.InvalidChangeRecord;
-                    const cell = (try decodeValue(reader)).cell;
+                    const cell = try decodeFieldValue(reader);
                     if (cell != .null_value and @as(V.CellTag, cell) != V.cellTag(data_type)) return error.InvalidChangeRecord;
                     const member: V.Column = .{ .data_type = data_type, .typmod = typmod };
                     V.validate(&member, &cell) catch return error.InvalidChangeRecord;

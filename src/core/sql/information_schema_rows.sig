@@ -355,9 +355,30 @@ pub fn Rows(comptime config: types.Config) type {
                 const UserType = struct { schema: []const u8, name: []const u8 };
 
                 fn compositeType(self: *const Self, oid: u32) ?UserType {
+                    // A table's row type (records lane).
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        return .{ .schema = self.namespaceName(table.namespace), .name = table.name.slice() };
+                    }
                     const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
                     const object = &self.objects().items[index];
                     return .{ .schema = self.namespaceName(object.target), .name = object.name.slice() };
+                }
+
+                /// The array type over composite or row type `oid` (records
+                /// lane): its schema and `_name` (written into `buffer` for a
+                /// table's).
+                fn compositeArrayType(self: *const Self, oid: u32, buffer: *[64]u8) ?UserType {
+                    if (@import("row_types.sig").relationOfRowType(oid)) |relation| {
+                        const table = self.visibleTable(relation) orelse return null;
+                        buffer[0] = '_';
+                        const kept = @min(table.name.len, 62);
+                        @memcpy(buffer[1..][0..kept], table.name.slice()[0..kept]);
+                        return .{ .schema = self.namespaceName(table.namespace), .name = buffer[0 .. kept + 1] };
+                    }
+                    const index = self.objects().byOid(.composite_type, oid, self.snap) orelse return null;
+                    const object = &self.objects().items[index];
+                    return .{ .schema = self.namespaceName(object.target), .name = object.arrayName() };
                 }
 
                 fn namespaceName(self: *const Self, oid: u32) []const u8 {
@@ -959,8 +980,10 @@ pub fn Rows(comptime config: types.Config) type {
                     const stored = if (column.collation_oid != 0) self.storedCollation(column.collation_oid) else null;
                     const collation_name = if (stored) |pair| pair[1] else if (column.catalog_collation and collation.collatable(types.typeOfData(data_type))) "C" else collationName(data_type, column.domain);
                     const collation_schema = if (stored) |pair| pair[0] else "pg_catalog";
+                    var array_name: [64]u8 = undefined;
+                    const composite_array: ?UserType = if (types.elementData(data_type) == .record and typmod > 0) self.compositeArrayType(@intCast(typmod), &array_name) else null;
                     const composite: ?UserType = if (data_type == .record and typmod > 0) self.compositeType(@intCast(typmod)) else null;
-                    const udt = if (composite) |known| known.name else udtName(data_type);
+                    const udt = if (composite) |known| known.name else if (composite_array) |known| known.name else udtName(data_type);
                     var identity_cells: [5]Cell = @splat(.null_value);
                     var cycle: Cell = try yesNo(false);
                     if (column.seq_index) |slot| {
@@ -982,7 +1005,7 @@ pub fn Rows(comptime config: types.Config) type {
                         if (collation_name != null) try self.text(collation_schema) else .null_value, try self.optionalText(collation_name),
                         if (column.domain != null) try self.catalogName() else .null_value, if (column.domain != null) try static("information_schema") else .null_value,
                         if (column.domain) |domain| try static(IS.domainName(domain)) else .null_value, try self.catalogName(),
-                        if (composite) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
+                        if (composite) |known| try self.text(known.schema) else if (composite_array) |known| try self.text(known.schema) else try static("pg_catalog"), try self.text(udt),
                         .null_value,                                    .null_value,
                         .null_value,                                    .null_value,
                         try self.number(@intCast(column.position)),     try yesNo(false),
