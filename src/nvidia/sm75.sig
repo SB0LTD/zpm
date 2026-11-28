@@ -186,8 +186,15 @@ test "sm_75 words that are sm_120's too (NAK has one encoding for every SM)" {
     try expectWords("NOP", 0x0000_0000_0000_7918, 0);
     // S2R: the special register's number at 72 (SR_TID.X is 0x21).
     try expectWords("S2R R5, SR_TID.X", 0x0000_0000_0005_7919, 0x0000_2100);
+    // IMMA.8816 (Turing's one integer shape, NAK's 0x237): d at 16, a at
+    // 24, b at 32, c at 64; b column-major (74), a's and b's signedness at
+    // 76 and 78, the shape's bits (75, 85, 86) zero; the fields of
+    // ptxas's sm_120 IMMA.16816 word but for the shape
+    try expectWords("IMMA.8816.S8.S8 R20, R4.ROW, R2.COL, R8", 0x0000_0002_0414_7237, 0x0000_5408);
+    try expectWords("IMMA.8816.S8.U8 R20, R4.ROW, R2.COL, R8", 0x0000_0002_0414_7237, 0x0000_1408);
+    try expectWords("IMMA.8816.U8.U8 R6, R4, R5, RZ", 0x0000_0005_0406_7237, 0x0000_04ff);
     // each is the word sm_120 has for it
-    for ([_][]const u8{ "IADD3 R0, PT, PT, R1, R2, RZ", "EXIT", "NOP", "S2R R5, SR_TID.X", "MOV R2, 0x50000", "LOP3.LUT R5, R5, 0x600d0000, RZ, 0xfc, !PT", "IMAD.WIDE.U32 R2, R5, 0x4, R2", "FFMA R0, R1, R2, R3", "ISETP.GE.U32.AND P0, PT, R1, R2, PT", "SEL R0, R1, R2, P0", "LDC R1, c[0x0][0x37c]" }) |text| {
+    for ([_][]const u8{ "IADD3 R0, PT, PT, R1, R2, RZ", "EXIT", "NOP", "S2R R5, SR_TID.X", "MOV R2, 0x50000", "LOP3.LUT R5, R5, 0x600d0000, RZ, 0xfc, !PT", "IMAD.WIDE.U32 R2, R5, 0x4, R2", "FFMA R0, R1, R2, R3", "ISETP.GE.U32.AND P0, PT, R1, R2, PT", "SEL R0, R1, R2, P0", "LDC R1, c[0x0][0x37c]", "IMMA.8816.S8.S8 R20, R4.ROW, R2.COL, R8" }) |text| {
         const in = try sm120.parse(text);
         const a = try sm120.encodeFor(.sm_75, &in, 0, null);
         const b = try sm120.encode(&in, 0, null);
@@ -209,6 +216,9 @@ test "what NAK does not emit for Turing is refused for sm_75, and Turing's own f
         "LDG.E R4, desc[UR4][R2.64]",
         "STG.E desc[UR4][R2.64], R5",
         "TEX.B.DXY R2, R0, R4, R6, 2D",
+        // (sm_80's integer shapes: NAK's assert keeps Turing to m8n8k16)
+        "IMMA.16816.S8.S8 R20, R4.ROW, R2.COL, R20",
+        "IMMA.16832.S8.S8 R20, R4.ROW, R2.COL, R8",
     };
     for (only_120) |text| {
         const in = try sm120.parse(text);

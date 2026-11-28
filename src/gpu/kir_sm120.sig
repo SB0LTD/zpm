@@ -828,7 +828,7 @@ fn CtxOf(comptime St: type) type {
 
         fn uniformOp(c: *const Ctx, in: kir.Inst) bool {
             switch (in.op) {
-                .tid, .lane, .atom, .cas => return false,
+                .tid, .lane, .atom, .cas, .mma => return false,
                 .gid, .gsize, .subgroup, .param => return true,
                 .vote, .ballot => return true,
                 .shfl => return @as(kir.Shfl, @enumFromInt(in.aux)) == .idx and c.uniformArg(in.b),
@@ -1250,35 +1250,47 @@ fn CtxOf(comptime St: type) type {
             };
         }
 
-        /// The vectors of 64- and 128-bit memory ops: aligned runs.
+        /// The vectors of 64- and 128-bit memory ops, and an mma's result
+        /// and accumulator pairs: aligned runs.
         fn groups(c: *Ctx) Error!void {
-            const w = c.w;
             for (c.insts()) |in| {
+                if (in.op == .mma) {
+                    try c.groupRun(@intFromEnum(in.dst), 2);
+                    if (isReg(in.c)) try c.groupRun(vOf(in.c), 2);
+                    continue;
+                }
                 const n = vecWidth(in) orelse continue;
                 const v: u16 = switch (in.op) {
                     .ld => @intFromEnum(in.dst),
                     .st => if (isReg(in.b)) vOf(in.b) else return error.BadOperand,
                     else => continue,
                 };
-                if (@as(usize, v) + n > c.nv_kir) return error.BadOperand;
-                const l = w.lead[v];
-                if (l != v or w.size[v] != 1) {
-                    // already in a run: it must be this one, or one inside it
-                    const base = l;
-                    const o = w.off[v];
-                    if (o % n != 0 or o + n > w.size[base]) return error.Unsupported;
-                    continue;
-                }
-                for (1..n) |j| {
-                    const x = v + @as(u16, @intCast(j));
-                    if (w.lead[x] != x or w.size[x] != 1) return error.Unsupported;
-                }
-                w.size[v] = @intCast(n);
-                for (1..n) |j| {
-                    const x = v + @as(u16, @intCast(j));
-                    w.lead[x] = v;
-                    w.off[x] = @intCast(j);
-                }
+                try c.groupRun(v, n);
+            }
+        }
+
+        /// KIR registers v .. v + n - 1 as one aligned run (or inside the
+        /// run they are in already).
+        fn groupRun(c: *Ctx, v: u16, n: usize) Error!void {
+            const w = c.w;
+            if (@as(usize, v) + n > c.nv_kir) return error.BadOperand;
+            const l = w.lead[v];
+            if (l != v or w.size[v] != 1) {
+                // already in a run: it must be this one, or one inside it
+                const base = l;
+                const o = w.off[v];
+                if (o % n != 0 or o + n > w.size[base]) return error.Unsupported;
+                return;
+            }
+            for (1..n) |j| {
+                const x = v + @as(u16, @intCast(j));
+                if (w.lead[x] != x or w.size[x] != 1) return error.Unsupported;
+            }
+            w.size[v] = @intCast(n);
+            for (1..n) |j| {
+                const x = v + @as(u16, @intCast(j));
+                w.lead[x] = v;
+                w.off[x] = @intCast(j);
             }
         }
 
@@ -1320,7 +1332,7 @@ fn CtxOf(comptime St: type) type {
             if (to - from > limit) return false;
             for (c.w.insts[from..to]) |in| {
                 switch (in.op) {
-                    .@"if", .@"else", .endif, .loop, .endloop, .brk, .cont, .ret, .barrier, .shfl, .vote, .ballot, .fdiv, .fsqrt => return false,
+                    .@"if", .@"else", .endif, .loop, .endloop, .brk, .cont, .ret, .barrier, .shfl, .vote, .ballot, .mma, .fdiv, .fsqrt => return false,
                     .sel, .pand, .por, .pnot, .icmp, .fcmp => return false,
                     else => {},
                 }
@@ -1712,6 +1724,21 @@ fn CtxOf(comptime St: type) type {
                     const p = try c.pred(in.a);
                     try c.drainIfDivergent();
                     try c.eff("VOTE.ANY", 2, &.{ c.dst(in), .{ .pt = true }, p });
+                },
+                .mma => {
+                    // IMMA.8816 (Turing's shape; PTX's mma.m8n8k16 fragments):
+                    // d and c aligned pairs, a's and b's bytes as the kind says
+                    const name = switch (@as(kir.Mma, @enumFromInt(in.aux))) {
+                        .s8s8 => "IMMA.8816.S8.S8",
+                        .s8u8 => "IMMA.8816.S8.U8",
+                        .u8s8 => "IMMA.8816.U8.S8",
+                        .u8u8 => "IMMA.8816.U8.U8",
+                    };
+                    const a = try c.reg(in.a);
+                    const b = try c.reg(in.b);
+                    const acc: Opd = if (isReg(in.c)) R(vOf(in.c)) else .rz;
+                    try c.drainIfDivergent();
+                    try c.ins(name, 1, &.{ c.dst(in), a, b, acc });
                 },
                 .fsqrt => try c.sqrtNative(in),
                 .fdiv => return error.Unsupported,

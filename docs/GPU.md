@@ -120,6 +120,10 @@ Integer rules:
 - Shift amounts are taken mod 32.
 - `bfe` takes `offset & 31` and clamps its width to `32 - offset`.
 - `dot4` accumulates with wrapping.
+- `mma` (where `caps.mma`: IMMA.8816 on Turing's tensor cores) is a
+  32-thread group's 8x8 product of an 8x16 byte matrix by a 16x8 one, plus
+  an accumulator pair, in PTX's mma.m8n8k16 fragments; exact, wrapping. Every
+  thread of the group active, the flow uniform.
 - `imulhi` returns the high half of the 64-bit product: signed for `i32`,
   unsigned for `u32`.
 - There is no integer division. Multiply by a reciprocal, or by a magic
@@ -399,7 +403,7 @@ backend cannot compile (`Unsupported`, such as some of ir3's cvt roundings)
 is dropped from its case, which says so; a case with nothing left is
 skipped. Nothing panics.
 
-**The cases** (24; group sizes up to 256 and the subgroup width come from
+**The cases** (26, mma's skipped where `caps.mma` is off; group sizes up to 256 and the subgroup width come from
 the Caps):
 
 | Case | What |
@@ -422,10 +426,11 @@ the Caps):
 | grid ids and params | a (3, 2, 2) grid of (8, 4, 2) groups: tid, gid, gsize, lane, subgroup, param words |
 | mad probe | fused or unfused against `caps.mad` (logged, never failing) |
 | denormals probe | add, mul, an underflowing product and mad: preserve or flush against `caps.denormals` (logged, never failing) |
+| mma (tensor cores) | where `caps.mma`: every byte signedness, no accumulator and one, and two chained with a and b swapped (skipped elsewhere) |
 
-**Cost.** One dispatch a case, 24 in all, of 1024 to 4096 threads: well
+**Cost.** One dispatch a case, 26 in all, of 1024 to 4096 threads: well
 under a second of GPU time. GPU memory: three 64 KiB input buffers and a
-1 MiB output buffer, allocated once. The CPU side compiles 24 kernels and
+1 MiB output buffer, allocated once. The CPU side compiles 26 kernels and
 interprets each once (twice for the probes and fmad's cases).
 
 **Where it runs.** It is allocator-free and freestanding-clean (no

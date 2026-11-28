@@ -76,12 +76,18 @@ fn expectAllPassBut(res: selftest.Result, known: []const []const u8) !void {
 }
 
 fn expectAllPass(res: selftest.Result) !void {
+    return expectAllPassSkipping(res, 0);
+}
+
+/// expectAllPass where `skips` cases are the target's to skip (mma where
+/// Caps.mma is off).
+fn expectAllPassSkipping(res: selftest.Result, skips: u32) !void {
     if (res.failed != 0 or res.lost) {
         std.debug.print("first failure: {s}\n", .{res.firstFailure()});
         return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(@as(u32, @intCast(selftest.caseCount())), res.passed + res.skipped);
-    try std.testing.expectEqual(@as(u32, 0), res.skipped);
+    try std.testing.expectEqual(skips, res.skipped);
     // a header, one line a case, the GPU time, the summary
     try std.testing.expectEqual(@as(u32, @intCast(selftest.caseCount() + 3)), Log.lines);
     try std.testing.expect(std.mem.startsWith(u8, Log.last[0..Log.last_len], "gpu self-test: "));
@@ -163,8 +169,9 @@ test "self-test on the emulated RTX (kir_sm120, sm120_emu with its hazard checks
     Log.reset();
     const res = selftest.runWith(gpu.all_targets, Rtx.dev.device(), &work, Log.line, .{ .timeout_us = TIMEOUT_US, .stop_when_lost = false, .on_failure = rtxFailure });
     // (24 of 24: kir_sm120 clamps shfl up/down's register delta, and the
-    // scheduler drains at EXIT and BSYNC; sm120_emu holds lanes at BSYNC)
-    try expectAllPass(res);
+    // scheduler drains at EXIT and BSYNC; sm120_emu holds lanes at BSYNC.
+    // mma skipped: the RTX 5070's caps leave it off)
+    try expectAllPassSkipping(res, 1);
 }
 
 test "self-test on the emulated RTX 2080 Ti (kir_sm120 for sm_75; sm120_emu as a Turing card: sm_75 words, version 02_02 QMDs, TURING_COMPUTE_A)" {
@@ -211,8 +218,9 @@ test "self-test on the emulated Adreno (kir_ir3, ir3_emu, the strict device)" {
     Log.reset();
     const res = selftest.runWith(gpu.all_targets, Adreno.dev.device(), &work, Log.line, .{ .timeout_us = TIMEOUT_US, .stop_when_lost = false, .on_failure = adrenoFailure });
     // (the two the self-test found, frne(-0.5) and the store after an
-    // atomic's result, were ir3_emu's: fixed on sig-gpu-ir3)
-    try expectAllPass(res);
+    // atomic's result, were ir3_emu's: fixed on sig-gpu-ir3; mma skipped:
+    // no tensor cores)
+    try expectAllPassSkipping(res, 1);
 }
 
 // ── A broken device ─────────────────────────────────────────────────────────
@@ -320,7 +328,7 @@ test "a broken device: wrong words, a timeout and a lost device are failures in 
     try std.testing.expectEqual(n - 6, res.skipped);
     try std.testing.expectEqual(@as(u32, 5), Log.failed_lines);
     try std.testing.expect(std.mem.startsWith(u8, res.firstFailure(), "int i32: FAILED: timeout"));
-    try std.testing.expectEqualStrings("gpu self-test: 1 passed, 5 failed, 19 skipped", Log.last[0..Log.last_len]);
+    try std.testing.expectEqualStrings("gpu self-test: 1 passed, 5 failed, 20 skipped", Log.last[0..Log.last_len]);
     try std.testing.expectEqual(@as(u64, 4000), res.gpu_ns);
 
     // a device whose every result is off: every case fails, the run ends

@@ -44,6 +44,9 @@ pub const Caps = struct {
     denormals: enum { preserve, flush } = .preserve,
     /// a native 4x8-bit dot product (else the backend expands dot4)
     dot4: bool,
+    /// KIR's mma (a 32-thread group's integer m8n8k16 product: IMMA.8816 on
+    /// NVIDIA's tensor cores) compiles for the target and runs on it
+    mma: bool = false,
     /// zero-copy import of CPU memory (unified)
     import: bool,
     timestamp_hz: u64,
@@ -75,6 +78,7 @@ pub const interp_caps = Caps{
     .mad = .fused,
     .denormals = .preserve,
     .dot4 = true,
+    .mma = true,
     .import = true,
     .timestamp_hz = 1_000_000_000,
     .stamps = true,

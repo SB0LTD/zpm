@@ -511,6 +511,8 @@ const Kind = enum(u8) {
     atoms,
     shfl,
     vote,
+    /// IMMA.8816: the warp's integer m8n8k16 product (see `imma`).
+    imma,
     /// The graphics stages' own (see `stageOp`, `texture`, `stageLane`):
     /// a vertex's attribute words loaded and stored, a pixel's input word,
     /// its samples, its discard, a texture sampled and a texel fetched.
@@ -611,7 +613,7 @@ const Op = struct {
 };
 
 fn isCollective(k: Kind) bool {
-    return k == .shfl or k == .vote;
+    return k == .shfl or k == .vote or k == .imma;
 }
 
 // ── The work area ───────────────────────────────────────────────────────────
@@ -1363,6 +1365,17 @@ fn body(op: *Op, in: *const Instr, name: []const u8, o: []const Operand, given: 
         try memory(op, in, name, o);
     } else if (eql(name, "ATOMG") or eql(name, "ATOMS")) {
         try atomic(op, in, name, o);
+    } else if (eql(name, "IMMA")) {
+        // IMMA.8816.S8|U8.S8|U8 Rd, a.ROW, b.COL, c: the m8n8k16 shape only
+        // (Turing's; the larger ones are sm_80's)
+        if (!in.has("8816") or in.has("SAT")) return error.Unsupported;
+        try count(in, 4);
+        var t: [2]Ty = undefined;
+        if (typesOf(in, &t) != 2) return error.Syntax;
+        op.kind = .imma;
+        op.ty = t;
+        op.d[0] = try dstOf(o[0]);
+        for (0..3) |k| op.s[k] = try srcOf(o[1 + k], .int);
     } else if (eql(name, "SHFL")) {
         // SHFL.IDX|UP|DOWN|BFLY Pd, Rd, a, lane, clamp
         try count(in, 5);
@@ -2445,6 +2458,14 @@ fn issue(c: *Ctx, wi: u32, op: *const Op, pc: u32, lanes: []const u32) Error!voi
         },
         .shfl => try shfl(c, wi, op, on[0..m]),
         .vote => vote(c, wi, op, on[0..m]),
+        .imma => {
+            // (the whole warp's fragments make each lane's result)
+            if (m != WARP) {
+                w.trap = .{ .what = .bad_instruction, .pc = @as(u64, pc) * 16, .cta = c.cta, .thread = lanes[0] };
+                return error.BadInstruction;
+            }
+            imma(c, wi, op);
+        },
         .r2ur => if (m > 0) put(c, wi, on[0], op.d[0], c.w.regs[on[0]][op.s[0].n]),
         else => {
             if (op.uniform) {
@@ -3410,6 +3431,43 @@ fn atomicAccess(c: *Ctx, wi: u32, t: u32, op: *const Op) Error!void {
 }
 
 // ── Warp-collective instructions ────────────────────────────────────────────
+
+/// IMMA.8816: d (8x8 s32) = a (8x16, row-major) . b (16x8, column-major) + c,
+/// the bytes signed or not by the types. The fragments are PTX's for
+/// mma.m8n8k16 (ptxas maps it to this one instruction): lane l holds a's
+/// row l / 4, bytes 4 (l % 4) .. + 3 of it in its a register; b's column
+/// l / 4, rows 4 (l % 4) .. + 3 in its b register; and row l / 4, columns
+/// 2 (l % 4) and + 1 of c and d in its two registers.
+fn imma(c: *Ctx, wi: u32, op: *const Op) void {
+    const base = wi * WARP;
+    var a: [WARP]u32 = undefined;
+    var b: [WARP]u32 = undefined;
+    var acc: [WARP][2]u32 = undefined;
+    for (0..WARP) |ln| {
+        const t: u32 = base + @as(u32, @intCast(ln));
+        a[ln] = raw32(c, wi, t, op.s[0]);
+        b[ln] = raw32(c, wi, t, op.s[1]);
+        for (0..2) |i| acc[ln][i] = if (op.s[2].kind == .gpr and op.s[2].n != RZ) c.w.regs[t][op.s[2].n + i] else 0;
+    }
+    const sa = op.ty[0] == .s8;
+    const sb = op.ty[1] == .s8;
+    for (0..WARP) |ln| {
+        const t: u32 = base + @as(u32, @intCast(ln));
+        const row = ln / 4;
+        for (0..2) |i| {
+            const col = 2 * (ln % 4) + i;
+            var sum: i32 = @bitCast(acc[ln][i]);
+            for (0..16) |kk| {
+                const ab: u8 = @truncate(a[4 * row + kk / 4] >> @intCast(8 * (kk % 4)));
+                const bb: u8 = @truncate(b[4 * col + kk / 4] >> @intCast(8 * (kk % 4)));
+                const av: i32 = if (sa) @as(i8, @bitCast(ab)) else ab;
+                const bv: i32 = if (sb) @as(i8, @bitCast(bb)) else bb;
+                sum +%= av * bv;
+            }
+            if (op.d[0].n != RZ) put(c, wi, t, .{ .file = .gpr, .n = op.d[0].n + @as(u8, @intCast(i)) }, @bitCast(sum));
+        }
+    }
+}
 
 fn shfl(c: *Ctx, wi: u32, op: *const Op, on: []const u32) Error!void {
     const base = wi * WARP;

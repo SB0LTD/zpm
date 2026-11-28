@@ -90,10 +90,11 @@ const SB_SET: u32 = 2;
 /// The shader model a schedule is for.
 pub const Sm = sm120.Sm;
 
-/// sm_75's two latency categories (past every table's enum): a
-/// fixed-latency result, and a packed half's.
+/// sm_75's latency categories (past every table's enum): a fixed-latency
+/// result, a packed half's, and an integer tensor op's (IMMA).
 pub const CAT75: u8 = 0xf0;
 pub const CAT75_HALF: u8 = 0xf1;
+pub const CAT75_MMA: u8 = 0xf2;
 
 // ── What instructions read and write ────────────────────────────────────────
 
@@ -473,10 +474,11 @@ pub fn need(kind: Kind, first: Use, first_decoupled: bool, second: Use) Need {
 
 /// sm_75: how long after an instruction issued its fixed-latency result in
 /// `u` can be read (NAK's instr_latency for sm < 80; Turing's halves 13
-/// and 14).
+/// and 14; IMMA 16, above NAK's sm75 table's 10 to an ALU reader, and
+/// its scoreboard waited on as well).
 fn latency75(u: Use) u8 {
     return switch (u.file) {
-        .gpr => if (u.cat == CAT75_HALF) 13 else 6,
+        .gpr => if (u.cat == CAT75_HALF) 13 else if (u.cat == CAT75_MMA) 16 else 6,
         .pred => if (u.cat == CAT75_HALF) 14 else 13,
         .ugpr => 12,
         .upred => 11,
@@ -490,7 +492,7 @@ fn need75(kind: Kind, first: Use, first_decoupled: bool) Need {
     // (a predicate is read at issue, by a variable-latency instruction
     // too: a branch's guard, a store's; sm120_emu tracks them so)
     if (kind == .war and first.file == .pred) return .{ .cycles = WAR75, .sb = false };
-    if (first_decoupled) return .{ .cycles = if (first.cat == CAT75_HALF and kind != .war) latency75(first) else 1, .sb = true };
+    if (first_decoupled) return .{ .cycles = if ((first.cat == CAT75_HALF or first.cat == CAT75_MMA) and kind != .war) latency75(first) else 1, .sb = true };
     return .{ .cycles = if (kind == .war) WAR75 else latency75(first), .sb = false };
 }
 
@@ -505,8 +507,11 @@ pub fn usesOfFor(sm: Sm, in: *const sm120.Instr) Error!Uses {
     var u = try usesOf(in);
     if (sm != .sm_75) return u;
     const half = eql(in.op, "HADD2") or eql(in.op, "HMUL2") or eql(in.op, "HFMA2");
-    if (half) u.decoupled = true;
-    const cat: u8 = if (half) CAT75_HALF else CAT75;
+    // (IMMA as NAK's sm75 table has it: its results and late-read sources
+    // through scoreboards, NAK's needs_scoreboards)
+    const mma = eql(in.op, "IMMA");
+    if (half or mma) u.decoupled = true;
+    const cat: u8 = if (half) CAT75_HALF else if (mma) CAT75_MMA else CAT75;
     for (u.dst[0..u.n_dst]) |*d| d.cat = cat;
     for (u.src[0..u.n_src]) |*s| s.cat = cat;
     return u;

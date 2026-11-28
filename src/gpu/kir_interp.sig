@@ -759,6 +759,47 @@ const Machine = struct {
         }
     }
 
+    /// kir.mma: each aligned group of 32 threads, every one active.
+    fn mma(m: *Machine, in: Inst) Error!void {
+        const kind: kir.Mma = @enumFromInt(in.aux);
+        const sa = kind == .s8s8 or kind == .s8u8;
+        const sb = kind == .s8s8 or kind == .u8s8;
+        const a = m.file(in.a.reg);
+        const b = m.file(in.b.reg);
+        const c0: ?[]u32 = if (in.c.reg != .none) m.file(in.c.reg) else null;
+        const c1: ?[]u32 = if (in.c.reg != .none) m.file(kir.Kernel.at(in.c.reg, 1)) else null;
+        const d0 = m.file(in.dst);
+        const d1 = m.file(kir.Kernel.at(in.dst, 1));
+        // (a group's sums first: the destination may be a source)
+        var sums: [32][2]u32 = undefined;
+        var start: u32 = 0;
+        while (start < m.threads) : (start += 32) {
+            for (start..start + 32) |t| {
+                if (t >= m.threads or !has(&m.act, t)) return m.fail(.inactive_lane, @intCast(@min(t, m.threads - 1)), 0, @intCast(t));
+            }
+            for (0..32) |ln| {
+                const row = ln / 4;
+                for (0..2) |i| {
+                    const col = 2 * (ln % 4) + i;
+                    const cv = if (i == 0) c0 else c1;
+                    var s: u32 = if (cv) |c| c[start + ln] else 0;
+                    for (0..16) |kk| {
+                        const ab: u8 = @truncate(a[start + 4 * row + kk / 4] >> @intCast(8 * (kk % 4)));
+                        const bb: u8 = @truncate(b[start + 4 * col + kk / 4] >> @intCast(8 * (kk % 4)));
+                        const av: i32 = if (sa) @as(i8, @bitCast(ab)) else ab;
+                        const bv: i32 = if (sb) @as(i8, @bitCast(bb)) else bb;
+                        s +%= @bitCast(av * bv);
+                    }
+                    sums[ln][i] = s;
+                }
+            }
+            for (0..32) |ln| {
+                d0[start + ln] = sums[ln][0];
+                d1[start + ln] = sums[ln][1];
+            }
+        }
+    }
+
     fn shfl(m: *Machine, in: Inst) Error!void {
         const a = m.src(in.a, m.sa);
         // (a copy: the destination may be the source)
@@ -948,6 +989,7 @@ const Machine = struct {
             .shfl => return m.shfl(in),
             .vote => return m.vote(in),
             .ballot => return m.ballot(in),
+            .mma => return m.mma(in),
             else => {},
         }
         const a = m.src(in.a, m.sa);
@@ -1129,6 +1171,7 @@ fn prepare(code: []const Inst, regs: u32, match: []u32) Error!void {
         match[pc] = 0;
         const n: u32 = switch (in.op) {
             .ld => kir.memRegs(@bitCast(in.aux)),
+            .mma => 2,
             else => 1,
         };
         switch (in.op) {
@@ -1151,6 +1194,11 @@ fn prepare(code: []const Inst, regs: u32, match: []u32) Error!void {
             .icmp, .fcmp => if (in.aux > @intFromEnum(kir.Cmp.ge)) return error.BadProgram,
             .dot4 => if (in.aux > @intFromEnum(kir.Dot4.u8u8)) return error.BadProgram,
             .shfl => if (in.aux > @intFromEnum(kir.Shfl.down)) return error.BadProgram,
+            .mma => {
+                if (in.aux > @intFromEnum(kir.Mma.u8u8) or in.a != .reg or in.b != .reg or in.c == .imm) return error.BadProgram;
+                if (in.a.reg == .none or in.b.reg == .none) return error.BadProgram;
+                if (in.c.reg != .none and !regIn(in.c.reg, regs, 2)) return error.BadProgram;
+            },
             .ld => if ((in.aux >> 8) & 3 > 1 or (in.aux >> 10) & 7 < 3) return error.BadProgram,
             .cvt => {
                 const c: kir.Cvt = @bitCast(in.aux);

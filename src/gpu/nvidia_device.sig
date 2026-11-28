@@ -184,6 +184,9 @@ pub fn tu102(vram: u64) gpu.Caps {
     c.name = "RTX 2080 Ti (TU102, sm_75)";
     // (a Turing SM's largest split, 64 KiB, none of it reserved)
     c.shared_bytes = qmd.maxKernelShared(.sm_75);
+    // (IMMA.8816: kir_sm120's mma; sm_120's 8816 form has no ptxas vector
+    // yet, so the RTX 5070's caps leave it off)
+    c.mma = true;
     return c;
 }
 

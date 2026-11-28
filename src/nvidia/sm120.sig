@@ -2649,8 +2649,10 @@ fn cImma(cx: *Cx) Error!void {
     // (int4 a and b are not covered: nvdisasm has none at m16n8k32)
     const types = [_][]const u8{ "U8", "S8", "?", "?" };
     cx.put(0, 12, 0x237);
-    // (m8n8k32 and m16n8k64 are int4 shapes: not covered)
-    _ = try cx.modBits(&.{ 75, 85, 86 }, &.{ "8816", "?", "?", "?", "16816", "16832", "?", "?" });
+    // (m8n8k32 and m16n8k64 are int4 shapes: not covered. Turing has
+    // m8n8k16 alone: NAK's assert, mat_size M8N8K16 unless sm >= 80)
+    const shape = try cx.modBits(&.{ 75, 85, 86 }, &.{ "8816", "?", "?", "?", "16816", "16832", "?", "?" });
+    if (cx.old() and shape != 0) return cx.refuse();
     _ = try cx.modBits(&.{ 76, 83 }, &types);
     _ = try cx.modBits(&.{ 78, 84 }, &types);
     _ = try cx.flag(82, "SAT");
@@ -2927,7 +2929,7 @@ const FORMS = [_]Form{
     .{ .name = "VOTE", .opcode = 0x806, .t = true, .codec = cVote },
     .{ .name = "VOTEU", .opcode = 0x886, .codec = cVoteu },
     .{ .name = "HMMA", .opcode = 0x23c, .codec = cHmma },
-    .{ .name = "IMMA", .opcode = 0x237, .codec = cImma },
+    .{ .name = "IMMA", .opcode = 0x237, .t = true, .codec = cImma },
     .{ .name = "MOV", .opcode = 0x002, .t = true, .alu = true, .codec = cMov },
     .{ .name = "UMOV", .opcode = 0x082, .alu = true, .uniform = true, .codec = cUmov },
     .{ .name = "IADD", .opcode = 0x035, .alu = true, .codec = cIadd },
@@ -3426,6 +3428,13 @@ fn texRegs(in: *const Instr, i: usize) u8 {
 pub fn regsAt(in: *const Instr, i: usize) u8 {
     const op = in.op;
     if (eql(op, "TEX") or eql(op, "TLD")) return texRegs(in, i);
+    if (eql(op, "IMMA") and in.has("8816")) {
+        // (m8n8k16: a and b a register each, c and d two)
+        return switch (i) {
+            0, 3 => 2,
+            else => 1,
+        };
+    }
     if (eql(op, "HMMA") or eql(op, "IMMA")) {
         const hmma = eql(op, "HMMA");
         const small = in.has("1688") or in.has("16816") and !hmma;

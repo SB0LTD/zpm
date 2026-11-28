@@ -171,6 +171,9 @@ const cases = [_]Case{
     .{ .name = "compare-and-swap and ballots", .run = caseCas },
     .{ .name = "divergent if/else", .run = caseDivergentIf },
     .{ .name = "divergent loops", .run = caseLoops },
+    // (the tensor cores' op, where the target has it: a wrong word for it
+    // is an illegal instruction)
+    .{ .name = "mma (tensor cores)", .run = caseMma },
 };
 
 // ── Table cases: one op per output row, one lane per input triple ──────────
@@ -1619,6 +1622,47 @@ fn caseShuffles(s: *Suite, name: []const u8) void {
     m = 1;
     while (m < sub) : (m <<= 1) k.set(acc, .iadd, r(acc), r(k.shfl(.u32, .xor, r(acc), u(m))), no);
     P.f(&k, off, &row, L, .u32, acc);
+    fillRandom(s);
+    const words: usize = @as(usize, row) * L;
+    fillPattern(s.w.want[0..words]);
+    if (!s.execute(name, &k, .{ 4, 1, 1 }, &.{}, words, null)) return;
+    s.compare(name, .{ .lanes = L, .words = words, .show = 3 }, &.{}, "");
+}
+
+/// mma (Caps.mma: IMMA.8816 on NVIDIA's tensor cores): every kind of
+/// bytes, with no accumulator and with one, and chained (a product the
+/// next one's accumulator, a's and b's roles swapped); each 32-thread
+/// group of the grid has its own matrices.
+fn caseMma(s: *Suite, name: []const u8) void {
+    if (!s.caps.mma) return s.skip(name, "the target has no mma");
+    const G = s.group;
+    if (G % 32 != 0) return s.skip(name, "a group not in whole 32s");
+    const L = 4 * G;
+    var k = s.begin(name, .{ G, 1, 1 });
+    const lane = s.linear(&k);
+    const off = k.op2(.shl, .u32, r(lane), u(2));
+    const a = k.load(.u32, kir.global(IN0, 32), r(off));
+    const b = k.load(.u32, kir.global(IN1, 32), r(off));
+    const cw = k.load(.u32, kir.global(IN2, 32), r(off));
+    const c = k.vec(.i32, 2);
+    k.set(c, .mov, r(cw), no, no);
+    k.set(kir.Kernel.at(c, 1), .xor, r(cw), u(0x5a5a5a5a), no);
+    var row: u32 = 0;
+    const kinds = [_]kir.Mma{ .s8s8, .s8u8, .u8s8, .u8u8 };
+    for (kinds) |kind| {
+        for ([_]?V{ null, c }) |acc| {
+            const d = k.mma(kind, a, b, acc);
+            for (0..2) |i| {
+                Suite.put(&k, off, row, L, .i32, kir.Kernel.at(d, @intCast(i)));
+                row += 1;
+            }
+        }
+    }
+    const chained = k.mma(.s8s8, b, a, k.mma(.u8u8, a, b, c));
+    for (0..2) |i| {
+        Suite.put(&k, off, row, L, .i32, kir.Kernel.at(chained, @intCast(i)));
+        row += 1;
+    }
     fillRandom(s);
     const words: usize = @as(usize, row) * L;
     fillPattern(s.w.want[0..words]);

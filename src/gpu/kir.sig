@@ -140,10 +140,21 @@ pub const Op = enum(u8) {
     // (later ops: after ret, so the earlier ones keep their numbers)
     cas, // aux: Mem (32 bits); dst = old; c stored where old == b; u32/i32
     ballot, // aux: word 0..3; dst (u32) = the active lanes 32*aux.. where a (pred) holds
+    mma, // aux: Mma; dst (2 regs) = a . b + c (2 regs or none): see `mma` below
 };
 
 /// The last op (the binary form's bound).
-pub const LAST_OP = Op.ballot;
+pub const LAST_OP = Op.mma;
+
+/// `mma`: each aligned group of 32 threads multiplies an 8x16 matrix of
+/// bytes (a, rows) by a 16x8 one (b, columns) into 8x8 i32 sums added to c,
+/// as PTX's mma.m8n8k16 (Turing's IMMA.8816). Thread l of a group holds,
+/// in its a register, bytes 4 (l % 4) .. + 3 of a's row l / 4; in its b
+/// register, rows 4 (l % 4) .. + 3 of b's column l / 4; in its c and dst
+/// pairs, row l / 4's columns 2 (l % 4) and + 1. Exact integers (sums
+/// wrap mod 2^32). Every thread of the group active, the control flow
+/// uniform; only where Caps.mma.
+pub const Mma = enum(u8) { s8s8, s8u8, u8s8, u8u8 };
 
 /// (Not `extern`: Arg is a tagged union, which an extern struct cannot
 /// hold. A Binary for the interpreter carries instructions in the fixed
@@ -486,6 +497,14 @@ pub const Kernel = struct {
     pub fn vote(k: *Kernel, mode: Vote, p: Arg) V {
         return k.opAux(.vote, .pred, p, no, no, @intFromEnum(mode));
     }
+    /// The 32-thread group's m8n8k16 product a . b + c (Op.mma): this
+    /// thread's two sums, a pair of i32 registers (the first returned).
+    /// `c`: the first of a pair, or null for zero.
+    pub fn mma(k: *Kernel, kind: Mma, a: V, b: V, c: ?V) V {
+        const d = k.vec(.i32, 2);
+        k.emit(.{ .op = .mma, .ty = .i32, .dst = d, .a = r(a), .b = r(b), .c = if (c) |x| r(x) else no, .aux = @intFromEnum(kind) });
+        return d;
+    }
     fn flow(k: *Kernel, op: Op, p: Arg) void {
         k.emit(.{ .op = op, .ty = .pred, .dst = .none, .a = p, .b = no, .c = no, .aux = 0 });
     }
@@ -565,6 +584,8 @@ fn shape(op: Op) Shape {
         .barrier => .{ .dst = .none },
         .shfl => .{ .dst = .ty, .a = .ty, .b = .int },
         .vote => .{ .dst = .pred, .a = .pred },
+        // (c, a pair or none, is checked with the op)
+        .mma => .{ .dst = .int, .a = .int, .b = .int },
         .@"if", .brk, .cont => .{ .dst = .none, .a = .pred },
         .@"else", .endif, .loop, .endloop, .ret => .{ .dst = .none },
     };
@@ -663,6 +684,20 @@ fn verifyKernel(k: *const Kernel, caps: ?Caps) Error!void {
             .ballot => {
                 if (in.aux > 3) return error.BadOperand;
                 if (in.ty != .u32) return error.BadType;
+            },
+            .mma => {
+                if (in.aux > @intFromEnum(Mma.u8u8)) return error.BadOperand;
+                if (in.ty != .i32) return error.BadType;
+                // (registers only: a, b, and c's pair or none; dst a pair)
+                if (in.a != .reg or in.b != .reg or in.c == .imm) return error.BadOperand;
+                if (!regOk(k, Kernel.at(in.dst, 1)) or !isInt(k.tys[@intFromEnum(Kernel.at(in.dst, 1))])) return error.BadOperand;
+                if (in.c.reg != .none) {
+                    for (0..2) |ix| {
+                        const v = Kernel.at(in.c.reg, @intCast(ix));
+                        if (!regOk(k, v) or !isInt(k.tys[@intFromEnum(v)])) return error.BadOperand;
+                    }
+                }
+                if (caps) |cp| if (!cp.mma) return error.BadOperand;
             },
             .ffma => if (caps) |cp| if (!cp.fused_fma) return error.NeedsFusedFma,
             .ld, .st, .atom, .cas => try checkMem(k, in),
