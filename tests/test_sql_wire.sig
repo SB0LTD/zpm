@@ -290,10 +290,17 @@ fn query(source: []const u8) ![]const u8 {
     return send(b.at);
 }
 
+var small_storage: [64 * 1024]u8 align(8) = undefined;
+
 /// A StartupMessage with `pairs` (protocol 3.`minor`).
 fn startupWith(minor: u16, pairs: []const []const u8) ![]const u8 {
     conn = .{ .store = &store, .id = 1 };
     wire = .{};
+    return startupKeep(minor, pairs);
+}
+
+/// A StartupMessage on the session as configured.
+fn startupKeep(minor: u16, pairs: []const []const u8) ![]const u8 {
     var at: usize = 4;
     put32(packet[at..], 0x30000 | @as(u32, minor));
     at += 4;
@@ -357,11 +364,11 @@ fn startupSettings() !void {
     close();
 
     // Unknown parameters are FATAL; placeholders are accepted.
-    try expect(try startup(&.{ "user", "app", "no_such_setting", "1" }), "E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
-    try expect(try startup(&.{ "user", "app", "options", "-c no_such_setting=1" }), "E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
-    try expect(try startup(&.{ "user", "app", "server_version", "9" }), "E:FATAL:55P02:parameter \"server_version\" cannot be changed");
-    try expect(try startup(&.{ "user", "app", "TimeZone", "Nowhere/Zone" }), "E:FATAL:22023:invalid value for parameter \"TimeZone\": \"Nowhere/Zone\"");
-    try expect(try startup(&.{ "user", "app", "replication", "database" }), "E:FATAL:0A000:replication connections are not supported");
+    try expect(try startup(&.{ "user", "app", "no_such_setting", "1" }), "R:0 E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
+    try expect(try startup(&.{ "user", "app", "options", "-c no_such_setting=1" }), "R:0 E:FATAL:42704:unrecognized configuration parameter \"no_such_setting\"");
+    try expect(try startup(&.{ "user", "app", "server_version", "9" }), "R:0 E:FATAL:55P02:parameter \"server_version\" cannot be changed");
+    try expect(try startup(&.{ "user", "app", "TimeZone", "Nowhere/Zone" }), "R:0 E:FATAL:22023:invalid value for parameter \"TimeZone\": \"Nowhere/Zone\"");
+    try expect(try startup(&.{ "user", "app", "replication", "database" }), "R:0 E:FATAL:0A000:replication connections are not supported");
     try expect(try startup(&.{ "user", "app", "replication", "false", "app.tenant", "42" }), "R:0 " ++ default_status);
     try expect(try query("SELECT current_setting('app.tenant')"), "T:current_setting/25 ;42 C:SELECT 1 Z:I");
     close();
@@ -382,7 +389,7 @@ fn startupSettings() !void {
     try expect(try startup(&.{ "user", "app", "client_encoding", "LATIN1" }), "E:FATAL:0A000:conversion between the requested client_encoding and UTF8 is not supported");
 
     // Protocol 3.2 and `_pq_.` options: NegotiateProtocolVersion 3.0.
-    try expect(try startupWith(2, &.{ "user", "app", "_pq_.test_option", "x" }), "v:0:_pq_.test_option R:0 " ++ default_status);
+    try expect(try startupWith(2, &.{ "user", "app", "_pq_.test_option", "x" }), "v:196608:_pq_.test_option R:0 " ++ default_status);
     close();
 }
 
@@ -447,11 +454,163 @@ fn discard() !void {
     close();
 }
 
+/// Parse, then Describe the statement: ParameterDescription and the rows.
+fn describeStatement(source: []const u8, oids: []const u32) ![]const u8 {
+    var b: Builder = .{};
+    b.parse("", source, oids);
+    b.describe('S', "");
+    b.sync();
+    return send(b.at);
+}
+
+/// Parse, Bind (text values) and Execute the unnamed statement.
+fn run(source: []const u8, oids: []const u32, values: []const ?[]const u8) ![]const u8 {
+    var b: Builder = .{};
+    b.parse("", source, oids);
+    b.bind("", "", values);
+    b.execute("", 0);
+    b.sync();
+    return send(b.at);
+}
+
+/// U-02: untyped parameters take their types from parse analysis
+/// (node-postgres sends OID 0 for every one; asyncpg, pgx and sqlx read
+/// ParameterDescription).
+fn parameterTypes() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("CREATE TABLE items (id int PRIMARY KEY, label text, price numeric, born date)"), "C:CREATE TABLE Z:I");
+    try expect(try query("INSERT INTO items VALUES (1, 'one', 1.5, '2026-01-02'), (2, 'two', 2.5, '2026-02-03')"), "C:INSERT 0 2 Z:I");
+    try expect(try describeStatement("SELECT id FROM items WHERE label = $1 AND id > $2 LIMIT $3", &.{ 0, 0, 0 }), "1 t:25,23,20 T:id/23 Z:I");
+    try expect(try describeStatement("WITH x AS (SELECT $1::int AS v) SELECT v FROM x", &.{0}), "1 t:23 T:v/23 Z:I");
+    try expect(try describeStatement("SELECT * FROM (SELECT $1::int AS a) s WHERE a = $2", &.{ 0, 0 }), "1 t:23,23 T:a/23 Z:I");
+    try expect(try describeStatement("VALUES ($1)", &.{0}), "1 t:25 T:column1/25 Z:I");
+    try expect(try describeStatement("SELECT $1", &.{0}), "1 t:25 T:?column?/25 Z:I");
+    try expect(try describeStatement("SELECT $1 = id FROM items", &.{0}), "1 t:23 T:?column?/16 Z:I");
+    try expect(try describeStatement("SELECT id FROM items WHERE id IN ($1, $2)", &.{ 0, 0 }), "1 t:23,23 T:id/23 Z:I");
+    try expect(try describeStatement("INSERT INTO items (id, label) SELECT $1, $2", &.{ 0, 0 }), "1 t:23,25 n Z:I");
+    try expect(try describeStatement("INSERT INTO items AS t (id, born) VALUES ($1, $2) RETURNING t.price", &.{ 0, 0 }), "1 t:23,1082 T:price/1700 Z:I");
+    try expect(try describeStatement("UPDATE items SET label = $1 WHERE id = $2", &.{ 0, 0 }), "1 t:25,23 n Z:I");
+    try expect(try describeStatement("SELECT generate_series(1, $1)", &.{0}), "1 t:23 T:generate_series/23 Z:I");
+    try expect(try describeStatement("SELECT * FROM generate_series(1, $1) AS g", &.{0}), "1 t:23 T:g/23 Z:I");
+    // Fewer declared types than parameters: the rest are inferred.
+    try expect(try describeStatement("SELECT $1::int8 + $2", &.{20}), "1 t:20,20 T:?column?/20 Z:I");
+    try expect(try run("SELECT id FROM items WHERE label = $1 LIMIT $2", &.{ 0, 0 }, &.{ "two", "5" }), "1 2 ;2 C:SELECT 1 Z:I");
+    try expect(try run("WITH x AS (SELECT $1::int AS v) SELECT v + 1 FROM x", &.{0}, &.{"41"}), "1 2 ;42 C:SELECT 1 Z:I");
+    try expect(try run("INSERT INTO items (id, label) SELECT $1, $2", &.{ 0, 0 }, &.{ "3", "three" }), "1 2 C:INSERT 0 1 Z:I");
+    try expect(try run("MERGE INTO items USING (VALUES ($1::int)) v(id) ON items.id = v.id WHEN MATCHED THEN UPDATE SET label = $2", &.{ 0, 0 }, &.{ "3", "drei" }), "1 2 C:MERGE 1 Z:I");
+    try expect(try query("SELECT label FROM items WHERE id = 3"), "T:label/25 ;drei C:SELECT 1 Z:I");
+    try expect(try run("SELECT count(*) FROM items WHERE born < $1", &.{0}, &.{"2026-02-01"}), "1 2 ;1 C:SELECT 1 Z:I");
+    // A parse error is reported at Parse, as PostgreSQL's parse analysis.
+    try expect(try describeStatement("SELECT * FROM no_such_table WHERE id = $1", &.{0}), "E:ERROR:42P01:relation \"no_such_table\" does not exist Z:I");
+    close();
+}
+
+/// U-03 / LIM-02 / LIM-06: driver statement caches and wide binds.
+fn statementCaches() !void {
+    _ = try startup(&.{ "user", "app" });
+    // pgx / pgJDBC / asyncpg keep hundreds of named statements.
+    var names: [257][8]u8 = undefined;
+    for (0..257) |index| {
+        const name = try std.fmt.bufPrint(&names[index], "s{d}", .{index});
+        var text: [64]u8 = undefined;
+        const source = try std.fmt.bufPrint(&text, "SELECT {d} + $1::int", .{index});
+        var b: Builder = .{};
+        b.parse(name, source, &.{0});
+        b.sync();
+        try expect(try send(b.at), if (index < 256) "1 Z:I" else "E:ERROR:54000:too many prepared statements (at most 256); deallocate one first Z:I");
+    }
+    // The unnamed statement still works with every named one live.
+    try expect(try run("SELECT 7", &.{}, &.{}), "1 2 ;7 C:SELECT 1 Z:I");
+    for ([_]usize{ 0, 150, 255 }) |index| {
+        var b: Builder = .{};
+        var value: [8]u8 = undefined;
+        b.bind("", std.fmt.bufPrint(&names[index], "s{d}", .{index}) catch unreachable, &.{try std.fmt.bufPrint(&value, "{d}", .{index})});
+        b.execute("", 0);
+        b.sync();
+        var wanted: [48]u8 = undefined;
+        try expect(try send(b.at), try std.fmt.bufPrint(&wanted, "2 ;{d} C:SELECT 1 Z:I", .{2 * index}));
+    }
+    try expect(try query("DEALLOCATE ALL"), "C:DEALLOCATE ALL Z:I");
+    // 1000 parameters in one statement (bulk inserts: Prisma createMany,
+    // SQLAlchemy insertmanyvalues, Django bulk_create).
+    var source: [8192]u8 = undefined;
+    var at: usize = 0;
+    const head = "SELECT coalesce(";
+    @memcpy(source[0..head.len], head);
+    at = head.len;
+    var values: [1000]?[]const u8 = @splat(null);
+    var oids: [1000]u32 = @splat(23);
+    _ = &oids;
+    for (0..1000) |index| {
+        at += (try std.fmt.bufPrint(source[at..], "{s}${d}", .{ if (index == 0) "" else ",", index + 1 })).len;
+    }
+    source[at] = ')';
+    at += 1;
+    values[999] = "7";
+    try expect(try run(source[0..at], &oids, &values), "1 2 ;7 C:SELECT 1 Z:I");
+    close();
+
+    // Run-time sized storage: every limit is a clean 54000.
+    conn = .{ .store = &store, .id = 1 };
+    wire = .{};
+    const limits: pg.Limits = .{ .statements = 2, .portals = 1, .heap_bytes = 2048, .parameters = 4 };
+    try wire.configureStorage(try Session.Storage.carve(small_storage[0..Session.Storage.bytesFor(limits)], limits));
+    _ = try startupKeep(0, &.{ "user", "app" });
+    var b: Builder = .{};
+    b.parse("a", "SELECT 1", &.{});
+    b.parse("b", "SELECT 2", &.{});
+    b.parse("c", "SELECT 3", &.{});
+    b.sync();
+    try expect(try send(b.at), "1 1 E:ERROR:54000:too many prepared statements (at most 2); deallocate one first Z:I");
+    try expect(try run("SELECT $1::int + $2 + $3 + $4 + $5", &.{}, &.{}), "E:ERROR:54000:too many parameters (at most 4) Z:I");
+    var long: [3000]u8 = @splat(' ');
+    @memcpy(long[0..8], "SELECT 1");
+    try expect(try run(&long, &.{}, &.{}), "E:ERROR:54000:prepared statement memory exhausted (2048 bytes) Z:I");
+    // The unnamed statement and Close keep working at the limit.
+    try expect(try run("SELECT 4", &.{}, &.{}), "1 2 ;4 C:SELECT 1 Z:I");
+    b = .{};
+    b.close('S', "a");
+    b.parse("c", "SELECT 3", &.{});
+    b.bind("", "c", &.{});
+    b.execute("", 0);
+    b.sync();
+    try expect(try send(b.at), "3 1 2 ;3 C:SELECT 1 Z:I");
+    close();
+}
+
+/// RB-18: another statement while a portal is suspended (pgJDBC
+/// setFetchSize, Npgsql and pgx streaming).
+fn suspendedPortals() !void {
+    _ = try startup(&.{ "user", "app" });
+    try expect(try query("BEGIN"), "C:BEGIN Z:T");
+    var b: Builder = .{};
+    b.parse("rows", "SELECT generate_series(1, 5) AS n", &.{});
+    b.bind("cursor", "rows", &.{});
+    b.execute("cursor", 2);
+    b.sync();
+    try expect(try send(b.at), "1 2 ;1 ;2 s Z:T");
+    try expect(try run("SELECT 7", &.{}, &.{}), "1 2 ;7 C:SELECT 1 Z:T");
+    b = .{};
+    b.execute("cursor", 2);
+    b.sync();
+    try expect(try send(b.at), ";3 ;4 s Z:T");
+    try expect(try query("SELECT 8"), "T:?column?/23 ;8 C:SELECT 1 Z:T");
+    b = .{};
+    b.execute("cursor", 0);
+    b.sync();
+    try expect(try send(b.at), ";5 C:SELECT 1 Z:T");
+    try expect(try query("COMMIT"), "C:COMMIT Z:I");
+    close();
+}
+
 pub fn main(init: std.process.Init) !void {
     store.wall_clock = null;
     try startupSettings();
     try intervalStyles();
     try discard();
+    try parameterTypes();
+    try statementCaches();
+    try suspendedPortals();
     if (failures != 0) {
         std.debug.print("{d} wire mismatches\n", .{failures});
         return error.WireContractFailed;

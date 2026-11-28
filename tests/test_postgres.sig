@@ -41,6 +41,10 @@ const DB = struct {
     pub fn transactionStatus(self: *@This()) u8 {
         return self.status;
     }
+    /// Parse analysis of untyped parameters (U-02) by the engine's binder.
+    pub fn describeParameters(self: *@This(), source: []const u8, oids: []u32, result: *Result) !void {
+        return self.raw.describeParameters(null, source, oids, result);
+    }
 };
 const Session = pg.Session(DB);
 var assertions: usize = 0;
@@ -601,7 +605,7 @@ fn parameterLexicalRegions() !void {
     };
     for (sources) |source| {
         try tags(try parse(&s, &db, "", source, &.{23}), "1");
-        try check(s.statements[0].count == 1);
+        try check(s.statementSlots()[0].count == 1);
         try tags(try bind(&s, &db, "", "", &.{"7"}, 0, 0), "2");
         const bound=try portalText(&s);
         try check(std.mem.indexOf(u8,bound,"/*")!=null or std.mem.indexOf(u8,bound,"--")!=null);
@@ -645,19 +649,18 @@ fn parameterLexicalRegions() !void {
     try sync(&s,&db);
     // OID-0 inference must skip an entire nested comment, including FROM and values.
     try tags(try parse(&s,&db,"","/* FROM missing $32 */ UPDATE lex SET v=$1 WHERE a$2=$2",&.{}),"1");
-    try check(s.statements[0].oids[0]==23 and s.statements[0].oids[1]==23);
+    try check(s.statementOids(&s.statementSlots()[0])[0]==23 and s.statementOids(&s.statementSlots()[0])[1]==23);
     try tags(try bind(&s,&db,"","",&.{"-5","7"},0,0),"2");
     try commandText(try execute(&s,&db,"",0),"UPDATE 1");
     try sync(&s,&db);
     try tags(try query(&s,&db,"SELECT v FROM lex"),"TDCZ");
     try check(s.result.rows[0].cells[0].integer == -5);
-    // Lexical failure cannot replace the previous valid unnamed statement.
+    // exec_parse_message drops the unnamed statement before parsing: after
+    // a lexical failure there is none (native 18.7: 26000).
     try tags(try parse(&s,&db,"","SELECT $1::int",&.{23}),"1");
     try state(try parse(&s,&db,"","SELECT /* unterminated $1",&.{}),"42601");
     try sync(&s,&db);
-    try tags(try bind(&s,&db,"","",&.{"9"},0,0),"2");
-    try tags(try execute(&s,&db,"",0),"DC");
-    try check(s.result.rows[0].cells[0].integer==9);
+    try state(try bind(&s,&db,"","",&.{"9"},0,0),"26000");
     try sync(&s,&db);
 }
 fn parameterConstantSelect() !void {
@@ -681,7 +684,10 @@ fn inference() !void {
     _ = try query(&s, &db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, ok BOOLEAN)");
     try tags(try parse(&s, &db, "insert", "INSERT INTO t (body,id,ok) VALUES ($1,$2,$3)", &.{}), "1");
     try tags(try describe(&s, &db, 'S', "insert"), "tn");
-    try check(s.statements[0].oids[0] == 25 and s.statements[0].oids[1] == 23 and s.statements[0].oids[2] == 16);
+    const insert_oids = s.statementOids(for (s.statementSlots()) |*statement_value| {
+        if (statement_value.live and equal(statement_value.name.slice(), "insert")) break statement_value;
+    } else return error.MissingStatement);
+    try check(insert_oids[0] == 25 and insert_oids[1] == 23 and insert_oids[2] == 16);
     try tags(try bind(&s, &db, "", "insert", &.{ "123", "7", "true" }, 0, 0), "2");
     try tags(try execute(&s, &db, "", 0), "C");
     try sync(&s, &db);
@@ -711,7 +717,7 @@ fn inference() !void {
 }
 /// The unnamed portal's SQL after Bind: the statement with parameters spliced.
 fn portalText(s: *Session) ![]const u8 {
-    for (&s.portals) |*p| if (p.live and p.name.len == 0) return p.sql[0..p.len];
+    for (s.portalSlots()) |*p| if (p.live and p.name.len == 0) return s.portalSource(p);
     return error.MissingPortal;
 }
 /// Parse, Bind and Execute `source` as the unnamed statement; check its tag.
@@ -890,8 +896,8 @@ fn splicedParameterValues() !void {
     try tags(try execute(&s, &db, "", 0), "DC");
     try check(s.result.rows[0].cells[0] == .null_value);
     try sync(&s, &db);
-    // R7: parentheses push a near-limit template past sql_capacity. Bind
-    // fails cleanly with 54000.
+    // R7: parentheses push a near-limit template past the old 64 KiB
+    // portal buffer; the session heap (U-03) holds it now.
     const head = "SELECT $1";
     @memcpy(capacity_template[0..head.len], head);
     var at: usize = head.len;
@@ -906,7 +912,8 @@ fn splicedParameterValues() !void {
     const oids: [32]u32 = @splat(20);
     try tags(try parse(&s, &db, "", &capacity_template, &oids), "1");
     const minimum_values: [32]?[]const u8 = @splat("\x80\x00\x00\x00\x00\x00\x00\x00");
-    try state(try bind(&s, &db, "", "", &minimum_values, 1, 0), "54000");
+    try tags(try bind(&s, &db, "", "", &minimum_values, 1, 0), "2");
+    try check((try portalText(&s)).len > capacity_template.len);
     try sync(&s, &db);
 }
 /// A negative bound LIMIT or OFFSET is spliced as `(-1)` (NET-01) and still
@@ -969,7 +976,7 @@ fn statementLifecycle() !void {
     try tags(try parse(&s, &db, "a", "SELECT * FROM t", &.{}), "1");
     try tags(try parse(&s, &db, "b", "SELECT * FROM t", &.{}), "1");
     try tags(try query(&s, &db, "DEALLOCATE PREPARE ALL;"), "CZ");
-    for (s.statements) |statement| try check(!statement.live);
+    for (s.statementSlots()) |statement| try check(!statement.live);
     try state(try query(&s, &db, "DEALLOCATE absent"), "26000");
     try tags(try parse(&s, &db, "c", "SELECT * FROM t", &.{}), "1");
     try state(try query(&s, &db, "DEALLOCATE c; DROP TABLE t"), "42601");
@@ -1941,9 +1948,11 @@ fn storeContracts() !void {
     portal_bind.number16(0);
     portal_bind.number16(0);
     _ = try storeSend(&sa, &a, &portal_bind);
-    try check(sa.portals[0].live or sa.portals[1].live);
+    var late_live = false;
+    for (sa.portalSlots()) |*p| late_live = late_live or (p.live and equal(p.name.slice(), "late"));
+    try check(late_live);
     try commandTag(try storeQuery(&sa, &a, "ROLLBACK TO SAVEPOINT s"), "ROLLBACK");
-    for (&sa.portals) |*p| try check(!(p.live and equal(p.name.bytes[0..p.name.len], "late")));
+    for (sa.portalSlots()) |*p| try check(!(p.live and equal(p.name.bytes[0..p.name.len], "late")));
     // The row lock is gone: b's re-delivered Execute completes.
     try check(b.wakeReady());
     const resumed = try storeSend(&sb, &b, &execute_packet);
@@ -2103,14 +2112,14 @@ fn detachedCandidates() !void {
 
 fn initializedProtocolPrefixes() !void {
     var db:DB=.{};var session:Session=.{};try startup(&session,&db);
-    for(&session.statements) |*statement| @memset(&statement.sql,0xa5);
-    for(&session.portals) |*portal_value| {@memset(&portal_value.sql,0x5a);@memset(&portal_value.formats,0xffff);}
+    @memset(session.heapBytes(),0xa5);
+    for(session.portalSlots()) |*portal_value| @memset(&portal_value.formats,0xffff);
     try tags(try parse(&session,&db,"p","SELECT $1::int AS answer",&.{23}),"1");
     for(0..32) |i| {
         var number:[24]u8=undefined;const value=try std.fmt.bufPrint(&number,"{d}",.{i});
         const format:u16=@intCast(i%2);
         try tags(try bind(&session,&db,"","p",&.{value},0,format),"2");
-        try check(!session.portals[0].complete and session.portals[0].row==0 and session.portals[0].affected==0);
+        try check(!session.portalSlots()[0].complete and session.portalSlots()[0].row==0 and session.portalSlots()[0].affected==0);
         try tags(try execute(&session,&db,"",0),"DC");
         try check(session.result.row_count==1 and session.result.rows[0].cells[0].integer==i);
     }
@@ -2122,11 +2131,11 @@ fn initializedProtocolPrefixes() !void {
     try tags(try bind(&session,&db,"","",&.{},0,0),"2");
     try tags(try execute(&session,&db,"",0),"DC");
     try check(session.result.rows[0].cells[0].integer==2);
-    const length=session.portals[0].len;var saved:[128]u8=undefined;
-    @memcpy(saved[0..length],session.portals[0].sql[0..length]);
+    const length=session.portalSlots()[0].len;var saved:[128]u8=undefined;
+    @memcpy(saved[0..length],session.portalSource(&session.portalSlots()[0]));
     var invalid=Packet.init('B');invalid.string("");invalid.string("p");invalid.number16(1);invalid.number16(2);
     try state(try send(&session,&db,&invalid),"08P01");
-    try check(session.portals[0].len==length and equal(session.portals[0].sql[0..length],saved[0..length]));
+    try check(session.portalSlots()[0].len==length and equal(session.portalSource(&session.portalSlots()[0]),saved[0..length]));
     try sync(&session,&db);
 }
 

@@ -13,9 +13,28 @@ const pg_copy = @import("pg_copy.sig");
 pub const copy_format = pg_copy;
 pub const max_packet: usize = 65535;
 pub const sql_capacity: usize = 65536;
-pub const statement_capacity: usize = 8;
-pub const portal_capacity: usize = 8;
-pub const parameter_capacity: usize = 32;
+
+/// Extended-protocol capacities of a session (U-03 / LIM-02 / LIM-06, wave
+/// 7 wire lane). Statement texts, their parameter types and portals'
+/// rendered SQL share one heap that compacts when it fills; past any limit
+/// Parse and Bind fail with 54000 and change nothing. A DB type can set
+/// its default with `postgres_limits`; a server sizes them at run time
+/// with Session.configureStorage.
+pub const Limits = struct {
+    /// Live named prepared statements (driver caches: pgx 512, pgJDBC
+    /// 256, asyncpg 100); the unnamed statement has its own slot.
+    statements: usize = 256,
+    /// Live named portals; the unnamed portal has its own slot.
+    portals: usize = 64,
+    /// Bytes for statement texts, parameter types and portals' SQL.
+    heap_bytes: usize = 896 * 1024,
+    /// Parameters of one statement (the protocol allows 65535).
+    parameters: usize = 65535,
+};
+pub const default_limits: Limits = .{};
+pub const statement_capacity: usize = default_limits.statements;
+pub const portal_capacity: usize = default_limits.portals;
+pub const parameter_capacity: usize = default_limits.parameters;
 /// A CancelRequest's key; the caller looks it up (the codec never does).
 pub const Cancel = struct { pid: u32, secret: u32 };
 
@@ -386,6 +405,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
     const CopyInfo = if (has_copy) DB.CopyInfo else struct {};
     const line_bytes: usize = if (has_copy) DB.copy_line_bytes else 1;
     const field_capacity: usize = if (has_copy) (CopyInfo{}).types.len else 1;
+    const limits: Limits = if (@hasDecl(DB, "postgres_limits")) DB.postgres_limits else default_limits;
+    // A server that always configures run-time storage can drop the
+    // inline default (`postgres_inline_storage = false`).
+    const inline_storage = !@hasDecl(DB, "postgres_inline_storage") or DB.postgres_inline_storage;
     return struct {
         const Self = @This();
         const utc_session: T.Session = .{};
@@ -448,21 +471,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 @memcpy(self.bytes[0..value.len], value);
                 self.len = value.len;
             }
-            fn slice(self: *const Name) []const u8 {
+            pub fn slice(self: *const Name) []const u8 {
                 return self.bytes[0..self.len];
             }
         };
-        const Statement = struct {
+        /// A prepared statement: its text and parameter types live in the
+        /// session heap (U-03), from `block`: the text, then the OIDs as
+        /// native u32 at the next 4-byte boundary.
+        pub const Statement = struct {
             live: bool = false,
             name: Name = .{},
-            sql: [sql_capacity]u8 = @splat(0),
-            len: usize = 0,
-            count: usize = 0,
+            hash: u32 = 0,
+            block: u32 = 0,
+            len: u32 = 0,
+            count: u32 = 0,
             single_parameter: ?ParameterSpan = null,
-            oids: [parameter_capacity]u32 = @splat(0),
-            fn source(self: *const Statement) []const u8 {
-                return self.sql[0..self.len];
-            }
         };
         pub const DetachedPrimaryKey = struct { source: []const u8, oid: u32, key: ?i64 };
         const PrimaryKeyInput = struct {
@@ -477,12 +500,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return .{ .source = self.sql[0..self.len], .oid = self.oid, .key = self.key };
             }
         };
-        const Portal = struct {
+        /// A portal: its rendered SQL lives in the session heap from
+        /// `block`; rows a suspended portal had left when another statement
+        /// needed the result are DataRow messages at `rows_block` (RB-18).
+        pub const Portal = struct {
             primary_key: if (has_primary_key) ?PrimaryKeyInput else void = if (has_primary_key) null else {},
             live: bool = false,
             name: Name = .{},
-            sql: [sql_capacity]u8 = @splat(0),
-            len: usize = 0,
+            hash: u32 = 0,
+            block: u32 = 0,
+            len: u32 = 0,
+            rows_block: ?u32 = null,
+            rows_len: u32 = 0,
+            rows_at: u32 = 0,
             formats: [result_format_capacity]u16 = @splat(0),
             format_count: usize = 0,
             row: usize = 0,
@@ -496,13 +526,218 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             /// Bytes the portal's text shares with its statement's (before
             /// the first interpolated parameter): error positions there.
             shared: usize = 0,
-            fn source(self: *const Portal) []const u8 {
-                return self.sql[0..self.len];
-            }
             fn format(self: *const Portal, c: usize) u16 {
                 return if (self.format_count == 0) 0 else self.formats[if (self.format_count == 1) 0 else c];
             }
         };
+
+        /// Extended-protocol storage (U-03 / LIM-02 / LIM-06, wave 7 wire
+        /// lane): statement and portal slots (slot 0 of each is the
+        /// unnamed one) and the heap their texts share. A caller sizes it
+        /// at run time (`Storage.bytesFor`, `Storage.carve`) and installs
+        /// it with configureStorage before startup; otherwise the session
+        /// uses its inline storage of `DB.postgres_limits` (default_limits).
+        pub const Storage = struct {
+            statements: []Statement,
+            portals: []Portal,
+            heap: []u8,
+            parameters: usize,
+
+            /// Bytes `carve` needs for `config`.
+            pub fn bytesFor(config: Limits) usize {
+                return std.mem.alignForward(usize, (config.statements + 1) * @sizeOf(Statement), 8) +
+                    std.mem.alignForward(usize, (config.portals + 1) * @sizeOf(Portal), 8) + std.mem.alignForward(usize, config.heap_bytes, 8);
+            }
+
+            /// Storage for `config` out of caller memory (bytesFor bytes,
+            /// 8-byte aligned), every slot free.
+            pub fn carve(bytes: []align(8) u8, config: Limits) error{BufferTooSmall}!Storage {
+                if (bytes.len < bytesFor(config) or config.heap_bytes > 0xffff0000) return error.BufferTooSmall;
+                var at: usize = 0;
+                const statements: []Statement = @as([*]Statement, @ptrCast(@alignCast(bytes.ptr)))[0 .. config.statements + 1];
+                at = std.mem.alignForward(usize, (config.statements + 1) * @sizeOf(Statement), 8);
+                const portals: []Portal = @as([*]Portal, @ptrCast(@alignCast(bytes.ptr + at)))[0 .. config.portals + 1];
+                at += std.mem.alignForward(usize, (config.portals + 1) * @sizeOf(Portal), 8);
+                for (statements) |*s| s.* = .{};
+                for (portals) |*p| p.* = .{};
+                return .{ .statements = statements, .portals = portals, .heap = bytes[at..][0..config.heap_bytes], .parameters = config.parameters };
+            }
+        };
+        const InlineStorage = if (inline_storage) struct {
+            statements: [limits.statements + 1]Statement = @splat(.{}),
+            portals: [limits.portals + 1]Portal = @splat(.{}),
+            heap: [limits.heap_bytes]u8 align(8) = undefined,
+        } else struct {};
+
+        /// The heap: blocks of [header][payload], 8-byte aligned, appended at
+        /// `top`. A freed block at the top is popped at once (and the free
+        /// ones below it); others are reclaimed by compaction, which slides
+        /// live blocks down and updates their owners.
+        const Heap = struct {
+            const header = 16;
+            const no_block = std.math.maxInt(u32);
+            bytes: []u8 = &.{},
+            top: usize = 0,
+            last: u32 = no_block,
+
+            fn size(self: *const Heap, at: usize) u32 {
+                return std.mem.readInt(u32, self.bytes[at..][0..4], .little);
+            }
+            fn owner(self: *const Heap, at: usize) u32 {
+                return std.mem.readInt(u32, self.bytes[at + 4 ..][0..4], .little);
+            }
+            fn previous(self: *const Heap, at: usize) u32 {
+                return std.mem.readInt(u32, self.bytes[at + 8 ..][0..4], .little);
+            }
+            fn setOwner(self: *Heap, at: usize, value: u32) void {
+                std.mem.writeInt(u32, self.bytes[at + 4 ..][0..4], value, .little);
+            }
+            fn write(self: *Heap, at: usize, block_size: u32, block_owner: u32, before: u32) void {
+                std.mem.writeInt(u32, self.bytes[at..][0..4], block_size, .little);
+                std.mem.writeInt(u32, self.bytes[at + 4 ..][0..4], block_owner, .little);
+                std.mem.writeInt(u32, self.bytes[at + 8 ..][0..4], before, .little);
+            }
+        };
+        const OwnerKind = enum(u32) { statement = 1, portal_sql = 2, portal_rows = 3 };
+        fn ownerCode(kind: OwnerKind, index: usize) u32 {
+            return (@intFromEnum(kind) << 30) | @as(u32, @intCast(index));
+        }
+
+        fn ensureStorage(self: *Self) void {
+            if (self.storage != null) return;
+            if (comptime inline_storage) {
+                self.storage = .{ .statements = &self.inline_slots.statements, .portals = &self.inline_slots.portals, .heap = &self.inline_slots.heap, .parameters = limits.parameters };
+                self.heap = .{ .bytes = &self.inline_slots.heap };
+            }
+        }
+
+        /// Install run-time sized storage (before startup; see Storage).
+        pub fn configureStorage(self: *Self, storage: Storage) error{ProtocolViolation}!void {
+            if (self.startup) return error.ProtocolViolation;
+            self.storage = storage;
+            self.heap = .{ .bytes = storage.heap };
+        }
+
+        /// The largest frame this session accepts (LIM-28): at most the
+        /// caller's input buffer, which must hold a whole frame.
+        pub fn configureMaxMessage(self: *Self, bytes: usize) void {
+            self.max_message = @max(bytes, 1024);
+        }
+
+        pub fn statementSlots(self: *Self) []Statement {
+            self.ensureStorage();
+            return if (self.storage) |storage| storage.statements else &.{};
+        }
+        pub fn portalSlots(self: *Self) []Portal {
+            self.ensureStorage();
+            return if (self.storage) |storage| storage.portals else &.{};
+        }
+        /// The heap's bytes (contracts check stale bytes never leak).
+        pub fn heapBytes(self: *Self) []u8 {
+            self.ensureStorage();
+            return self.heap.bytes;
+        }
+        fn parameterLimit(self: *Self) usize {
+            self.ensureStorage();
+            return @min(if (self.storage) |storage| storage.parameters else 0, 65535);
+        }
+        pub fn statementSource(self: *const Self, s: *const Statement) []const u8 {
+            return self.heap.bytes[s.block..][0..s.len];
+        }
+        pub fn statementOids(self: *const Self, s: *const Statement) []u32 {
+            const at = s.block + std.mem.alignForward(usize, s.len, 4);
+            return oidView(self.heap.bytes[at..][0 .. @as(usize, s.count) * 4]);
+        }
+        pub fn portalSource(self: *const Self, p: *const Portal) []const u8 {
+            return self.heap.bytes[p.block..][0..p.len];
+        }
+
+        const Capacity = enum { statements, portals, parameters, heap };
+        /// 54000 with what ran out, for every extended-protocol limit.
+        fn capacityError(self: *Self, which: Capacity) anyerror {
+            self.capacity = which;
+            return switch (which) {
+                .statements => error.StatementCapacity,
+                .portals => error.PortalCapacity,
+                .parameters => error.ParameterCapacity,
+                .heap => error.StatementMemoryCapacity,
+            };
+        }
+
+        /// Free space after the last block (payload room for a new one).
+        fn heapTail(self: *Self) []u8 {
+            const start = self.heap.top + Heap.header;
+            if (start >= self.heap.bytes.len) return &.{};
+            return self.heap.bytes[start..];
+        }
+        /// At least `need` payload bytes at the top, compacting once.
+        fn heapEnsure(self: *Self, need: usize) bool {
+            if (self.heapTail().len >= need) return true;
+            self.heapCompact();
+            return self.heapTail().len >= need;
+        }
+        /// The payload at heapTail()[0..len] becomes a block of `owner`.
+        fn heapCommit(self: *Self, len: usize, kind: OwnerKind, index: usize) u32 {
+            const at = self.heap.top;
+            const block_size: u32 = @intCast(std.mem.alignForward(usize, Heap.header + len, 8));
+            self.heap.write(at, block_size, ownerCode(kind, index), self.heap.last);
+            self.heap.last = @intCast(at);
+            self.heap.top = at + block_size;
+            return @intCast(at + Heap.header);
+        }
+        fn heapFree(self: *Self, payload: u32) void {
+            const at = payload - Heap.header;
+            self.heap.setOwner(at, 0);
+            while (self.heap.last != Heap.no_block and self.heap.owner(self.heap.last) == 0) {
+                self.heap.top = self.heap.last;
+                self.heap.last = self.heap.previous(self.heap.last);
+            }
+        }
+        /// Slides every live block down over the free ones (rare: the
+        /// unnamed statement and portal reuse the top).
+        fn heapCompact(self: *Self) void {
+            var read: usize = 0;
+            var write_at: usize = 0;
+            var last: u32 = Heap.no_block;
+            const statements = self.statementSlots();
+            const portals = self.portalSlots();
+            while (read < self.heap.top) {
+                const block_size = self.heap.size(read);
+                const code = self.heap.owner(read);
+                if (code != 0) {
+                    if (write_at != read) std.mem.copyForwards(u8, self.heap.bytes[write_at..][0..block_size], self.heap.bytes[read..][0..block_size]);
+                    self.heap.write(write_at, block_size, code, last);
+                    const payload: u32 = @intCast(write_at + Heap.header);
+                    const index = code & 0x3fffffff;
+                    switch (code >> 30) {
+                        @intFromEnum(OwnerKind.statement) => statements[index].block = payload,
+                        @intFromEnum(OwnerKind.portal_sql) => portals[index].block = payload,
+                        else => portals[index].rows_block = payload,
+                    }
+                    last = @intCast(write_at);
+                    write_at += block_size;
+                }
+                read += block_size;
+            }
+            self.heap.top = write_at;
+            self.heap.last = last;
+        }
+
+        fn dropStatement(self: *Self, s: *Statement) void {
+            if (!s.live) return;
+            s.live = false;
+            self.heapFree(s.block);
+        }
+        fn dropPortal(self: *Self, p: *Portal) void {
+            if (!p.live) return;
+            p.live = false;
+            if (p.rows_block) |block| self.heapFree(block);
+            p.rows_block = null;
+            self.heapFree(p.block);
+            if (self.active_portal) |active| if (active == self.portalIndex(p)) {
+                self.active_portal = null;
+            };
+        }
         const AdmissionState = struct {
             payload: if (detects_admission) [routed_startup_capacity]u8 else void = undefined,
             external: if (external_admission) ?AdmissionHook else void = if (external_admission) null else {},
@@ -553,8 +788,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         role_authentication: bool = false,
         role_credentials: ?*const scram.Credentials = null,
         admission: if (has_admission) AdmissionState else void = if (has_admission) .{} else {},
-        statements: [statement_capacity]Statement = @splat(.{}),
-        portals: [portal_capacity]Portal = @splat(.{}),
+        /// Extended-protocol storage (U-03): the inline default until a
+        /// caller configures run-time sized storage.
+        inline_slots: InlineStorage = .{},
+        storage: ?Storage = null,
+        heap: Heap = .{},
+        /// What an extended-protocol 54000 ran out of (its message).
+        capacity: Capacity = .statements,
+        /// Largest accepted frame (LIM-28; configureMaxMessage).
+        max_message: usize = max_packet,
         result: DB.Result = .{},
         /// Inline-result builds: the bounded wide-value memory of `result`
         /// (DB.Result.inline_value_bytes; 54000 beyond it), bound on first
@@ -681,7 +923,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (!self.waiting_for_command or !self.detachedReady() or input.len < 5 or input[0] != 'B') return null;
             if (comptime has_admission) if (self.admission.rejected) return null;
             const size = read32(input[1..5]);
-            if (size < 4 or size > max_packet) return null;
+            if (size < 4 or size > self.max_message) return null;
             const end = @as(usize, size) + 1;
             const execute_sync = "E\x00\x00\x00\x09\x00\x00\x00\x00\x00S\x00\x00\x00\x04";
             if (end + execute_sync.len > input.len or !equal(input[end..][0..execute_sync.len], execute_sync)) return null;
@@ -692,7 +934,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var r: Reader = .{ .bytes = body };
             if (try r.byte() != 0) return null;
             const stmt = try self.statement(try r.string());
-            if (stmt.count != 1 or stmt.single_parameter == null or stmt.len > primary_key_sql_capacity or !integralParameter(stmt.oids[0])) return null;
+            if (stmt.count != 1 or stmt.single_parameter == null or stmt.len > primary_key_sql_capacity or !integralParameter(self.statementOids(stmt)[0])) return null;
+            const oid = self.statementOids(stmt)[0];
             const format_count = try r.u16be();
             if (format_count > 1) return null;
             const format = if (format_count == 0) 0 else try r.u16be();
@@ -702,7 +945,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (length != 0xffffffff) {
                 const bytes = try r.take(length);
                 if (format == 0 and (bytes.len > 20 or !integerText(bytes))) return null;
-                key = primaryKeyNumber(bytes, stmt.oids[0], format) orelse return null;
+                key = primaryKeyNumber(bytes, oid, format) orelse return null;
             }
             const result_count = try r.u16be();
             if (result_count > result_format_capacity) return null;
@@ -710,14 +953,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try r.done();
             var index: usize = 0;
             while (index < formats.len) : (index += 2) if (formats[index] != 0 or formats[index + 1] > 1) return null;
-            for (&self.portals) |*portal_value| {
-                if (!portal_value.live or portal_value.name.len == 0) return .{
-                    .key = .{ .source = stmt.source(), .oid = stmt.oids[0], .key = key },
-                    .formats = formats,
-                    .consumed = consumed,
-                };
-            }
-            return null;
+            // The unnamed portal's slot (detachedReady: none is suspended).
+            if (self.portalSlots().len == 0) return null;
+            return .{
+                .key = .{ .source = self.statementSource(stmt), .oid = oid, .key = key },
+                .formats = formats,
+                .consumed = consumed,
+            };
         }
 
         /// Execute the recognized exchange under the caller's detached-read
@@ -794,7 +1036,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime !has_primary_key) return null;
             if (!self.detachedReady() or input.len < 5 or input[0] != 'E') return null;
             const size = read32(input[1..5]);
-            if (size < 4 or size > max_packet or @as(usize,size)+1 > input.len) return null;
+            if (size < 4 or size > self.max_message or @as(usize,size)+1 > input.len) return null;
             var r: Reader = .{.bytes=input[5..@as(usize,size)+1]};
             const frame = self.executeFrame(&r) catch return null;
             if (frame.limit != 0 or frame.portal.complete) return null;
@@ -812,25 +1054,41 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn detachedFrame(self:*Self,input:[]const u8) !?DetachedCandidate {
             if(input.len<5) return null;
             const size=read32(input[1..5]);
-            if(size<4 or size>max_packet or @as(usize,size)+1>input.len) return null;
+            if(size<4 or size>self.max_message or @as(usize,size)+1>input.len) return null;
             var r:Reader=.{.bytes=input[5..@as(usize,size)+1]};
             switch(input[0]) {
                 'Q'=>{const source=try r.string();try r.done();return .{.execute=source};},
                 // These mutate only per-session protocol state. Parse's type
                 // inference calls Describe, which must use the private context.
-                'P'=>return if(@hasDecl(DB,"describe")) .metadata else null,
+                // Parse analysis of untyped parameters (U-02) binds on the
+                // serialized path.
+                'P'=>{
+                    if(!@hasDecl(DB,"describe")) return null;
+                    _=try r.string();
+                    const source=try r.string();
+                    const count=try r.u16be();
+                    for(0..count) |_| if(try r.u32be()==0) return null;
+                    // Undeclared parameters ($n beyond the types) too.
+                    var single:?ParameterSpan=null;
+                    if(try scan(source,null,null,&single,self.parameterLimit())>count) return null;
+                    return .metadata;
+                },
                 'B','C'=>return .metadata,
                 'H','S'=>{try r.done();return .metadata;},
                 'D'=>{
                     const kind=try r.byte();const name=try r.string();try r.done();
-                    if(kind=='P') return .{.describe=(try self.portal(name)).source()};
+                    if(kind=='P') {
+                        const portal_value=try self.portal(name);
+                        if(portal_value.rows_block!=null) return null;
+                        return .{.describe=self.portalSource(portal_value)};
+                    }
                     if(kind=='S') {
                         const statement_value=try self.statement(name);
                         // Parameterized statement Describe interpolates NULLs;
                         // retain its serialized path instead of a SQL-sized
                         // speculative buffer on every query's stack.
                         if(statement_value.count!=0) return null;
-                        return .{.describe=statement_value.source()};
+                        return .{.describe=self.statementSource(statement_value)};
                     }
                     return null;
                 },
@@ -839,13 +1097,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if(frame.limit!=0) return null; // suspended portals retain their owner
                     const portal_value=frame.portal;
                     if(portal_value.complete) return .metadata;
+                    if(portal_value.rows_block!=null) return null;
                     if (comptime @hasDecl(DB, "finishExtended")) {
                         // A detached read can finish without opening a store
                         // transaction only once its Sync boundary is known.
                         const following = input[@as(usize, size) + 1..];
                         if (following.len < 5 or following[0] != 'S' or read32(following[1..5]) != 4) return null;
                     }
-                    return .{.execute=portal_value.source()};
+                    return .{.execute=self.portalSource(portal_value)};
                 },
                 else=>return null,
             }
@@ -870,6 +1129,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime inline_wide_values) {
                 if (self.result.values.bytes.len == 0) self.result.bindValueMemory(&self.wide_values);
             }
+            self.ensureStorage();
             if (self.oversize_remaining != 0) return self.discardOversize(db, input, output, 0);
             if (comptime has_admission) if (self.admission.rejected) return .{ .close = true };
             if (self.authentication) |*auth| if (auth.state == .failed) return .{ .close = true };
@@ -882,13 +1142,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (input.len < prefix + 4) return .{};
             const size = read32(input[prefix..][0..4]);
             var w: Writer = .{ .bytes = output };
-            if (size < 4 or size > max_packet) {
+            if (size < 4 or size > self.max_message) {
                 self.waiting_for_command = false;
-                // Drain a bounded oversized SQL frame without retaining it.
-                // A valid query that exceeds our budget gets a SQL error and
-                // remains synchronized, rather than an unread-body TCP reset.
-                if ((self.authentication == null or self.authentication.?.state == .complete) and size > max_packet and size <= 16 * 1024 * 1024 and
-                    (input[0] == 'Q' or input[0] == 'P' or input[0] == 'B')) {
+                // Drain an oversized frame without retaining it (RB-24):
+                // a message PostgreSQL reads with its large limit (1 GB:
+                // Query, Parse, Bind, FunctionCall) gets a SQL error and the
+                // session stays synchronized; the small control messages
+                // beyond the limit are FATAL, as pq_getmessage makes them.
+                if ((self.authentication == null or self.authentication.?.state == .complete) and size > self.max_message and size < 0x40000000 and
+                    (input[0] == 'Q' or input[0] == 'P' or input[0] == 'B' or input[0] == 'F')) {
                     self.oversize_remaining = size - 4;
                     self.oversize_tag = input[0];
                     return self.discardOversize(db, input[5..], output, 5);
@@ -1051,7 +1313,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 }
                 try self.offerScram(user.?, w);
             } else {
-                try applyStartupParameters(db, payload);
+                // Trusted: AuthenticationOk, then the settings (a refused
+                // one is FATAL after it, as InitPostgres reports it).
+                applyStartupParameters(db, payload) catch |err| {
+                    const ok = try w.begin('R');
+                    try w.u32be(0);
+                    w.end(ok);
+                    try startupFailure(db, w, err);
+                    return true;
+                };
                 try self.authenticationComplete(db, w);
             }
             return false;
@@ -1272,6 +1542,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
             }
+            // Extended-protocol capacities (U-03): what ran out, and how much.
+            if (err == error.StatementCapacity or err == error.PortalCapacity or err == error.ParameterCapacity or err == error.StatementMemoryCapacity) {
+                var text: [160]u8 = undefined;
+                const storage = self.storage orelse return failure(w, "54000", "no extended-protocol storage configured");
+                const message = switch (err) {
+                    error.StatementCapacity => std.fmt.bufPrint(&text, "too many prepared statements (at most {d}); deallocate one first", .{storage.statements.len - 1}),
+                    error.PortalCapacity => std.fmt.bufPrint(&text, "too many open portals (at most {d}); close one first", .{storage.portals.len - 1}),
+                    error.ParameterCapacity => std.fmt.bufPrint(&text, "too many parameters (at most {d})", .{@min(storage.parameters, 65535)}),
+                    else => std.fmt.bufPrint(&text, "prepared statement memory exhausted ({d} bytes)", .{storage.heap.len}),
+                } catch "extended-protocol capacity exceeded";
+                return failure(w, "54000", message);
+            }
             // A protocol-level statement or portal name the client gave.
             if (err == error.StatementNotFound or err == error.PortalNotFound) {
                 var text: [160]u8 = undefined;
@@ -1346,15 +1628,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return w.at;
         }
 
-        fn beginSimpleFrame(self: *Self, source: []const u8) !void {
-            if (self.active_portal != null and !word(source, "commit") and !word(source, "rollback") and !word(source, "end") and !word(source, "abort")) return error.PortalBusy;
-            self.active_portal = null;
-            for (&self.statements) |*s| if (s.name.len == 0) {
-                s.live = false;
-            };
-            for (&self.portals) |*p| if (p.name.len == 0) {
-                p.live = false;
-            };
+        /// A simple Query drops the unnamed statement and portal; a
+        /// suspended portal keeps its rows in the heap (RB-18).
+        fn beginSimpleFrame(self: *Self, db: *DB, source: []const u8) !void {
+            _ = source;
+            try self.releaseResult(db);
+            const statements = self.statementSlots();
+            if (statements.len != 0) self.dropStatement(&statements[0]);
+            const portals = self.portalSlots();
+            if (portals.len != 0) self.dropPortal(&portals[0]);
         }
 
         fn abortSimpleBatch(self: *Self, db: *DB) error{BufferTooSmall}!void {
@@ -1544,7 +1826,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         try self.simpleBatchStep(db, source, w);
                         return false;
                     };
-                    try self.beginSimpleFrame(source);
+                    try self.beginSimpleFrame(db, source);
                     self.messageQuery(source, 0);
                     if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
                         var boundaries: sql.PostgresStatements = .{ .source = source };
@@ -1594,24 +1876,38 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const kind = try r.byte();
                     const name = try r.string();
                     try r.done();
-                    if (self.active_portal != null) return error.PortalBusy;
+                    // Describing uses the result: a suspended portal's rows
+                    // move to the heap first (RB-18).
+                    try self.releaseResult(db);
                     if (kind == 'S') {
                         const s = try self.statement(name);
                         const p = try w.begin('t');
                         try w.u16be(@intCast(s.count));
-                        for (s.oids[0..s.count]) |oid| try w.u32be(if (oid == 0) 25 else oid);
+                        for (self.statementOids(s)) |oid| try w.u32be(if (oid == 0) 25 else oid);
                         w.end(p);
+                        // The statement with NULL for every parameter, for
+                        // large-object calls and engines without typed
+                        // parameter analysis.
                         var query: [sql_capacity]u8 = undefined;
                         var q: Writer = .{ .bytes = &query };
-                        var nulls: [parameter_capacity][]const u8 = @splat("NULL");
-                        try interpolate(s.source(), nulls[0..s.count], &q);
-                        if (comptime @hasDecl(DB, "largeObject")) {
+                        const nulls_fit = if (interpolateNulls(self.statementSource(s), &q, self.parameterLimit())) |_| true else |err| if (err == error.BufferTooSmall) false else return err;
+                        if (comptime @hasDecl(DB, "largeObject")) if (nulls_fit) {
                             if (try LargeObject.parseSql(q.bytes[0..q.at])) |call| {
                                 try largeDescription(w, call.function, false);
                                 return false;
                             }
-                        }
-                        if (@hasDecl(DB, "describe")) {
+                        };
+                        if (comptime @hasDecl(DB, "describeParameters")) {
+                            // Bound with its parameters' types, as Parse
+                            // analysed them (never executes or locks).
+                            self.result.column_count = 0;
+                            self.result.row_count = 0;
+                            const source = self.statementSource(s);
+                            if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), &self.result);
+                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                        } else if (!nulls_fit) {
+                            return self.capacityError(.heap);
+                        } else if (@hasDecl(DB, "describe")) {
                             // Parse and bind only: never executes or locks.
                             try self.describeOnly(db, q.bytes[0..q.at]);
                             if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
@@ -1622,17 +1918,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     } else if (kind == 'P') {
                         const p = try self.portal(name);
                         if (comptime @hasDecl(DB, "largeObject")) {
-                            if (try LargeObject.parseSql(p.source())) |call| {
+                            if (try LargeObject.parseSql(self.portalSource(p))) |call| {
                                 if (p.format_count > 1) return error.ProtocolViolation;
                                 try largeDescription(w, call.function, p.format_count == 1 and p.formats[0] == 1);
                                 return false;
                             }
                         }
                         if (@hasDecl(DB, "describe")) {
-                            try self.describeOnly(db, p.source());
+                            try self.describeOnly(db, self.portalSource(p));
                             if (self.result.column_count != 0) try self.description(w, p) else try w.empty('n');
-                        } else if (word(p.source(), "select")) {
-                            try self.execute(db, p.source());
+                        } else if (word(self.portalSource(p), "select")) {
+                            try self.execute(db, self.portalSource(p));
                             try self.description(w, p);
                         } else try w.empty('n');
                     } else return error.ProtocolViolation;
@@ -1642,23 +1938,27 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const limit = frame.limit;
                     const p = frame.portal;
 
-                    const index = (@intFromPtr(p) - @intFromPtr(&self.portals[0])) / @sizeOf(Portal);
-                    if (self.active_portal) |active| {
-                        if (active != index) return error.PortalBusy;
-                    }
+                    const index = self.portalIndex(p);
                     if (p.complete) {
                         if (equal(p.command, "COPY")) {
                             try copyCommand(w, p.affected);
-                        } else try commandFor(w, p.source(), p.command, p.result_rows, p.affected, p.rolled_back);
+                        } else try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
                         return false;
                     }
-                    if (comptime has_copy and @hasDecl(DB, "beginExtendedGroup")) if (word(p.source(), "copy")) {
+                    if (p.rows_block != null) {
+                        try self.executeReleased(p, limit, w);
+                        return false;
+                    }
+                    // Another portal suspended mid-result: its rows move to
+                    // the heap so this one can run (RB-18).
+                    if (self.active_portal) |active| if (active != index) try self.releaseResult(db);
+                    if (comptime has_copy and @hasDecl(DB, "beginExtendedGroup")) if (word(self.portalSource(p), "copy")) {
                         try db.beginExtendedGroup();
-                        try self.startCopy(db, p.source(), w, index, null);
+                        try self.startCopy(db, self.portalSource(p), w, index, null);
                         return false;
                     };
                     if (comptime @hasDecl(DB, "largeObject")) if (self.active_portal == null) {
-                        if (try LargeObject.parseSql(p.source())) |call| {
+                        if (try LargeObject.parseSql(self.portalSource(p))) |call| {
                             if (p.format_count > 1) return error.ProtocolViolation;
                             try largeResult(db, call.request, p.format_count == 1 and p.formats[0] == 1, true, false, w);
                             try largeCompletion(w);
@@ -1669,7 +1969,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         }
                     };
                     if (self.active_portal == null) {
-                        self.messageQuery(p.source(), 0);
+                        self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
                         try writeNotice(db, w);
@@ -1681,11 +1981,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         p.command = self.completed();
                     }
                     if (p.format_count > 1 and p.format_count != self.result.column_count) return error.ProtocolViolation;
+                    const first = p.row;
                     const end = if (limit == 0) self.result.row_count else @min(self.result.row_count, p.row + limit);
                     try self.rows(db, w, @as([]const u16, p.formats[0..p.format_count]), p.row, end);
                     p.row = end;
-                    if (end < self.result.row_count) try w.empty('s') else {
-                        try self.command(w, p.source());
+                    if (end < self.result.row_count) try w.empty('s') else if (first != 0) {
+                        // A later Execute reports the rows it fetched
+                        // (PortalRunSelect's nprocessed).
+                        try commandFor(w, self.portalSource(p), p.command, end - first, p.affected, p.rolled_back);
+                        p.complete = true;
+                        self.active_portal = null;
+                    } else {
+                        try self.command(w, self.portalSource(p));
                         p.complete = true;
                         self.active_portal = null;
                     }
@@ -1697,16 +2004,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     // "It is not an error to issue Close against a
                     // nonexistent statement or portal name."
                     if (kind == 'S') {
-                        if (self.statement(name)) |s| {
-                            s.live = false;
-                        } else |_| {}
+                        if (self.findStatement(name)) |s| self.dropStatement(s);
                     } else if (kind == 'P') {
-                        if (self.portal(name)) |p| {
-                            p.live = false;
-                            if (self.active_portal) |active| if (p == &self.portals[active]) {
-                                self.active_portal = null;
-                            };
-                        } else |_| {}
+                        if (self.findPortal(name)) |p| self.dropPortal(p);
                     } else return error.ProtocolViolation;
                     try w.empty('3');
                 },
@@ -1733,7 +2033,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn closeIdlePortals(self: *Self, db: *DB) void {
             if (!@hasDecl(DB, "transactionStatus") or db.transactionStatus() == 'I') {
-                for (&self.portals) |*p| p.live = false;
+                for (self.portalSlots()) |*p| self.dropPortal(p);
                 self.active_portal = null;
             }
         }
@@ -1741,13 +2041,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn executePortal(self: *Self, db: *DB, portal_value: *const Portal, limit: u32) !void {
             if (comptime has_primary_key) if (limit == 0) {
                 if (portal_value.primary_key) |*key| {
-                    if (try db.executeDetachedPrimaryKey(key.proposal().source, key.oid, key.key, portal_value.source(), &self.result)) {
+                    if (try db.executeDetachedPrimaryKey(key.proposal().source, key.oid, key.key, self.portalSource(portal_value), &self.result)) {
                         self.commit_rolled_back = false;
                         return;
                     }
                 }
             };
-            try self.executeMode(db, portal_value.source(), true);
+            try self.executeMode(db, self.portalSource(portal_value), true);
             self.discardProtocolState(portal_value);
         }
 
@@ -1792,10 +2092,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 } else try db.execute(source, &self.result);
                 // ROLLBACK TO closes portals created after the savepoint.
                 if (@hasDecl(DB, "takeRollbackTo")) if (db.takeRollbackTo()) |depth| {
-                    for (&self.portals, 0..) |*p, index| {
+                    for (self.portalSlots(), 0..) |*p, index| {
                         if (!p.live or p.level <= depth) continue;
                         if (self.active_portal) |active| if (active == index) continue;
-                        p.live = false;
+                        self.dropPortal(p);
                     }
                 };
             }
@@ -1960,7 +2260,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn completeCopyPortal(self: *Self, index: usize, rows_copied: usize) void {
-            const bound = &self.portals[index];
+            const bound = &self.portalSlots()[index];
             bound.complete = true;
             bound.command = "COPY";
             bound.affected = rows_copied;
@@ -2294,7 +2594,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (equal(next, ";")) next = try tokens.next();
             if (next.len != 0) return error.Syntax;
             if (keyword(name, "all")) {
-                for (&self.statements) |*s| s.live = false;
+                for (self.statementSlots()) |*s| self.dropStatement(s);
                 return true;
             }
             var unquoted: [64]u8 = undefined;
@@ -2313,282 +2613,260 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 }
                 name = unquoted[0..used];
             } else if (!identifier(name)) return error.Syntax;
-            const s = try self.statement(name);
-            s.live = false;
+            self.dropStatement(try self.statement(name));
             return false;
         }
         fn statement(self: *Self, name: []const u8) !*Statement {
-            for (&self.statements) |*s| if (s.live and equal(s.name.slice(), name)) return s;
+            if (self.findStatement(name)) |found| return found;
             self.missing.set(name[0..@min(name.len, self.missing.bytes.len)]) catch {};
             return error.StatementNotFound;
         }
         fn portal(self: *Self, name: []const u8) !*Portal {
-            for (&self.portals) |*p| if (p.live and equal(p.name.slice(), name)) return p;
+            if (self.findPortal(name)) |found| return found;
             self.missing.set(name[0..@min(name.len, self.missing.bytes.len)]) catch {};
             return error.PortalNotFound;
         }
+        /// Slot 0 is the unnamed statement; named ones are found by hash.
+        fn findStatement(self: *Self, name: []const u8) ?*Statement {
+            const list = self.statementSlots();
+            if (list.len == 0) return null;
+            if (name.len == 0) return if (list[0].live) &list[0] else null;
+            const hash = nameHash(name);
+            for (list[1..]) |*s| if (s.live and s.hash == hash and equal(s.name.slice(), name)) return s;
+            return null;
+        }
+        fn findPortal(self: *Self, name: []const u8) ?*Portal {
+            const list = self.portalSlots();
+            if (list.len == 0) return null;
+            if (name.len == 0) return if (list[0].live) &list[0] else null;
+            const hash = nameHash(name);
+            for (list[1..]) |*p| if (p.live and p.hash == hash and equal(p.name.slice(), name)) return p;
+            return null;
+        }
+        fn statementIndex(self: *Self, s: *const Statement) usize {
+            return (@intFromPtr(s) - @intFromPtr(self.statementSlots().ptr)) / @sizeOf(Statement);
+        }
+        fn portalIndex(self: *Self, p: *const Portal) usize {
+            return (@intFromPtr(p) - @intFromPtr(self.portalSlots().ptr)) / @sizeOf(Portal);
+        }
+
+        /// Parse: the statement text and its parameter types go to the
+        /// heap (U-03); unspecified types come from parse analysis (U-02).
         fn parse(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const source = try r.string();
-            if (source.len > sql_capacity) return error.StatementCapacity;
-            var next: Statement = undefined;
-            next.name=.{};next.oids=@splat(0);
-            try next.name.set(name);
-            next.len = source.len;
-            @memcpy(next.sql[0..source.len], source);
             const count = try r.u16be();
-            if (count > parameter_capacity) return error.ParameterCapacity;
-            for (0..count) |i| next.oids[i] = try r.u32be();
+            const declared = try r.take(@as(usize, count) * 4);
             try r.done();
             self.messageQuery(source, 0);
-            next.single_parameter = null;
-            next.count = try scan(source, null, null, &next.single_parameter);
-            if (count != 0 and count != next.count) return error.ProtocolViolation;
-            try self.infer(db, &next);
-            var slot: ?*Statement = null;
-            for (&self.statements) |*s| {
-                if (s.live and equal(s.name.slice(), name)) {
-                    if (name.len != 0) return error.DuplicateStatement;
-                    slot = s;
-                    break;
-                }
-                if (!s.live and slot == null) slot = s;
-            }
-            const s = slot orelse return error.StatementCapacity;
-            // SQL tails are never part of a live statement. Publish only the
-            // initialized source and bounded metadata, not sql_capacity bytes.
-            s.name=next.name;s.len=next.len;s.count=next.count;s.single_parameter=next.single_parameter;s.oids=next.oids;
-            @memcpy(s.sql[0..next.len],next.sql[0..next.len]);s.live=true;
+            const list = self.statementSlots();
+            if (list.len == 0) return self.capacityError(.statements);
+            // exec_parse_message drops the old unnamed statement first.
+            if (name.len == 0) {
+                if (list[0].live) self.dropStatement(&list[0]);
+            } else if (self.findStatement(name) != null) return error.DuplicateStatement;
+            var next: Statement = .{};
+            try next.name.set(name);
+            var single: ?ParameterSpan = null;
+            const highest = try scan(source, null, null, &single, self.parameterLimit());
+            // Fewer declared types than parameters leaves the rest
+            // unspecified; more declares unused ones (PostgreSQL both).
+            const total = @max(@as(usize, count), highest);
+            if (total > self.parameterLimit()) return self.capacityError(.parameters);
+            const slot: *Statement = if (name.len == 0) &list[0] else free: {
+                for (list[1..]) |*s| if (!s.live) break :free s;
+                return self.capacityError(.statements);
+            };
+            var unknown = total > count;
+            for (0..count) |index| unknown = unknown or read32(declared[4 * index ..][0..4]) == 0;
+            // Inference describes into the result: a suspended portal's
+            // rows move to the heap first (RB-18).
+            if (unknown) try self.releaseResult(db);
+            const oid_at = std.mem.alignForward(usize, source.len, 4);
+            const need = oid_at + total * 4;
+            if (!self.heapEnsure(need)) return self.capacityError(.heap);
+            const tail = self.heapTail();
+            @memcpy(tail[0..source.len], source);
+            const oids = oidView(tail[oid_at..][0 .. total * 4]);
+            for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
+            if (unknown) try self.inferParameters(db, tail[0..source.len], oids);
+            next.hash = nameHash(name);
+            next.block = self.heapCommit(need, .statement, self.statementIndex(slot));
+            next.len = @intCast(source.len);
+            next.count = @intCast(total);
+            next.single_parameter = if (total == 1) single else null;
+            next.live = true;
+            slot.* = next;
             try w.empty('1');
         }
-        fn infer(self: *Self, db: *DB, s: *Statement) !void {
-            var unknown = false;
-            for (s.oids[0..s.count]) |oid| if (oid == 0) {
-                unknown = true;
-                break;
-            };
-            if (!unknown) return;
-            if (self.active_portal != null) return error.PortalBusy;
-            var tokens: Tokens = .{ .source = s.source() };
-            const first = try tokens.next();
-            if (keyword(first, "select") and try inferExplicitSelectCasts(s, tokens)) return;
-            var table: ?Tokens.Relation = null;
-            if (keyword(first, "insert")) {
-                if (!keyword(try tokens.next(), "into")) return error.Syntax;
-                table = try tokens.relation();
-            } else if (keyword(first, "update")) table = try tokens.relation() else if (keyword(first, "select") or keyword(first, "delete")) {
-                while (true) {
-                    const token = try tokens.next();
-                    if (token.len == 0) break;
-                    if (keyword(token, "from")) {
-                        table = try tokens.relation();
-                        break;
-                    }
-                }
+
+        /// Parse analysis of `$n` without a client type (U-02): the
+        /// engine's binder gives each the type its context implies; what
+        /// stays untyped is text, as an unknown-type output is.
+        fn inferParameters(self: *Self, db: *DB, source: []const u8, oids: []u32) !void {
+            if (comptime @hasDecl(DB, "describeParameters")) {
+                if (!utilityStatement(source)) try db.describeParameters(source, oids, &self.result);
             }
-            if (table == null and keyword(first, "select")) {
-                // A constant SELECT has no relation. Apply the same unknown
-                // text fallback used below; explicit SQL casts still bind in
-                // the engine. This is not general expression type inference.
-                for (s.oids[0..s.count]) |*oid| if (oid.* == 0) { oid.* = 25; };
-                return;
-            }
-            const target = table orelse return error.UnsupportedStatement;
-            var text: [sql_capacity]u8 = undefined;
-            var q: Writer = .{ .bytes = &text };
-            try q.append("SELECT * FROM ");
-            if (target.schema) |schema| {
-                try q.append(schema);
-                try q.append(".");
-            }
-            try q.append(target.name);
-            try q.append(" LIMIT 0");
-            if (@hasDecl(DB, "describe")) {
-                db.describe(q.bytes[0..q.at], &self.result) catch |err| {
-                    // A relation wider than the result (a system view) gives no
-                    // column types: unknown parameters stay text.
-                    if (err != error.ColumnCapacity) return err;
-                    for (s.oids[0..s.count]) |*oid| if (oid.* == 0) {
-                        oid.* = 25;
-                    };
-                    return;
-                };
-            } else try db.execute(q.bytes[0..q.at], &self.result);
-            if (self.result.column_count > 256) return error.ColumnCapacity;
-            if (keyword(first, "insert")) {
-                var mapping: [256]usize = undefined;
-                var count_columns = self.result.column_count;
-                for (0..count_columns) |i| mapping[i] = i;
-                var token = try tokens.next();
-                if (equal(token, "(")) {
-                    count_columns = 0;
-                    while (true) {
-                        token = try tokens.next();
-                        if (equal(token, ")")) break;
-                        if (equal(token, ",")) continue;
-                        if (count_columns == mapping.len) return error.ColumnCapacity;
-                        mapping[count_columns] = self.column(token) orelse return error.ColumnNotFound;
-                        count_columns += 1;
-                    }
-                    token = try tokens.next();
-                }
-                if (!keyword(token, "values") or !equal(try tokens.next(), "(")) return error.Syntax;
-                var column_index: usize = 0;
-                while (true) {
-                    token = try tokens.next();
-                    if (token.len == 0) return error.Syntax;
-                    if (equal(token, ")")) break;
-                    if (equal(token, ",")) {
-                        column_index += 1;
-                        continue;
-                    }
-                    if (parameterToken(token)) {
-                        if (column_index >= count_columns) return error.ColumnCapacity;
-                        try inferOid(s, token, T.oid(self.result.column_types[mapping[column_index]]));
-                    }
-                }
-            } else {
-                tokens = .{ .source = s.source() };
-                var column_index: ?usize = null;
-                while (true) {
-                    const token = try tokens.next();
-                    if (token.len == 0) break;
-                    if (parameterToken(token)) {
-                        if (column_index) |i| try inferOid(s, token, T.oid(self.result.column_types[i]));
-                    } else if (identifier(token)) {
-                        column_index = self.column(token);
-                    } else if (token[0] != '=' and token[0] != '<' and token[0] != '>' and token[0] != '!' and token[0] != ' ') {
-                        // `col ->> $1`, `col + $1`: the operator decides the
-                        // parameter type, not the column; leave it unknown.
-                        column_index = null;
-                    }
-                }
-            }
-            for (s.oids[0..s.count]) |*oid| if (oid.* == 0) {
+            for (oids) |*oid| if (oid.* == 0) {
                 oid.* = 25;
             };
         }
 
-        // A parameter explicitly cast in a SELECT can be typed without
-        // probing its FROM item as a table. In particular a set-returning
-        // function or derived table does not have a standalone relation.
-        fn inferExplicitSelectCasts(s: *Statement, scan_tokens: Tokens) !bool {
-            var tokens = scan_tokens;
-            var oids = s.oids;
-            while (true) {
-                const token = try tokens.next();
-                if (token.len == 0) break;
-                if (!parameterToken(token)) continue;
-                const index = try parameterIndex(s, token);
-                if (oids[index] != 0) continue;
-
-                var lookahead = tokens;
-                if (!equal(try lookahead.next(), "::")) return false;
-                const name = try lookahead.next();
-                if (name.len == 0) return false;
-                const start = @intFromPtr(name.ptr) - @intFromPtr(tokens.source.ptr);
-                var end = lookahead.at;
-                var suffix = try lookahead.next();
-                if (equal(suffix, ".")) {
-                    if ((try lookahead.next()).len == 0) return false;
-                    end = lookahead.at;
-                    suffix = try lookahead.next();
-                }
-                while (equal(suffix, "[")) {
-                    if (!equal(try lookahead.next(), "]")) return false;
-                    end = lookahead.at;
-                    suffix = try lookahead.next();
-                }
-                const data_type = sql.typeByName(tokens.source[start..end]) orelse return false;
-                oids[index] = T.oid(data_type);
-            }
-            for (oids[0..s.count]) |oid| if (oid == 0) return false;
-            s.oids = oids;
-            return true;
-        }
-        fn column(self: *Self, name: []const u8) ?usize {
-            for (0..self.result.column_count) |i| if (keyword(name, self.result.column_names[i].slice())) return i;
-            return null;
-        }
+        /// Bind: the statement with its values rendered as SQL literals
+        /// becomes the portal's text in the heap.
         fn bind(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const statement_name = try r.string();
             const s = try self.statement(statement_name);
             const nf = try r.u16be();
-            if (nf > parameter_capacity) return error.ParameterCapacity;
-            var formats: [parameter_capacity]u16 = @splat(0);
-            for (0..nf) |i| {
-                formats[i] = try r.u16be();
-                if (formats[i] > 1) return error.ProtocolViolation;
-            }
+            const parameter_formats = try r.take(@as(usize, nf) * 2);
+            for (0..nf) |index| if (read16(parameter_formats[2 * index ..][0..2]) > 1) return error.ProtocolViolation;
             const count = try r.u16be();
             if (count != s.count or (nf > 1 and nf != count)) return error.ProtocolViolation;
-            var literals: [sql_capacity]u8 = undefined;
-            var values: [parameter_capacity][]const u8 = undefined;
-            var l: Writer = .{ .bytes = &literals };
-            var key: ?i64 = null;
-            var key_candidate = has_primary_key and count == 1 and integralParameter(s.oids[0]) and s.len <= primary_key_sql_capacity;
-            for (0..count) |i| {
-                const begin = l.at;
+            const values_start = r.at;
+            for (0..count) |_| {
                 const size = try r.u32be();
-                if (size == 0xffffffff) try l.append("NULL") else {
-                    const bytes = try r.take(size);
-                    const fmt = if (nf == 0) 0 else formats[if (nf == 1) 0 else i];
-                    if (T.handles(s.oids[i])) {
-                        l.at += T.literal(bytes, s.oids[i], fmt, l.bytes[l.at..]) catch |err| return if (err == error.BufferTooSmall) error.StatementCapacity else err;
-                    } else try literal(&l, bytes, s.oids[i], fmt);
-                    if (key_candidate) {
-                        if (primaryKeyNumber(bytes, s.oids[i], fmt)) |number| key = number else key_candidate = false;
-                    }
+                if (size != 0xffffffff) {
+                    if (size > 0x7fffffff) return error.ProtocolViolation;
+                    _ = try r.take(size);
                 }
-                values[i] = l.bytes[begin..l.at];
             }
-            var next: Portal = undefined;
-            next.name=.{};next.level=0;
+            const values = r.bytes[values_start..r.at];
+            var next: Portal = .{};
             try next.name.set(name);
             next.format_count = try r.u16be();
             if (next.format_count > next.formats.len) return error.ColumnCapacity;
-            for (0..next.format_count) |i| {
-                next.formats[i] = try r.u16be();
-                if (next.formats[i] > 1) return error.ProtocolViolation;
+            for (0..next.format_count) |index| {
+                next.formats[index] = try r.u16be();
+                if (next.formats[index] > 1) return error.ProtocolViolation;
             }
             try r.done();
-            var q: Writer = .{ .bytes = &next.sql };
-            if (s.single_parameter) |span| {
-                const source = s.source();
-                try q.append(source[0..span.start]);
-                try splice(&q, values[0], source[span.end..]);
-                try q.append(source[span.end..]);
-            } else try interpolate(s.source(), values[0..count], &q);
-            next.len = q.at;
-            if (@hasDecl(DB, "savepointLevel")) next.level = db.savepointLevel();
-            var slot: ?*Portal = null;
-            for (&self.portals) |*p| {
-                if (p.live and equal(p.name.slice(), name)) {
-                    if (name.len != 0) return error.DuplicatePortal;
-                    slot = p;
-                    break;
+            const list = self.portalSlots();
+            if (list.len == 0) return self.capacityError(.portals);
+            // CreatePortal replaces the unnamed portal (exec_bind_message).
+            if (name.len == 0) {
+                if (self.active_portal) |active| if (active == 0) return error.PortalBusy;
+                if (list[0].live) self.dropPortal(&list[0]);
+            } else if (self.findPortal(name) != null) return error.DuplicatePortal;
+            const slot: *Portal = if (name.len == 0) &list[0] else free: {
+                for (list[1..]) |*p| if (!p.live) break :free p;
+                return self.capacityError(.portals);
+            };
+            const formats: ParameterFormats = .{ .bytes = parameter_formats, .count = nf };
+            var key: ?i64 = null;
+            const first_oid: u32 = if (count != 0) self.statementOids(s)[0] else 0;
+            var key_candidate = has_primary_key and count == 1 and integralParameter(first_oid) and s.len <= primary_key_sql_capacity;
+            if (key_candidate) {
+                const size = read32(values[0..4]);
+                if (size != 0xffffffff) {
+                    if (primaryKeyNumber(values[4..][0..size], first_oid, formats.at(0))) |number| key = number else key_candidate = false;
                 }
-                if (!p.live and slot == null) slot = p;
             }
-            const p = slot orelse return error.PortalCapacity;
-            if (self.active_portal) |active| {
-                if (p == &self.portals[active]) return error.PortalBusy;
-            }
-            // Validate completely before replacing even the unnamed portal.
-            // The prior SQL/format tails may contain old bytes; every accessor
-            // is bounded by len/format_count and cannot observe those tails.
-            p.name=next.name;p.len=next.len;p.format_count=next.format_count;p.level=next.level;
-            p.shared = sharedPrefix(s.source(), next.sql[0..next.len]);
-            @memcpy(p.sql[0..next.len],next.sql[0..next.len]);
-            @memcpy(p.formats[0..next.format_count],next.formats[0..next.format_count]);
+            const rendered = try self.renderPortal(s, values, formats, count);
+            next.hash = nameHash(name);
+            next.len = @intCast(rendered);
+            if (@hasDecl(DB, "savepointLevel")) next.level = db.savepointLevel();
+            const source = self.statementSource(s);
+            next.shared = sharedPrefix(source, self.heapTail()[0..rendered]);
             if (comptime has_primary_key) {
-                p.primary_key = if (key_candidate) .{ .len = s.len, .oid = s.oids[0], .key = key } else null;
-                if (p.primary_key) |*bound_key| @memcpy(bound_key.sql[0..s.len], s.source());
+                next.primary_key = if (key_candidate) .{ .len = s.len, .oid = first_oid, .key = key } else null;
+                if (next.primary_key) |*bound_key| @memcpy(bound_key.sql[0..s.len], source);
             }
-            p.row=0;p.complete=false;p.result_rows=0;p.affected=0;p.rolled_back=false;p.command="";p.live=true;
+            next.block = self.heapCommit(rendered, .portal_sql, self.portalIndex(slot));
+            next.live = true;
+            slot.* = next;
             try w.empty('2');
         }
+
+        /// The statement's text with `$n` replaced by each value as a SQL
+        /// literal, written at the start of the heap's free space (the
+        /// value offsets sit in front of it while it is built). Returns
+        /// its length; 54000 when even a compacted heap cannot hold it.
+        fn renderPortal(self: *Self, s: *const Statement, values: []const u8, formats: ParameterFormats, count: usize) !usize {
+            var compacted = false;
+            while (true) {
+                const tail = self.heapTail();
+                if (count * 4 <= tail.len) {
+                    const offsets = oidView(tail[0 .. count * 4]);
+                    var at: usize = 0;
+                    for (offsets) |*offset| {
+                        offset.* = @intCast(at);
+                        const size = read32(values[at..][0..4]);
+                        at += 4 + (if (size == 0xffffffff) 0 else size);
+                    }
+                    var out: Writer = .{ .bytes = tail[count * 4 ..] };
+                    if (self.renderInto(s, values, offsets, formats, &out)) |_| {
+                        std.mem.copyForwards(u8, tail[0..out.at], tail[count * 4 ..][0..out.at]);
+                        return out.at;
+                    } else |err| if (err != error.BufferTooSmall) return err;
+                }
+                if (compacted) return self.capacityError(.heap);
+                self.heapCompact();
+                compacted = true;
+            }
+        }
+
+        fn renderInto(self: *Self, s: *const Statement, values: []const u8, offsets: []const u32, formats: ParameterFormats, out: *Writer) !void {
+            const source = self.statementSource(s);
+            const oids = self.statementOids(s);
+            if (s.single_parameter) |span| {
+                try out.append(source[0..span.start]);
+                try renderValue(T, out, values, offsets[0], oids[0], formats.at(0), source[span.end..]);
+                return out.append(source[span.end..]);
+            }
+            var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+            var copied: usize = 0;
+            while (true) {
+                const token = try tokenizer.next();
+                if (token.kind == .end) break;
+                if (token.kind != .parameter) continue;
+                const n: usize = @intCast(token.integer);
+                if (n == 0 or n > offsets.len) return error.ProtocolViolation;
+                try out.append(source[copied..token.start]);
+                try renderValue(T, out, values, offsets[n - 1], oids[n - 1], formats.at(n - 1), source[token.end..]);
+                copied = token.end;
+            }
+            try out.append(source[copied..]);
+        }
+
+        /// The suspended portal's remaining rows become DataRow messages
+        /// in the heap, so another statement can use the result (RB-18).
+        fn releaseResult(self: *Self, db: *DB) !void {
+            const active = self.active_portal orelse return;
+            const p = &self.portalSlots()[active];
+            var compacted = false;
+            while (true) {
+                var out: Writer = .{ .bytes = self.heapTail() };
+                if (self.rows(db, &out, @as([]const u16, p.formats[0..p.format_count]), p.row, self.result.row_count)) |_| {
+                    p.rows_block = self.heapCommit(out.at, .portal_rows, active);
+                    p.rows_len = @intCast(out.at);
+                    p.rows_at = 0;
+                    p.row = self.result.row_count;
+                    self.active_portal = null;
+                    return;
+                } else |err| if (err != error.BufferTooSmall) return err;
+                if (compacted) return self.capacityError(.heap);
+                self.heapCompact();
+                compacted = true;
+            }
+        }
+
+        /// Execute of a portal whose rows were moved to the heap.
+        fn executeReleased(self: *Self, p: *Portal, limit: u32, w: *Writer) !void {
+            const bytes = self.heap.bytes[p.rows_block.?..][0..p.rows_len];
+            var sent: u32 = 0;
+            while (p.rows_at < p.rows_len and (limit == 0 or sent < limit)) : (sent += 1) {
+                const size = read32(bytes[p.rows_at + 1 ..][0..4]);
+                try w.append(bytes[p.rows_at..][0 .. 1 + size]);
+                p.rows_at += 1 + size;
+            }
+            if (p.rows_at < p.rows_len) return w.empty('s');
+            try commandFor(w, self.portalSource(p), p.command, sent, p.affected, p.rolled_back);
+            self.heapFree(p.rows_block.?);
+            p.rows_block = null;
+            p.complete = true;
+        }
+
         fn description(self: *Self, w: *Writer, portal_value: ?*const Portal) !void {
             if (self.result.column_count == 0) {
                 try w.empty('n');
@@ -2806,9 +3084,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime !@hasField(DB.Result, "command")) return;
             if (comptime !@hasField(@TypeOf(self.result.command), "discard_all")) return;
             if (self.result.command != .discard_all) return;
-            for (&self.statements) |*s| s.live = false;
-            for (&self.portals) |*p| if (running == null or p != running.?) {
-                p.live = false;
+            for (self.statementSlots()) |*s| self.dropStatement(s);
+            for (self.portalSlots()) |*p| if (running == null or p != running.?) {
+                self.dropPortal(p);
             };
         }
         fn isCommand(completed_command: []const u8, source: []const u8, wanted: []const u8) bool {
@@ -2891,8 +3169,9 @@ fn negotiateProtocol(minor: u16, payload: []const u8, w: *Writer) !void {
         if (std.mem.startsWith(u8, param.key, "_pq_.")) unknown += 1;
     }
     if (minor == 0 and unknown == 0) return;
+    // PostgreSQL 18 sends the whole version it speaks (3.0 = 196608).
     const p = try w.begin('v');
-    try w.u32be(startup_version & 0xffff);
+    try w.u32be(startup_version);
     try w.u32be(unknown);
     options = .{ .reader = .{ .bytes = payload } };
     while (try options.next()) |param| {
@@ -3245,7 +3524,7 @@ pub fn knownSqlstate(err: anyerror) ?[]const u8 {
 // interpolation visit precisely its parameter tokens; every untouched byte is
 // copied verbatim, including whitespace and nested comments.
 const ParameterSpan = struct { start: usize, end: usize };
-fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*?ParameterSpan) !usize {
+fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*?ParameterSpan, limit: usize) !usize {
     var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
     var copied: usize = 0;
     var highest: usize = 0;
@@ -3253,7 +3532,7 @@ fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*
         const token = try tokenizer.next();
         if (token.kind == .end) break;
         if (token.kind != .parameter) continue;
-        if (token.integer > parameter_capacity) return error.ParameterCapacity;
+        if (token.integer > limit) return error.ParameterCapacity;
         const n: usize = @intCast(token.integer);
         if (single) |span| span.* = if (highest == 0 and n == 1) .{ .start = token.start, .end = token.end } else null;
         highest = @max(highest, n);
@@ -3289,8 +3568,56 @@ fn splice(w: *Writer, value: []const u8, rest: []const u8) !void {
     try w.append(value);
     if (rest.len != 0 and joins(value[value.len - 1], rest[0])) try w.byte(' ');
 }
-fn interpolate(source: []const u8, values: []const []const u8, w: *Writer) !void {
-    _ = try scan(source, values, w, null);
+/// The statement with NULL for every parameter (Describe without typed
+/// parameter analysis).
+fn interpolateNulls(source: []const u8, w: *Writer, limit: usize) !void {
+    var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+    var copied: usize = 0;
+    while (true) {
+        const token = try tokenizer.next();
+        if (token.kind == .end) break;
+        if (token.kind != .parameter) continue;
+        if (token.integer > limit) return error.ParameterCapacity;
+        try w.append(source[copied..token.start]);
+        try splice(w, "NULL", source[token.end..]);
+        copied = token.end;
+    }
+    try w.append(source[copied..]);
+}
+
+/// A u32 view of 4-byte aligned heap bytes (native order).
+fn oidView(bytes: []u8) []u32 {
+    return @as([*]u32, @ptrCast(@alignCast(bytes.ptr)))[0 .. bytes.len / 4];
+}
+
+fn read16(s: []const u8) u16 {
+    return (@as(u16, s[0]) << 8) | s[1];
+}
+
+/// FNV-1a of a statement or portal name (slot lookup).
+fn nameHash(name: []const u8) u32 {
+    var hash: u32 = 2166136261;
+    for (name) |byte| hash = (hash ^ byte) *% 16777619;
+    return hash;
+}
+
+/// Bind's parameter format codes, read in place.
+const ParameterFormats = struct {
+    bytes: []const u8,
+    count: usize,
+    fn at(self: ParameterFormats, index: usize) u16 {
+        if (self.count == 0) return 0;
+        const position = if (self.count == 1) 0 else index;
+        return read16(self.bytes[2 * position ..][0..2]);
+    }
+};
+
+/// Statements Parse and Describe leave to the session commands' own path
+/// (no parse analysis of parameters).
+fn utilityStatement(source: []const u8) bool {
+    const command = trim(source);
+    return word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or
+        word(command, "abort") or word(command, "deallocate") or word(command, "start") or word(command, "copy");
 }
 /// `$n`: a dollar-quoted string (`$$x$$`, `$q$x$q$`) is not a parameter.
 fn parameterToken(token: []const u8) bool {
@@ -3334,22 +3661,34 @@ const Tokens = struct {
         return self.source[token.start..token.end];
     }
 };
-fn parameterIndex(s: anytype, token: []const u8) !usize {
-    var n: usize = 0;
-    for (token[1..]) |c| {
-        if (c < '0' or c > '9') return error.Syntax;
-        n = n * 10 + c - '0';
-        if (n > parameter_capacity) return error.ParameterCapacity;
+/// One Bind value as a SQL literal at the end of `w`, separated from the
+/// text around it only where they would otherwise lex as one token
+/// (NET-01, as `splice`). `at` is the value's length field in `values`.
+fn renderValue(comptime T: type, w: *Writer, values: []const u8, at: u32, oid: u32, format: u16, rest: []const u8) !void {
+    const size = read32(values[at..][0..4]);
+    if (size == 0xffffffff) return splice(w, "NULL", rest);
+    const bytes = values[at + 4 ..][0..size];
+    const start = w.at;
+    if (w.at == w.bytes.len) return error.BufferTooSmall;
+    w.at += 1;
+    const literal_start = w.at;
+    if (T.handles(oid)) {
+        w.at += try T.literal(bytes, oid, format, w.bytes[w.at..]);
+    } else try literal(w, bytes, oid, format);
+    const length = w.at - literal_start;
+    if (length == 0) {
+        w.at = start;
+        return;
     }
-    if (n == 0 or n > s.count) return error.ProtocolViolation;
-    return n - 1;
-}
-fn inferOid(s: anytype, token: []const u8, oid: u32) !void {
-    const index = try parameterIndex(s, token);
-    const previous = s.oids[index];
-    const integer_conversion = (oid == 20 or oid == 23) and (previous == 20 or previous == 21 or previous == 23);
-    if (previous != 0 and previous != oid and !integer_conversion) return error.TypeMismatch;
-    if (previous == 0) s.oids[index] = oid;
+    const first = w.bytes[literal_start];
+    const sign = start >= 2 and (w.bytes[start - 1] == '-' or w.bytes[start - 1] == '+') and (w.bytes[start - 2] | 0x20) == 'e';
+    if (start != 0 and (sign or joins(w.bytes[start - 1], first))) {
+        w.bytes[start] = ' ';
+    } else {
+        std.mem.copyForwards(u8, w.bytes[start..][0..length], w.bytes[literal_start..][0..length]);
+        w.at -= 1;
+    }
+    if (rest.len != 0 and joins(w.bytes[w.at - 1], rest[0])) try w.byte(' ');
 }
 fn integerText(bytes: []const u8) bool {
     if (bytes.len == 0) return false;
