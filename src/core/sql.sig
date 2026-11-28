@@ -2155,6 +2155,10 @@ pub fn Database(comptime config: Config) type {
         /// Settings provider for parameters the caller implements (the
         /// store's TimeZone, timeouts ...): current_setting / set_config.
         settings_provider: ?SettingsProvider = null,
+        /// The text of the last engine NOTICE (identifier truncation); the
+        /// pending client notice borrows it until the next statement.
+        notice_text: [320]u8 = undefined,
+        notice_len: usize = 0,
         // Routines, triggers and rules (B11 wave 3, routine_catalog.sig).
         /// Function / procedure, trigger and rule versions.
         objects: RC.Set = .{},
@@ -2303,7 +2307,7 @@ pub fn Database(comptime config: Config) type {
             set: *const fn (?*anyopaque, []const u8, []const u8, bool, bool) Error!bool,
             warn: ?*const fn (?*anyopaque, []const u8, []const u8) void = null,
             /// A NOTICE-level message (privileges lane: role grants that
-            /// already exist).
+            /// already exist; text-json-time: the 42622 identifier truncation).
             notice: ?*const fn (?*anyopaque, []const u8, []const u8) void = null,
         };
 
@@ -2729,6 +2733,7 @@ pub fn Database(comptime config: Config) type {
             }
             self.seq_carried = source.seq_carried;
             self.objects = source.objects;
+            self.notice_len = 0;
             self.routine_slot = 0;
             self.routine_snap = .{ .csn = 0 };
             self.routine_result = null;
@@ -3468,6 +3473,7 @@ pub fn Database(comptime config: Config) type {
                     return error.UnsupportedStatement;
                 }
             };
+            if (!options.@"resume") self.truncationNotice(source);
             var snap: Snapshot = undefined;
             if (options.@"resume") {
                 const pinned = tx.pin orelse return error.QueryCanceled;
@@ -5642,6 +5648,47 @@ pub fn Database(comptime config: Config) type {
                 };
                 _ = try self.objectInsert(slot, &row, false, snap);
             }
+        }
+
+        /// PostgreSQL's NOTICE 42622 for the first identifier the lexer
+        /// clipped: `identifier "x" will be truncated to "y"` (unquoted names
+        /// downcased). The message lives in `notice_text` until the next
+        /// statement; a longer name is clipped to the buffer.
+        fn truncationNotice(self: *Self, source: []const u8) void {
+            const span = self.workspace.nodes.truncated orelse return;
+            const provider = self.settings_provider orelse return;
+            const notice = provider.notice orelse return;
+            var tokens: lexer.Tokenizer = .{ .source = source, .position = span.start, .text_limit = source.len };
+            const token = tokens.next() catch return;
+            if (!token.truncated) return;
+            var at: usize = 0;
+            const buffer = &self.notice_text;
+            const Put = struct {
+                fn bytes(out: []u8, cursor: *usize, text: []const u8) void {
+                    const room = out.len - cursor.*;
+                    const take = @min(room, text.len);
+                    @memcpy(out[cursor.*..][0..take], text[0..take]);
+                    cursor.* += take;
+                }
+                fn name(out: []u8, cursor: *usize, src: []const u8, start: usize, end: usize, quoted: bool) void {
+                    var index = start;
+                    while (index < end and cursor.* < out.len) {
+                        const byte = src[index];
+                        out[cursor.*] = if (quoted) byte else types.lower(byte);
+                        cursor.* += 1;
+                        index += if (quoted and byte == '"') 2 else 1;
+                    }
+                }
+            };
+            const quoted = token.kind == .quoted_word;
+            const written_end = token.end + token.suffix - (if (quoted) @as(usize, 1) else 0);
+            Put.bytes(buffer, &at, "identifier \"");
+            Put.name(buffer, &at, source, token.start, written_end, quoted);
+            Put.bytes(buffer, &at, "\" will be truncated to \"");
+            Put.name(buffer, &at, source, token.start, token.end, quoted);
+            Put.bytes(buffer, &at, "\"");
+            self.notice_len = at;
+            notice(provider.context, "42622", buffer[0..at]);
         }
 
         fn largeObjectGrantWarning(self: *Self, revoke: bool, partial: bool) void {

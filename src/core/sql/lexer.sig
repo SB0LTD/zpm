@@ -35,6 +35,9 @@ pub const Quoted = struct {
 
 pub const Kind = enum { end, word, quoted_word, string, integer, decimal, parameter, symbol };
 
+/// PostgreSQL NAMEDATALEN - 1: the longest identifier the lexer keeps.
+pub const identifier_bytes: usize = 63;
+
 /// Words the parser recognizes, classified once per token (quoted words are
 /// never keywords).
 pub const Keyword = enum {
@@ -247,6 +250,9 @@ pub const Keyword = enum {
     datemultirange,
     tsmultirange,
     tstzmultirange,
+    // NATIONAL CHARACTER [VARYING] / NCHAR [VARYING] (F421, wave 5).
+    national,
+    nchar,
 };
 
 /// Words that cannot be unquoted identifiers.
@@ -368,6 +374,8 @@ pub const Token = struct {
     /// `'x'` is 1/1, `E'x'` 2/1, `$q$x$q$` 3/3, `U&'x' UESCAPE '!'` 3/13.
     prefix: usize = 0,
     suffix: usize = 0,
+    /// An identifier longer than NAMEDATALEN - 1 bytes was clipped.
+    truncated: bool = false,
 
     pub fn dialectQuotedIdentifier(self: Token, source: []const u8) bool {
         return self.kind == .quoted_word and self.start > 0 and identifierQuote(source[self.start - 1]) != '"';
@@ -461,33 +469,59 @@ pub const Tokenizer = struct {
         return error.Syntax;
     }
 
+    /// Digits in `base` with single underscores between them (PostgreSQL 16
+    /// scan.l decinteger / hexinteger: `_` must be followed by a digit).
+    /// Returns the digit count; `magnitude` accumulates with overflow.
+    fn digitRun(self: *Tokenizer, base: u64, leading_underscore: bool, magnitude: *u64, overflow: *bool) usize {
+        const source = self.source;
+        var count: usize = 0;
+        while (self.position < source.len) {
+            var at = self.position;
+            if (source[at] == '_' and self.dialect == .postgres and (count != 0 or leading_underscore)) at += 1;
+            if (at >= source.len) break;
+            const value: u64 = hexValue(source[at]) orelse break;
+            if (value >= base) break;
+            if (magnitude.* > (18446744073709551615 - value) / base) overflow.* = true else magnitude.* = magnitude.* * base + value;
+            self.position = at + 1;
+            count += 1;
+        }
+        return count;
+    }
+
     fn number(self: *Tokenizer) Error!Token {
         const source = self.source;
         const start = self.position;
         var token: Token = .{ .kind = .integer, .start = start };
         var magnitude: u64 = 0;
         var overflow = false;
-        while (self.position < source.len and types.digit(source[self.position])) : (self.position += 1) {
-            const digit_value: u64 = source[self.position] - '0';
-            if (magnitude > (18446744073709551615 - digit_value) / 10) overflow = true else magnitude = magnitude * 10 + digit_value;
-        }
-        if (self.position < source.len and source[self.position] == '.') {
-            token.kind = .decimal;
-            self.position += 1;
-            while (self.position < source.len and types.digit(source[self.position])) self.position += 1;
-        }
-        if (self.position == start + 1 and token.kind == .decimal) return error.Syntax;
-        if (self.position < source.len and (source[self.position] == 'e' or source[self.position] == 'E')) {
-            const mark = self.position;
-            self.position += 1;
-            if (self.position < source.len and (source[self.position] == '+' or source[self.position] == '-')) self.position += 1;
-            if (self.position < source.len and types.digit(source[self.position])) {
+        var ignored: u64 = 0;
+        var ignored_overflow = false;
+        const marker: u8 = if (start + 1 < source.len and source[start] == '0') source[start + 1] | 0x20 else 0;
+        if (self.dialect == .postgres and (marker == 'x' or marker == 'o' or marker == 'b')) {
+            // 0x / 0o / 0b integers (PostgreSQL 16); `0x` alone is hexfail.
+            self.position = start + 2;
+            if (self.digitRun(if (marker == 'x') 16 else if (marker == 'o') 8 else 2, true, &magnitude, &overflow) == 0) return error.Syntax;
+        } else {
+            _ = self.digitRun(10, false, &magnitude, &overflow);
+            if (self.position < source.len and source[self.position] == '.') {
                 token.kind = .decimal;
-                while (self.position < source.len and types.digit(source[self.position])) self.position += 1;
-            } else self.position = mark;
+                self.position += 1;
+                _ = self.digitRun(10, false, &ignored, &ignored_overflow);
+            }
+            if (self.position == start + 1 and token.kind == .decimal) return error.Syntax;
+            if (self.position < source.len and (source[self.position] == 'e' or source[self.position] == 'E')) {
+                const mark = self.position;
+                self.position += 1;
+                if (self.position < source.len and (source[self.position] == '+' or source[self.position] == '-')) self.position += 1;
+                if (self.position < source.len and types.digit(source[self.position])) {
+                    token.kind = .decimal;
+                    _ = self.digitRun(10, false, &ignored, &ignored_overflow);
+                } else self.position = mark;
+            }
         }
-        // Trailing junk after a numeric literal is a syntax error.
-        if (self.position < source.len and types.letter(source[self.position])) return error.Syntax;
+        // Trailing junk after a numeric literal (an identifier start) is a
+        // syntax error.
+        if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) return error.Syntax;
         if (token.kind == .integer and overflow) token.kind = .decimal;
         token.integer = magnitude;
         token.end = self.position;
@@ -504,7 +538,9 @@ pub const Tokenizer = struct {
     fn escapeString(self: *Tokenizer) Error!Token {
         const source = self.source;
         const start = self.position + 2;
-        const at = try escapedQuoteEnd(source, start);
+        var at = try escapedQuoteEnd(source, start);
+        // A newline-separated continuation stays an escape string.
+        while (PostgresStatements.continuedQuote(source, at + 1)) |open| at = try escapedQuoteEnd(source, open + 1);
         const len = try self.sized(try decodeEscape(source[start..at], null));
         self.position = at + 1;
         return .{ .kind = .string, .form = .escape, .start = start, .end = at, .len = len, .prefix = 2, .suffix = 1 };
@@ -542,27 +578,74 @@ pub const Tokenizer = struct {
         token.form = .unicode;
         token.prefix = 3;
         token.suffix = 1;
-        const after = self.position;
-        var escape: u8 = '\\';
-        try self.skip();
-        const word_start = self.position;
-        while (self.position < self.source.len and (types.letter(self.source[self.position]) or types.digit(self.source[self.position]) or self.source[self.position] == '$')) self.position += 1;
-        if (types.keyword(self.source[word_start..self.position], "uescape")) {
-            try self.skip();
-            // UESCAPE takes a plain string constant (never another U&'').
-            const lead = if (self.position < self.source.len) self.source[self.position] else 0;
-            if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return error.Syntax;
-            const literal = try self.next();
-            if (literal.kind != .string or literal.len != 1) return error.Syntax;
-            var byte: [1]u8 = undefined;
-            decodeQuoted(self.source, literal.quoted(), &byte);
-            if (!uescapeCharacter(byte[0])) return error.Syntax;
-            escape = byte[0];
-            token.suffix = self.position - token.end;
-        } else self.position = after;
+        const clause = try self.uescapeClause();
+        if (clause != 0) token.suffix = self.position - token.end;
+        const escape: u8 = if (clause == 0) '\\' else clause;
         token.escape = escape;
         token.len = try self.sized(try decodeUnicode(self.source[token.start..token.end], escape, null));
         return token;
+    }
+
+    /// `U&"..."` with an optional `UESCAPE 'c'` clause: a quoted identifier
+    /// whose escapes decode like U&'' (parser.c str_udeescape).
+    fn unicodeIdentifier(self: *Tokenizer) Error!Token {
+        self.position += 3;
+        var token = try self.quotedForm('"', self.source.len, error.NameCapacity);
+        token.kind = .quoted_word;
+        token.form = .unicode;
+        token.prefix = 3;
+        token.suffix = 1;
+        const clause = try self.uescapeClause();
+        if (clause != 0) token.suffix = self.position - token.end;
+        token.escape = if (clause == 0) '\\' else clause;
+        token.len = try decodeUnicodeQuoted(self.source[token.start..token.end], token.escape, '"', null);
+        if (token.len == 0) return error.Syntax;
+        // Longer decoded names are not clipped (their spans are raw escapes).
+        if (token.len > identifier_bytes) return error.NameCapacity;
+        return token;
+    }
+
+    /// The `UESCAPE 'c'` after a U&'' / U&"" body, or 0 (position restored).
+    fn uescapeClause(self: *Tokenizer) Error!u8 {
+        const after = self.position;
+        try self.skip();
+        const word_start = self.position;
+        while (self.position < self.source.len and (types.letter(self.source[self.position]) or types.digit(self.source[self.position]) or self.source[self.position] == '$')) self.position += 1;
+        if (!types.keyword(self.source[word_start..self.position], "uescape")) {
+            self.position = after;
+            return 0;
+        }
+        try self.skip();
+        // UESCAPE takes a plain string constant (never another U&'').
+        const lead = if (self.position < self.source.len) self.source[self.position] else 0;
+        if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return error.Syntax;
+        const literal = try self.next();
+        if (literal.kind != .string or literal.len != 1) return error.Syntax;
+        var byte: [1]u8 = undefined;
+        decodeQuoted(self.source, literal.quoted(), &byte);
+        if (!uescapeCharacter(byte[0])) return error.Syntax;
+        return byte[0];
+    }
+
+    /// PostgreSQL truncates identifiers to NAMEDATALEN - 1 bytes at a
+    /// character boundary (scan.l truncate_identifier). The span shrinks to
+    /// the kept bytes; `suffix` still reaches the end of the token as written.
+    fn truncateIdentifier(self: *Tokenizer, token: *Token, quote: u8) void {
+        if (self.dialect != .postgres or token.len <= identifier_bytes) return;
+        const written_end = token.end + token.suffix;
+        var at = token.start;
+        var len: usize = 0;
+        while (at < token.end) {
+            const lead = self.source[at];
+            const width: usize = if (lead < 0xc0) 1 else if (lead < 0xe0) 2 else if (lead < 0xf0) 3 else 4;
+            if (len + width > identifier_bytes) break;
+            at += if (quote != 0 and lead == quote) 2 else width;
+            len += width;
+        }
+        token.end = at;
+        token.len = len;
+        token.suffix = written_end - at;
+        token.truncated = true;
     }
 
     pub fn next(self: *Tokenizer) Error!Token {
@@ -574,19 +657,28 @@ pub const Tokenizer = struct {
         if ((byte == 'e' or byte == 'E') and start + 1 < source.len and source[start + 1] == '\'') return self.escapeString();
         if ((byte == 'u' or byte == 'U') and start + 2 < source.len and source[start + 1] == '&') {
             if (source[start + 2] == '\'') return self.unicodeString();
-            // U&"..." Unicode identifiers are not supported (never `U & "x"`).
+            if (source[start + 2] == '"' and self.dialect == .postgres) return self.unicodeIdentifier();
             if (source[start + 2] == '"') return error.Syntax;
         }
         if (byte == '$' and start + 1 < source.len and !types.digit(source[start + 1])) return self.dollarString();
         if (types.letter(byte)) {
             self.position += 1;
             while (self.position < source.len and (types.letter(source[self.position]) or types.digit(source[self.position]) or source[self.position] == '$')) self.position += 1;
-            return .{ .kind = .word, .keyword = classify(source[start..self.position]), .start = start, .end = self.position, .len = self.position - start };
+            var token: Token = .{ .kind = .word, .keyword = classify(source[start..self.position]), .start = start, .end = self.position, .len = self.position - start };
+            self.truncateIdentifier(&token, 0);
+            return token;
         }
         if (types.digit(byte) or (byte == '.' and start + 1 < source.len and types.digit(source[start + 1]))) return self.number();
         if (byte == '\'') {
             self.position += 1;
             var token = try self.quotedForm('\'', self.text_limit, error.TextCapacity);
+            // 'a'<newline>'b' is one literal (scan.l quotecontinue).
+            if (self.dialect == .postgres) while (PostgresStatements.continuedQuote(source, self.position)) |open| {
+                self.position = open + 1;
+                const more = try self.quotedForm('\'', self.text_limit - token.len, error.TextCapacity);
+                token.end = more.end;
+                token.len += more.len;
+            };
             token.kind = .string;
             token.prefix = 1;
             token.suffix = 1;
@@ -594,11 +686,13 @@ pub const Tokenizer = struct {
         }
         if (byte == '"' or (byte == '`' and self.dialect == .mysql) or (byte == '[' and self.dialect == .tds)) {
             self.position += 1;
-            var token = try self.quotedForm(identifierQuote(byte), 255, error.NameCapacity);
+            const postgres = self.dialect == .postgres;
+            var token = try self.quotedForm(identifierQuote(byte), if (postgres) source.len else 255, error.NameCapacity);
             if (token.len == 0) return error.Syntax;
             token.kind = .quoted_word;
             token.prefix = 1;
             token.suffix = 1;
+            self.truncateIdentifier(&token, '"');
             return token;
         }
         if (byte == '$') {
@@ -720,6 +814,16 @@ pub const Tokenizer = struct {
         return .{ .kind = .symbol, .symbol = symbol, .start = start, .end = self.position, .len = width };
     }
 };
+
+/// A numeric literal written with decimal digits, a point and an exponent
+/// only (no 0x / 0o / 0b prefix, no underscores): float input reads it.
+pub fn plainDecimal(raw: []const u8) bool {
+    for (raw) |byte| switch (byte) {
+        '_', 'x', 'X', 'o', 'O', 'b', 'B' => return false,
+        else => {},
+    };
+    return true;
+}
 
 /// Compact a parsed definition into caller-owned storage. Token spelling,
 /// quoting, and adjacency stay intact. A newline between separate string
@@ -1013,6 +1117,11 @@ pub fn decodeQuotedWith(source: []const u8, quoted: Quoted, quote: u8, out: []u8
     var index = quoted.start;
     var written: usize = 0;
     while (index < quoted.end) {
+        if (quote == '\'' and source[index] == quote and (index + 1 >= quoted.end or source[index + 1] != quote)) {
+            // A string continued on a following line (scan.l quotecontinue).
+            index = (PostgresStatements.continuedQuote(source, index + 1) orelse quoted.end) + 1;
+            continue;
+        }
         out[written] = source[index];
         written += 1;
         index += if (source[index] == quote) 2 else 1;
@@ -1022,7 +1131,26 @@ pub fn decodeQuotedWith(source: []const u8, quoted: Quoted, quote: u8, out: []u8
 /// Decode an identifier without discarding its source delimiters.
 pub fn decodeQuotedIdentifier(source: []const u8, quoted: Quoted, out: []u8) void {
     const quote = if (quoted.start > 0) identifierQuote(source[quoted.start - 1]) else '"';
+    if (quote == '"') if (unicodeIdentifierEscape(source, quoted)) |escape| {
+        _ = decodeUnicodeQuoted(source[quoted.start..quoted.end], escape, '"', out[0..quoted.len]) catch {};
+        return;
+    };
     decodeQuotedWith(source, quoted, quote, out);
+}
+
+/// A `U&"..."` identifier's escape character (backslash, or its UESCAPE
+/// character), or null for an ordinary quoted identifier. Identifier spans
+/// keep no form, so the written delimiters decide (the tokenizer validated
+/// the token).
+pub fn unicodeIdentifierEscape(source: []const u8, quoted: Quoted) ?u8 {
+    if (quoted.form == .unicode) return quoted.escape;
+    const start = quoted.start;
+    if (start < 3 or source[start - 1] != '"' or source[start - 2] != '&' or (source[start - 3] | 0x20) != 'u') return null;
+    if (start > 3 and (types.letter(source[start - 4]) or types.digit(source[start - 4]) or source[start - 4] == '$' or source[start - 4] >= 0x80)) return null;
+    var tokens: Tokenizer = .{ .source = source, .position = start - 3, .text_limit = source.len };
+    const token = tokens.next() catch return null;
+    if (token.kind != .quoted_word or token.form != .unicode or token.start != start) return null;
+    return token.escape;
 }
 
 fn identifierQuote(open: u8) u8 {
@@ -1163,8 +1291,10 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
         // A high surrogate must be followed directly by its low surrogate.
         if (pair != 0 and !(byte == '\\' and at + 1 < raw.len and (raw[at + 1] == 'u' or raw[at + 1] == 'U'))) return error.Syntax;
         if (byte == '\'') {
-            sink.byte('\'');
-            at += 2;
+            if (at + 1 < raw.len and raw[at + 1] == '\'') {
+                sink.byte('\'');
+                at += 2;
+            } else at = (PostgresStatements.continuedQuote(raw, at + 1) orelse raw.len) + 1;
             continue;
         }
         if (byte != '\\' or at + 1 >= raw.len) {
@@ -1229,10 +1359,12 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
     return sink.len;
 }
 
-/// The standard-string bytes of a U&'' body, collapsing `''`.
+/// The standard-string bytes of a U&'' body, collapsing `''` (`""` in
+/// a U&"" identifier).
 const Plain = struct {
     raw: []const u8,
     at: usize = 0,
+    quote: u8 = '\'',
 
     fn done(self: *const Plain) bool {
         return self.at >= self.raw.len;
@@ -1243,7 +1375,7 @@ const Plain = struct {
         var at = self.at;
         for (0..ahead) |_| {
             if (at >= self.raw.len) return null;
-            at += if (self.raw[at] == '\'') 2 else 1;
+            at += if (self.raw[at] == self.quote) 2 else 1;
         }
         return if (at < self.raw.len) self.raw[at] else null;
     }
@@ -1251,7 +1383,7 @@ const Plain = struct {
     fn skip(self: *Plain, count: usize) void {
         for (0..count) |_| {
             if (self.at >= self.raw.len) return;
-            self.at += if (self.raw[self.at] == '\'') 2 else 1;
+            self.at += if (self.raw[self.at] == self.quote) 2 else 1;
         }
     }
 };
@@ -1260,8 +1392,12 @@ const Plain = struct {
 /// `cXXXX` and `c+XXXXXX`; every malformed escape, invalid code point or
 /// unpaired surrogate is 42601.
 pub fn decodeUnicode(raw: []const u8, escape: u8, out: ?[]u8) Error!usize {
+    return decodeUnicodeQuoted(raw, escape, '\'', out);
+}
+
+pub fn decodeUnicodeQuoted(raw: []const u8, escape: u8, quote: u8, out: ?[]u8) Error!usize {
     var sink: Sink = .{ .out = out };
-    var plain: Plain = .{ .raw = raw };
+    var plain: Plain = .{ .raw = raw, .quote = quote };
     var pair: u32 = 0;
     while (!plain.done()) {
         const byte = plain.peek(0).?;

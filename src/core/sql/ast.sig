@@ -219,7 +219,23 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // user, the object, has_column_privilege's column, then the privilege
     // text; bit i of `integer` marks argument i as an OID or a number.
     has_table_privilege, has_column_privilege, has_any_column_privilege, has_schema_privilege,
-    has_sequence_privilege, has_type_privilege, pg_has_role };
+    has_sequence_privilege, has_type_privilege, pg_has_role,
+    // Wave 5 (text-json-time): width_bucket(operand, low, high, count), the
+    // hyperbolic functions and the remaining degree-based trigonometry.
+    width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial,
+    // SQL niladic datetime functions (F051-07/08); the node typmod is the
+    // optional precision, as for CURRENT_TIMESTAMP(p).
+    localtime, localtimestamp, current_time,
+    // JSON_TABLE NESTED [PATH] 'path' [AS name] COLUMNS (...) (T827): `c`
+    // the path, `b` the member list, `name` the optional path name; and a
+    // path name marker (the row path's AS name) for the uniqueness check.
+    json_table_nested, json_table_path_name,
+    // querytree(tsquery): the query without its ! parts (wave 5).
+    ts_querytree };
+
+/// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
+/// its own path on the stack); deeper is 54001.
+pub const json_table_nesting: usize = 8;
 
 /// xml_call variants (xml_eval.sig).
 pub const XmlFn = enum(u8) {
@@ -322,7 +338,8 @@ pub fn immutableBuiltin(func: Func) bool {
         .quote_ident, .quote_literal => true,
         .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
-        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
         .extract, .date_part, .date_trunc, .date_bin, .age, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
         .overlaps, .aggregate_pair, .normalize, .is_normalized, .mysql_date_add => true,
         .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
@@ -338,7 +355,7 @@ pub fn immutableBuiltin(func: Func) bool {
         .to_json, .to_jsonb => false,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
-        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
         else => jsonFunction(func),
     };
@@ -350,14 +367,15 @@ pub fn strictFunction(func: Func) bool {
         .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .jsonb_typeof, .jsonb_array_length,
         .nextval, .currval, .setval, .lastval, .identity_next, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export,
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
-        .current_timestamp, .current_date, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
+        .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
         .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .lower, .upper, .initcap, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
-        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
         .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
         .to_date, .to_number, .to_timestamp, .aggregate_pair, .normalize, .is_normalized => true,
         .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper => true,
@@ -375,7 +393,7 @@ pub fn strictFunction(func: Func) bool {
         .pg_function_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
-        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
         else => jsonFunction(func),
     };
@@ -429,11 +447,14 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     // Multirange aggregates (B11 wave 4): collecting, not ordered-set.
     range_agg, range_intersect_agg,
     // XMLAGG (B11 wave 4): collecting.
-    xmlagg };
+    xmlagg,
+    // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
+    // fixed-size transition like min/max, not collecting.
+    any_value };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {
-    return @intFromEnum(agg) >= @intFromEnum(Agg.array_agg);
+    return @intFromEnum(agg) >= @intFromEnum(Agg.array_agg) and agg != .any_value;
 }
 
 /// Ordered-set and hypothetical-set aggregates (WITHIN GROUP).
@@ -641,9 +662,13 @@ pub fn Ast(comptime config: types.Config) type {
             /// 5), checked against the session's database before binding.
             catalog_refs: [catalog_ref_capacity]Ident = undefined,
             catalog_ref_len: usize = 0,
+            /// The first identifier the lexer clipped to NAMEDATALEN - 1
+            /// bytes, as written (the 42622 notice).
+            truncated: ?Span = null,
 
             pub fn reset(self: *Pool) void {
                 self.window_len=0;
+                self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
                 self.complex = false;

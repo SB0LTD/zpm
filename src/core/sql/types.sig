@@ -626,6 +626,14 @@ pub const Error = error{
     /// SQLSTATE 42P15: a CREATE SCHEMA element names another schema
     /// (ddl-alter, wave 5).
     InvalidSchemaDefinition,
+    /// SQLSTATE 2201G: width_bucket count, bounds or NaN operands (wave 5
+    /// text-json-time).
+    InvalidArgumentForWidthBucket,
+    /// SQLSTATE 42712: a JSON_TABLE column or path name used twice.
+    DuplicateAlias,
+    /// SQLSTATE 22031: a jsonpath datetime method's input is not a string
+    /// or matches no datetime format.
+    InvalidArgumentForSqlJsonDatetimeFunction,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -993,6 +1001,8 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
             break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
         },
         .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
+        // INTERVAL fields / precision (wave 5).
+        .interval => @import("interval_text.sig").validTypmod(typmod),
         .varchar, .bpchar => character.validTypmod(typmod),
         .bit, .varbit => bit_string.validTypmod(typmod),
         // A composite column's typmod is its type's OID (composite lane).

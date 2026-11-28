@@ -199,7 +199,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     if (args.any_null) return .null_value;
                     const silent = n.func == .jsonb_path_exists_op or n.func == .jsonb_path_match_op or (args.count > 3 and args.cells[3].boolean);
                     const vars: ?[]const u8 = if (args.count > 2) args.cells[2].jsonb.slice() else null;
-                    return pathCall(n.func, args.cells[0].jsonb.slice(), args.cells[1].text.slice(), vars, silent, ctx.session);
+                    return pathCall(n.func, args.cells[0].jsonb.slice(), args.cells[1].text.slice(), vars, silent, timeZoneCall(ctx, n), ctx.session);
                 },
                 else => return error.UnsupportedStatement,
             }
@@ -228,13 +228,21 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// jsonb_path_*_tz: the call's name ends in `_tz`.
+        fn timeZoneCall(ctx: *const E.Context, n: *const ast.Node) bool {
+            var buffer: [64]u8 = undefined;
+            const name = identifier(ctx, n.name, &buffer) catch return false;
+            return name.len > 3 and types.same(name[name.len - 3 ..], "_tz");
+        }
+
         /// One SQL/JSON path evaluation (jsonb_path_* and @? / @@): a
         /// silent call turns suppressible errors into NULL.
-        pub fn pathCall(func: ast.Func, document: []const u8, text: []const u8, vars: ?[]const u8, silent: bool, session: *const value.Session) Error!V.Cell {
+        pub fn pathCall(func: ast.Func, document: []const u8, text: []const u8, vars: ?[]const u8, silent: bool, use_tz: bool, session: *const value.Session) Error!V.Cell {
             var path: JP.P = undefined;
             try path.parse(text, session.control);
             var context: JP.Context = undefined;
             try JP.init(&context, &path, document, vars, session.control, session);
+            context.use_tz = use_tz;
             var out: J.Buffer = .{};
             var header: usize = 0;
             var state: Collect = .{ .out = &out, .mode = switch (func) {
@@ -309,12 +317,101 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             try path.parse(args.cells[1].text.slice(), session.control);
             var evaluation: JP.Context = undefined;
             try JP.init(&evaluation, &path, args.cells[0].jsonb.slice(), vars, session.control, session);
+            evaluation.use_tz = timeZoneCall(ctx, n);
             var state: RowState = .{ .context = context, .row = row };
             const sink: JP.Sink = .{ .context = &state, .emit = rowItemEmit };
             _ = JP.run(&evaluation, &sink) catch |err| {
                 if (silent and jsonpath.suppressible(err)) return;
                 return err;
             };
+        }
+
+        /// jsonb[...] (jsonb_get_element): keys of objects, integer indexes
+        /// of arrays (negative from the end; a non-integer step is NULL),
+        /// NULL when a step is missing, NULL or reaches a scalar.
+        pub fn subscriptFetch(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const base = try E.eval(ctx, n.b);
+            var item = node(ctx, n.b).next;
+            var cells: [J.max_path]V.Cell = undefined;
+            var count: usize = 0;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == cells.len) return error.StatementTooComplex;
+                cells[count] = try E.eval(ctx, item);
+                count += 1;
+            }
+            if (base == .null_value) return .null_value;
+            const bytes = base.jsonb.slice();
+            var at: usize = 0;
+            for (cells[0..count]) |*cell| {
+                if (cell.* == .null_value) return .null_value;
+                switch (@as(jsonb.Tag, @enumFromInt(bytes[at]))) {
+                    .object => {
+                        if (cell.* == .integer) return .null_value;
+                        const key = cell.text.slice();
+                        var members = jsonb.Members.init(bytes, at);
+                        const found = while (members.next()) |member| {
+                            if (types.same(member.key, key)) break member.value;
+                        } else return .null_value;
+                        at = found;
+                    },
+                    .array => {
+                        const length: i64 = @intCast(jsonb.countAt(bytes, at));
+                        var index: i64 = switch (cell.*) {
+                            .integer => |value_index| value_index,
+                            else => J.pathIndex(cell.text.slice()) orelse return .null_value,
+                        };
+                        if (index < 0) index += length;
+                        if (index < 0 or index >= length) return .null_value;
+                        var members = jsonb.Members.init(bytes, at);
+                        var position: i64 = 0;
+                        while (members.next()) |member| : (position += 1) {
+                            if (position == index) {
+                                at = member.value;
+                                break;
+                            }
+                        }
+                    },
+                    else => return .null_value,
+                }
+            }
+            var out: J.Buffer = .{};
+            try out.append(bytes[at..][0..jsonb.sizeAt(bytes, at)]);
+            return jsonbCell(&out);
+        }
+
+        /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_assign): a NULL
+        /// column becomes an empty array (first subscript an integer) or
+        /// object, a NULL value is JSON null, a NULL subscript 22004.
+        pub fn subscriptAssign(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const base = try E.eval(ctx, n.b);
+            const value_id = node(ctx, n.b).next;
+            const assigned = try E.eval(ctx, value_id);
+            var texts: [J.max_path][24]u8 = undefined;
+            var steps: [J.max_path][]const u8 = undefined;
+            var cells: [J.max_path]V.Cell = undefined;
+            var count: usize = 0;
+            var item = node(ctx, value_id).next;
+            const expect_array = item != none and node(ctx, item).ty == .int4;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == steps.len) return error.StatementTooComplex;
+                cells[count] = try E.eval(ctx, item);
+                switch (cells[count]) {
+                    .null_value => return error.NullValueNotAllowed,
+                    .integer => |index| {
+                        const text = @import("std").fmt.bufPrint(&texts[count], "{d}", .{index}) catch return error.TextCapacity;
+                        steps[count] = text;
+                    },
+                    else => steps[count] = cells[count].text.slice(),
+                }
+                count += 1;
+            }
+            var empty: [5]u8 = .{ @intFromEnum(if (expect_array) jsonb.Tag.array else jsonb.Tag.object), 0, 0, 0, 0 };
+            const source: []const u8 = if (base == .null_value) &empty else base.jsonb.slice();
+            const null_value = [_]u8{@intFromEnum(jsonb.Tag.null_value)};
+            const replacement: []const u8 = if (assigned == .null_value) &null_value else assigned.jsonb.slice();
+            var out: J.Buffer = .{};
+            try J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control);
+            return jsonbCell(&out);
         }
 
         // ---- JSON_TABLE (B11 json-agg lane) ---------------------------------
@@ -347,8 +444,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             vars: ?[]const u8,
             sink: RowSink,
             error_on_error: bool,
+            /// The row being built (JSON_TABLE only), one cell per column.
+            cells: []V.Cell = &.{},
             ordinal: i64 = 0,
             rows: usize = 0,
+            depth: usize = 0,
         };
 
         fn countEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {
@@ -357,20 +457,95 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return false;
         }
 
-        fn rowEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
-            const state: *TableState = @ptrCast(@alignCast(raw.?));
-            state.ordinal += 1;
-            var cells: [config.columns]V.Cell = undefined;
-            var column: usize = 0;
-            var member = state.table.b;
+        /// The output columns of a JSON_TABLE level, its NESTED levels
+        /// included (depth first, as the binder flattened them).
+        fn levelWidth(ctx: *const E.Context, first: u16) usize {
+            var width: usize = 0;
+            var member = first;
+            while (member != none) : (member = node(ctx, member).next) {
+                const n = node(ctx, member);
+                if (n.func == .json_table_column) width += 1 else if (n.func == .json_table_nested) width += levelWidth(ctx, n.b);
+            }
+            return width;
+        }
+
+        /// One level's row items: each item numbers its FOR ORDINALITY
+        /// columns within the parent row.
+        const Level = struct { state: *TableState, first: u16, base: usize, ordinal: i64 = 0 };
+
+        fn levelEmit(raw: ?*anyopaque, item: JP.Item) Error!bool {
+            const level: *Level = @ptrCast(@alignCast(raw.?));
+            level.ordinal += 1;
+            try levelRow(level.state, level.first, level.base, item, level.ordinal);
+            return false;
+        }
+
+        /// A row item of one level: its own columns, then each NESTED level
+        /// in turn (sibling rows are a UNION, the other siblings' columns
+        /// NULL); a row whose nested levels produce nothing is emitted once
+        /// with their columns NULL (the parent / child outer join).
+        fn levelRow(state: *TableState, first: u16, base: usize, item: JP.Item, ordinal: i64) Error!void {
+            var column = base;
+            var member = first;
+            var nested = false;
             while (member != none) : (member = node(state.ctx, member).next) {
                 const n = node(state.ctx, member);
-                if (n.func != .json_table_column) continue;
-                cells[column] = try columnValue(state, n, item, state.names[column].slice(), state.tys[column], state.typmods[column]);
-                column += 1;
+                if (n.func == .json_table_column) {
+                    state.cells[column] = try columnValue(state, n, item, ordinal, state.names[column].slice(), state.tys[column], state.typmods[column]);
+                    column += 1;
+                } else if (n.func == .json_table_nested) {
+                    const width = levelWidth(state.ctx, n.b);
+                    @memset(state.cells[column..][0..width], .null_value);
+                    column += width;
+                    nested = true;
+                }
             }
-            try state.sink.row(state.sink.context, cells[0..column]);
-            return false;
+            if (!nested) return state.sink.row(state.sink.context, state.cells);
+            var emitted = false;
+            column = base;
+            member = first;
+            while (member != none) : (member = node(state.ctx, member).next) {
+                const n = node(state.ctx, member);
+                if (n.func == .json_table_column) {
+                    column += 1;
+                } else if (n.func == .json_table_nested) {
+                    const width = levelWidth(state.ctx, n.b);
+                    if (try nestedRows(state, n, item, column)) emitted = true;
+                    @memset(state.cells[column..][0..width], .null_value);
+                    column += width;
+                }
+            }
+            if (!emitted) try state.sink.row(state.sink.context, state.cells);
+        }
+
+        /// A NESTED level over its parent's row item. Its path is evaluated
+        /// completely first: an error gives the level no rows (EMPTY ON
+        /// ERROR) or propagates (ERROR ON ERROR), never partial rows.
+        fn nestedRows(state: *TableState, nested: *const ast.Node, item: JP.Item, base: usize) Error!bool {
+            if (state.depth + 1 >= ast.json_table_nesting) return error.StatementTooComplex;
+            state.depth += 1;
+            defer state.depth -= 1;
+            const ctx = state.ctx;
+            const path_cell = try E.eval(ctx, nested.c);
+            if (path_cell == .null_value) return false;
+            const control = ctx.session.control;
+            var path: JP.P = undefined;
+            try path.parse(path_cell.text.slice(), control);
+            var evaluation: JP.Context = undefined;
+            var counting: TableState = state.*;
+            counting.rows = 0;
+            try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            const counter: JP.Sink = .{ .context = &counting, .emit = countEmit };
+            _ = JP.run(&evaluation, &counter) catch |err| {
+                if (!state.error_on_error and jsonpath.suppressible(err)) return false;
+                return err;
+            };
+            if (counting.rows == 0) return false;
+            var level: Level = .{ .state = state, .first = nested.b, .base = base };
+            try JP.initItem(&evaluation, &path, item, state.vars, control, ctx.session);
+            const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
+            _ = try JP.run(&evaluation, &emitter);
+            return level.ordinal != 0;
         }
 
         /// An identifier as written: unquoted folds to lower case; quoted
@@ -407,7 +582,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
             var path: JP.P = undefined;
             try path.parse(path_cell.text.slice(), control);
-            var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0 };
+            var cells: [config.columns]V.Cell = undefined;
+            var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0, .cells = cells[0..names.len] };
             {
                 var counting: JP.Context = undefined;
                 try JP.init(&counting, &path, document.jsonb.slice(), vars, control, ctx.session);
@@ -420,7 +596,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (state.rows == 0) return;
             var rows: JP.Context = undefined;
             try JP.init(&rows, &path, document.jsonb.slice(), vars, control, ctx.session);
-            const emitter: JP.Sink = .{ .context = &state, .emit = rowEmit };
+            var level: Level = .{ .state = &state, .first = table.b, .base = 0 };
+            const emitter: JP.Sink = .{ .context = &level, .emit = levelEmit };
             _ = try JP.run(&rows, &emitter);
         }
 
@@ -509,7 +686,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (jsonb_result) return JB.jsonbOf(&out, session);
             const cell = try JB.jsonOf(&out);
             if (n.ty == .json or n.ty == .text) return cell;
-            return Io.cast(cell, .text, n.ty, n.typmod, session);
+            // RETURNING varchar(n) / char(n): an over-long result is 22001.
+            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
         }
 
         /// PASSING values (json_table_passing nodes from `first`) as a
@@ -558,12 +736,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = vars, .sink = .{ .context = &unused, .row = Sinkless.row }, .error_on_error = false };
             var name_buffer: [64]u8 = undefined;
             const name = try identifier(ctx, column.name, &name_buffer);
-            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, name, n.ty, n.typmod);
+            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, 0, name, n.ty, n.typmod);
         }
 
-        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
+        fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, ordinal: i64, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
             const spec = ast.JsonTableColumn.decode(n.integer);
-            if (spec.kind == .ordinality) return .{ .integer = state.ordinal };
+            if (spec.kind == .ordinality) return .{ .integer = ordinal };
             var on_error = spec.on_error;
             if (on_error == .unspecified) on_error = if (state.error_on_error) .error_value else if (spec.kind == .exists) .false_value else .null_value;
             const produced = columnResult(state, n, &spec, item, name, ty, typmod) catch |err| {

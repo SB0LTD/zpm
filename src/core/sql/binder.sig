@@ -625,7 +625,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Agg = struct { kind: ast.Agg, arg: u16, filter: u16, distinct: bool, arg_ty: ast.Type, ty: ast.Type,
             /// JSON aggregates (wave 4 text-json): bit 0 strict (ABSENT ON
             /// NULL), bit 1 unique keys.
-            variant: u8 = 0 };
+            variant: u8 = 0,
+            /// The result typmod (JSON_ARRAYAGG ... RETURNING varchar(n)).
+            typmod: i32 = -1 };
 
         /// One FROM item of a plan, joined to the items before it.
         pub const Source = struct {
@@ -985,10 +987,17 @@ pub fn Binder(comptime config: types.Config) type {
                         n.integer=date.date;n.date_bound=true;
                     },
                     // Validated now, converted again at evaluation.
-                    else => _ = try Io.parse(target, -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval) n.typmod else -1, text.slice(), context.session),
                 }
             }
             n.ty = if (target == .unknown) .text else target;
+        }
+
+        /// An untyped INTERVAL literal reads a bare number in the unit of
+        /// its typmod's last field (interval_in(text, typmod)): the literal
+        /// keeps the target typmod for coercion and evaluation.
+        fn intervalLiteralTypmod(n: *ast.Node, target: ast.Type, typmod: i32) void {
+            if (target == .interval and typmod >= 0 and n.kind == .text_literal) n.typmod = typmod;
         }
 
         /// Wraps `id` in an implicit/assignment cast to `target` when needed.
@@ -998,6 +1007,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (try userCastConversion(context, id, target, typmod, mode)) |converted| return converted;
             if (target == .record or (n.ty == .record and target != .unknown)) return convertRecord(context, id, target, typmod, mode);
             if (n.ty == .unknown) {
+                intervalLiteralTypmod(n, target, typmod);
                 try coerce(context, id, target);
                 return id;
             }
@@ -1635,6 +1645,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .ts_filter => try bindSignature(context, n, &[_]T{ .tsvector, types.arrayType(.pg_internal_char) orelse return error.UndefinedFunction }, .tsvector, true),
                 .ts_numnode => try bindSignature(context, n, &[_]T{.tsquery}, .int4, true),
+                .ts_querytree => try bindSignature(context, n, &[_]T{.tsquery}, .text, true),
                 else => return error.UndefinedFunction,
             }
         }
@@ -1801,6 +1812,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "clock_timestamp", .func = .clock_timestamp },
                 .{ .name = "current_timestamp", .func = .current_timestamp },
                 .{ .name = "current_date", .func = .current_date },
+                .{ .name = "localtime", .func = .localtime },
+                .{ .name = "localtimestamp", .func = .localtimestamp },
+                .{ .name = "current_time", .func = .current_time },
                 .{ .name = "jsonb_typeof", .func = .jsonb_typeof },
                 .{ .name = "jsonb_array_length", .func = .jsonb_array_length },
                 .{ .name = "nextval", .func = .nextval },
@@ -1868,6 +1882,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "gcd", .func = .gcd },                   .{ .name = "lcm", .func = .lcm },
                 .{ .name = "scale", .func = .scale },               .{ .name = "min_scale", .func = .min_scale },
                 .{ .name = "trim_scale", .func = .trim_scale },
+                .{ .name = "sinh", .func = .sinh },                 .{ .name = "cosh", .func = .cosh },
+                .{ .name = "tanh", .func = .tanh },                 .{ .name = "asinh", .func = .asinh },
+                .{ .name = "acosh", .func = .acosh },               .{ .name = "atanh", .func = .atanh },
+                .{ .name = "tand", .func = .tand },                 .{ .name = "cotd", .func = .cotd },
+                .{ .name = "asind", .func = .asind },               .{ .name = "acosd", .func = .acosd },
+                .{ .name = "atand", .func = .atand },               .{ .name = "atan2d", .func = .atan2d },
+                .{ .name = "factorial", .func = .factorial },
                 // Date/time functions (B11).
                 .{ .name = "extract", .func = .extract },           .{ .name = "date_part", .func = .date_part },
                 .{ .name = "date_trunc", .func = .date_trunc },     .{ .name = "age", .func = .age },
@@ -2019,6 +2040,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "tsvector_to_array", .func = .tsvector_to_array }, .{ .name = "array_to_tsvector", .func = .array_to_tsvector },
                 .{ .name = "ts_delete", .func = .ts_delete },       .{ .name = "ts_filter", .func = .ts_filter },
                 .{ .name = "numnode", .func = .ts_numnode },
+                .{ .name = "querytree", .func = .ts_querytree },
                 .{ .name = "similar_to_escape", .func = .similar_to_escape },
                 // Discovery functions (B11 text lane).
                 .{ .name = "pg_typeof", .func = .pg_typeof },
@@ -2029,6 +2051,11 @@ pub fn Binder(comptime config: types.Config) type {
             };
             for (table) |entry| if (types.same(name.slice(), entry.name)) return entry.func;
             return .none;
+        }
+
+        fn isJsonConstructorName(context: *const Context, n: *const ast.Node) bool {
+            const name = toName(context, n.name).slice();
+            return types.same(name, "json_arrayagg") or types.same(name, "json_objectagg");
         }
 
         fn jsonAggregate(kind: ast.Agg) bool {
@@ -2079,6 +2106,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "array_agg", .agg = .array_agg },        .{ .name = "string_agg", .agg = .string_agg },
                 .{ .name = "range_agg", .agg = .range_agg },        .{ .name = "range_intersect_agg", .agg = .range_intersect_agg },
                 .{ .name = "xmlagg", .agg = .xmlagg },
+                .{ .name = "any_value", .agg = .any_value },
                 .{ .name = "json_agg", .agg = .json_agg },          .{ .name = "jsonb_agg", .agg = .jsonb_agg },
                 .{ .name = "json_object_agg", .agg = .json_object_agg }, .{ .name = "jsonb_object_agg", .agg = .jsonb_object_agg },
                 // The strict and unique variants (wave 4 text-json).
@@ -2344,6 +2372,19 @@ pub fn Binder(comptime config: types.Config) type {
             if (ast.orderedSetAggregate(kind)) return error.WrongObjectType;
             if (ast.collectingAggregate(kind)) {
                 const variant: i64 = if (jsonAggregate(kind)) jsonAggregateVariant(context, n) else 0;
+                // JSON_ARRAYAGG / JSON_OBJECTAGG RETURNING a string type or
+                // bytea: the json result coerced like an assignment (22001
+                // beyond a length); other types have no cast from json.
+                var returning_ty: ast.Type = .unknown;
+                var returning_typmod: i32 = -1;
+                if (jsonAggregate(kind) and n.integer & 8 != 0 and isJsonConstructorName(context, n)) {
+                    returning_ty = n.cast_type;
+                    returning_typmod = n.typmod;
+                    switch (returning_ty) {
+                        .text, .varchar, .bpchar, .bytea => {},
+                        else => return error.CannotCoerce,
+                    }
+                }
                 const result = try typeCollectAggregate(context, &inner, n, kind);
                 n.integer = variant;
                 try aggregateInput(context, &inner, n, if (kind == .string_agg or kind == .json_object_agg or kind == .jsonb_object_agg) 2 else 1);
@@ -2356,8 +2397,8 @@ pub fn Binder(comptime config: types.Config) type {
                 n.agg = kind;
                 n.a = n.b;
                 n.b = none;
-                n.ty = result;
-                n.typmod = -1;
+                n.ty = if (returning_ty != .unknown) returning_ty else result;
+                n.typmod = returning_typmod;
                 n.constant = false;
                 if (scope.saw_aggregate) |flag| flag.* = true;
                 return;
@@ -2375,6 +2416,8 @@ pub fn Binder(comptime config: types.Config) type {
                 arg_ty = context.node(arg).ty;
                 if (arg_ty == .unknown) switch (kind) {
                     .count, .min, .max => try coerce(context, arg, .text),
+                    // anyelement cannot be resolved from unknown (42804).
+                    .any_value => return error.TypeMismatch,
                     .bool_and, .bool_or => try coerce(context, arg, .boolean),
                     // Every overload is numeric: float8 is preferred.
                     .stddev_pop, .stddev_samp, .var_pop, .var_samp => try coerce(context, arg, .float8),
@@ -2461,6 +2504,8 @@ pub fn Binder(comptime config: types.Config) type {
                     else => return error.UndefinedFunction,
                 },
                 .bool_and, .bool_or => if (arg_ty == .boolean) .boolean else return error.UndefinedFunction,
+                // any_value(anyelement): the input type.
+                .any_value => arg_ty,
                 .stddev_pop, .stddev_samp, .var_pop, .var_samp => switch (arg_ty) {
                     .int2, .int4, .int8, .numeric => .numeric,
                     .float4, .float8 => .float8,
@@ -2877,6 +2922,24 @@ pub fn Binder(comptime config: types.Config) type {
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
             // GREATEST/LEAST and SQL-syntax calls (TRIM, POSITION) arrive bound.
             if (n.func == .none) n.func = functionName(context, n);
+            // timezone(zone, x) is x AT TIME ZONE zone; timezone(x) is
+            // x AT LOCAL (PostgreSQL 17).
+            if (n.func == .none and types.keyword(toName(context, n.name).slice(), "timezone") and n.b != none) {
+                const first = n.b;
+                const second = context.node(first).next;
+                if (second == none or context.node(second).next == none) {
+                    if (second == none) {
+                        n.a = first;
+                        n.b = none;
+                    } else {
+                        context.node(first).next = none;
+                        n.a = second;
+                        n.b = first;
+                    }
+                    n.kind = .at_zone;
+                    return typeAtZone(context, scope, n);
+                }
+            }
             var count: usize = 0;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
@@ -2912,7 +2975,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .none => return bindRoutineCall(context, n, count),
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
-                .json_table, .json_table_passing, .json_table_column => return error.Syntax,
+                .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
                 .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => try typeJsonFunction(context, n, count),
                 .greatest, .least => {
                     if (count == 0) return error.Syntax;
@@ -2973,9 +3036,15 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = target;
                     n.constant = isConstant(context, argument) and (scale == none or isConstant(context, scale));
                 },
-                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date => {
+                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => {
                     if (count != 0) return error.UndefinedFunction;
-                    n.ty = if (n.func == .current_date) .date else .timestamptz;
+                    n.ty = switch (n.func) {
+                        .current_date => .date,
+                        .localtime => .time,
+                        .localtimestamp => .timestamp,
+                        .current_time => .timetz,
+                        else => .timestamptz,
+                    };
                     // Volatile clocks are still row-independent.
                     n.constant = true;
                 },
@@ -3104,6 +3173,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => try typeMathFunction(context, n, count),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => try typeTemporalFunction(context, n, count),
                 .tds_dateadd => {
                     if (context.dialect != .tds or count != 2) return error.UnsupportedStatement;
@@ -3140,7 +3210,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
                 .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove => try typeArrayFunction(context, n, count),
                 .array_position, .array_positions, .array_replace, .trim_array, .array_fill, .array_reverse, .array_sort, .array_sample, .array_shuffle,
-                .string_to_array, .array_width_bucket, .array_set => try typeArrayFunction(context, n, count),
+                .string_to_array, .array_set => try typeArrayFunction(context, n, count),
+                // width_bucket(operand, low, high, count) is the numeric /
+                // float8 form; two arguments are the thresholds-array form.
+                .array_width_bucket => if (count == 4) {
+                    n.func = .width_bucket;
+                    try typeMathFunction(context, n, count);
+                } else try typeArrayFunction(context, n, count),
                 .ext_op => return,
                 .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc => try typeExtFunction(context, n, count),
                 .geo_call => try typeGeometryFunction(context, n, count),
@@ -3275,7 +3351,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeRegexFunction(context, n, count);
                 },
                 .substring_regex, .substring_similar => try typeRegexFunction(context, n, count),
-                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode => try typeTextSearchUtility(context, n, count),
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => try typeTextSearchUtility(context, n, count),
                 .json_query_function, .is_json, .json_constructor => return error.UnsupportedStatement, // bound before the arguments
                 .jsonb_path_query => {
                     const seen = scope.set_calls orelse return error.UnsupportedStatement;
@@ -3977,6 +4053,25 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .array_subscript => {
                     const base_ty = context.node(n.b).ty;
+                    if (base_ty == .jsonb) {
+                        // jsonb[...] (jsonb_subscript_fetch): integer
+                        // subscripts stay int4, the others are text.
+                        if (array_module.Subscripts.decode(n.integer).slice()) return error.TypeMismatch;
+                        var link = &context.node(n.b).next;
+                        while (link.* != none) {
+                            const id = link.*;
+                            const after = context.node(id).next;
+                            const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
+                            if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
+                            link.* = subscript;
+                            context.node(subscript).next = after;
+                            link = &context.node(subscript).next;
+                        }
+                        n.ty = .jsonb;
+                        n.typmod = -1;
+                        n.constant = listConstant(context, n.b);
+                        return;
+                    }
                     const element: ast.Type = switch (base_ty) {
                         .name => .pg_internal_char,
                         // Fixed-length geometric "arrays" (B11 wave 4).
@@ -4133,6 +4228,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // array (both by assignment); subscripts are int4.
                     const base = n.b;
                     const base_ty = context.node(base).ty;
+                    if (base_ty == .jsonb) return typeJsonbAssignment(context, n);
                     const element = types.elementType(base_ty) orelse return error.TypeMismatch;
                     const layout = array_module.Subscripts.decode(n.integer);
                     const assigned = context.node(base).next;
@@ -4158,6 +4254,34 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_transform): the
+        /// value as jsonb by assignment; integer subscripts stay int4, the
+        /// others are text; slices are 42804.
+        fn typeJsonbAssignment(context: *const Context, n: *ast.Node) Error!void {
+            const base = n.b;
+            const layout = array_module.Subscripts.decode(n.integer);
+            if (layout.slice()) return error.TypeMismatch;
+            const assigned = context.node(base).next;
+            const rest = context.node(assigned).next;
+            context.node(assigned).next = none;
+            const converted = try convert(context, assigned, .jsonb, -1, .assignment);
+            context.node(base).next = converted;
+            var link = &context.node(converted).next;
+            link.* = rest;
+            while (link.* != none) {
+                const id = link.*;
+                const next = context.node(id).next;
+                const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
+                if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
+                link.* = subscript;
+                context.node(subscript).next = next;
+                link = &context.node(subscript).next;
+            }
+            n.ty = .jsonb;
+            n.typmod = -1;
+            n.constant = false;
         }
 
         fn overlapSignatureScore(input: [4]ast.Type, params: [4]ast.Type) ?u8 {
@@ -4385,6 +4509,14 @@ pub fn Binder(comptime config: types.Config) type {
                 .div => try bindSignature(context, n, &[_]T{ .numeric, .numeric }, .numeric, true),
                 .scale, .min_scale => try bindSignature(context, n, &[_]T{.numeric}, .int4, true),
                 .trim_scale => try bindSignature(context, n, &[_]T{.numeric}, .numeric, true),
+                .width_bucket => {
+                    // width_bucket(float8|numeric x3, int4) -> int4.
+                    const ty = try floatOrNumeric(context, n);
+                    try bindSignature(context, n, &[_]T{ ty, ty, ty, .int4 }, .int4, true);
+                },
+                .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand => try bindSignature(context, n, &[_]T{.float8}, .float8, true),
+                .atan2d => try bindSignature(context, n, &[_]T{ .float8, .float8 }, .float8, true),
+                .factorial => try bindSignature(context, n, &[_]T{.int8}, .numeric, true),
                 else => unreachable,
             }
         }
@@ -5819,7 +5951,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // ARRAY[]::type[]: the cast supplies the element type.
                         inner.ty = target;
                         inner.constant = true;
-                    } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8)) {
+                    } else if (inner.kind == .decimal_literal and (target == .float4 or target == .float8) and lexer.plainDecimal(inner.name.span.slice(context.source))) {
                         // numeric -> float8 is float8in of the numeric's text,
                         // so a float-cast literal is parsed as a float directly
                         // (no NUMERIC capacity limit for 1e100::float8).
@@ -5842,6 +5974,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (try userCastConversion(context, n.a, target, n.typmod, .explicit)) |converted| n.a = converted;
                     const from = context.node(n.a).ty;
                     if (from == .unknown) {
+                        intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         try coerce(context, n.a, target);
                     } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
                     // Typmods are validated at bind time (eval applies them).
@@ -5856,21 +5989,32 @@ pub fn Binder(comptime config: types.Config) type {
                         n.date_bound=true;n.integer=bound.integer;
                     }
                 },
-                .at_zone => {
-                    try typeExpr(context, scope, n.a);
-                    try typeExpr(context, scope, n.b);
-                    var ty = context.node(n.a).ty;
-                    if (ty == .unknown or ty == .date) {
-                        n.a = try convert(context, n.a, .timestamptz, -1, .implicit);
-                        ty = .timestamptz;
-                    }
-                    if (ty != .timestamp and ty != .timestamptz) return error.UndefinedFunction;
-                    try coerce(context, n.b, .text);
-                    if (context.node(n.b).ty != .text) return error.UndefinedFunction;
-                    n.ty = if (ty == .timestamptz) .timestamp else .timestamptz;
-                    n.constant = isConstant(context, n.a) and isConstant(context, n.b);
-                },
+                .at_zone => try typeAtZone(context, scope, n),
             }
+        }
+
+        /// `x AT TIME ZONE zone` (zone text or interval), `x AT LOCAL` and
+        /// timezone([zone,] x): timestamp <-> timestamptz, and time / timetz
+        /// to timetz.
+        fn typeAtZone(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            try typeExpr(context, scope, n.a);
+            if (n.b != none) try typeExpr(context, scope, n.b);
+            var ty = context.node(n.a).ty;
+            if (ty == .unknown or ty == .date) {
+                n.a = try convert(context, n.a, .timestamptz, -1, .implicit);
+                ty = .timestamptz;
+            }
+            n.ty = switch (ty) {
+                .timestamptz => .timestamp,
+                .timestamp => .timestamptz,
+                .time, .timetz => .timetz,
+                else => return error.UndefinedFunction,
+            };
+            if (n.b != none and context.node(n.b).ty != .interval) {
+                n.b = try convert(context, n.b, .text, -1, .implicit);
+                if (context.node(n.b).ty != .text) return error.UndefinedFunction;
+            }
+            n.constant = isConstant(context, n.a) and (n.b == none or isConstant(context, n.b));
         }
 
         /// Types an expression whose untyped result defaults to text.
@@ -6465,6 +6609,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (target == .record) return convert(context, id, .record, column.typmod, .assignment);
             const ty = context.node(id).ty;
             if (ty == .unknown) {
+                intervalLiteralTypmod(context.node(id), target, column.typmod);
                 try coerce(context, id, target);
                 return id;
             }
@@ -6945,7 +7090,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .column, .aggregate => n.typmod,
                 .cast => if (n.typmod == ast.mysql_integer_cast_typmod) -1 else n.typmod,
                 // A subscript keeps the array's typmod (reftypmod).
-                .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function) n.typmod else -1,
+                .function => if (n.func == .array_subscript or n.func == .xmlserialize or n.func == .mysql_date_add or n.func == .json_query_function or
+                    n.func == .current_timestamp or n.func == .current_time or n.func == .localtime or n.func == .localtimestamp) n.typmod else -1,
                 else => -1,
             };
         }
@@ -9320,7 +9466,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
             if (p.agg_count == config.columns) return error.StatementTooComplex;
-            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant };
+            p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod };
             p.agg_count += 1;
             return p.agg_count - 1;
         }
@@ -9756,18 +9902,50 @@ pub fn Binder(comptime config: types.Config) type {
             try coerce(context, table.c, .jsonpath);
             const p = &plans.items[id];
             var count: usize = 0;
-            var entry = table.b;
+            var path_names: [ast.json_table_nesting * 4]V.Name = undefined;
+            var path_name_count: usize = 0;
+            try bindJsonTableMembers(context, &inner, p, table.b, &count, &path_names, &path_name_count, 0);
+            if (count == 0) return error.Syntax;
+            p.function = item.function;
+            p.series = .json_table;
+            p.count = count;
+            p.width = count;
+            return id;
+        }
+
+        /// The members of one JSON_TABLE level: PASSING values, path names,
+        /// columns (flattened depth first into the plan's output) and NESTED
+        /// levels. Column and path names share one namespace (42712).
+        fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
+            var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
                 const n = context.node(entry);
                 if (n.func == .json_table_passing) {
-                    try typeExpr(context, &inner, n.b);
+                    try typeExpr(context, inner, n.b);
                     if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                     n.ty = context.node(n.b).ty;
                     continue;
                 }
-                if (count == config.columns) return error.ColumnCapacity;
+                if (n.func == .json_table_path_name or n.func == .json_table_nested) {
+                    if (n.name.len != 0) {
+                        const path_name = toName(context, n.name);
+                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        if (path_name_count.* == path_names.len) return error.StatementTooComplex;
+                        path_names[path_name_count.*] = path_name;
+                        path_name_count.* += 1;
+                    }
+                    if (n.func == .json_table_path_name) continue;
+                    if (depth + 1 >= ast.json_table_nesting) return error.StatementTooComplex;
+                    try typeExpr(context, inner, n.c);
+                    try coerce(context, n.c, .jsonpath);
+                    try bindJsonTableMembers(context, inner, p, n.b, count, path_names, path_name_count, depth + 1);
+                    continue;
+                }
+                if (count.* == config.columns) return error.ColumnCapacity;
                 const name = toName(context, n.name);
-                for (p.names[0..count]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateColumn;
+                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
+                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
                 switch (spec.kind) {
@@ -9790,27 +9968,21 @@ pub fn Binder(comptime config: types.Config) type {
                     },
                 }
                 if (spec.kind != .ordinality and n.a != none) {
-                    try typeExpr(context, &inner, n.a);
+                    try typeExpr(context, inner, n.a);
                     try coerce(context, n.a, .jsonpath);
                 }
                 const ty: ast.Type = if (spec.kind == .ordinality) .int4 else n.cast_type;
                 const typmod: i32 = if (spec.kind == .ordinality) -1 else n.typmod;
                 for ([_]*u16{ &n.b, &n.c }) |slot| if (slot.* != none) {
-                    try typeExpr(context, &inner, slot.*);
+                    try typeExpr(context, inner, slot.*);
                     slot.* = try convert(context, slot.*, ty, typmod, .assignment);
                 };
-                p.names[count] = name;
-                p.tys[count] = ty;
-                p.typmods[count] = typmod;
-                p.targets[count] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
-                count += 1;
+                p.names[count.*] = name;
+                p.tys[count.*] = ty;
+                p.typmods[count.*] = typmod;
+                p.targets[count.*] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .constant = true });
+                count.* += 1;
             }
-            if (count == 0) return error.Syntax;
-            p.function = item.function;
-            p.series = .json_table;
-            p.count = count;
-            p.width = count;
-            return id;
         }
 
         /// coerce_to_specific_type[_typmod] (B11 wave 5 xml lane): an

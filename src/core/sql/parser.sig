@@ -29,6 +29,7 @@ const alpha = @import("alpha.sig");
 const numeric = @import("numeric.sig");
 const sequence = @import("sequence.sig");
 const character = @import("character.sig");
+const interval_text = @import("interval_text.sig");
 const bit_string = @import("bit_string.sig");
 const array_module = @import("array.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -273,9 +274,17 @@ pub fn Parser(comptime config: types.Config) type {
                 self.current = self.peeked;
                 self.tokens = self.after_peek;
                 self.has_peek = false;
+                if (self.current.truncated and self.pool.truncated == null) self.pool.truncated = .{
+                    .start = self.current.start - self.current.prefix,
+                    .len = self.current.end + self.current.suffix - (self.current.start - self.current.prefix),
+                };
                 return;
             }
             self.current = try self.tokens.next();
+            if (self.current.truncated and self.pool.truncated == null) self.pool.truncated = .{
+                .start = self.current.start - self.current.prefix,
+                .len = self.current.end + self.current.suffix - (self.current.start - self.current.prefix),
+            };
         }
 
         /// The token after `current`, without consuming anything.
@@ -2048,6 +2057,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .pg_lsn, .xid8, .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .inet, .cidr, .macaddr, .point, .box, .xml, .jsonpath, .tsvector, .tsquery => true,
                 .void, .macaddr8, .lseg, .line, .path, .polygon, .circle => true,
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => true,
+                .national, .nchar => true,
                 else => false,
             };
         }
@@ -2069,6 +2079,84 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);
             if (value < 0) return error.InvalidParameterValue;
             return @min(value, 6);
+        }
+
+        /// INTERVAL's `(p)` or field qualifier (gram.y opt_interval): the
+        /// INTERVAL typmod, -1 without one.
+        fn intervalTypmod(self: *Self) Error!i32 {
+            if (self.isSymbol(.lparen)) {
+                try self.advance();
+                const value = try self.intervalPrecision();
+                try self.expectSymbol(.rparen);
+                return try intervalModifier(interval_text.full_range, value);
+            }
+            return self.intervalQualifier();
+        }
+
+        /// The Iconst of INTERVAL(p) / SECOND(p) (a sign is 42601).
+        fn intervalPrecision(self: *Self) Error!i32 {
+            if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
+            const value: i32 = @intCast(self.current.integer);
+            try self.advance();
+            return value;
+        }
+
+        fn intervalFieldMask(token: Token, source: []const u8) ?i32 {
+            if (token.kind != .word) return null;
+            const word = token.raw(source);
+            if (types.keyword(word, "year")) return interval_text.mask_year;
+            if (types.keyword(word, "month")) return interval_text.mask_month;
+            if (types.keyword(word, "day")) return interval_text.mask_day;
+            if (types.keyword(word, "hour")) return interval_text.mask_hour;
+            if (types.keyword(word, "minute")) return interval_text.mask_minute;
+            if (types.keyword(word, "second")) return interval_text.mask_second;
+            return null;
+        }
+
+        /// intervaltypmodin: a negative precision is 22023; above 6 it is
+        /// reduced to 6 (PostgreSQL warns).
+        fn intervalModifier(range: i32, digits: ?i32) Error!i32 {
+            const value = digits orelse return interval_text.typmod(interval_text.full_precision, range);
+            if (value < 0) return error.InvalidParameterValue;
+            return interval_text.typmod(@min(value, interval_text.max_precision), range);
+        }
+
+        /// YEAR | MONTH | DAY | HOUR | MINUTE | SECOND[(p)] | YEAR TO MONTH |
+        /// DAY TO {HOUR | MINUTE | SECOND[(p)]} | HOUR TO {MINUTE |
+        /// SECOND[(p)]} | MINUTE TO SECOND[(p)], or nothing (-1).
+        fn intervalQualifier(self: *Self) Error!i32 {
+            const first = intervalFieldMask(self.current, self.source) orelse return -1;
+            try self.advance();
+            var range = first;
+            var last = first;
+            if (try self.takeRaw("to")) {
+                last = intervalFieldMask(self.current, self.source) orelse return error.Syntax;
+                try self.advance();
+                const M = interval_text;
+                range = switch (first) {
+                    M.mask_year => if (last == M.mask_month) M.mask_year | M.mask_month else return error.Syntax,
+                    M.mask_day => switch (last) {
+                        M.mask_hour => M.mask_day | M.mask_hour,
+                        M.mask_minute => M.mask_day | M.mask_hour | M.mask_minute,
+                        M.mask_second => M.mask_day | M.mask_hour | M.mask_minute | M.mask_second,
+                        else => return error.Syntax,
+                    },
+                    M.mask_hour => switch (last) {
+                        M.mask_minute => M.mask_hour | M.mask_minute,
+                        M.mask_second => M.mask_hour | M.mask_minute | M.mask_second,
+                        else => return error.Syntax,
+                    },
+                    M.mask_minute => if (last == M.mask_second) M.mask_minute | M.mask_second else return error.Syntax,
+                    else => return error.Syntax,
+                };
+            }
+            var digits: ?i32 = null;
+            if (last == interval_text.mask_second and self.isSymbol(.lparen)) {
+                try self.advance();
+                digits = try self.intervalPrecision();
+                try self.expectSymbol(.rparen);
+            }
+            return try intervalModifier(range, digits);
         }
 
         /// `(n)` of a character type: an unsigned integer constant (a sign
@@ -2244,7 +2332,7 @@ pub fn Parser(comptime config: types.Config) type {
                     break :blk .{ .ty = if (zoned) .timestamptz else .timestamp, .typmod = p };
                 },
                 .timestamptz => .{ .ty = .timestamptz, .typmod = try self.precision() },
-                .interval => .{ .ty = .interval },
+                .interval => .{ .ty = .interval, .typmod = try self.intervalTypmod() },
                 .json => .{ .ty = .json },
                 .jsonb => .{ .ty = .jsonb },
                 .regproc => .{ .ty = .regproc },
@@ -2305,7 +2393,13 @@ pub fn Parser(comptime config: types.Config) type {
                 .datemultirange => .{ .ty = .datemultirange },
                 .tsmultirange => .{ .ty = .tsmultirange },
                 .tstzmultirange => .{ .ty = .tstzmultirange },
-                .character, .char => blk: {
+                .character, .char, .nchar => blk: {
+                    const varying = try self.takeWord("VARYING");
+                    break :blk .{ .ty = if (varying) .varchar else .bpchar, .typmod = try self.characterLength(!varying) };
+                },
+                // NATIONAL CHARACTER / NATIONAL CHAR [VARYING] (F421).
+                .national => blk: {
+                    if (!try self.takeWord("CHARACTER")) try self.expectWord("CHAR");
                     const varying = try self.takeWord("VARYING");
                     break :blk .{ .ty = if (varying) .varchar else .bpchar, .typmod = try self.characterLength(!varying) };
                 },
@@ -4253,7 +4347,8 @@ pub fn Parser(comptime config: types.Config) type {
             const lparen = after.kind == .symbol and after.symbol == .lparen;
             return (token.isWord("DOUBLE") and after.isWord("PRECISION")) or
                 ((token.isWord("TIMESTAMP") or token.isWord("TIME")) and (after.isWord("WITH") or after.isWord("WITHOUT"))) or
-                ((token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BIT")) and after.isWord("VARYING")) or
+                ((token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BIT") or token.isWord("NCHAR")) and after.isWord("VARYING")) or
+                (token.isWord("NATIONAL") and (after.isWord("CHARACTER") or after.isWord("CHAR"))) or (lparen and token.isWord("NCHAR")) or
                 (lparen and (token.isWord("NUMERIC") or token.isWord("DECIMAL") or token.isWord("TIMESTAMP") or token.isWord("TIMESTAMPTZ") or
                 token.isWord("TIME") or token.isWord("TIMETZ") or token.isWord("VARCHAR") or token.isWord("CHARACTER") or token.isWord("CHAR") or token.isWord("BPCHAR") or
                 token.isWord("BIT") or token.isWord("VARBIT")));
@@ -4283,6 +4378,7 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.b_expr = outer_b_expr;
             // Fast path for the common bare column (projection lists).
             const niladic = wordIs(self.source, self.current, "current_timestamp") or wordIs(self.source, self.current, "current_date") or
+                wordIs(self.source, self.current, "current_time") or wordIs(self.source, self.current, "localtime") or wordIs(self.source, self.current, "localtimestamp") or
                 (self.mode == .standard and (wordIs(self.source, self.current, "current_user") or wordIs(self.source, self.current, "current_role") or
                 wordIs(self.source, self.current, "session_user") or wordIs(self.source, self.current, "user") or
                 wordIs(self.source, self.current, "current_catalog") or wordIs(self.source, self.current, "current_schema")));
@@ -4714,6 +4810,13 @@ pub fn Parser(comptime config: types.Config) type {
             var left = initial;
             while (self.isWord("AT")) {
                 const after = try self.peek();
+                // `x AT LOCAL`: the session time zone (PostgreSQL 17).
+                if (wordIs(self.source, after, "local")) {
+                    try self.advance();
+                    try self.advance();
+                    left = try self.pool.add(.{ .kind = .at_zone, .a = left, .b = ast.none });
+                    continue;
+                }
                 if (!after.isWord("TIME")) break;
                 try self.advance();
                 try self.advance();
@@ -4810,7 +4913,7 @@ pub fn Parser(comptime config: types.Config) type {
                 "array_agg", "string_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
                 "json_agg_strict", "jsonb_agg_strict", "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique",
                 "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
-                "percentile_cont", "percentile_disc", "mode", "xmlagg" }) |word| {
+                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value" }) |word| {
                 if (types.keyword(raw, word)) return true;
             }
             return false;
@@ -4978,7 +5081,8 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// JSON_TABLE(context, 'path' [AS name] [PASSING value AS name, ...]
         /// COLUMNS (...) [ERROR | EMPTY [ARRAY] ON ERROR]) in FROM (B11
-        /// json-agg lane); see ast.JsonTableColumn. NESTED PATH is 0A000.
+        /// json-agg lane); see ast.JsonTableColumn. NESTED [PATH] members
+        /// nest their own COLUMNS (wave 5).
         fn jsonTable(self: *Self, name: ast.Ident) Error!u16 {
             try self.expectSymbol(.lparen);
             try self.enter();
@@ -4986,8 +5090,8 @@ pub fn Parser(comptime config: types.Config) type {
             const context_item = try self.expression();
             try self.expectSymbol(.comma);
             const path = try self.jsonPathLiteral();
-            if (try self.takeWord("AS")) _ = try self.identifier();
             var list: ArgList = .{};
+            if (try self.takeWord("AS")) list.push(self.pool, try self.pool.add(.{ .kind = .function, .func = .json_table_path_name, .name = try self.identifier() }));
             if (try self.takeRaw("passing")) {
                 while (true) {
                     const value_node = try self.expression();
@@ -4997,14 +5101,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!try self.takeSymbol(.comma)) break;
                 }
             }
-            if (!try self.takeRaw("columns")) return error.Syntax;
-            try self.expectSymbol(.lparen);
-            while (true) {
-                if (self.rawWord("nested")) return error.UnsupportedStatement;
-                list.push(self.pool, try self.jsonTableColumn());
-                if (!try self.takeSymbol(.comma)) break;
-            }
-            try self.expectSymbol(.rparen);
+            try self.jsonTableColumns(&list);
             var flags: i64 = 0;
             if (self.rawWord("error") or self.rawWord("empty")) {
                 if (try self.takeRaw("error")) {
@@ -5120,6 +5217,31 @@ pub fn Parser(comptime config: types.Config) type {
             if (column.a != none) try self.pool.raise(id, column.a);
             if (column.b != none) try self.pool.raise(id, column.b);
             return id;
+        }
+
+        /// COLUMNS (column | NESTED [PATH] 'path' [AS name] COLUMNS (...), ...).
+        fn jsonTableColumns(self: *Self, list: *ArgList) Error!void {
+            if (!try self.takeRaw("columns")) return error.Syntax;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (self.rawWord("nested") and (try self.peek()).kind != .symbol) {
+                    try self.advance();
+                    try self.enter();
+                    defer self.leave();
+                    _ = try self.takeRaw("path");
+                    const nested_path = try self.jsonPathLiteral();
+                    var path_name: ast.Ident = .{};
+                    if (try self.takeWord("AS")) path_name = try self.identifier();
+                    var members: ArgList = .{};
+                    try self.jsonTableColumns(&members);
+                    const nested = try self.pool.add(.{ .kind = .function, .func = .json_table_nested, .name = path_name, .c = nested_path, .b = members.head });
+                    var member = members.head;
+                    while (member != none) : (member = self.pool.nodes[member].next) try self.pool.raise(nested, member);
+                    list.push(self.pool, nested);
+                } else list.push(self.pool, try self.jsonTableColumn());
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         fn jsonPathLiteral(self: *Self) Error!u16 {
@@ -5315,7 +5437,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// NULL] [RETURNING type]) and JSON_OBJECTAGG(key VALUE|: value
         /// [NULL|ABSENT ON NULL] [WITH|WITHOUT UNIQUE [KEYS]] [RETURNING
         /// type]): aggregate calls named so, `integer` bit 0 ABSENT ON
-        /// NULL, bit 1 WITH UNIQUE KEYS, bit 2 RETURNING jsonb.
+        /// NULL, bit 1 WITH UNIQUE KEYS, bit 2 RETURNING jsonb, bit 3
+        /// RETURNING another type (in cast_type / typmod; wave 5).
         fn jsonAggregate(self: *Self, name: ast.Ident, object: bool) Error!u16 {
             var flags: i64 = if (object) 0 else 1;
             const node = try self.pool.add(.{ .kind = .function, .name = name });
@@ -5339,7 +5462,11 @@ pub fn Parser(comptime config: types.Config) type {
                 switch (type_spec.ty) {
                     .json => {},
                     .jsonb => flags |= 4,
-                    else => return error.UnsupportedStatement,
+                    else => {
+                        flags |= 8;
+                        self.pool.nodes[node].cast_type = type_spec.ty;
+                        self.pool.nodes[node].typmod = type_spec.typmod;
+                    },
                 }
                 _ = try self.jsonFormat();
             }
@@ -5855,6 +5982,18 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.expectSymbol(.rparen);
                     return target;
                 }
+                // National character constant N'...' (scan.l xnstart): an
+                // NCHAR-typed literal, bpchar without a length.
+                if (token.len == 1 and wordIs(self.source, token, "n") and self.tokens.dialect == .postgres) {
+                    const after = try self.peek();
+                    if (after.kind == .string and after.form == .standard and after.start == token.end + 1) {
+                        try self.advance();
+                        const literal = self.current;
+                        try self.advance();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .bpchar, .typmod = -1, .a = inner });
+                    }
+                }
                 // Bit-string constant B'...' (the quote follows the B directly):
                 // BIT without a typmod, read by bit_in.
                 if (token.len == 1 and wordIs(self.source, token, "b")) {
@@ -5867,16 +6006,40 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = inner });
                     }
                 }
+                // INTERVAL '...' [qualifier] and INTERVAL (p) '...' (gram.y
+                // AexprConst): the qualifier follows the literal.
+                if (token.keyword == .interval) {
+                    const after = try self.peek();
+                    if (after.kind == .string or (after.kind == .symbol and after.symbol == .lparen)) {
+                        try self.advance();
+                        var interval_typmod: i32 = -1;
+                        if (self.isSymbol(.lparen)) {
+                            try self.advance();
+                            const value = try self.intervalPrecision();
+                            try self.expectSymbol(.rparen);
+                            interval_typmod = try intervalModifier(interval_text.full_range, value);
+                        }
+                        if (self.current.kind != .string) return error.Syntax;
+                        const literal = self.current;
+                        try self.advance();
+                        if (interval_typmod == -1) interval_typmod = try self.intervalQualifier();
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .interval, .typmod = interval_typmod, .a = inner });
+                    }
+                }
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
                 if (typeWord(token)) {
                     const after = try self.peek();
                     if (after.kind == .string or multiwordType(token, after)) {
                         const target = try self.typeName();
                         if (self.current.kind != .string) return error.Syntax;
+                        // CHAR 'x' without a length is unrestricted (gram.y
+                        // ConstCharacter), unlike a bpchar column's char(1).
+                        const unrestricted = target.ty == .bpchar and self.previous_end > 0 and self.source[self.previous_end - 1] != ')';
                         const literal = self.current;
                         try self.advance();
                         const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
-                        return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = target.typmod, .a = inner });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = target.ty, .typmod = if (unrestricted) -1 else target.typmod, .a = inner });
                     }
                 }
                 // XMLEXISTS(path PASSING [BY {REF|VALUE}] document [BY {REF|VALUE}])
@@ -5950,9 +6113,21 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // SQL-standard niladic functions.
-                if (wordIs(self.source, token, "current_timestamp") or wordIs(self.source, token, "current_date")) {
+                if (wordIs(self.source, token, "current_timestamp") or wordIs(self.source, token, "current_date") or
+                    wordIs(self.source, token, "current_time") or wordIs(self.source, token, "localtime") or wordIs(self.source, token, "localtimestamp"))
+                {
                     const name = try self.identifier();
-                    return self.pool.add(.{ .kind = .function, .name = name });
+                    // CURRENT_TIME[(p)], CURRENT_TIMESTAMP[(p)], LOCALTIME[(p)],
+                    // LOCALTIMESTAMP[(p)]: an Iconst precision above 6 is 6.
+                    var precision_typmod: i32 = -1;
+                    if (!wordIs(self.source, token, "current_date") and self.isSymbol(.lparen)) {
+                        try self.advance();
+                        if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
+                        precision_typmod = @intCast(@min(self.current.integer, 6));
+                        try self.advance();
+                        try self.expectSymbol(.rparen);
+                    }
+                    return self.pool.add(.{ .kind = .function, .name = name, .typmod = precision_typmod });
                 }
                 // current_user / current_role / session_user / user (B11 wave 3).
                 if (self.mode == .standard and (wordIs(self.source, token, "current_user") or wordIs(self.source, token, "current_role") or

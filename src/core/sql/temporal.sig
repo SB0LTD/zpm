@@ -12,6 +12,7 @@
 //! DetermineTimeZoneOffset does.
 const types = @import("types.sig");
 const tzif = @import("tzif.sig");
+const interval_text = @import("interval_text.sig");
 const Error = types.Error;
 
 pub const usecs_per_second: i64 = 1000000;
@@ -508,6 +509,45 @@ pub fn formatTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
     return out.slice();
 }
 
+/// JsonEncodeDateTime (XSD style) of a SQL/JSON datetime: kind 0 date
+/// `YYYY-MM-DD`, 1 time `HH:MM:SS[.f]`, 2 timetz with `+HH:MM[:SS]`, 3
+/// timestamp `YYYY-MM-DDTHH:MM:SS[.f]`, 4 timestamptz shown at its own
+/// offset (`tz_west` seconds west of UTC); BC years end in ` BC`.
+pub fn formatXsd(kind: u8, value: i64, tz_west: i32, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    switch (kind) {
+        0 => return formatDate(@intCast(value), buffer),
+        1, 2 => writeTime(&out, value),
+        else => {
+            if (value == timestamp_no_end) return copyText(buffer, "infinity");
+            if (value == timestamp_no_begin) return copyText(buffer, "-infinity");
+            const local = if (kind == 4) value - @as(i64, tz_west) * usecs_per_second else value;
+            const days = @divFloor(local, usecs_per_day);
+            const civil = civilOf(days);
+            writeDate(&out, civil);
+            out.byte('T');
+            writeTime(&out, local - days * usecs_per_day);
+            if (kind == 4) xsdZone(&out, tz_west);
+            if (civil.year <= 0) out.text(" BC");
+            return out.slice();
+        },
+    }
+    if (kind == 2) xsdZone(&out, tz_west);
+    return out.slice();
+}
+
+fn xsdZone(out: *Out, tz_west: i32) void {
+    out.byte(if (tz_west <= 0) '+' else '-');
+    const magnitude: u64 = @abs(tz_west);
+    out.number(magnitude / 3600, 2);
+    out.byte(':');
+    out.number((magnitude / 60) % 60, 2);
+    if (magnitude % 60 != 0) {
+        out.byte(':');
+        out.number(magnitude % 60, 2);
+    }
+}
+
 /// IntervalStyle postgres (EncodeInterval).
 pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
     var out: Out = .{ .bytes = buffer };
@@ -545,30 +585,6 @@ pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
 
 // ---- interval input -------------------------------------------------------
 
-const Unit = enum { microsecond, millisecond, second, minute, hour, day, week, month, year, decade, century, millennium };
-
-fn unitOf(word: []const u8) ?Unit {
-    const table = [_]struct { name: []const u8, unit: Unit }{
-        .{ .name = "microsecond", .unit = .microsecond }, .{ .name = "microseconds", .unit = .microsecond }, .{ .name = "usec", .unit = .microsecond }, .{ .name = "usecs", .unit = .microsecond }, .{ .name = "us", .unit = .microsecond },
-        .{ .name = "millisecond", .unit = .millisecond }, .{ .name = "milliseconds", .unit = .millisecond }, .{ .name = "msec", .unit = .millisecond }, .{ .name = "msecs", .unit = .millisecond }, .{ .name = "ms", .unit = .millisecond },
-        .{ .name = "second", .unit = .second },           .{ .name = "seconds", .unit = .second },           .{ .name = "sec", .unit = .second },           .{ .name = "secs", .unit = .second },           .{ .name = "s", .unit = .second },
-        .{ .name = "minute", .unit = .minute },           .{ .name = "minutes", .unit = .minute },           .{ .name = "min", .unit = .minute },           .{ .name = "mins", .unit = .minute },           .{ .name = "m", .unit = .minute },
-        .{ .name = "hour", .unit = .hour },               .{ .name = "hours", .unit = .hour },               .{ .name = "hr", .unit = .hour },              .{ .name = "hrs", .unit = .hour },              .{ .name = "h", .unit = .hour },
-        .{ .name = "day", .unit = .day },                 .{ .name = "days", .unit = .day },                 .{ .name = "d", .unit = .day },
-        .{ .name = "week", .unit = .week },               .{ .name = "weeks", .unit = .week },               .{ .name = "w", .unit = .week },
-        .{ .name = "month", .unit = .month },             .{ .name = "months", .unit = .month },             .{ .name = "mon", .unit = .month },            .{ .name = "mons", .unit = .month },
-        .{ .name = "year", .unit = .year },               .{ .name = "years", .unit = .year },               .{ .name = "yr", .unit = .year },              .{ .name = "yrs", .unit = .year },              .{ .name = "y", .unit = .year },
-        .{ .name = "decade", .unit = .decade },           .{ .name = "decades", .unit = .decade },
-        .{ .name = "century", .unit = .century },         .{ .name = "centuries", .unit = .century },        .{ .name = "c", .unit = .century },
-        .{ .name = "millennium", .unit = .millennium },   .{ .name = "millennia", .unit = .millennium },     .{ .name = "millenniums", .unit = .millennium },
-    };
-    for (table) |entry| if (insensitive(word, entry.name)) return entry.unit;
-    return null;
-}
-
-/// A decimal number as integer part and a fraction in 1e-9 units.
-const Number = struct { negative: bool, whole: i64, nanos: i64 };
-
 fn checkedAdd(a: i64, b: i64) Error!i64 {
     const sum = @addWithOverflow(a, b);
     if (sum[1] != 0) return error.DatetimeFieldOverflow;
@@ -581,174 +597,23 @@ fn checkedMul(a: i64, b: i64) Error!i64 {
     return product[0];
 }
 
-const Accumulator = struct {
-    months: i64 = 0,
-    days: i64 = 0,
-    us: i64 = 0,
-
-    /// Fractional part (nanos/1e9) of `scale` days as days and microseconds.
-    fn fractionalDays(self: *Accumulator, sign: i64, nanos: i64, scale: i64) Error!void {
-        // value in days * 1e9
-        const total = nanos * scale;
-        const whole_days = @divTrunc(total, 1000000000);
-        self.days = try checkedAdd(self.days, sign * whole_days);
-        const rest = total - whole_days * 1000000000;
-        // rest/1e9 days in microseconds, rounded.
-        const micros = @divTrunc(rest * 86400 + 500, 1000);
-        self.us = try checkedAdd(self.us, sign * micros);
-    }
-
-    // Sign each part before addition so INT64_MIN remains representable.
-    fn signedMicros(sign: i64, whole: i64, scale: i64, fraction_us: i64) Error!i64 {
-        return checkedAdd(try checkedMul(sign * whole, scale), sign * fraction_us);
-    }
-
-    fn add(self: *Accumulator, amount: Number, unit: Unit) Error!void {
-        const sign: i64 = if (amount.negative) -1 else 1;
-        const whole = amount.whole;
-        const nanos = amount.nanos;
-        switch (unit) {
-            .microsecond => self.us = try checkedAdd(self.us, try signedMicros(sign, whole, 1, @divTrunc(nanos + 500000000, 1000000000))),
-            .millisecond => self.us = try checkedAdd(self.us, try signedMicros(sign, whole, 1000, @divTrunc(nanos + 500000, 1000000))),
-            .second => self.us = try checkedAdd(self.us, try signedMicros(sign, whole, usecs_per_second, @divTrunc(nanos + 500, 1000))),
-            .minute => self.us = try checkedAdd(self.us, try signedMicros(sign, whole, usecs_per_minute, @divTrunc(nanos * 60 + 500, 1000))),
-            .hour => self.us = try checkedAdd(self.us, try signedMicros(sign, whole, usecs_per_hour, @divTrunc(nanos * 3600 + 500, 1000))),
-            .day => {
-                self.days = try checkedAdd(self.days, sign * whole);
-                try self.fractionalDays(sign, nanos, 1);
-            },
-            .week => {
-                self.days = try checkedAdd(self.days, sign * try checkedMul(whole, 7));
-                try self.fractionalDays(sign, nanos, 7);
-            },
-            .month => {
-                self.months = try checkedAdd(self.months, sign * whole);
-                try self.fractionalDays(sign, nanos, 30);
-            },
-            .year, .decade, .century, .millennium => {
-                const scale: i64 = switch (unit) {
-                    .year => 1,
-                    .decade => 10,
-                    .century => 100,
-                    else => 1000,
-                };
-                self.months = try checkedAdd(self.months, sign * try checkedMul(whole, scale * 12));
-                // rint(frac * scale * 12) months.
-                const extra = @divTrunc(nanos * scale * 12 + 500000000, 1000000000);
-                self.months = try checkedAdd(self.months, sign * extra);
-            },
-        }
-    }
-};
-
-fn number(s: *Scanner) Error!?Number {
-    var out: Number = .{ .negative = false, .whole = 0, .nanos = 0 };
-    if (s.peek() == '+' or s.peek() == '-') {
-        out.negative = s.peek() == '-';
-        s.at += 1;
-    }
-    const start = s.at;
-    while (types.digit(s.peek())) : (s.at += 1) {
-        out.whole = try checkedAdd(try checkedMul(out.whole, 10), s.peek() - '0');
-    }
-    var count: usize = s.at - start;
-    if (s.peek() == '.') {
-        s.at += 1;
-        var scale: i64 = 100000000;
-        while (types.digit(s.peek())) : (s.at += 1) {
-            out.nanos += (s.peek() - '0') * scale;
-            scale = @divTrunc(scale, 10);
-            count += 1;
-        }
-    }
-    if (count == 0) return null;
-    return out;
-}
-
-/// IntervalStyle postgres input: `[@] {number unit | [+-]hh:mm[:ss[.f]]}... [ago]`.
+/// interval_in without a typmod (interval_text.sig ports PostgreSQL's).
 pub fn parseInterval(input: []const u8) Error!Interval {
-    return parseIntervalFields(input) catch |err| switch (err) {
-        error.DatetimeFieldOverflow => error.IntervalFieldOverflow,
-        else => err,
-    };
+    return parseIntervalTyped(input, -1);
 }
 
-fn parseIntervalFields(input: []const u8) Error!Interval {
-    const text = trim(input);
-    var s: Scanner = .{ .text = text };
-    var acc: Accumulator = .{};
-    var any = false;
-    var ago = false;
-    s.skipSpace();
-    if (s.peek() == '@') {
-        s.at += 1;
-        s.skipSpace();
-    }
-    while (!s.done()) {
-        if (ago) return error.InvalidDatetimeFormat;
-        if (types.letter(s.peek())) {
-            const start = s.at;
-            while (types.letter(s.peek())) s.at += 1;
-            if (!insensitive(s.text[start..s.at], "ago")) return error.InvalidDatetimeFormat;
-            ago = true;
-            s.skipSpace();
-            continue;
-        }
-        const mark = s.at;
-        const value = (try number(&s)) orelse return error.InvalidDatetimeFormat;
-        if (s.peek() == ':') {
-            // hh:mm[:ss[.frac]]
-            s.at = mark;
-            var negative = false;
-            if (s.peek() == '+' or s.peek() == '-') {
-                negative = s.peek() == '-';
-                s.at += 1;
-            }
-            var hours: i64 = 0;
-            var minutes: i64 = 0;
-            var seconds: i64 = 0;
-            if (s.digits(&hours, 18) == 0 or s.peek() != ':') return error.InvalidDatetimeFormat;
-            s.at += 1;
-            if (s.digits(&minutes, 2) == 0) return error.InvalidDatetimeFormat;
-            var micros: i64 = 0;
-            if (s.peek() == ':') {
-                s.at += 1;
-                if (s.digits(&seconds, 2) == 0) return error.InvalidDatetimeFormat;
-                if (s.peek() == '.') {
-                    s.at += 1;
-                    micros = fraction(&s);
-                }
-            }
-            if (minutes > 59 or seconds > 59) return error.DatetimeFieldOverflow;
-            var total = try checkedAdd(try checkedMul(hours, usecs_per_hour), (minutes * 60 + seconds) * usecs_per_second + micros);
-            if (negative) total = -total;
-            acc.us = try checkedAdd(acc.us, total);
-            any = true;
-            s.skipSpace();
-            continue;
-        }
-        s.skipSpace();
-        var unit: Unit = .second;
-        if (types.letter(s.peek())) {
-            const start = s.at;
-            while (types.letter(s.peek())) s.at += 1;
-            const word = s.text[start..s.at];
-            if (insensitive(word, "ago")) {
-                s.at = start;
-            } else unit = unitOf(word) orelse return error.InvalidDatetimeFormat;
-        } else if (!s.done() and !types.digit(s.peek()) and s.peek() != '+' and s.peek() != '-') return error.InvalidDatetimeFormat;
-        try acc.add(value, unit);
-        any = true;
-        s.skipSpace();
-    }
-    if (!any) return error.InvalidDatetimeFormat;
-    if (ago) {
-        acc.months = try checkedMul(acc.months, -1);
-        acc.days = try checkedMul(acc.days, -1);
-        acc.us = try checkedMul(acc.us, -1);
-    }
-    if (acc.months < -2147483648 or acc.months > 2147483647 or acc.days < -2147483648 or acc.days > 2147483647) return error.DatetimeFieldOverflow;
-    return .{ .months = @intCast(acc.months), .days = @intCast(acc.days), .us = acc.us };
+/// interval_in(text, typmod): the typmod's range decides a bare number's
+/// unit, then AdjustIntervalForTypmod applies.
+pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
+    const value = try interval_text.parse(input, typmod);
+    return .{ .months = value.months, .days = value.days, .us = value.us };
+}
+
+/// AdjustIntervalForTypmod (INTERVAL fields / precision).
+pub fn adjustInterval(value: Interval, typmod: i32) Error!Interval {
+    var out: interval_text.Value = .{ .months = value.months, .days = value.days, .us = value.us };
+    try interval_text.adjust(&out, typmod);
+    return .{ .months = out.months, .days = out.days, .us = out.us };
 }
 
 // ---- arithmetic ----------------------------------------------------------

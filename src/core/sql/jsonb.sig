@@ -892,7 +892,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             return null;
         }
 
-        fn pathIndex(step: []const u8) ?i64 {
+        /// An array index path step, or null when it is not an integer.
+        pub fn pathIndex(step: []const u8) ?i64 {
             var at: usize = 0;
             while (at < step.len and (step[at] == ' ' or (step[at] >= 9 and step[at] <= 13))) at += 1;
             var negative = false;
@@ -1334,6 +1335,154 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                     try endContainer(out, header, written);
                 },
                 else => try out.append(bytes[at..][0..sizeAt(bytes, at)]),
+            }
+        }
+
+        /// jsonb subscript assignment (jsonb_set_element: setPath with
+        /// CREATE | FILL_GAPS | CONSISTENT_POSITION): missing keys and
+        /// whole missing paths are created (an integer-looking step opens an
+        /// array padded with nulls), an index beyond an array's end pads
+        /// it with nulls, a negative index before its start and any step
+        /// into a scalar are 22023. The result is canonical.
+        pub fn assignPath(bytes: []const u8, steps: []const []const u8, value: []const u8, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
+            if (steps.len == 0 or steps.len > max_path) return error.StatementTooComplex;
+            const tag: Tag = @enumFromInt(bytes[0]);
+            if (tag != .object and tag != .array) return error.InvalidParameterValue;
+            var raw: Buffer = .{};
+            try assignLevel(bytes, 0, steps, 0, value, &raw, control);
+            try canonicalize(raw.bytes[0..raw.len], out, control);
+        }
+
+        /// strtoint of a path step (`badp == c || *badp != '\0'`).
+        fn stepIndex(text: []const u8) ?i64 {
+            return pathIndexStrict(text) catch null;
+        }
+
+        fn writeNulls(out: *Buffer, count: i64) Error!void {
+            var left = count;
+            while (left > 0) : (left -= 1) try out.append(&.{@intFromEnum(Tag.null_value)});
+        }
+
+        fn assignLevel(bytes: []const u8, at: usize, steps: []const []const u8, level: usize, value: []const u8, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
+            if (control) |c| try c.checkpoint();
+            const step = steps[level];
+            const last = level + 1 == steps.len;
+            switch (@as(Tag, @enumFromInt(bytes[at]))) {
+                .object => {
+                    const header = try beginContainer(out, true);
+                    const count = countAt(bytes, at);
+                    var written: usize = 0;
+                    var done = false;
+                    if (count == 0 and last) {
+                        try writeKey(out, step);
+                        try out.append(value);
+                        written += 1;
+                        done = true;
+                    }
+                    var members = Members.init(bytes, at);
+                    var index: usize = 0;
+                    while (members.next()) |member| : (index += 1) {
+                        if (control) |c| try c.checkpoint();
+                        if (!done and types.same(member.key, step)) {
+                            done = true;
+                            try writeKey(out, member.key);
+                            if (last) try out.append(value) else try assignLevel(bytes, member.value, steps, level + 1, value, out, control);
+                            written += 1;
+                            continue;
+                        }
+                        if (!done and last and index + 1 == count) {
+                            try writeKey(out, step);
+                            try out.append(value);
+                            written += 1;
+                            done = true;
+                        }
+                        try copyMember(out, bytes, member, true);
+                        written += 1;
+                    }
+                    if (!done and !last) {
+                        try writeKey(out, step);
+                        try pushPath(steps, level, value, out);
+                        written += 1;
+                    }
+                    try endContainer(out, header, written);
+                },
+                .array => {
+                    const count: i64 = @intCast(countAt(bytes, at));
+                    var index = stepIndex(step) orelse return error.InvalidTextRepresentation;
+                    if (index < 0) {
+                        if (-index > count) return error.InvalidParameterValue;
+                        index = count + index;
+                    }
+                    const header = try beginContainer(out, false);
+                    var written: usize = 0;
+                    var done = false;
+                    if (count == 0 and last) {
+                        try writeNulls(out, index);
+                        written += @intCast(@max(index, 0));
+                        try out.append(value);
+                        written += 1;
+                        done = true;
+                    }
+                    var members = Members.init(bytes, at);
+                    var position: i64 = 0;
+                    while (members.next()) |member| : (position += 1) {
+                        if (control) |c| try c.checkpoint();
+                        if (position == index) {
+                            done = true;
+                            if (last) try out.append(value) else try assignLevel(bytes, member.value, steps, level + 1, value, out, control);
+                            written += 1;
+                            continue;
+                        }
+                        try copyMember(out, bytes, member, false);
+                        written += 1;
+                    }
+                    if (!done and last) {
+                        if (index > count) {
+                            try writeNulls(out, index - count);
+                            written += @intCast(index - count);
+                        }
+                        try out.append(value);
+                        written += 1;
+                        done = true;
+                    }
+                    if (!done and !last) {
+                        if (index > count) {
+                            try writeNulls(out, index - count);
+                            written += @intCast(index - count);
+                        }
+                        try pushPath(steps, level, value, out);
+                        written += 1;
+                    }
+                    try endContainer(out, header, written);
+                },
+                // A step into a scalar (setPath with FILL_GAPS).
+                else => return error.InvalidParameterValue,
+            }
+        }
+
+        /// push_path: the containers of steps[level + 1 ..] (an array
+        /// padded with nulls for an integer step, else an object), the value
+        /// innermost.
+        fn pushPath(steps: []const []const u8, level: usize, value: []const u8, out: *Buffer) Error!void {
+            var headers: [max_path]usize = undefined;
+            var counts: [max_path]usize = undefined;
+            var depth: usize = 0;
+            for (steps[level + 1 ..]) |step| {
+                if (stepIndex(step)) |index| {
+                    headers[depth] = try beginContainer(out, false);
+                    try writeNulls(out, index);
+                    counts[depth] = @intCast(@max(index, 0) + 1);
+                } else {
+                    headers[depth] = try beginContainer(out, true);
+                    try writeKey(out, step);
+                    counts[depth] = 1;
+                }
+                depth += 1;
+            }
+            try out.append(value);
+            while (depth > 0) {
+                depth -= 1;
+                try endContainer(out, headers[depth], counts[depth]);
             }
         }
 

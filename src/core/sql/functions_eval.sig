@@ -109,6 +109,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control),
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
                 .justify_interval, .make_date, .make_timestamp, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
@@ -259,6 +260,19 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     return .{ .integer = @intCast(magnitude) };
                 },
                 .pi => return .{ .float8 = 3.14159265358979323846 },
+                .width_bucket => return if (cells[0] == .numeric) widthBucketNumeric(cells, control) else widthBucketFloat(cells),
+                .factorial => {
+                    // numeric_fac: negative is 22003 (PostgreSQL 18); 0! = 1! = 1.
+                    const value = cells[0].integer;
+                    if (value < 0) return error.NumericValueOutOfRange;
+                    var product = NOps.fromInt(1);
+                    var factor: i64 = 2;
+                    while (factor <= value) : (factor += 1) {
+                        if (control) |active| try active.checkpoint();
+                        product = try NOps.mul(&product, &NOps.fromInt(factor));
+                    }
+                    return .{ .numeric = product };
+                },
                 else => {},
             }
             const x = cells[0].float8;
@@ -270,7 +284,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     if (float_text.isInf(x)) return .{ .float8 = if (x > 0) x else 0 };
                     return .{ .float8 = try numeric_math.Doubles.exp(x) };
                 },
-                .cbrt => return checked(std.math.cbrt(x), float_text.isInf(x), x == 0),
+                .cbrt => return checked(cbrt(x), float_text.isInf(x), x == 0),
                 .degrees => return checked(x / radians_per_degree, float_text.isInf(x), x == 0),
                 .radians => return checked(x * radians_per_degree, float_text.isInf(x), x == 0),
                 .sin, .cos, .tan, .cot => return trigonometric(n.func, x),
@@ -286,32 +300,286 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     if (x != x or y != y) return .{ .float8 = nan() };
                     return .{ .float8 = std.math.atan2(x, y) };
                 },
+                .sinh, .cosh, .tanh, .asinh, .acosh, .atanh => return hyperbolic(n.func, x),
+                .tand, .cotd => return tangentDegrees(n.func == .cotd, x),
+                .asind, .acosd => {
+                    if (x != x) return .{ .float8 = x };
+                    if (x < -1 or x > 1) return error.NumericValueOutOfRange;
+                    if (n.func == .asind) return .{ .float8 = if (x >= 0) asindQ1(x) else -asindQ1(-x) };
+                    return .{ .float8 = if (x >= 0) acosdQ1(x) else 90.0 + asindQ1(-x) };
+                },
+                .atand => return .{ .float8 = if (x != x) x else (std.math.atan(x) / std.math.atan(runtimeOne())) * 45.0 },
+                .atan2d => {
+                    const y = cells[1].float8;
+                    if (x != x or y != y) return .{ .float8 = nan() };
+                    return .{ .float8 = (std.math.atan2(x, y) / std.math.atan(runtimeOne())) * 45.0 };
+                },
                 else => unreachable,
             }
         }
 
-        fn degreeTrig(func: ast.Func, x: f64) Error!V.Cell {
-            if (x != x) return .{ .float8 = nan() };
-            if (float_text.isInf(x)) return error.NumericValueOutOfRange;
-
-            // Reduce before converting to radians. Reflect into the first
-            // quadrant and evaluate the small angle near either endpoint.
-            const cycle = @abs(@rem(x, 360.0));
-            const half_turn = if (cycle > 180) 360 - cycle else cycle;
-            const acute = if (half_turn > 90) 180 - half_turn else half_turn;
-            if (func == .cosd) {
-                if (acute == 90) return .{ .float8 = 0 };
-                const magnitude: f64 = if (acute == 60) 0.5 else if (acute > 45)
-                    @sin((90 - acute) * radians_per_degree)
-                else
-                    @cos(acute * radians_per_degree);
-                return .{ .float8 = if (half_turn > 90) -magnitude else magnitude };
+        /// width_bucket_float8.
+        fn widthBucketFloat(cells: *const [max_args]V.Cell) Error!V.Cell {
+            const operand = cells[0].float8;
+            const low = cells[1].float8;
+            const high = cells[2].float8;
+            const count = cells[3].integer;
+            if (count <= 0) return error.InvalidArgumentForWidthBucket;
+            if (operand != operand or low != low or high != high) return error.InvalidArgumentForWidthBucket;
+            if (float_text.isInf(low) or float_text.isInf(high)) return error.InvalidArgumentForWidthBucket;
+            if (low == high) return error.InvalidArgumentForWidthBucket;
+            const below = if (low < high) operand < low else operand > low;
+            const above = if (low < high) operand >= high else operand <= high;
+            if (below) return .{ .integer = 0 };
+            if (above) {
+                if (count == 2147483647) return error.IntegerOverflow;
+                return .{ .integer = count + 1 };
             }
-            const magnitude: f64 = if (acute == 30) 0.5 else if (acute > 45)
-                @cos((90 - acute) * radians_per_degree)
+            const span = if (low < high) high - low else low - high;
+            const offset = if (low < high) operand - low else low - operand;
+            const total: f64 = @floatFromInt(count);
+            const scaled = if (!float_text.isInf(span)) total * (offset / span) else total * ((if (low < high) operand / 2 - low / 2 else low / 2 - operand / 2) / (if (low < high) high / 2 - low / 2 else low / 2 - high / 2));
+            var result: i64 = @intFromFloat(@trunc(scaled));
+            // The quotient can round up to 1.0.
+            if (result >= count) result = count - 1;
+            return .{ .integer = result + 1 };
+        }
+
+        /// width_bucket_numeric: floor((x - low) * count / (high - low)) + 1,
+        /// computed exactly.
+        fn widthBucketNumeric(cells: *const [max_args]V.Cell, control: strings.Control) Error!V.Cell {
+            _ = control;
+            const operand = &cells[0].numeric;
+            const low = &cells[1].numeric;
+            const high = &cells[2].numeric;
+            const count = cells[3].integer;
+            if (count <= 0) return error.InvalidArgumentForWidthBucket;
+            if (operand.special == .nan or low.special == .nan or high.special == .nan) return error.InvalidArgumentForWidthBucket;
+            if (low.special != .finite or high.special != .finite) return error.InvalidArgumentForWidthBucket;
+            const order = numeric.compareValues(low, high);
+            if (order == 0) return error.InvalidArgumentForWidthBucket;
+            const versus_low = numeric.compareValues(operand, low);
+            const versus_high = numeric.compareValues(operand, high);
+            if ((order < 0 and versus_low < 0) or (order > 0 and versus_low > 0)) return .{ .integer = 0 };
+            if ((order < 0 and versus_high >= 0) or (order > 0 and versus_high <= 0)) {
+                if (count == 2147483647) return error.IntegerOverflow;
+                return .{ .integer = count + 1 };
+            }
+            const offset = if (order < 0) try NOps.sub(operand, low) else try NOps.sub(low, operand);
+            const span = if (order < 0) try NOps.sub(high, low) else try NOps.sub(low, high);
+            const scaled = try NOps.mul(&offset, &NOps.fromInt(count));
+            const bucket = try M.divTrunc(&scaled, &span);
+            const whole = NOps.toInt(&bucket, -2147483648, 2147483647) catch return error.IntegerOverflow;
+            return .{ .integer = whole + 1 };
+        }
+
+        /// glibc's cbrt (sysdeps/ieee754/dbl-64/s_cbrt.c), which PostgreSQL
+        /// calls: a polynomial seed, one Halley step and a 2^(k/3) factor.
+        /// It is not correctly rounded (cbrt(27) = 3.0000000000000004).
+        fn cbrt(x: f64) f64 {
+            if (x != x or float_text.isInf(x) or x == 0) return x + x;
+            const parts = std.math.frexp(@abs(x));
+            const xm = parts.significand;
+            const xe: i32 = parts.exponent;
+            const u = (0.354895765043919860 + ((1.50819193781584896 + ((-2.11499494167371287 + ((2.44693122563534430 +
+                ((-1.83469277483613086 + (0.784932344976639262 - 0.145263899385486377 * xm) * xm) * xm)) * xm)) * xm)) * xm));
+            const t2 = u * u * u;
+            // Double divisions, as C folds them (not comptime_float).
+            const cbrt2: f64 = 1.2599210498948731648;
+            const sqr_cbrt2: f64 = 1.5874010519681994748;
+            const factor = [5]f64{ 1.0 / sqr_cbrt2, 1.0 / cbrt2, 1.0, cbrt2, sqr_cbrt2 };
+            const ym = u * (t2 + 2.0 * xm) / (2.0 * t2 + xm) * factor[@intCast(2 + @rem(xe, 3))];
+            const result = std.math.ldexp(ym, @divTrunc(xe, 3));
+            return if (x < 0) -result else result;
+        }
+
+        /// dsinh, dcosh, dtanh, dasinh, dacosh, datanh: the C library's
+        /// formulas (fdlibm, as glibc computes them) over correctly rounded
+        /// exp and log, expm1 and log1p, as PostgreSQL's results are.
+        fn hyperbolic(func: ast.Func, x: f64) Error!V.Cell {
+            if (x != x) return .{ .float8 = x };
+            const a = @abs(x);
+            const negative = float_text.signbit(x);
+            switch (func) {
+                .sinh => {
+                    if (float_text.isInf(x)) return .{ .float8 = x };
+                    const h: f64 = if (negative) -0.5 else 0.5;
+                    if (a < 22) {
+                        if (a < 0x1.0p-28) return .{ .float8 = x };
+                        const t = std.math.expm1(a);
+                        if (a < 1) return .{ .float8 = h * (2.0 * t - t * t / (t + 1.0)) };
+                        return .{ .float8 = h * (t + t / (t + 1.0)) };
+                    }
+                    if (a < 709.782712893384) return .{ .float8 = h * try numeric_math.Doubles.exp(a) };
+                    if (a <= 710.4758600739439) {
+                        const w = try numeric_math.Doubles.exp(0.5 * a);
+                        return .{ .float8 = (h * w) * w };
+                    }
+                    return .{ .float8 = if (negative) -float_text.inf(f64) else float_text.inf(f64) };
+                },
+                .cosh => {
+                    if (float_text.isInf(x)) return .{ .float8 = a };
+                    if (a < 22) {
+                        if (a < 0.34657359027997264) {
+                            if (a < 0x1.0p-55) return .{ .float8 = 1.0 };
+                            const t = std.math.expm1(a);
+                            const w = 1.0 + t;
+                            return .{ .float8 = 1.0 + (t * t) / (w + w) };
+                        }
+                        const t = try numeric_math.Doubles.exp(a);
+                        return .{ .float8 = 0.5 * t + 0.5 / t };
+                    }
+                    if (a < 709.782712893384) return .{ .float8 = 0.5 * try numeric_math.Doubles.exp(a) };
+                    if (a <= 710.4758600739439) {
+                        const w = try numeric_math.Doubles.exp(0.5 * a);
+                        return .{ .float8 = (0.5 * w) * w };
+                    }
+                    return .{ .float8 = float_text.inf(f64) };
+                },
+                .tanh => {
+                    if (float_text.isInf(x)) return .{ .float8 = if (negative) -1.0 else 1.0 };
+                    var z: f64 = 1.0;
+                    if (a < 22) {
+                        if (a == 0) return .{ .float8 = x };
+                        if (a < 0x1.0p-55) return .{ .float8 = x * (1.0 + x) };
+                        if (a >= 1) {
+                            const t = std.math.expm1(2.0 * a);
+                            z = 1.0 - 2.0 / (t + 2.0);
+                        } else {
+                            const t = std.math.expm1(-2.0 * a);
+                            z = -t / (t + 2.0);
+                        }
+                    }
+                    return .{ .float8 = if (negative) -z else z };
+                },
+                .asinh => {
+                    if (float_text.isInf(x) or a < 0x1.0p-28) return .{ .float8 = x };
+                    const w = if (a > 0x1.0p28)
+                        try numeric_math.Doubles.ln(a) + 6.93147180559945286227e-01
+                    else if (a > 2.0)
+                        try numeric_math.Doubles.ln(2.0 * a + 1.0 / (@sqrt(a * a + 1.0) + a))
+                    else
+                        std.math.log1p(a + (a * a) / (1.0 + @sqrt(1.0 + a * a)));
+                    return .{ .float8 = if (negative) -w else w };
+                },
+                .acosh => {
+                    if (x < 1) return error.NumericValueOutOfRange;
+                    if (float_text.isInf(x)) return .{ .float8 = x };
+                    if (x >= 0x1.0p28) return .{ .float8 = try numeric_math.Doubles.ln(x) + 6.93147180559945286227e-01 };
+                    if (x == 1) return .{ .float8 = 0 };
+                    if (x > 2.0) return .{ .float8 = try numeric_math.Doubles.ln(2.0 * x - 1.0 / (x + @sqrt(x * x - 1.0))) };
+                    const t = x - 1.0;
+                    return .{ .float8 = std.math.log1p(t + @sqrt(2.0 * t + t * t)) };
+                },
+                .atanh => {
+                    if (x < -1 or x > 1) return error.NumericValueOutOfRange;
+                    if (x == -1) return .{ .float8 = -float_text.inf(f64) };
+                    if (x == 1) return .{ .float8 = float_text.inf(f64) };
+                    var t: f64 = undefined;
+                    if (a < 0.5) {
+                        if (a < 0x1.0p-28) return .{ .float8 = x };
+                        t = a + a;
+                        t = 0.5 * std.math.log1p(t + t * a / (1.0 - a));
+                    } else t = 0.5 * std.math.log1p((a + a) / (1.0 - a));
+                    return .{ .float8 = if (negative) -t else t };
+                },
+                else => unreachable,
+            }
+        }
+
+        /// 1.0 the optimizer cannot fold (float.c computes its degree
+        /// constants at run time for the same reason).
+        fn runtimeOne() f64 {
+            const one: *volatile const f64 = &runtime_one;
+            return one.*;
+        }
+        var runtime_one: f64 = 1.0;
+
+        fn sind0To30(x: f64) f64 {
+            const sin_30 = @sin(30.0 * runtimeOne() * radians_per_degree);
+            return (@sin(x * radians_per_degree) / sin_30) / 2.0;
+        }
+
+        fn cosd0To60(x: f64) f64 {
+            const one_minus_cos_60 = 1.0 - @cos(60.0 * runtimeOne() * radians_per_degree);
+            return 1.0 - ((1.0 - @cos(x * radians_per_degree)) / one_minus_cos_60) / 2.0;
+        }
+
+        fn sindQ1(x: f64) f64 {
+            return if (x <= 30.0) sind0To30(x) else cosd0To60(90.0 - x);
+        }
+
+        fn cosdQ1(x: f64) f64 {
+            return if (x <= 60.0) cosd0To60(x) else sind0To30(90.0 - x);
+        }
+
+        fn asindQ1(x: f64) f64 {
+            const asin_0_5 = std.math.asin(0.5 * runtimeOne());
+            const acos_0_5 = std.math.acos(0.5 * runtimeOne());
+            if (x <= 0.5) return (std.math.asin(x) / asin_0_5) * 30.0;
+            return 90.0 - (std.math.acos(x) / acos_0_5) * 60.0;
+        }
+
+        fn acosdQ1(x: f64) f64 {
+            const asin_0_5 = std.math.asin(0.5 * runtimeOne());
+            const acos_0_5 = std.math.acos(0.5 * runtimeOne());
+            if (x <= 0.5) return 90.0 - (std.math.asin(x) / asin_0_5) * 30.0;
+            return (std.math.acos(x) / acos_0_5) * 60.0;
+        }
+
+        /// dtand / dcotd: reduce to [0, 90] degrees, then sind_q1 / cosd_q1
+        /// scaled so 45 degrees is exactly 1; zero is never negative.
+        fn tangentDegrees(cotangent: bool, input: f64) Error!V.Cell {
+            if (input != input) return .{ .float8 = input };
+            if (float_text.isInf(input)) return error.NumericValueOutOfRange;
+            var x = @rem(input, 360.0);
+            var sign: f64 = 1.0;
+            if (x < 0) {
+                x = -x;
+                sign = -sign;
+            }
+            if (x > 180.0) {
+                x = 360.0 - x;
+                sign = -sign;
+            }
+            if (x > 90.0) {
+                x = 180.0 - x;
+                sign = -sign;
+            }
+            const half = 45.0 * runtimeOne();
+            const result = if (cotangent)
+                sign * ((cosdQ1(x) / sindQ1(x)) / (cosdQ1(half) / sindQ1(half)))
             else
-                @sin(acute * radians_per_degree);
-            return .{ .float8 = if (float_text.signbit(x) != (cycle > 180)) -magnitude else magnitude };
+                sign * ((sindQ1(x) / cosdQ1(x)) / (sindQ1(half) / cosdQ1(half)));
+            return .{ .float8 = if (result == 0) 0 else result };
+        }
+
+        /// dsind / dcosd: reduce to [0, 90] degrees, then sind_q1 / cosd_q1
+        /// (exact at 30, 45 multiples' standard values).
+        fn degreeTrig(func: ast.Func, input: f64) Error!V.Cell {
+            if (input != input) return .{ .float8 = nan() };
+            if (float_text.isInf(input)) return error.NumericValueOutOfRange;
+            var x = @rem(input, 360.0);
+            var sign: f64 = 1.0;
+            if (func == .sind) {
+                if (x < 0) {
+                    x = -x;
+                    sign = -sign;
+                }
+                if (x > 180.0) {
+                    x = 360.0 - x;
+                    sign = -sign;
+                }
+                if (x > 90.0) x = 180.0 - x;
+                return .{ .float8 = sign * sindQ1(x) };
+            }
+            if (x < 0) x = -x;
+            if (x > 180.0) x = 360.0 - x;
+            if (x > 90.0) {
+                x = 180.0 - x;
+                sign = -sign;
+            }
+            return .{ .float8 = sign * cosdQ1(x) };
         }
 
         const radians_per_degree: f64 = 0.0174532925199432957692;
