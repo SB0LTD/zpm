@@ -18,6 +18,7 @@ const times = @import("functions_temporal.sig");
 const formats = @import("functions_format.sig");
 const unicode = @import("functions_unicode.sig");
 const std = @import("std");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -115,7 +116,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 },
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
-                .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control),
+                .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control) catch |err| return mathFailure(ctx, n, &cells, count, err),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
                 .justify_interval, .make_date, .make_timestamp, .isfinite => return temporalValue(ctx, n, &cells, count),
@@ -222,6 +223,36 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             const high: i128 = if (ty == .int8) 9223372036854775807 else 2147483647;
             if (x > high) return error.IntegerOverflow;
             return x;
+        }
+
+        /// The sign of a numeric or float argument (0 for zero or another
+        /// kind of value).
+        fn argumentSign(cell: *const V.Cell) i8 {
+            return switch (cell.*) {
+                .numeric => |*value| if (value.special == .ninf or (value.special == .finite and value.negative and !value.isZero())) -1 else if (value.special == .finite and value.isZero()) 0 else 1,
+                .float8 => |value| if (value < 0) -1 else if (value == 0) 0 else 1,
+                .integer => |value| if (value < 0) -1 else if (value == 0) 0 else 1,
+                else => 1,
+            };
+        }
+
+        /// dlog1 / dpow / numeric_ln ... messages (messages lane).
+        noinline fn mathFailure(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize, err: Error) Error {
+            const report = ctx.session.report orelse return err;
+            switch (err) {
+                error.InvalidArgumentForLogarithm => {
+                    var zero = false;
+                    for (cells[0..count]) |*cell| zero = zero or argumentSign(cell) == 0;
+                    _ = report.begin(err).message("cannot take logarithm of {s}", .{if (zero) "zero" else "a negative number"});
+                },
+                error.InvalidArgumentForPowerFunction => if (n.func == .power and count == 2) {
+                    if (argumentSign(&cells[0]) == 0) {
+                        _ = report.begin(err).message("zero raised to a negative power is undefined", .{});
+                    } else _ = report.begin(err).message("a negative number raised to a non-integer power yields a complex result", .{});
+                },
+                else => {},
+            }
+            return err;
         }
 
         fn mathematical(n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize, control: strings.Control) Error!V.Cell {

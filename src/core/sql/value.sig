@@ -33,6 +33,7 @@ const jsonpath = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -108,6 +109,9 @@ pub const Session = struct {
     /// xmlbinary (B11 wave 5 xml lane): bytea values map to hex instead of
     /// base64 in SQL/XML.
     xml_binary_hex: bool = false,
+    /// Client messages (B11 wave 6): where evaluation describes the error
+    /// it raises (set by the Database for each statement; null drops it).
+    report: ?*messages.Report = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -1344,6 +1348,20 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
+        /// int84 / int42 ...: `smallint out of range` and its kin for the
+        /// client (messages lane; off the cast's own frame).
+        noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
+            const report = session.report orelse return err;
+            const text = switch (to) {
+                .int2 => "smallint out of range",
+                .int4 => "integer out of range",
+                .int8 => "bigint out of range",
+                else => return err,
+            };
+            _ = report.begin(err).message("{s}", .{text});
+            return err;
+        }
+
         /// Explicit, assignment or implicit cast of a value of type `from`.
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
@@ -1418,20 +1436,20 @@ pub fn Io(comptime config: types.Config) type {
                 .int2, .int4, .int8 => switch (cell) {
                     .integer => |value| blk: {
                         if (from == .oid and to == .int4) break :blk V.Cell{ .integer = if (value > 2147483647) value - 4294967296 else value };
-                        break :blk V.Cell{ .integer = try checkedInteger(value, to) };
+                        break :blk V.Cell{ .integer = checkedInteger(value, to) catch |err| return integerRangeFailure(session, err, to) };
                     },
                     .boolean => |value| V.Cell{ .integer = @intFromBool(value) },
                     .numeric => |*value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err };
+                        break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return integerRangeFailure(session, if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err, to) };
                     },
                     .float4 => |value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow };
+                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
                     .float8 => |value| blk: {
                         const range = integerRange(to);
-                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow };
+                        break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     // bittoint4 / bittoint8.

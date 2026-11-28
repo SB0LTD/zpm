@@ -31,6 +31,7 @@ const dml = @import("dml.sig");
 const routine_catalog = @import("routine_catalog.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const value_module = @import("value.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 
@@ -2909,13 +2910,16 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         return .normal;
                     }
-                    var exception = true;
-                    inline for (.{ "debug", "log", "info", "notice", "warning" }) |level| {
-                        if (c.is(level)) exception = false;
+                    var level: ?messages.Level = null;
+                    inline for (.{ "debug", "log", "info", "notice", "warning" }) |name| {
+                        if (c.is(name)) level = @field(messages.Level, name);
                     }
+                    const exception = level == null;
                     if (!exception or c.is("exception")) try c.advance();
-                    // Only a raised error's description is kept (no notice channel).
-                    const describe = mode == .run and exception;
+                    // A raised error's description, or the notice sent to
+                    // the session (messages lane, B11 wave 6).
+                    const describe = mode == .run;
+                    var has_errcode = false;
                     var diag: Diagnostics = .{ .active = true };
                     var raised: Error = error.RaiseException;
                     var has_message = false;
@@ -2944,7 +2948,7 @@ pub fn Routines(comptime config: types.Config) type {
                         if (given > spans.len) return error.ColumnCapacity;
                         has_message = true;
                         if (describe) {
-                            try self.format(buffer[0..len], spans[0..given], &diag.message);
+                            try self.format(buffer[0..len], spans[0..given], &diag.message, level != null);
                         } else for (spans[0..given]) |span| {
                             _ = try self.evaluate(span, mode, null);
                         }
@@ -2955,6 +2959,7 @@ pub fn Routines(comptime config: types.Config) type {
                         const found = stateIndex(buffer[0..5]) orelse return error.UnsupportedStatement;
                         raised = conditions[found].err;
                         diag.state = buffer[0..5].*;
+                        has_errcode = true;
                         setText(&diag.message, buffer[0..5]);
                         has_message = true;
                     } else if (c.current.kind == .word and !c.is("using")) {
@@ -2963,6 +2968,7 @@ pub fn Routines(comptime config: types.Config) type {
                         raised = conditions[found].err;
                         condition_text = conditions[found].name;
                         diag.state = conditions[found].state[0..5].*;
+                        has_errcode = true;
                     }
                     if (try c.take("using")) while (true) {
                         const option = try c.anyIdentifier();
@@ -2981,6 +2987,7 @@ pub fn Routines(comptime config: types.Config) type {
                             const found = by_name orelse by_state orelse return if (len == 5) error.UnsupportedStatement else error.UndefinedObject;
                             raised = conditions[found].err;
                             diag.state = if (by_name == null) buffer[0..5].* else conditions[found].state[0..5].*;
+                            has_errcode = true;
                         } else {
                             const field: ?*V.Text = if (types.same(o, "message")) &diag.message else if (types.same(o, "detail")) &diag.detail else if (types.same(o, "hint")) &diag.hint else if (types.same(o, "column")) &diag.column else if (types.same(o, "constraint")) &diag.constraint else if (types.same(o, "datatype")) &diag.datatype else if (types.same(o, "table")) &diag.table else if (types.same(o, "schema")) &diag.schema else null;
                             const out = field orelse return error.UnsupportedStatement;
@@ -3004,6 +3011,14 @@ pub fn Routines(comptime config: types.Config) type {
                         if (!has_message) {
                             if (condition_text) |name| setText(&diag.message, name) else if (raised == error.RaiseException and types.same(&diag.state, "P0001")) setText(&diag.message, "raise_exception") else setText(&diag.message, &diag.state);
                         }
+                        if (level) |notice_level| {
+                            // RAISE NOTICE ... is sent to the session (filtered
+                            // by client_min_messages there) and execution
+                            // continues; its SQLSTATE is 00000 (01000 for a
+                            // WARNING) unless one is given.
+                            self.host.routineNotice(notice_level, &diag, has_errcode);
+                            return .normal;
+                        }
                         self.host.routineRaise(&diag);
                         return raised;
                     }
@@ -3012,7 +3027,9 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// RAISE's message: each `%` takes the next argument's text
                 /// (`<NULL>` for NULL), `%%` is a literal `%`.
-                fn format(self: *Self, pattern: []const u8, spans: []const Span, out: *V.Text) Error!void {
+                /// A notice's text is cut where it does not fit (`cut`): a
+                /// diagnostic never fails the statement.
+                fn format(self: *Self, pattern: []const u8, spans: []const Span, out: *V.Text, cut: bool) Error!void {
                     out.* = .{};
                     var used: usize = 0;
                     var next: usize = 0;
@@ -3030,7 +3047,10 @@ pub fn Routines(comptime config: types.Config) type {
                                 piece = if (value == .text) value.text.slice() else "<NULL>";
                             }
                         }
-                        if (piece.len > out.bytes.len - used) return error.TextCapacity;
+                        if (piece.len > out.bytes.len - used) {
+                            if (!cut) return error.TextCapacity;
+                            piece = piece[0..messages.utf8Prefix(piece, out.bytes.len - used)];
+                        }
                         @memcpy(out.bytes[used..][0..piece.len], piece);
                         used += piece.len;
                     }

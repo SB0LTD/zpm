@@ -488,6 +488,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             command: []const u8 = "",
             /// Savepoint depth when bound: ROLLBACK TO closes newer portals.
             level: usize = 0,
+            /// Bytes the portal's text shares with its statement's (before
+            /// the first interpolated parameter): error positions there.
+            shared: usize = 0,
             fn source(self: *const Portal) []const u8 {
                 return self.sql[0..self.len];
             }
@@ -549,6 +552,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         backend_secret: u32 = 0,
         copy: CopyState = .{},
         simple_batch: SimpleBatch = .{},
+        /// Messages lane (B11 wave 6): the client's query text the running
+        /// statement came from, where the statement starts in it, and the
+        /// first byte from which engine positions no longer map onto it
+        /// (an interpolated parameter). Valid while one frame is handled.
+        message_query: []const u8 = "",
+        message_offset: usize = 0,
+        message_limit: usize = std.math.maxInt(usize),
 
         /// Copy a verifier and a fresh CSPRNG nonce before any startup bytes.
         /// Every accepted connection needs its own unpredictable nonce; the
@@ -728,7 +738,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
             }
             if (execution_error) |err| {
-                try failure(&w, sqlstate(err), diagnosticMessage(err));
+                try self.writeError(db, &w, err);
                 if (@hasDecl(DB, "failTransaction")) db.failTransaction();
             }
             // A detached read cannot open an implicit extended transaction.
@@ -899,6 +909,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn dispatchFrame(self: *Self, db: *DB, tag: u8, body: []const u8, output: []u8, total: usize) error{BufferTooSmall}!Reply {
             self.waiting_for_command = false;
+            self.messageQuery("", 0);
+            // Every frame starts with no error description (messages lane).
+            if (comptime @hasDecl(DB, "clearMessages")) db.clearMessages();
             var w: Writer = .{ .bytes = output };
             var close = false;
             if (self.authentication != null and self.authentication.?.state != .complete) {
@@ -920,7 +933,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                     w.at = 0;
                     try writeNotice(db, &w);
-                    try failure(&w, sqlstate(err), diagnosticMessage(err));
+                    try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
                     if (@hasDecl(DB, "failTransaction")) db.failTransaction();
                     if (tag == 'Q' or tag == 'S' or tag == 'F') {
@@ -1160,12 +1173,93 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// Every queued notice, in the order raised, with its fields.
         fn writeNotice(db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                if (db.takeNotice()) |notice| {
-                    try diagnostic(w, 'N', notice.level.label(), notice.state, notice.message);
+                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
+            }
+        }
+
+        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+            const p = try w.begin('N');
+            try w.byte('S');
+            try w.string(notice.level.label());
+            try w.byte('V');
+            try w.string(notice.level.label());
+            try w.byte('C');
+            try w.string(notice.state);
+            try w.byte('M');
+            try w.string(notice.message);
+            if (@hasField(@TypeOf(notice), "detail")) {
+                try optionalField(w, 'D', notice.detail);
+                try optionalField(w, 'H', notice.hint);
+                try optionalField(w, 'W', notice.context);
+            }
+            try w.byte(0);
+            w.end(p);
+        }
+
+        fn messageQuery(self: *Self, query: []const u8, offset: usize) void {
+            self.message_query = query;
+            self.message_offset = offset;
+            self.message_limit = std.math.maxInt(usize);
+        }
+
+        /// ErrorResponse for `err`: the engine's description when it
+        /// recorded one (messages lane), else the error's fixed text.
+        fn writeError(self: *Self, db: *DB, w: *Writer, err: anyerror) !void {
+            if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
+                if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
+            }
+            try failure(w, sqlstate(err), diagnosticMessage(err));
+        }
+
+        /// PostgreSQL's field order: S V C M D H P p q W s t c d n (the
+        /// server's F L R are not sent).
+        fn reportFailure(self: *Self, w: *Writer, err: anyerror, report: anytype) !void {
+            var message = report.text(.message);
+            if (message.len == 0) message = diagnosticMessage(err);
+            var position: usize = 0;
+            if (report.position != 0 and self.message_query.len != 0) {
+                const byte = self.message_offset + report.position - 1;
+                if (byte <= self.message_query.len and report.position - 1 < self.message_limit) {
+                    position = sql.messages.characterPosition(self.message_query, byte);
+                    // The engine ran the statement without its `;`: the
+                    // grammar's end of input is the terminator's token.
+                    if (byte < self.message_query.len and self.message_query[byte] == ';' and equal(message, "syntax error at end of input"))
+                        message = "syntax error at or near \";\"";
                 }
             }
+            const p = try w.begin('E');
+            try w.byte('S');
+            try w.string("ERROR");
+            try w.byte('V');
+            try w.string("ERROR");
+            try w.byte('C');
+            try w.string(report.sqlstate() orelse sqlstate(err));
+            try w.byte('M');
+            try w.string(message);
+            try optionalField(w, 'D', report.text(.detail));
+            try optionalField(w, 'H', report.text(.hint));
+            if (position != 0) {
+                try w.byte('P');
+                try w.number(@intCast(position));
+                try w.byte(0);
+            }
+            if (report.internal_position != 0) {
+                try w.byte('p');
+                try w.number(@intCast(report.internal_position));
+                try w.byte(0);
+                try optionalField(w, 'q', report.text(.internal_query));
+            }
+            try optionalField(w, 'W', report.text(.context));
+            try optionalField(w, 's', report.text(.schema));
+            try optionalField(w, 't', report.text(.table));
+            try optionalField(w, 'c', report.text(.column));
+            try optionalField(w, 'd', report.text(.datatype));
+            try optionalField(w, 'n', report.text(.constraint));
+            try w.byte(0);
+            w.end(p);
         }
 
         /// Notifications committed while the client is idle (PostgreSQL
@@ -1309,16 +1403,28 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn simpleLargeObject(db: *DB, source: []const u8, w: *Writer) !bool {
             if (comptime !@hasDecl(DB, "largeObject")) return false;
-            const call = (try LargeObject.parseSql(source)) orelse return false;
+            // Text the scanner rejects is not a call: the SQL parser
+            // reports it (with its message and position).
+            const parsed = LargeObject.parseSql(source) catch |err| {
+                if (err == error.Syntax) return false;
+                return err;
+            };
+            const call = parsed orelse return false;
             try largeDescription(w, call.function, false);
             try largeResult(db, call.request, false, false, false, w);
             return true;
         }
 
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
-            try writeNotice(db, w);
-            if (self.result.column_count == 0) return;
+            // PostgreSQL describes a query's rows before running it: the
+            // notices it raised follow the RowDescription.
+            if (self.result.column_count == 0) return writeNotice(db, w);
+            // Parse-time notices (identifier truncation) come first.
+            if (comptime @hasDecl(DB, "takeParseNotice")) {
+                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+            }
             try self.description(w, null);
+            try writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
@@ -1330,6 +1436,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position };
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
+            self.messageQuery(source, span.start);
             try db.beginSimpleQueryStep();
             try DB.checkSimpleQueryUtility(command_source);
             const copying = has_copy and word(command_source, "copy");
@@ -1364,14 +1471,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         return false;
                     };
                     try self.beginSimpleFrame(source);
-                    if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) {
+                    self.messageQuery(source, 0);
+                    if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
                         var boundaries: sql.PostgresStatements = .{ .source = source };
-                        if (try boundaries.next()) |first| {
-                            if (try boundaries.next() != null) {
+                        const first_span = boundaries.next() catch |err| {
+                            if (err == error.Syntax) break :scan;
+                            return err;
+                        };
+                        if (first_span) |first| {
+                            const second = boundaries.next() catch |err| {
+                                if (err == error.Syntax) break :scan;
+                                return err;
+                            };
+                            if (second != null) {
                                 try self.beginSimpleBatch(db, source);
                                 try self.simpleBatchStep(db, source, w);
                                 return false;
                             }
+                            self.message_offset = first.start;
                             source = first.slice(source);
                         } else source = "";
                     };
@@ -1477,6 +1594,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         }
                     };
                     if (self.active_portal == null) {
+                        self.messageQuery(p.source(), 0);
+                        self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
                         try writeNotice(db, w);
                         self.active_portal = index;
@@ -1517,7 +1636,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     self.failed = false;
                     if (comptime @hasDecl(DB, "finishExtended")) self.finishGroup(db) catch |err| {
                         if (@as(anyerror, err) == error.TransactionTimeout) return err;
-                        try failure(w, sqlstate(err), @errorName(err));
+                        try self.writeError(db, w, err);
                     };
                     self.closeIdlePortals(db);
                     try self.ready(db, w);
@@ -1891,7 +2010,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return true;
             }
             db.copyFail();
-            try failure(w, sqlstate(err), @errorName(err));
+            try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
             self.copy.mode = .discard;
             self.copy.carry_len = 0;
@@ -2139,6 +2258,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (count > parameter_capacity) return error.ParameterCapacity;
             for (0..count) |i| next.oids[i] = try r.u32be();
             try r.done();
+            self.messageQuery(source, 0);
             next.single_parameter = null;
             next.count = try scan(source, null, null, &next.single_parameter);
             if (count != 0 and count != next.count) return error.ProtocolViolation;
@@ -2377,6 +2497,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // The prior SQL/format tails may contain old bytes; every accessor
             // is bounded by len/format_count and cannot observe those tails.
             p.name=next.name;p.len=next.len;p.format_count=next.format_count;p.level=next.level;
+            p.shared = sharedPrefix(s.source(), next.sql[0..next.len]);
             @memcpy(p.sql[0..next.len],next.sql[0..next.len]);
             @memcpy(p.formats[0..next.format_count],next.formats[0..next.format_count]);
             if (comptime has_primary_key) {
@@ -2661,6 +2782,19 @@ fn failure(w: *Writer, state: []const u8, message: []const u8) !void {
     return diagnostic(w, 'E', "ERROR", state, message);
 }
 
+fn optionalField(w: *Writer, tag: u8, value: []const u8) !void {
+    if (value.len == 0) return;
+    try w.byte(tag);
+    try w.string(value);
+}
+
+/// Bytes `a` and `b` share from their start.
+fn sharedPrefix(a: []const u8, b: []const u8) usize {
+    var at: usize = 0;
+    while (at < a.len and at < b.len and a[at] == b[at]) at += 1;
+    return at;
+}
+
 fn diagnostic(w: *Writer, tag: u8, severity: []const u8, state: []const u8, message: []const u8) !void {
     const p = try w.begin(tag);
     try w.byte('S');
@@ -2733,8 +2867,33 @@ fn diagnosticMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.RestrictedNonSystemView => "access to non-system view is restricted",
         error.RestrictedNonSystemForeignTable => "access to non-system foreign table is restricted",
-        else => @errorName(err),
+        else => fixedMessage(@errorName(err)) orelse @errorName(err),
     };
+}
+
+/// PostgreSQL's primary message for engine errors that always read the
+/// same (messages lane, B11 wave 6); raise sites describe the others.
+fn fixedMessage(name: []const u8) ?[]const u8 {
+    const texts = [_][2][]const u8{
+        .{ "TransactionFailed", "current transaction is aborted, commands ignored until end of transaction block" },
+        .{ "DivisionByZero", "division by zero" },
+        .{ "Syntax", "syntax error" },
+        .{ "IntegerOverflow", "integer out of range" },
+        .{ "SerializationFailure", "could not serialize access due to concurrent update" },
+        .{ "DeadlockDetected", "deadlock detected" },
+        .{ "QueryCanceled", "canceling statement due to user request" },
+        .{ "NoDataFound", "query returned no rows" },
+        .{ "TooManyRows", "query returned more than one row" },
+        .{ "AssertFailure", "assertion failed" },
+        .{ "CaseNotFound", "case not found" },
+        .{ "FunctionExecutedNoReturn", "control reached end of function without RETURN" },
+        .{ "StackDepthExceeded", "stack depth limit exceeded" },
+        .{ "NoActiveTransaction", "there is no transaction in progress" },
+        .{ "ActiveSqlTransaction", "there is already a transaction in progress" },
+        .{ "ProtocolViolation", "protocol violation" },
+    };
+    for (texts) |entry| if (equal(entry[0], name)) return entry[1];
+    return null;
 }
 
 /// SQLSTATE for every engine, store and protocol error this codec knows;

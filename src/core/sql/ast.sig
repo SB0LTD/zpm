@@ -686,6 +686,9 @@ pub const catalog_ref_capacity: usize = 8;
 
 pub fn Ast(comptime config: types.Config) type {
     return struct {
+        /// What a syntax error was found at (scan.l / gram.y messages).
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+
         pub const Pool = struct {
             windows:[config.columns*config.subqueries]Window=undefined,
             window_len:usize=0,
@@ -712,8 +715,15 @@ pub fn Ast(comptime config: types.Config) type {
             /// (wave 6 collations).
             collation_names: [collation_name_capacity]CollationName = undefined,
             collation_name_len: usize = 0,
+            /// Where the last parse failed with a syntax error (B11 wave 6,
+            /// messages lane): the offending token's bytes (its delimiters
+            /// included) and what failed there.
+            syntax_start: usize = 0,
+            syntax_end: usize = 0,
+            syntax_kind: SyntaxKind = .none,
 
             pub fn reset(self: *Pool) void {
+                self.syntax_kind = .none;
                 self.window_len=0;
                 self.truncated = null;
                 self.len = 0;

@@ -278,8 +278,10 @@ fn defaults() !void {
     try expect("UPDATE d SET label = DEFAULT, n = n * 2 WHERE id = 3 RETURNING label, n", "default|10");
     try rejectsOnly("UPDATE d SET n = NULL", error.NotNullViolation);
     try autocommit("CREATE TABLE nn (id INTEGER PRIMARY KEY, v TEXT NOT NULL DEFAULT NULL, w INTEGER DEFAULT nextval('s'))");
+    // PostgreSQL builds the whole row (nextval included) before its NOT
+    // NULL check (ExecConstraints): the failed INSERT consumed 23.
     try rejectsOnly("INSERT INTO nn (id) VALUES (1)", error.NotNullViolation);
-    try expect("INSERT INTO nn (id, v) VALUES (1, 'a') RETURNING w", "23");
+    try expect("INSERT INTO nn (id, v) VALUES (1, 'a') RETURNING w", "24");
     try rejectsOnly("CREATE TABLE bad (id INTEGER DEFAULT 'abc')", error.InvalidTextRepresentation);
 
     try autocommit("DROP TABLE nn");
