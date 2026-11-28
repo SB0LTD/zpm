@@ -452,6 +452,30 @@ pub fn Sessions(comptime config: types.Config) type {
                 }
             }
 
+            /// Fair share of the cursor slots and rows (Config.
+            /// pool_reserve_divisor, RB-15): once few are free, a session
+            /// that already holds its share opens no more.
+            pub fn admit(self: *const Cursors, session: u64, rows: usize) bool {
+                if (config.pool_reserve_divisor == 0) return true;
+                const slot_reserve = @max(1, config.cursors / config.pool_reserve_divisor);
+                const row_reserve = @max(1, cursor_rows / config.pool_reserve_divisor);
+                var free_slots: usize = 0;
+                var held_slots: usize = 0;
+                var held_rows: usize = 0;
+                for (&self.slots) |*cursor| {
+                    if (!cursor.used) {
+                        free_slots += 1;
+                    } else if (cursor.session == session) {
+                        held_slots += 1;
+                        held_rows += cursor.count;
+                    }
+                }
+                if (free_slots <= slot_reserve and held_slots >= slot_reserve) return false;
+                const free_rows = cursor_rows - @min(self.used_rows, cursor_rows);
+                if (rows > free_rows) return false;
+                return free_rows - rows >= row_reserve or held_rows + rows <= row_reserve;
+            }
+
             pub fn openCount(self: *const Cursors) usize {
                 var count: usize = 0;
                 for (&self.slots) |*cursor| if (cursor.used) {

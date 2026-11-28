@@ -131,33 +131,45 @@ fn writeSets() !void {
     try check(write_db.writeSetCapacity() == 0);
     try WD.autofails("CREATE TABLE big (id INT PRIMARY KEY, v INT, s TEXT)", error.WriteSetCapacity);
     try check(write_db.tableCount() == 0);
-    if (WriteDB.writeSetBytes(0)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
-    const bytes = try WriteDB.writeSetBytes(9000);
+    if (WriteDB.writeSetBytes(.{ .entries = 0 })) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    if (WriteDB.writeSetBytes(.{ .entries = 512, .bulk_entries = 256, .bulk_count = 1 })) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    // 512 entries per slot plus one shared 9,000-entry bulk slice.
+    const budget: WriteDB.WriteSetBudget = .{ .entries = 512, .bulk_entries = 9000, .bulk_count = 1 };
+    const bytes = try WriteDB.writeSetBytes(budget);
     try check(bytes <= write_sets.len);
-    if (write_db.bindWriteSets(write_sets[0 .. bytes - 1], 9000)) |_| return error.LimitNotEnforced else |err| try check(err == error.WorkspaceCapacity);
-    if (write_db.bindWriteSets(write_sets[1..], 9000)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    if (write_db.bindWriteSets(write_sets[0 .. bytes - 1], budget)) |_| return error.LimitNotEnforced else |err| try check(err == error.WorkspaceCapacity);
+    if (write_db.bindWriteSets(write_sets[1..], budget)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
     // The region may not overlap the database's other bound storage.
-    if (write_db.bindWriteSets(write_backing[0..bytes], 9000)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
-    try write_db.bindWriteSets(write_sets[0..bytes], 9000);
+    if (write_db.bindWriteSets(write_backing[0..bytes], budget)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    try write_db.bindWriteSets(write_sets[0..bytes], budget);
     try check(write_db.writeSetCapacity() == 9000);
-    // Far more rows per transaction than Config.tx_writes (64).
+    // Far more rows per transaction than Config.tx_writes (64) or the
+    // slot's own 512 entries: the transaction moves into the bulk slice.
     try WD.autocommit("CREATE TABLE big (id INT PRIMARY KEY, v INT, s TEXT)");
     try WD.autocommit("INSERT INTO big SELECT i, i, 'r' FROM generate_series(1, 6000) AS g(i)");
     try WD.autoexpect("SELECT count(*), sum(v) FROM big", "6000|18003000");
     const tx = try write_db.begin();
-    try WD.expect(tx, "UPDATE big SET v = v + 1", "");
-    try check(write_result.affected_rows == 6000);
+    try WD.expect(tx, "UPDATE big SET v = v + 1 WHERE id <= 3000", "");
+    try check(write_result.affected_rows == 3000);
     // Rebinding needs every transaction slot idle.
-    if (write_db.bindWriteSets(write_sets[0..bytes], 9000)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
-    try WD.expect(tx, "UPDATE big SET v = v + 1 WHERE id <= 2000", "");
+    if (write_db.bindWriteSets(write_sets[0..bytes], budget)) |_| return error.LimitNotEnforced else |err| try check(err == error.InvalidParameterValue);
+    // The only bulk slice is held: a second large transaction is 53200,
+    // a small one fits its own slice.
+    const other = try write_db.begin();
+    try WD.fails(other, "UPDATE big SET v = v + 1 WHERE id > 3000 AND id <= 4000", error.WriteSetCapacity);
+    try WD.expect(other, "UPDATE big SET v = v + 1 WHERE id > 5990", "");
     try WD.commit(tx);
-    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "6000|18011000");
+    // The bulk slice was released at commit.
+    try WD.expect(other, "UPDATE big SET v = v + 1 WHERE id > 3000 AND id <= 4000", "");
+    try WD.commit(other);
+    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "6000|18007010");
     try WD.autocommit("DELETE FROM big WHERE id > 3000");
-    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "3000|4506500");
-    // A smaller bound budget: 53200 with the statement rolled back.
-    try write_db.bindWriteSets(write_sets[0..try WriteDB.writeSetBytes(1000)], 1000);
+    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "3000|4504500");
+    // No bulk slice: 53200 with the statement rolled back.
+    try write_db.bindWriteSets(write_sets[0..try WriteDB.writeSetBytes(.{ .entries = 1000 })], .{ .entries = 1000 });
+    try check(write_db.writeSetCapacity() == 1000);
     try WD.autofails("UPDATE big SET v = 0", error.WriteSetCapacity);
-    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "3000|4506500");
+    try WD.autoexpect("SELECT count(*), sum(v) FROM big", "3000|4504500");
     try WD.autocommit("UPDATE big SET v = 0 WHERE id <= 900");
     try WD.autoexpect("SELECT count(*), sum(v) FROM big WHERE v = 0", "900|0");
 }
@@ -215,9 +227,86 @@ fn snapshotIntervals() !void {
     try HD.autoexpect("SELECT sum(v) FROM hot", "4000");
 }
 
+// ---- fair shares of database-wide pools (RB-15) --------------------------
+
+const QuotaConfig: sql.Config = .{ .tables = 2, .columns = 2, .rows_per_table = 64, .text_bytes = 32, .name_bytes = 32,
+    .nulls_first_ascending = false, .integer_bits = 32, .transactions = 6, .work_rows = 128, .result_rows = 64,
+    .row_locks = 16, .advisory_locks = 16, .cursors = 8, .cursor_rows = 64, .pool_reserve_divisor = 4 };
+const QuotaDB = sql.Database(QuotaConfig);
+var quota_db: QuotaDB = .{};
+var quota_result: QuotaDB.Result = .{};
+const QD = Driver(QuotaDB, &quota_db, &quota_result);
+var quota_a: QuotaDB.SessionState = .{};
+var quota_b: QuotaDB.SessionState = .{};
+
+fn sessionRun(state: *QuotaDB.SessionState, slot: u16, source: []const u8) !void {
+    quota_db.session_state = state;
+    defer quota_db.session_state = null;
+    _ = try QD.run(slot, source);
+}
+
+fn sessionFails(state: *QuotaDB.SessionState, slot: u16, source: []const u8, wanted: anyerror) !void {
+    quota_db.session_state = state;
+    defer quota_db.session_state = null;
+    try QD.fails(slot, source, wanted);
+}
+
+fn poolQuotas() !void {
+    try QD.autocommit("CREATE TABLE q (id INT PRIMARY KEY, v INT)");
+    try QD.autocommit("INSERT INTO q SELECT i, i FROM generate_series(1, 60) AS g(i)");
+    // Row locks (16 entries, 4 kept for transactions holding fewer than 4):
+    // one transaction takes 12, not the whole table.
+    const a = try quota_db.begin();
+    try sessionFails(&quota_a, a, "SELECT id FROM q WHERE id <= 13 FOR UPDATE", error.LockCapacity);
+    try sessionRun(&quota_a, a, "SELECT id FROM q WHERE id <= 12 FOR UPDATE");
+    try check(quota_result.row_count == 12);
+    const b = try quota_db.begin();
+    try sessionRun(&quota_b, b, "SELECT id FROM q WHERE id BETWEEN 20 AND 23 FOR UPDATE");
+    try check(quota_result.row_count == 4);
+    try sessionFails(&quota_b, b, "SELECT id FROM q WHERE id = 24 FOR SHARE", error.LockCapacity);
+    quota_db.abort(b);
+    quota_db.abort(a);
+    // Advisory locks (16 keys, 4 kept): one session holds 12.
+    var text: [96]u8 = undefined;
+    for (1..13) |key| {
+        const t = try quota_db.begin();
+        try sessionRun(&quota_a, t, try std.fmt.bufPrint(&text, "SELECT pg_advisory_lock({d})", .{key}));
+        try QD.commit(t);
+    }
+    var t = try quota_db.begin();
+    try sessionFails(&quota_a, t, "SELECT pg_advisory_lock(13)", error.SessionCapacity);
+    try sessionRun(&quota_b, t, "SELECT pg_advisory_lock(100)");
+    try sessionRun(&quota_b, t, "SELECT pg_advisory_xact_lock(101)");
+    try QD.commit(t);
+    t = try quota_db.begin();
+    try sessionRun(&quota_a, t, "SELECT pg_advisory_unlock_all()");
+    try sessionRun(&quota_b, t, "SELECT pg_advisory_unlock_all()");
+    try QD.commit(t);
+    try check(quota_db.sessionUsage().advisory_locks == 0);
+    // Cursor rows (64, 16 kept): a 40-row cursor leaves room for others.
+    const ca = try quota_db.begin();
+    const cb = try quota_db.begin();
+    try sessionRun(&quota_a, ca, "DECLARE c1 CURSOR FOR SELECT id FROM q WHERE id <= 40");
+    try sessionFails(&quota_a, ca, "DECLARE c2 CURSOR FOR SELECT id FROM q WHERE id <= 10", error.SessionCapacity);
+    try sessionRun(&quota_b, cb, "DECLARE d1 CURSOR FOR SELECT id FROM q WHERE id <= 16");
+    try sessionRun(&quota_a, ca, "CLOSE c1");
+    quota_db.abort(cb);
+    // Cursor slots (8, 2 kept): one session opens 6.
+    for (0..6) |index| try sessionRun(&quota_a, ca, try std.fmt.bufPrint(&text, "DECLARE s{d} CURSOR FOR SELECT 1", .{index}));
+    try sessionFails(&quota_a, ca, "DECLARE s6 CURSOR FOR SELECT 1", error.SessionCapacity);
+    const cc = try quota_db.begin();
+    try sessionRun(&quota_b, cc, "DECLARE e1 CURSOR FOR SELECT 1");
+    try sessionRun(&quota_b, cc, "DECLARE e2 CURSOR FOR SELECT 1");
+    try sessionFails(&quota_b, cc, "DECLARE e3 CURSOR FOR SELECT 1", error.SessionCapacity);
+    quota_db.abort(cc);
+    quota_db.abort(ca);
+    try check(quota_db.sessionUsage().cursors == 0);
+}
+
 pub fn main() !void {
     try writeSets();
     try snapshotIntervals();
+    try poolQuotas();
     std.debug.print("capacity contract: {d} assertions\n", .{assertions});
     if (assertions == 0) return error.NoAssertions;
 }

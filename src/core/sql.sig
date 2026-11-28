@@ -2232,6 +2232,8 @@ pub fn Database(comptime config: Config) type {
         seq_slot: u16 = 0,
         seq_snap: Snapshot = .{ .csn = 0 },
         txs: [config.transactions]M.Tx = @splat(.{}),
+        /// Bulk write-set slices (Config.external_write_sets, bindWriteSets).
+        write_pool: M.WritePool = .{},
         locks: L = .{},
         /// Table OIDs are first_oid + counter; never reused while committed.
         oid_counter: u32 = 0,
@@ -2623,33 +2625,49 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.cell_high = cells.len;
         }
 
-        /// Write-set entries each transaction slot holds: the bound runtime
-        /// budget with Config.external_write_sets, else Config.tx_writes.
+        /// Write-set entries the largest transaction can hold: the bound
+        /// runtime budget with Config.external_write_sets (a bulk slice when
+        /// one is bound), else Config.tx_writes.
         pub fn writeSetCapacity(self: *const Self) usize {
+            if (comptime config.external_write_sets) {
+                if (self.write_pool.bulk_count != 0) return @max(self.txs[0].base.len, self.write_pool.bulk_entries);
+                return self.txs[0].base.len;
+            }
             return self.txs[0].writes.len;
         }
 
-        /// Bytes bindWriteSets needs for `entries` write-set entries in each
-        /// of the Config.transactions slots.
-        pub fn writeSetBytes(entries: usize) Error!usize {
-            if (entries == 0 or entries > 0x7fffffff) return error.InvalidParameterValue;
-            const total = @mulWithOverflow(entries, config.transactions);
+        /// Runtime write sets (Config.external_write_sets): `entries` per
+        /// transaction slot, plus `bulk_count` shared slices of
+        /// `bulk_entries` that transactions outgrowing their own move into.
+        pub const WriteSetBudget = struct { entries: usize, bulk_entries: usize = 0, bulk_count: usize = 0 };
+
+        /// Bytes bindWriteSets needs for `budget`.
+        pub fn writeSetBytes(budget: WriteSetBudget) Error!usize {
+            if (budget.entries == 0 or budget.entries > 0x7fffffff or budget.bulk_entries > 0x7fffffff or
+                budget.bulk_count > config.transactions or (budget.bulk_count != 0 and budget.bulk_entries <= budget.entries))
+                return error.InvalidParameterValue;
+            const base = @mulWithOverflow(budget.entries, config.transactions);
+            const bulk = @mulWithOverflow(budget.bulk_entries, budget.bulk_count);
+            if (base[1] != 0 or bulk[1] != 0) return error.InvalidParameterValue;
+            const total = @addWithOverflow(base[0], bulk[0]);
             if (total[1] != 0) return error.InvalidParameterValue;
             const bytes = @mulWithOverflow(total[0], @sizeOf(M.Write));
             if (bytes[1] != 0) return error.InvalidParameterValue;
             return bytes[0];
         }
 
-        /// Carve every transaction slot's write set (`entries` each) from one
-        /// caller-owned region (Config.external_write_sets). Only while no
-        /// transaction is active; the region must outlive the database, stay
-        /// in place and not overlap the database or its other bound storage.
-        pub fn bindWriteSets(self: *Self, bytes: []u8, entries: usize) Error!void {
+        /// Carve every transaction slot's write set and the bulk slices from
+        /// one caller-owned region (Config.external_write_sets). Only while
+        /// no transaction is active; the region and this database must stay
+        /// in place, and the region must not overlap the database or its
+        /// other bound storage.
+        pub fn bindWriteSets(self: *Self, bytes: []u8, budget: WriteSetBudget) Error!void {
             if (comptime !config.external_write_sets) @compileError("bindWriteSets requires external_write_sets");
-            const required = try writeSetBytes(entries);
+            const required = try writeSetBytes(budget);
             if (bytes.len < required) return error.WorkspaceCapacity;
             for (&self.txs) |*tx| if (tx.active) return error.InvalidParameterValue;
-            const all = try storageView(M.Write, bytes, 0, entries * config.transactions);
+            const entries = budget.entries;
+            const all = try storageView(M.Write, bytes, 0, entries * config.transactions + budget.bulk_entries * budget.bulk_count);
             const region = try StorageSpan.of(all);
             const own: StorageSpan = .{ .start = @intFromPtr(self), .end = @intFromPtr(self) + @sizeOf(Self) };
             if (region.overlaps(own)) return error.InvalidParameterValue;
@@ -2665,9 +2683,13 @@ pub fn Database(comptime config: Config) type {
             if (self.large_pages) |*pages| {
                 for (try largePageSpans(pages.backing())) |part| if (region.overlaps(part)) return error.InvalidParameterValue;
             }
+            self.write_pool = .{ .bulk = all[entries * config.transactions ..], .bulk_entries = budget.bulk_entries, .bulk_count = budget.bulk_count };
             for (&self.txs, 0..) |*tx, slot| {
-                tx.writes = all[slot * entries ..][0..entries];
+                tx.base = all[slot * entries ..][0..entries];
+                tx.writes = tx.base;
                 tx.write_len = 0;
+                tx.bulk = 0;
+                tx.pool = &self.write_pool;
             }
         }
 
@@ -3233,6 +3255,7 @@ pub fn Database(comptime config: Config) type {
                 tx.epoch = self.epoch;
                 tx.cid = 0;
                 tx.write_len = 0;
+                self.write_pool.release(tx);
                 tx.sub_len = 0;
                 tx.lock_len = 0;
                 tx.pin = null;
@@ -3510,6 +3533,7 @@ pub fn Database(comptime config: Config) type {
             self.free(slot);
             if (wrote) self.reclaimPublished(slot);
             tx.write_len = 0;
+            self.write_pool.release(tx);
             // The record (if any) carried every pending log-ahead value.
             tx.seq_dirty = .{};
             self.seq_carried = .{};
@@ -3521,6 +3545,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return;
             const tx = &self.txs[slot];
             M.abortSlice(self, slot, 0, 0);
+            self.write_pool.release(tx);
             self.seq_carried.merge(&tx.seq_dirty);
             tx.seq_dirty = .{};
             self.endSessionTransaction(slot, false);
@@ -17091,9 +17116,11 @@ pub fn Database(comptime config: Config) type {
             }
         };
 
-        fn reserveWrites(self: *const Self, slot: u16, count: usize) Error!void {
+        fn reserveWrites(self: *Self, slot: u16, count: usize) Error!void {
             const tx = &self.txs[slot];
-            if (tx.writes.len - @min(tx.write_len, tx.writes.len) < count) return error.WriteSetCapacity;
+            if (tx.writes.len - @min(tx.write_len, tx.writes.len) >= count) return;
+            if (comptime config.external_write_sets) return self.write_pool.grow(tx, count);
+            return error.WriteSetCapacity;
         }
 
         /// The experimental heterogeneous banks are chosen in WAL order.
@@ -22007,6 +22034,7 @@ pub fn Database(comptime config: Config) type {
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
             if (rows > Sess.cursor_row_capacity - self.cursors.used_rows) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, rows)) return error.SessionCapacity;
             const columns = result.column_count;
             var values: types.ValueBytes = .{ .bytes = &self.cursors.value_backing, .used = self.cursors.value_used };
             const value_base = values.used;
@@ -27321,6 +27349,7 @@ pub fn Database(comptime config: Config) type {
                 .result => |result| result.row_count,
             };
             if (count > Sess.cursor_row_capacity - self.cursors.used_rows) return error.SessionCapacity;
+            if (!self.cursors.admit(state.id, count)) return error.SessionCapacity;
             var values: types.ValueBytes = .{ .bytes = &self.cursors.value_backing, .used = self.cursors.value_used };
             const value_base = values.used;
             for (0..count) |row| {

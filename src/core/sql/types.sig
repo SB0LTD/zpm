@@ -220,6 +220,16 @@ pub const Config = struct {
     notify_payload_bytes: usize = 256,
     /// Advisory-lock keys held or awaited at once (all sessions).
     advisory_locks: usize = 32,
+    /// Fair shares of the database-wide pools (capacity lane, B12 wave 7,
+    /// RB-15): row locks (per transaction), advisory locks and cursors
+    /// with their rows (per session). Once no more than pool / this many
+    /// entries are free, a holder that already has that many gets the
+    /// pool's capacity error (53200 row locks, 54000 advisory locks and
+    /// cursors) instead of taking the rest, so one client cannot deny the
+    /// others. A single client still reaches about (1 - 1/N) of a pool.
+    /// 0 (the default for embedded, single-client callers) disables the
+    /// reserve; RAMSQL serves many clients and sets 4.
+    pool_reserve_divisor: usize = 0,
     /// SERIALIZABLE transaction records (active, and committed ones that
     /// overlap an active one); 0 selects 2 x transactions.
     serializable_transactions: usize = 0,
