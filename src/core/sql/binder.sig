@@ -36,6 +36,7 @@ const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
+const JS = @import("json_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -828,7 +829,10 @@ pub fn Binder(comptime config: types.Config) type {
             xml_table,
             // A REFERENCING transition table (B11 wave 5): `function` is an
             // integer node holding the trigger window's code.
-            transition };
+            transition,
+            // JSON set-returning functions and string_to_table (B11 wave
+            // 7, functions lane): `function` is the json_set_call.
+            json_set };
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -2216,6 +2220,113 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        // ---- B11 wave 7 (functions lane): json_sets.sig ----------------------
+
+        /// The arguments and result of a JSON set-returning call or
+        /// string_to_table (pg_proc signatures; not strict for NULL rows).
+        fn typeJsonSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn) Error!void {
+            if (n.star or n.distinct or n.c != none or n.order != none) return error.UndefinedFunction;
+            if (n.window != none) return error.WindowingError;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).kind == .named_argument) return error.UndefinedFunction;
+                try typeExpr(context, scope, item);
+                count += 1;
+            }
+            n.func = .json_set_call;
+            n.integer = @intFromEnum(f);
+            const T = ast.Type;
+            const document: T = if (JS.binary(f)) .jsonb else .json;
+            switch (JS.shape(f)) {
+                .composite => {
+                    if (count != 2) return error.UndefinedFunction;
+                    const base = context.node(n.b);
+                    if (base.ty == .unknown) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    if (base.ty != .record or base.typmod <= 0) return fail(context, error.TypeMismatch).message("first argument of {s} must be a row type", .{JS.nameOf(f)}).raise();
+                    const second = context.node(n.b).next;
+                    const second_ty = context.node(second).ty;
+                    if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
+                    context.node(n.b).next = try convert(context, second, document, -1, .implicit);
+                    n.ty = .record;
+                    n.typmod = base.typmod;
+                },
+                else => {
+                    if (f == .string_to_table) {
+                        if (count != 2 and count != 3) return error.UndefinedFunction;
+                        try bindSignature(context, n, (&[_]T{ .text, .text, .text })[0..count], .text, false);
+                    } else try bindSignature(context, n, &[_]T{document}, JS.valueType(f), false);
+                    n.typmod = -1;
+                    if (JS.shape(f) == .key_value or JS.shape(f) == .coldef) n.ty = .record;
+                },
+            }
+            n.constant = false;
+        }
+
+        fn jsonSetColumn(context: *const Context, p: *Plan, column: usize, column_name: V.Name, ty: ast.Type, typmod: i32) Error!void {
+            if (column >= p.names.len) return error.ColumnCapacity;
+            p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = typmod, .constant = true });
+            p.names[column] = column_name;
+            p.tys[column] = ty;
+            p.typmods[column] = typmod;
+        }
+
+        /// A JSON set-returning call in FROM: its output columns (OUT
+        /// parameter names, the function's or alias's name, a column
+        /// definition list, or a composite type's fields) and ORDINALITY.
+        fn bindJsonSetFrom(context: *const Context, id: u16, item: *const Ast.FromItem, call: *const ast.Node, f: JS.SetFn, name: V.Name) Error!u16 {
+            const p = &plansOf(context).items[id];
+            p.function = item.function;
+            p.series = .json_set;
+            p.ordinality = item.ordinality;
+            const typed_aliases = item.column_aliases != none and context.node(item.column_aliases).boolean;
+            if (typed_aliases and JS.shape(f) != .coldef) {
+                if (JS.shape(f) == .composite) return fail(context, error.Syntax).message("a column definition list is redundant for a function returning a named composite type", .{}).raise();
+                return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+            }
+            var column: usize = 0;
+            switch (JS.shape(f)) {
+                .value => {
+                    try jsonSetColumn(context, p, 0, literalName("value"), JS.valueType(f), -1);
+                    column = 1;
+                },
+                .named => {
+                    try jsonSetColumn(context, p, 0, if (item.alias) |alias| toName(context, alias) else name, .text, -1);
+                    column = 1;
+                },
+                .key_value => {
+                    try jsonSetColumn(context, p, 0, literalName("key"), .text, -1);
+                    try jsonSetColumn(context, p, 1, literalName("value"), JS.valueType(f), -1);
+                    column = 2;
+                },
+                .coldef => {
+                    if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
+                    var alias = item.column_aliases;
+                    while (alias != none) : (alias = context.node(alias).next) {
+                        const entry = context.node(alias);
+                        if (!entry.boolean) return error.Syntax;
+                        try jsonSetColumn(context, p, column, toName(context, entry.name), entry.cast_type, entry.typmod);
+                        column += 1;
+                    }
+                },
+                .composite => {
+                    const oid: u32 = @intCast(call.typmod);
+                    var fields = rowFields(context, oid) orelse return error.UndefinedObject;
+                    while (fields.next()) |field| : (column += 1) {
+                        const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                        try jsonSetColumn(context, p, column, literalName(field.name), typed.ty, typed.typmod);
+                    }
+                },
+            }
+            p.count = column;
+            if (item.ordinality) {
+                try jsonSetColumn(context, p, column, literalName("ordinality"), .int8, -1);
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
         // ---- B11 wave 7 (functions lane): functions_builtin.sig -------------
 
         /// Parameter names of the wave-7 built-ins that have them (pg_proc
@@ -3582,6 +3693,16 @@ pub fn Binder(comptime config: types.Config) type {
             // B11 wave 7 (functions lane): md5, encode, format, random, ...
             if (n.func == .none and n.window == none and !n.within_group and n.order == none) {
                 if (FB.lookup(toName(context, n.name).slice())) |f| return typeBuiltinScalar(context, scope, n, f);
+                const set_fn = if (context.dialect == .postgres and !n.name.quoted) JS.lookup(toName(context, n.name).slice()) else null;
+                if (set_fn) |f| {
+                    // A select-list set-returning call (ProjectSet); the
+                    // record-returning forms belong in FROM.
+                    try typeJsonSetCall(context, scope, n, f);
+                    if (!JS.returnsSet(f) or JS.shape(f) == .coldef or JS.shape(f) == .composite) return error.UnsupportedStatement;
+                    const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                    seen.* +|= 1;
+                    return;
+                }
             }
             // Built by linkAggregateInput with typed members (B11).
             if (n.func == .aggregate_input) return;
@@ -3679,7 +3800,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Select-list set-returning built-ins are typed when bound.
                 .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => {},
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
-                .builtin_immutable, .builtin_stable, .builtin_volatile => {},
+                .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
                     if(!scope.aggregates) return error.GroupingError;
                     if(count==0 or count>31) return error.InvalidParameterValue;
@@ -10467,6 +10588,15 @@ pub fn Binder(comptime config: types.Config) type {
         /// item `index` (`level` query blocks up), typed as its row type.
         fn bindWholeRow(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, index: usize) Error!void {
             const rel = &owner.rels[index];
+            // A function returning a scalar (B11 wave 7: jsonb_array_elements,
+            // jsonb_object_keys, ...): its whole row is that value.
+            if (rel.plan != none) {
+                const p = &plansOf(context).items[rel.plan];
+                if (p.series == .json_set and !p.ordinality and p.count == 1) {
+                    const shape = JS.shape(JS.of(context.node(p.function)));
+                    if (shape == .value or shape == .named) return bindColumn(context, scope, n, owner, level, index, 0);
+                }
+            }
             const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
             var head: u16 = none;
             var last: u16 = none;
@@ -12620,6 +12750,13 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSubscriptsArguments(context, &inner, call);
                 ty = .int4;
                 series = .subscripts;
+            } else if (context.dialect == .postgres and !call.name.quoted and JS.lookup(name.slice()) != null and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                // JSON set-returning functions (B11 wave 7, functions lane).
+                const f = JS.lookup(name.slice()).?;
+                try typeJsonSetCall(context, &inner, call, f);
+                return bindJsonSetFrom(context, id, item, call, f, name);
             } else if (item.schema == null and context.dialect == .postgres and ast.setFunction(functionName(context, call))) {
                 // regexp_matches / regexp_split_to_table (wave 4 text-json).
                 if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
@@ -12778,6 +12915,9 @@ pub fn Binder(comptime config: types.Config) type {
             var alias = item.column_aliases;
             var column: usize = 0;
             while (alias != none) : (alias = context.node(alias).next) {
+                // A column definition list belongs to functions returning
+                // record only (B11 wave 7: bindTableFunction consumed it).
+                if (context.node(alias).boolean and p.series != .json_set) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return error.InvalidColumnReference;
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;

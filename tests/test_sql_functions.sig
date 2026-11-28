@@ -259,12 +259,93 @@ fn builtinDdl() void {
     report("builtin-ddl",before);
 }
 
+// ---- U-13: JSON set-returning functions and string_to_table --------------------
+
+fn jsonSets() void {
+    const before=begin("json-sets");
+    rows("SELECT * FROM jsonb_array_elements('[1,\"a\",null,{\"b\":2}]')",&.{"1","\"a\"","null","{\"b\": 2}"});
+    value("SELECT pg_typeof(value) FROM jsonb_array_elements('[1]')",2206,"jsonb");
+    rows("SELECT * FROM jsonb_array_elements('[1,2]') AS e",&.{"1","2"});
+    check("column value",std.mem.eql(u8,r.column_names[0].slice(),"value"));
+    rows("SELECT v FROM jsonb_array_elements('[1,2]') AS e(v)",&.{"1","2"});
+    rows("SELECT * FROM jsonb_array_elements_text('[1,\"a\",null,{\"b\":2}]')",&.{"1","a","","{\"b\": 2}"});
+    rows("SELECT value IS NULL FROM jsonb_array_elements_text('[null]')",&.{"t"});
+    rows("SELECT * FROM json_array_elements('[1, \"a\" ,null,{\"b\" : 2}]')",&.{"1","\"a\"","null","{\"b\" : 2}"});
+    rows("SELECT * FROM json_array_elements_text('[1, \"a\\nb\" ,null]')",&.{"1","a\nb",""});
+    rows("SELECT * FROM jsonb_each('{\"b\":2,\"a\":{\"c\":1},\"n\":null}')",&.{"a|{\"c\": 1}","b|2","n|null"});
+    rows("SELECT * FROM jsonb_each_text('{\"b\":2,\"a\":{\"c\":1},\"n\":null,\"s\":\"x\"}')",&.{"a|{\"c\": 1}","b|2","n|","s|x"});
+    rows("SELECT * FROM json_each('{\"b\":2, \"a\" : {\"c\":1},\"b\":3}')",&.{"b|2","a|{\"c\":1}","b|3"});
+    rows("SELECT * FROM json_each_text('{\"b\":\"x\\\"y\",\"n\":null}')",&.{"b|x\"y","n|"});
+    rows("SELECT * FROM jsonb_object_keys('{\"b\":1,\"a\":2}')",&.{"a","b"});
+    check("column jsonb_object_keys",std.mem.eql(u8,r.column_names[0].slice(),"jsonb_object_keys"));
+    rows("SELECT * FROM jsonb_object_keys('{\"b\":1,\"a\":2}') AS k",&.{"a","b"});
+    check("column k",std.mem.eql(u8,r.column_names[0].slice(),"k"));
+    rows("SELECT * FROM json_object_keys('{\"b\":1,\"a\":2,\"b\":3}')",&.{"b","a","b"});
+    rows("SELECT jsonb_array_elements('[1,2]'), jsonb_array_elements_text('[\"x\",\"y\",\"z\"]')",&.{"1|x","2|y","|z"});
+    rows("SELECT jsonb_each('{\"a\":1,\"b\":\"x\"}')",&.{"(a,1)","(b,\"\"\"x\"\"\")"});
+    rows("SELECT json_each_text('{\"a\":1,\"b\":\"x\"}')",&.{"(a,1)","(b,x)"});
+    rows("SELECT jsonb_object_keys('{\"a\":1,\"b\":2}')",&.{"a","b"});
+    rejects("SELECT * FROM jsonb_array_elements('{\"a\":1}')",error.InvalidParameterValue,"cannot extract elements from an object");
+    rejects("SELECT * FROM jsonb_array_elements('1')",error.InvalidParameterValue,"cannot extract elements from a scalar");
+    rejects("SELECT * FROM jsonb_each('[1]')",error.InvalidParameterValue,"cannot call jsonb_each on a non-object");
+    rejects("SELECT * FROM jsonb_each_text('1')",error.InvalidParameterValue,"cannot call jsonb_each_text on a non-object");
+    rejects("SELECT * FROM jsonb_object_keys('[1]')",error.InvalidParameterValue,"cannot call jsonb_object_keys on an array");
+    rejects("SELECT * FROM jsonb_object_keys('1')",error.InvalidParameterValue,"cannot call jsonb_object_keys on a scalar");
+    rejects("SELECT * FROM json_array_elements('{\"a\":1}')",error.InvalidParameterValue,"cannot call json_array_elements on a non-array");
+    rejects("SELECT * FROM json_array_elements('1')",error.InvalidParameterValue,"cannot call json_array_elements on a scalar");
+    rejects("SELECT * FROM json_each('[1]')",error.InvalidParameterValue,"cannot deconstruct an array as an object");
+    rejects("SELECT * FROM json_each('1')",error.InvalidParameterValue,"cannot deconstruct a scalar");
+    rejects("SELECT * FROM json_object_keys('1')",error.InvalidParameterValue,"cannot call json_object_keys on a scalar");
+    rows("SELECT * FROM jsonb_array_elements(NULL)",&.{});
+    rows("SELECT * FROM jsonb_array_elements('[]')",&.{});
+    rows("SELECT * FROM jsonb_to_record('{\"a\":1,\"b\":\"x\",\"c\":[1,2],\"d\":{\"e\":1},\"f\":\"2020-01-01\"}') AS x(a int, b text, c int[], d jsonb, f date, g text)",&.{"1|x|{1,2}|{\"e\": 1}|2020-01-01|"});
+    rows("SELECT * FROM jsonb_to_recordset('[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":null},{\"c\":3}]') AS x(a int, b text)",&.{"1|x","2|","|"});
+    rows("SELECT * FROM json_to_record('{\"a\":\"1.5\",\"b\":true}') AS x(a numeric, b boolean)",&.{"1.5|t"});
+    rows("SELECT * FROM json_to_recordset('[{\"a\":1},{\"a\":2}]') AS x(a int)",&.{"1","2"});
+    rows("SELECT * FROM jsonb_to_record('{\"a\":[1,2],\"b\":{\"x\":1},\"c\":\"t\",\"d\":1.5}') AS x(a text, b text, c boolean, d text)",&.{"[1, 2]|{\"x\": 1}|t|1.5"});
+    rows("SELECT * FROM json_to_record('{\"a\":[1, 2],\"b\":{\"x\" : 1},\"c\":\"t\"}') AS x(a text, b text, c boolean)",&.{"[1, 2]|{\"x\" : 1}|t"});
+    rows("SELECT * FROM jsonb_to_record('{\"a\":[[1,2],[3,4]],\"b\":[\"x\",\"y z\",null]}') AS x(a int[], b text[])",&.{"{{1,2},{3,4}}|{x,\"y z\",NULL}"});
+    rows("SELECT * FROM jsonb_to_record('{\"a\":\"{1,2}\"}') AS x(a int[])",&.{"{1,2}"});
+    rows("SELECT * FROM json_to_record('{\"a\":1,\"b\": [1, 2] }') AS x(a jsonb, b json)",&.{"1|[1, 2]"});
+    rows("SELECT * FROM jsonb_to_record(NULL) AS x(a int)",&.{""});
+    rows("SELECT * FROM jsonb_to_recordset(NULL) AS x(a int)",&.{});
+    rejects("SELECT * FROM jsonb_to_record('{\"a\":\"x\"}') AS x(a int)",error.InvalidTextRepresentation,null);
+    rejects("SELECT * FROM jsonb_to_record('{\"a\":{\"b\":1}}') AS x(a int[])",error.InvalidTextRepresentation,"expected JSON array");
+    rejects("SELECT * FROM jsonb_to_record('{\"a\":\"abcd\"}') AS x(a varchar(2))",error.StringDataRightTruncation,null);
+    rejects("SELECT * FROM jsonb_to_record('{\"a\":1}')",error.Syntax,"a column definition list is required for functions returning \"record\"");
+    rejects("SELECT * FROM jsonb_array_elements('[1]') AS x(a int)",error.Syntax,"a column definition list is only allowed for functions returning \"record\"");
+    rejects("SELECT * FROM jsonb_to_recordset('{\"a\":1}') AS x(a int)",error.InvalidParameterValue,"cannot call jsonb_to_recordset on a non-array");
+    rejects("SELECT * FROM jsonb_to_recordset('[1]') AS x(a int)",error.InvalidParameterValue,"argument of jsonb_to_recordset must be an array of objects");
+    rejects("SELECT * FROM jsonb_to_record('[1]') AS x(a int)",error.InvalidParameterValue,"cannot call populate_composite on an array");
+    rejects("SELECT * FROM json_to_recordset('{\"a\":1}') AS x(a int)",error.InvalidParameterValue,"cannot call json_to_recordset on an object");
+    setup(&.{"CREATE TYPE jp AS (a int, b text)"});
+    rows("SELECT * FROM jsonb_populate_record(NULL::jp, '{\"a\":5,\"b\":\"q\",\"z\":1}')",&.{"5|q"});
+    rows("SELECT * FROM jsonb_populate_record(ROW(1,'base')::jp, '{\"a\":5}')",&.{"5|base"});
+    rows("SELECT * FROM jsonb_populate_recordset(NULL::jp, '[{\"a\":1},{\"b\":\"x\"}]')",&.{"1|","|x"});
+    rows("SELECT * FROM json_populate_record(NULL::jp, '{\"a\":\"7\"}')",&.{"7|"});
+    rows("SELECT c1, c2 FROM jsonb_populate_record(NULL::jp, '{\"a\":5,\"b\":\"q\"}') AS x(c1, c2)",&.{"5|q"});
+    rows("SELECT * FROM string_to_table('a,b,,c', ','), string_to_table('x', NULL) AS s2",&.{"a|x","b|x","|x","c|x"});
+    rows("SELECT string_to_table('a|b|N', '|', 'N') IS NULL",&.{"f","f","t"});
+    rows("SELECT * FROM string_to_table('abc', '')",&.{"abc"});
+    rows("SELECT * FROM string_to_table(NULL, ',')",&.{});
+    setup(&.{"CREATE TABLE jt(id int, doc jsonb)","INSERT INTO jt VALUES (1,'{\"tags\":[\"a\",\"b\"],\"m\":{\"x\":1}}'),(2,'{\"tags\":[],\"m\":{}}'),(3,'{\"tags\":[\"c\"]}')"});
+    rows("SELECT id, t FROM jt, jsonb_array_elements_text(doc->'tags') AS t ORDER BY 1,2",&.{"1|a","1|b","3|c"});
+    rows("SELECT id, k, v FROM jt CROSS JOIN LATERAL jsonb_each(doc->'m') AS e(k, v) ORDER BY 1",&.{"1|x|1"});
+    rows("SELECT id, jsonb_array_elements_text(doc->'tags') FROM jt ORDER BY 1, 2",&.{"1|a","1|b","3|c"});
+    rows("SELECT id, e.value FROM jt LEFT JOIN LATERAL jsonb_array_elements(doc->'tags') e ON true ORDER BY 1, 2",&.{"1|\"a\"","1|\"b\"","2|","3|\"c\""});
+    rows("SELECT * FROM jsonb_array_elements('[1,2]') WITH ORDINALITY",&.{"1|1","2|2"});
+    rows("SELECT * FROM jsonb_each('{\"a\":1}') WITH ORDINALITY AS t(k,v,n)",&.{"a|1|1"});
+    rows("SELECT count(*) FROM jt, jsonb_array_elements(doc->'tags') WHERE value = '\"a\"'",&.{"1"});
+    report("json-sets",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
     intervalsJson();
     randoms();
     builtinDdl();
+    jsonSets();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

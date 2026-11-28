@@ -21,6 +21,7 @@ const json_eval = @import("json_eval.sig");
 const xml_eval = @import("xml_eval.sig");
 const types_ext_eval = @import("types_ext_eval.sig");
 const regex_eval = @import("regex_eval.sig");
+const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
 const builtin = @import("builtin");
@@ -394,6 +395,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .routine) return self.routineRows(p, &ctx);
                 if (p.series == .subscripts) return self.subscriptRows(p, &ctx);
                 if (p.series == .set_function) return self.setFunctionRows(p, &ctx);
+                if (p.series == .json_set) return self.jsonSetRows(p, &ctx);
                 if (p.series == .transition) return self.transitionRows(p);
                 if (p.series == .none) {
                     const at = try self.cells(p.width);
@@ -430,7 +432,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
@@ -704,6 +706,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .srf_unnest => unnestSetRows(ctx, n, sink),
                     .srf_subscripts => subscriptSetRows(ctx, n, sink),
                     .srf_expandarray => expandArraySetRows(ctx, n, sink),
+                    .json_set_call => json_sets.Rows(config, E).selectRows(ctx, n, sink),
                     else => error.UnsupportedStatement,
                 };
             }
@@ -859,6 +862,30 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 var producer: Emit = .{ .query = self, .list = &rows, .plan = p };
                 try setRows(ctx, p.function, .{ .context = &producer, .row = Emit.row });
+                return self.finish(p, rows);
+            }
+
+            /// JSON set-returning functions in FROM (B11 wave 7, functions
+            /// lane, json_sets.sig): each row's cells go to the workspace as
+            /// they are produced; ORDINALITY numbers them from 1.
+            fn jsonSetRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const Emit = struct {
+                    query: *Query,
+                    list: *List,
+                    plan: *const B.Plan,
+                    fn row(raw: *anyopaque, values: []const V.Cell) Error!bool {
+                        const state: *@This() = @ptrCast(@alignCast(raw));
+                        const at = try state.query.cells(state.plan.width);
+                        for (values, 0..) |cell, index| state.query.work.cells[at + index] = cell;
+                        if (state.plan.ordinality) state.query.work.cells[at + values.len] = .{ .integer = @as(i64, state.list.count) + 1 };
+                        try state.query.push(state.list, at);
+                        return true;
+                    }
+                };
+                var producer: Emit = .{ .query = self, .list = &rows, .plan = p };
+                const columns = p.count - @intFromBool(p.ordinality);
+                try json_sets.Rows(config, E).produce(ctx, &self.pool.nodes[p.function], .{ .tys = p.tys[0..columns], .typmods = p.typmods[0..columns], .names = p.names[0..columns] }, .{ .context = &producer, .row = Emit.row });
                 return self.finish(p, rows);
             }
 

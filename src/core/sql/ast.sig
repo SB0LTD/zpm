@@ -260,7 +260,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // sha*, encode, decode, format, make_interval, random, gen_random_uuid,
     // ... `integer` holds a functions_builtin.Fn (bits 0-7) and flags; the
     // member is the function's pg_proc.provolatile.
-    builtin_immutable, builtin_stable, builtin_volatile };
+    builtin_immutable, builtin_stable, builtin_volatile,
+    // JSON set-returning functions and string_to_table (B11 wave 7,
+    // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
+    json_set_call };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -435,7 +438,7 @@ pub fn strictFunction(func: Func) bool {
 /// Set-returning built-ins (wave 4 text-json): bound only as a FROM item
 /// or inside one target of a select list.
 pub fn setFunction(func: Func) bool {
-    return func == .regexp_matches or func == .regexp_split_to_table or func == .jsonb_path_query;
+    return func == .regexp_matches or func == .regexp_split_to_table or func == .jsonb_path_query or func == .json_set_call;
 }
 
 /// A set-returning call a select list expands (ProjectSet): the built-ins,

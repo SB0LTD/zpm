@@ -4421,6 +4421,16 @@ pub fn Parser(comptime config: types.Config) type {
                 var last: u16 = none;
                 while (true) {
                     const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias() });
+                    // `name type` is a column definition list entry of a
+                    // function returning record (B11 wave 7, functions
+                    // lane: jsonb_to_record): `boolean` marks it, the type
+                    // is in cast_type / typmod.
+                    if (item.function != none and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                        const spec = try self.typeName();
+                        self.pool.nodes[node].cast_type = spec.ty;
+                        self.pool.nodes[node].typmod = spec.typmod;
+                        self.pool.nodes[node].boolean = true;
+                    }
                     if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
                     last = node;
                     if (!try self.takeSymbol(.comma)) break;
@@ -5386,6 +5396,8 @@ pub fn Parser(comptime config: types.Config) type {
             // Set-returning built-ins expand on the general engine (wave 4).
             if (!name.quoted and (types.keyword(raw_name, "regexp_matches") or types.keyword(raw_name, "regexp_split_to_table") or
                 types.keyword(raw_name, "jsonb_path_query") or types.keyword(raw_name, "jsonb_path_query_tz"))) self.pool.complex = true;
+            // JSON set-returning functions, string_to_table (B11 wave 7).
+            if (!name.quoted and @import("json_sets.sig").lookupKeyword(raw_name)) self.pool.complex = true;
             var call: ast.Node = .{ .kind = .function, .name = name };
             if (self.tokens.dialect == .tds and !name.quoted and types.keyword(raw_name, "isnull")) {
                 self.last_native_syntax = name.span.start;
@@ -6713,7 +6725,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = identText(self.source, n.name, &buf) orelse continue;
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
-                    types.same(name, "_pg_expandarray")) return true;
+                    types.same(name, "_pg_expandarray") or @import("json_sets.sig").lookup(name) != null) return true;
             }
             return false;
         }
