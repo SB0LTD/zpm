@@ -8484,8 +8484,11 @@ pub fn Binder(comptime config: types.Config) type {
             const base = context.node(n.a);
             if (base.ty != .record) return error.WrongObjectType;
             if (base.kind == .row_constructor) try anonymousFields(context, n.a);
-            const wanted = toName(context, n.name);
-            const field = (try recordField(context, scope, n.a, wanted.slice(), 0)) orelse return error.ColumnNotFound;
+            // An expanded `variable.*` field has no name: its position.
+            const field = if (n.name.len == 0)
+                (try recordField(context, scope, n.a, null, @intCast(n.integer))) orelse return error.ColumnNotFound
+            else
+                (try recordField(context, scope, n.a, toName(context, n.name).slice(), 0)) orelse return error.ColumnNotFound;
             n.integer = @intCast(field.index);
             n.ty = field.ty;
             n.typmod = field.typmod;
@@ -8541,6 +8544,98 @@ pub fn Binder(comptime config: types.Config) type {
             const selected = try context.pool.add(.{ .kind = .field_select, .a = n.a, .integer = @intCast(index), .ty = field.ty, .typmod = field.typmod, .constant = isConstant(context, n.a) });
             try context.pool.raise(selected, n.a);
             return selected;
+        }
+
+        /// `variable.*` (B11 wave 6, routines lane): the fields of a
+        /// PL/pgSQL row-typed variable, or a trigger's NEW / OLD columns.
+        const VariableStar = struct {
+            /// The bound composite variable; none for NEW / OLD.
+            base: u16 = none,
+            /// 1 NEW, 2 OLD.
+            record: u8 = 0,
+            count: usize = 0,
+        };
+
+        /// The `variable.*` a qualified star `n` denotes when its
+        /// qualifier names no FROM item but a routine variable. A `record`
+        /// variable is 42809 (PostgreSQL passes it as an unregistered
+        /// record type); a scalar one is null, left to the FROM items
+        /// (42P01, PostgreSQL's missing FROM-clause entry).
+        noinline fn variableStar(context: *const Context, scope: ?*const Scope, n: *const ast.Node) Error!?VariableStar {
+            if (context.dialect != .postgres) return null;
+            const variables = context.variables orelse return null;
+            if (!variables.covers(context.pool, n)) return null;
+            const qualifier = toName(context, n.qualifier);
+            if (scope) |s| if (relationNamed(s, qualifier.slice())) return null;
+            const record: u8 = if (types.same(qualifier.slice(), "new")) 1 else if (types.same(qualifier.slice(), "old")) 2 else 0;
+            if (record != 0) if (variables.record_table) |table| return .{ .record = record, .count = table.column_count };
+            const index = variables.find(qualifier.slice()) orelse return null;
+            const item = &variables.items[index];
+            if (item.ty != .record) return null;
+            if (item.typmod <= 0) return error.WrongObjectType;
+            const base = try context.pool.add(.{});
+            bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
+            var count: usize = 0;
+            while (try recordField(context, scope, base, null, count)) |_| count += 1;
+            return .{ .base = base, .count = count };
+        }
+
+        /// Field `index` of a `variable.*`, bound.
+        fn variableStarItem(context: *const Context, star: VariableStar, index: usize) Error!u16 {
+            const item = try context.pool.add(.{});
+            if (star.base == none) {
+                const column = &context.variables.?.record_table.?.columns[index];
+                bindVariableNode(context.node(item), star.record, 0, @intCast(index), types.typeOfData(column.data_type), column.typmod);
+                return item;
+            }
+            const field = (try recordField(context, null, star.base, null, index)) orelse return error.ColumnNotFound;
+            context.node(item).* = .{ .kind = .field_select, .a = star.base, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod };
+            try context.pool.raise(item, star.base);
+            return item;
+        }
+
+        /// The output name of field `index` of a `variable.*`.
+        fn variableStarName(context: *const Context, star: VariableStar, index: usize) Error!V.Name {
+            if (star.base == none) return context.variables.?.record_table.?.columns[index].name;
+            const field = (try recordField(context, null, star.base, null, index)) orelse return error.ColumnNotFound;
+            return literalName(field.name);
+        }
+
+        /// A select list's `variable.*`: one output column per field.
+        noinline fn addVariableStar(context: *const Context, p: *Plan, star: VariableStar) Error!void {
+            for (0..star.count) |index| try addTarget(context, p, try variableStarItem(context, star, index), try variableStarName(context, star, index));
+        }
+
+        /// INSERT ... VALUES rows: each `variable.*` item becomes the
+        /// variable's fields (PostgreSQL expands it in a VALUES list).
+        noinline fn variableValueStars(context: *const Context, rows: u16) Error!void {
+            if (context.variables == null) return;
+            var row = rows;
+            while (row != none) : (row = context.node(row).next) {
+                var link: *u16 = &context.node(row).b;
+                var count: usize = 0;
+                while (link.* != none) {
+                    const current = context.node(link.*);
+                    if (current.kind == .column and current.star and current.qualifier.len != 0) {
+                        if (try variableStar(context, null, current)) |star| {
+                            const next = current.next;
+                            for (0..star.count) |index| {
+                                // PostgreSQL: more expressions than target columns.
+                                if (count == config.columns) return error.Syntax;
+                                const item = try variableStarItem(context, star, index);
+                                link.* = item;
+                                link = &context.node(item).next;
+                                count += 1;
+                            }
+                            link.* = next;
+                            continue;
+                        }
+                    }
+                    count += 1;
+                    link = &current.next;
+                }
+                context.node(row).integer = @intCast(count);
+            }
         }
 
         /// The output name of an expanded field.
@@ -11920,6 +12015,10 @@ pub fn Binder(comptime config: types.Config) type {
             while(window_def!=none) : (window_def=context.pool.windows[window_def].next) try typeWindowSpec(context,&scope,&context.pool.windows[window_def]);
             for (q.targets[0..q.count]) |*target| {
                 if (target.star) {
+                    if (target.expr != none) if (try variableStar(context, &scope, context.node(target.expr))) |star| {
+                        try addVariableStar(context, p, star);
+                        continue;
+                    };
                     try expandStar(context, &scope, q, p, target);
                     continue;
                 }
@@ -12952,6 +13051,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var mapping: [config.columns]usize = @splat(0);
                     var mapped: [config.columns]bool = @splat(false);
                     var count: usize = 0;
+                    if (insert.source == .values) try variableValueStars(context, insert.rows);
                     if (insert.explicit_columns) {
                         for (insert.columns[0..insert.column_count]) |ident| {
                             const column = try columnIndex(context, entry, ident);

@@ -756,6 +756,41 @@ fn section_rules() !void {
     });
 }
 
+fn section_var_star() !void {
+    try reset();
+    try steps(0, &.{
+        .{ "CREATE TABLE t (id int primary key, v text)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE t2 (id int, v text)", "C:CREATE TABLE" },
+        .{ "CREATE TABLE log2 (id int, v text)", "C:CREATE TABLE" },
+        .{ "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO log2 SELECT NEW.*;\n  INSERT INTO log2 VALUES (NEW.*);\n  RETURN NEW;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "CREATE TRIGGER tb AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()", "C:CREATE TRIGGER" },
+        .{ "INSERT INTO t VALUES (1,'a'),(2,'b')", "C:INSERT 0 2" },
+        .{ "SELECT * FROM log2 ORDER BY id", "T:id/23,v/25;1|a;1|a;2|b;2|b C:SELECT 4" },
+        .{ "CREATE FUNCTION s2() RETURNS int LANGUAGE plpgsql AS $$\nDECLARE r t;\nBEGIN\n  FOR r IN SELECT * FROM t ORDER BY id LOOP\n    INSERT INTO t2 VALUES (r.*);\n    INSERT INTO t2 SELECT r.*;\n    INSERT INTO t2 VALUES (r.id + 10, r.v), (r.*);\n  END LOOP;\n  RETURN (SELECT count(*) FROM t2);\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s2()", "T:s2/23;8 C:SELECT 1" },
+        .{ "SELECT * FROM t2 ORDER BY id, v", "T:id/23,v/25;1|a;1|a;1|a;2|b;2|b;2|b;11|a;12|b C:SELECT 8" },
+        .{ "CREATE FUNCTION s4() RETURNS SETOF t LANGUAGE plpgsql AS $$\nDECLARE r t;\nBEGIN\n  FOR r IN SELECT * FROM t ORDER BY id LOOP\n    RETURN QUERY SELECT r.*;\n    RETURN QUERY SELECT r.* FROM t WHERE t.id = r.id;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM s4()", "T:id/23,v/25;1|a;1|a;2|b;2|b C:SELECT 4" },
+        .{ "CREATE FUNCTION s5() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r t; x int; y text;\nBEGIN\n  SELECT * INTO r FROM t WHERE id = 2;\n  SELECT r.* INTO x, y;\n  RETURN x || y;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s5()", "T:s5/25;2b C:SELECT 1" },
+        .{ "CREATE FUNCTION s6() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r t; x int; y text;\nBEGIN\n  SELECT r.* INTO x, y;\n  RETURN coalesce(x::text, 'n') || coalesce(y, 'n');\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s6()", "T:s6/25;nn C:SELECT 1" },
+        .{ "CREATE FUNCTION s7() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE i int := 3; x int;\nBEGIN\n  SELECT i.* INTO x;\n  RETURN x;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s7()", "E:42P01" },
+        .{ "CREATE FUNCTION s9() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r t; q text;\nBEGIN\n  r := ROW(8, 'k');\n  PERFORM r.*;\n  SELECT string_agg(u::text, ';') INTO q FROM (SELECT r.*, r.id + 1 AS n) u;\n  RETURN q;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s9()", "T:s9/25;(8,k,9) C:SELECT 1" },
+        .{ "CREATE FUNCTION s10() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  SELECT * INTO r FROM t WHERE id = 1;\n  INSERT INTO t2 VALUES (r.*);\n  RETURN 'x';\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s10()", "E:42809" },
+        .{ "DO $$ DECLARE r t; BEGIN SELECT * INTO r FROM t WHERE id = 1; PERFORM r.*; END $$", "C:DO" },
+        .{ "CREATE FUNCTION s1() RETURNS SETOF t LANGUAGE plpgsql AS $$\nDECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM t ORDER BY id LOOP\n    RETURN QUERY SELECT r.*;\n  END LOOP;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT * FROM s1()", "E:42809" },
+        .{ "CREATE FUNCTION s3r() RETURNS text LANGUAGE plpgsql AS $$\nDECLARE r record; x int; y text;\nBEGIN\n  SELECT * INTO r FROM t WHERE id = 2;\n  SELECT r.* INTO x, y;\n  RETURN x || y;\nEND $$", "C:CREATE FUNCTION" },
+        .{ "SELECT s3r()", "E:42809" },
+        .{ "SELECT t.*", "E:42P01" },
+        .{ "SELECT *", "E:42601" },
+    });
+}
+
 // GENERATED-END
 
 pub fn main() !void {
@@ -771,6 +806,7 @@ pub fn main() !void {
     try section_schema_create();
     try section_alter_view();
     try section_rules();
+    try section_var_star();
     try check(replayed != 0);
     std.debug.print("plpgsql contract: {d} assertions, {d} records replayed\n", .{ assertions, replayed });
 }

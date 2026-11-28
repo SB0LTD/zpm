@@ -3540,6 +3540,22 @@ pub fn Routines(comptime config: types.Config) type {
                     return null;
                 }
 
+                /// Whether `span` has a top-level `name.*` (a select list's
+                /// expansion: PERFORM runs it as a query, B11 wave 6).
+                fn qualifiedStar(source: []const u8, span: Span) bool {
+                    var cursor = Cursor.init(source[0..span.end], span.start) catch return false;
+                    var depth: usize = 0;
+                    var dot = false;
+                    while (!cursor.atEnd()) {
+                        if (cursor.symbol(.lparen)) depth += 1;
+                        if (cursor.symbol(.rparen) and depth > 0) depth -= 1;
+                        if (depth == 0 and dot and cursor.symbol(.star)) return true;
+                        dot = cursor.symbol(.dot);
+                        cursor.advance() catch return false;
+                    }
+                    return false;
+                }
+
                 fn exitStatement(self: *Self, mode: Mode) Error!Signal {
                     const c = &self.cursor;
                     const leave = c.is("exit");
@@ -3893,7 +3909,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (text.len + 7 > buffer.len) return error.TextCapacity;
                     @memcpy(buffer[0..7], "SELECT ");
                     @memcpy(buffer[7..][0..text.len], text);
-                    if (findWord(self.source, span, "from") != null or findWord(self.source, span, "where") != null) {
+                    if (findWord(self.source, span, "from") != null or findWord(self.source, span, "where") != null or qualifiedStar(self.source, span)) {
                         if (mode == .skip) return .normal;
                         if (mode == .check) {
                             try self.host.routineCheckStatement(buffer[0 .. 7 + text.len]);

@@ -4051,9 +4051,9 @@ pub fn Parser(comptime config: types.Config) type {
                     target.expr = try self.expression();
                     const n = &self.pool.nodes[target.expr];
                     if (n.kind == .column and n.star) {
-                        // t.*
+                        // t.* (without FROM: a variable's fields, else
+                        // the binder's 42P01, as PostgreSQL)
                         target.star = true;
-                        star = true;
                         self.pool.complex = true;
                     } else {
                         if (self.mode == .standard and self.tokens.dialect == .postgres and !self.pool.complex and n.kind == .function) {
