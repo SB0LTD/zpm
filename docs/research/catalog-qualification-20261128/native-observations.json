@@ -1,0 +1,65 @@
+{
+  "parse_and_rollback": {
+    "metadata": {
+      "deployment": "owned native process",
+      "server_version": "PostgreSQL 18.3 on x86_64-windows, compiled by msvc-19.44.35222, 64-bit",
+      "server_version_num": "180003",
+      "data_path": "C:\\Just-Things\\Projects\\sb0\\.work\\dbmeter-wave6-20261128\\temp-parse-oracle\\postgres-2f9e14242f9a4600853f1d004aec74b4\\data",
+      "postgres_binary": "C:\\Just-Things\\Projects\\sb0\\dbMeter\\tools\\postgres18\\pgsql\\bin\\postgres.exe",
+      "postgres_sha256": "8fea7fea9884d26e47696c1294aa73b042eb51a178030f62b02a3151933f97c0",
+      "authentication": "loopback trust, isolated benchmark cluster"
+    },
+    "values": {
+      "prepare_status": 1,
+      "prepare_error": "",
+      "my_after_prepare": [
+        0
+      ],
+      "names_after_prepare": [],
+      "during": [
+        true
+      ],
+      "after": [
+        0
+      ],
+      "schemas_after": []
+    }
+  },
+  "serial_defaults": {
+    "metadata": {
+      "deployment": "owned native process",
+      "server_version": "PostgreSQL 18.3 on x86_64-windows, compiled by msvc-19.44.35222, 64-bit",
+      "server_version_num": "180003",
+      "data_path": "C:\\Just-Things\\Projects\\sb0\\.work\\dbmeter-wave6-20261128\\serial-oracle\\postgres-79a27789669147768ffa747adcc25980\\data",
+      "postgres_binary": "C:\\Just-Things\\Projects\\sb0\\dbMeter\\tools\\postgres18\\pgsql\\bin\\postgres.exe",
+      "postgres_sha256": "8fea7fea9884d26e47696c1294aa73b042eb51a178030f62b02a3151933f97c0",
+      "authentication": "loopback trust, isolated benchmark cluster"
+    },
+    "values": {
+      "visible": [
+        [
+          "nextval('serial_catalog_id_seq'::regclass)"
+        ],
+        [
+          "nextval('serial_catalog_ordinal_seq'::regclass)"
+        ]
+      ],
+      "empty_path": [
+        [
+          "nextval('public.serial_catalog_id_seq'::regclass)"
+        ],
+        [
+          "nextval('public.serial_catalog_ordinal_seq'::regclass)"
+        ]
+      ],
+      "quoted": [
+        [
+          "\"nextval\"('\"public\".\"serial_catalog_id_seq\"'::\"regclass\")"
+        ],
+        [
+          "\"nextval\"('\"public\".\"serial_catalog_ordinal_seq\"'::\"regclass\")"
+        ]
+      ]
+    }
+  }
+}
