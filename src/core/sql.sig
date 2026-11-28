@@ -18095,7 +18095,10 @@ pub fn Database(comptime config: Config) type {
 
         /// The session's temporary schema, claimed on first use (PostgreSQL's
         /// InitTempTableNamespace): SessionCapacity (54000) when every
-        /// Config.temp_sessions slot is held.
+        /// Config.temp_sessions slot is held. Every CREATE into pg_temp
+        /// (and a described one) claims here before binding: the place for
+        /// PostgreSQL's TEMPORARY privilege check on the database (42501),
+        /// which InitTempTableNamespace makes at the same point.
         fn claimTempNamespace(self: *Self) Error!u32 {
             const owned = self.ownTempNamespace();
             if (owned != 0) return owned;
@@ -18445,11 +18448,12 @@ pub fn Database(comptime config: Config) type {
             return self.tempLeadsPath(snap);
         }
 
-        /// Hands a NOTICE (state 00000) or WARNING (01xxx) to the settings
-        /// provider's warn hook; the text lives until the next statement.
+        /// Hands a NOTICE (state 00000, the provider's notice hook) or a
+        /// WARNING (any other state, its warn hook) to the client; the
+        /// text lives in notice_text until the next statement.
         fn raiseNotice(self: *Self, state: []const u8, parts: []const []const u8) void {
             const provider = self.settings_provider orelse return;
-            const warn = provider.warn orelse return;
+            const warn = (if (std.mem.eql(u8, state, "00000")) provider.notice else provider.warn) orelse return;
             var length: usize = 0;
             for (parts) |part| {
                 const n = @min(part.len, self.notice_text.len - length);
