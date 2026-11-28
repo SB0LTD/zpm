@@ -711,8 +711,41 @@ fn expressionCatalog() !void {
     try both("DROP TABLE lx");
 }
 
+/// Index elements with a COLLATE clause (collations lane: every supported
+/// collation orders by code point) are expression elements the key
+/// program orders: a WHERE or ORDER BY with the same collation walks them,
+/// one with the column's own collation does not, lower() follows the
+/// clause's C ctype, and UNIQUE ones are checked. Checked against native
+/// PostgreSQL 18.7.
+fn collatedElements() !void {
+    try both("CREATE TABLE cx (id INT PRIMARY KEY, name TEXT)");
+    try both("INSERT INTO cx VALUES (1, 'É'), (2, 'é'), (3, 'b'), (4, 'B'), (5, 'a'), (6, NULL), (7, 'Éa')");
+    try primary("CREATE INDEX cx_c ON cx (name COLLATE \"C\")");
+    try primary("CREATE INDEX cx_l ON cx (lower(name COLLATE \"C\"))");
+    for ([_][2][]const u8{
+        .{ "SELECT id FROM cx WHERE name COLLATE \"C\" = 'b' ORDER BY id", "3" },
+        .{ "SELECT id, name FROM cx ORDER BY name COLLATE \"C\", id LIMIT 3", "4|B;5|a;3|b" },
+        .{ "SELECT id FROM cx WHERE lower(name COLLATE \"C\") = 'É' ORDER BY id", "1" },
+        .{ "SELECT id FROM cx WHERE lower(name) = 'é' ORDER BY id", "1;2" },
+        .{ "SELECT id FROM cx WHERE lower(name COLLATE \"C\") > 'b' ORDER BY id", "1;2;7" },
+    }) |case| try expect(&with, case[0], case[1]);
+    try agreeIndexed("SELECT id FROM cx WHERE name COLLATE \"C\" = 'b'", true);
+    try agreeIndexed("SELECT id, name FROM cx ORDER BY name COLLATE \"C\" LIMIT 3", true);
+    try agreeIndexed("SELECT id FROM cx WHERE lower(name COLLATE \"C\") > 'b'", true);
+    try agreeIndexed("SELECT id FROM cx WHERE name = 'b'", false);
+    try agreeIndexed("SELECT id FROM cx WHERE lower(name) = 'é'", false);
+    try rejectsBoth("CREATE UNIQUE INDEX cx_u ON cx (lower(name COLLATE \"C\"))", error.PrimaryKeyViolation);
+    try both("CREATE UNIQUE INDEX cx_u2 ON cx (name COLLATE \"C\")");
+    try rejectsBoth("INSERT INTO cx VALUES (8, 'b')", error.PrimaryKeyViolation);
+    try valid(&with, "cx");
+    try valid(&replica, "cx");
+    try replicated("SELECT id, name FROM cx ORDER BY id");
+    try both("DROP TABLE cx");
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try collatedElements();
     try expressionCatalog();
     try uniqueExpressions();
     try alterFamilies();

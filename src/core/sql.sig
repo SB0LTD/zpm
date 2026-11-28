@@ -14244,7 +14244,7 @@ pub fn Database(comptime config: Config) type {
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
-            _ = try self.compileKeyPrograms(index, snap, true);
+            _ = try self.compileKeyPrograms(index, snap, .{});
             try self.assignConstraintOids(table, null);
             try C.assignDefaultOids(table.columns[0..table.column_count], &.{}, &.{}, &self.next_default_oid);
             // A foreign key to the table itself takes its OID now.
@@ -14585,7 +14585,10 @@ pub fn Database(comptime config: Config) type {
             // Expression elements bind against the new columns (ALTER
             // COLUMN TYPE re-binds them, wave 6) into each index's key
             // program before any tree is built.
-            _ = try self.compileKeyPrograms(index, snap, true);
+            var strictness: KeyStrictness = .{};
+            if (alter.command == .create_index and alter.extras.index_count != 0) strictness.created = alter.extras.index_count - 1;
+            for (alter.rewrites[0..alter.count], 0..) |id, column| strictness.retyped[column] = id != ast.none;
+            _ = try self.compileKeyPrograms(index, snap, strictness);
             // A unique index over expressions needs their values at every
             // write: one outside the key-program subset is 0A000.
             for (copy.indexes[0..copy.index_count]) |*created| {
@@ -24711,6 +24714,10 @@ pub fn Database(comptime config: Config) type {
             self.replayKeyPrograms(index);
         }
 
+        /// Which key-program binding errors a statement reports (wave 6):
+        /// see compileKeyPrograms. Replay reports none.
+        const KeyStrictness = struct { replay: bool = false, created: ?usize = null, retyped: [config.columns]bool = @splat(false) };
+
         /// Replay (B11 wave 6): a logged definition carries expression
         /// texts, not key programs; compile them as the primary did and
         /// rebuild the slot's trees in that order. An expression that does
@@ -24718,22 +24725,25 @@ pub fn Database(comptime config: Config) type {
         /// it), never the record unapplied.
         fn replayKeyPrograms(self: *Self, index: usize) void {
             self.workspace.nodes.reset();
-            const changed = self.compileKeyPrograms(index, storage.committed_view, false) catch false;
+            const changed = self.compileKeyPrograms(index, storage.committed_view, .{ .replay = true }) catch false;
             self.workspace.nodes.reset();
             if (changed) S.rebuildSecondary(&self.tables[index]);
         }
 
         /// Compiles the expression elements of every ordered index of table
         /// slot `table_index` into its key program (B11 wave 6,
-        /// index_key.sig), bound against the slot's current columns.
-        /// `strict` (CREATE / ALTER) reports a binding error, as
-        /// PostgreSQL's re-parse of an index definition does; otherwise the
-        /// index keeps no program. True when any index has or had one (its
-        /// trees must be built in the new order).
-        noinline fn compileKeyPrograms(self: *Self, table_index: usize, snap: Snapshot, strict: bool) Error!bool {
+        /// index_key.sig), bound against the slot's current columns. A
+        /// binding error is reported for the index CREATE INDEX creates,
+        /// for an index over a column ALTER COLUMN TYPE retypes (PostgreSQL
+        /// re-parses exactly those definitions) and for a unique index
+        /// (its values must be computed at every write); any other index
+        /// keeps no program and stays unordered by its expressions. True
+        /// when any index has or had one (its trees must be built in the
+        /// new order).
+        noinline fn compileKeyPrograms(self: *Self, table_index: usize, snap: Snapshot, strictness: KeyStrictness) Error!bool {
             const table = &self.tables[table_index];
             var changed = false;
-            for (table.indexes[0..table.index_count]) |*index| {
+            for (table.indexes[0..table.index_count], 0..) |*index, which| {
                 const before = index.program.ready();
                 index.program = .{};
                 defer changed = changed or before or index.program.ready();
@@ -24742,7 +24752,11 @@ pub fn Database(comptime config: Config) type {
                 var sources: [config.columns][]const u8 = undefined;
                 var roots: [config.columns]u16 = undefined;
                 const count = B.bindKeyExpressions(&context, table_index, index, &sources, &roots) catch |err| {
-                    if (strict) return err;
+                    if (!strictness.replay) {
+                        if (index.unique or strictness.created == which) return err;
+                        const used = B.keyExpressionColumns(&context, index, table.columns[0..table.column_count]);
+                        for (used, strictness.retyped) |uses, retyped| if (uses and retyped) return err;
+                    }
                     continue;
                 };
                 _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);

@@ -7722,6 +7722,20 @@ pub fn Binder(comptime config: types.Config) type {
             };
         }
 
+        /// The columns (of `columns`, by name) the expression elements of
+        /// `index` reference; an element that does not parse references
+        /// none (wave 6 planner: which definitions ALTER COLUMN TYPE
+        /// re-binds).
+        pub fn keyExpressionColumns(context: *const Context, index: *const S.Index, columns: []const V.Column) [config.columns]bool {
+            var used: [config.columns]bool = @splat(false);
+            var parts = std_split(index.expressions.slice());
+            while (parts.next()) |part| {
+                const seen = textColumns(context, part, columns) catch continue;
+                for (&used, seen) |*flag, hit| flag.* = flag.* or hit;
+            }
+            return used;
+        }
+
         fn bindIndexText(context: *const Context, text: []const u8, table: usize, predicate: bool) Error!u16 {
             var sub = context.*;
             sub.source = text;

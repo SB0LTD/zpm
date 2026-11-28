@@ -10,14 +10,16 @@
 //! The program covers an immutable subset whose every operation calls the
 //! same kernel the expression evaluator (expr.sig) calls, so a program
 //! value equals the evaluator's value of the same bound expression:
-//! - column references of the indexed table;
+//! - column references of the indexed table (with a COLLATE clause too:
+//!   every supported collation orders by code point, collation.sig);
 //! - integer, boolean, NULL and text constants;
 //! - casts among int2, int4, int8, numeric, text, varchar and bpchar
 //!   (Io.cast; none of them reads a session setting);
 //! - unary minus and + - * / % over integers and numeric (expr.arithmetic,
 //!   Io.arithmetic, Io.negate);
 //! - `||` of text with text or integers (Io.appendCell);
-//! - lower() and upper() (functions_string.mapCase);
+//! - lower() and upper() under their input collation's ctype
+//!   (functions_string.mapCaseCtype);
 //! - COALESCE, evaluated lazily as the evaluator does.
 //! An expression outside it compiles to no program: the index then keeps
 //! expression elements out of its order, as before this lane, and the
@@ -173,7 +175,8 @@ pub fn Keys(comptime config: types.Config) type {
                             };
                             var result: V.Text = .{};
                             var out: strings.Out = .{ .bytes = &result.bytes };
-                            try strings.mapCase(input, if (op.tag == .lower) .lower else .upper, &out, null);
+                            // arg 1: the input collation's C ctype (ASCII only).
+                            try strings.mapCaseCtype(input, if (op.tag == .lower) .lower else .upper, op.arg == 1, &out, null);
                             result.len = out.len;
                             value.* = .{ .text = result };
                         }
@@ -310,8 +313,16 @@ pub fn Keys(comptime config: types.Config) type {
                             .text, .varchar, .bpchar => {},
                             else => return false,
                         }
+                        // The ctype of the input collation (collations lane):
+                        // C maps ASCII only; conflicting ones raise 42P22 when
+                        // the evaluator runs, so they compile to no program.
+                        const ascii = switch (n.input_ctype) {
+                            .utf8 => false,
+                            .c => true,
+                            .indeterminate => return false,
+                        };
                         if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
-                        return self.push(.{ .tag = tag, .ty = .text });
+                        return self.push(.{ .tag = tag, .ty = .text, .arg = @intFromBool(ascii) });
                     },
                     .coalesce => {
                         if (!keyType(n.ty)) return false;
