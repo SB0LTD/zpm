@@ -300,6 +300,11 @@ Still open:
 - procost is not stored.
 - UNIQUE ... INCLUDE is 42601.
 - regrole is not implemented.
+- Rule actions: a single INSERT ... VALUES is deparsed. UPDATE and DELETE
+  actions, multi-action rules and polymorphic operators (text || integer,
+  PostgreSQL's anytextcat) keep their stored text.
+- A MATCH FULL mixed-NULL violation is 23503 without PostgreSQL's DETAIL
+  line.
 
 **Durability.** MATCH FULL is change-log constraint flag bit 5 (foreign keys
 only). It is written with definition version 7 (not_valid_format_version),
