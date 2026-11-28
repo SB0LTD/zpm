@@ -412,10 +412,15 @@ const pg_views_columns = [_]ViewColumn{ col("schemaname", .name), col("viewname"
 const pg_matviews_columns = [_]ViewColumn{ col("schemaname", .name), col("matviewname", .name), col("matviewowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("ispopulated", .boolean), col("definition", .text) };
 const pg_inherits_columns = [_]ViewColumn{ col("inhrelid", .oid), col("inhparent", .oid), col("inhseqno", .int4), col("inhdetachpending", .boolean) };
 const pg_proc_columns = [_]ViewColumn{
-    col("oid", .oid), col("proname", .name), col("pronamespace", .oid), col("prokind", .pg_internal_char), col("prolang", .oid), col("provolatile", .pg_internal_char), col("proisstrict", .boolean), col("pronargs", .int2), col("prorettype", .oid), col("proargtypes", .text), col("prosrc", .text), col("proowner", .oid), col("proacl", types.arrayType(.aclitem).?),
+    col("oid", .oid), col("proname", .name), col("pronamespace", .oid), col("prokind", .pg_internal_char), col("prolang", .oid), col("provolatile", .pg_internal_char), col("proisstrict", .boolean), col("pronargs", .int2), col("prorettype", .oid), oidvector("proargtypes"), col("prosrc", .text), col("proowner", .oid), col("proacl", types.arrayType(.aclitem).?),
     col("proretset", .boolean), col("probin", .text), col("prosecdef", .boolean), col("proconfig", types.arrayType(.text).?),
     col("procost", .float4), col("prorows", .float4), col("proleakproof", .boolean), col("protrftypes", types.arrayType(.oid).?),
     col("proparallel", .pg_internal_char), col("prosupport", .regproc),
+    // The parameter list in full (B11 wave 6, catalog lane): proargtypes
+    // above is an oidvector.
+    col("provariadic", .oid), col("pronargdefaults", .int2), col("proallargtypes", types.arrayType(.oid).?),
+    col("proargmodes", types.arrayType(.pg_internal_char).?), col("proargnames", types.arrayType(.text).?),
+    nodeTree("proargdefaults"), nodeTree("prosqlbody"),
 };
 const pg_init_privs_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid", .oid), col("objsubid", .int4), col("privtype", .pg_internal_char), col("initprivs", types.arrayType(.aclitem).?) };
 const pg_default_acl_columns = [_]ViewColumn{

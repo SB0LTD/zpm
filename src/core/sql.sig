@@ -25068,18 +25068,80 @@ pub fn Database(comptime config: Config) type {
 
         /// pg_proc, pg_trigger, pg_rewrite and pg_rules rows.
         fn procRow(sink: *X.RowSink, base: *const [13]Cell) Error!void {
-            return procRowWith(sink, base, false, false, .null_value);
+            return procRowWith(sink, base, false, false, .null_value, null);
+        }
+
+        /// An array cell of `element` values.
+        fn arrayCell(element: DataType, values: []const Cell, out: *V.Text) Error!Cell {
+            var shape: array_module.Shape = .{ .element = element, .ndim = 1 };
+            shape.dims[0] = @intCast(values.len);
+            var writer = try V.Arrays.Writer.begin(out, &shape);
+            for (values) |*value| try writer.append(value);
+            return .{ .array = out.* };
+        }
+
+        /// proallargtypes / proargmodes / proargnames / provariadic of a
+        /// user routine, in declaration order (NULL when every parameter
+        /// is an unnamed or plain IN one, as in PostgreSQL).
+        const ProcParameters = struct { all_types: Cell = .null_value, modes: Cell = .null_value, names: Cell = .null_value, variadic: u32 = 0, defaults: u8 = 0 };
+
+        noinline fn procParameters(routine: *const RC.Routine, types_text: *V.Text, modes_text: *V.Text, names_text: *V.Text) Error!ProcParameters {
+            var out: ProcParameters = .{ .defaults = @intCast(routine.default_count) };
+            const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
+            var type_cells: [2 * config.routine_args]Cell = undefined;
+            var mode_cells: [2 * config.routine_args]Cell = undefined;
+            var name_cells: [2 * config.routine_args]Cell = undefined;
+            var input: usize = 0;
+            var output: usize = 0;
+            var named = false;
+            for (0..declared) |position| {
+                const mode: u8 = if (routine.param_count != 0) routine.param_modes[position] else 'i';
+                const is_input = mode != 'o' and mode != 't';
+                const oid = if (is_input) routine.arg_oids[input] else routine.out_oids[output];
+                const name = if (is_input) routine.arg_names[input].slice() else routine.out_names[output].slice();
+                if (mode == 'v') out.variadic = if (types.typeFromOid(oid)) |data_type| (if (types.elementData(data_type)) |element| types.typeOid(element) else 0) else 0;
+                type_cells[position] = intCell(oid);
+                mode_cells[position] = .{ .pg_internal_char = mode };
+                name_cells[position] = try E.textCell(name);
+                named = named or name.len != 0;
+                if (is_input) input += 1;
+                if (mode == 'o' or mode == 'b' or mode == 't') output += 1;
+            }
+            if (routine.param_count != 0) {
+                out.all_types = try arrayCell(.oid, type_cells[0..declared], types_text);
+                out.modes = try arrayCell(.pg_internal_char, mode_cells[0..declared], modes_text);
+            }
+            if (named) out.names = try arrayCell(.text, name_cells[0..declared], names_text);
+            return out;
         }
 
         /// A user routine's row also reports RETURNS SETOF (proretset,
         /// prorows 1000), SECURITY DEFINER (B11 wave 4) and its SET clauses
         /// (proconfig, wave 5).
-        fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell) Error!void {
-            var cells: [23]Cell = undefined;
+        noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine) Error!void {
+            var cells: [30]Cell = undefined;
             @memcpy(cells[0..13], base);
+            // proargtypes: the space-separated OIDs as an oidvector.
+            var oids: [config.routine_args + 8]i64 = undefined;
+            var count: usize = 0;
+            var words = std.mem.tokenizeScalar(u8, base[9].text.slice(), ' ');
+            while (words.next()) |word| {
+                if (count == oids.len) return error.InvalidChangeRecord;
+                oids[count] = std.fmt.parseInt(u32, word, 10) catch return error.InvalidChangeRecord;
+                count += 1;
+            }
+            var argtypes: V.Text = .{};
+            cells[9] = try vectorCell(.oid, oids[0..count], &argtypes);
+            var all_types: V.Text = .{};
+            var modes: V.Text = .{};
+            var names: V.Text = .{};
+            const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            var reference: [48]u8 = undefined;
+            cells[23..30].* = .{ intCell(parameters.variadic), intCell(parameters.defaults), parameters.all_types, parameters.modes, parameters.names,
+                if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", routine.?.oid)) else .null_value, .null_value };
             // Built-in routines return one value, run as invoker, have no
             // per-routine settings, transforms or planner support callback.
-            cells[13..].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
+            cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
                 .{ .float4 = if (retset) 1000 else 0 }, boolCell(false), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
@@ -25152,7 +25214,7 @@ pub fn Database(comptime config: Config) type {
                         }
                         const language = if (routine.language == 0) catalog_module.sql_language_oid else catalog_module.plpgsql_language_oid;
                         const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                        try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value);
+                        try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
                     }
                 },
                 .pg_trigger => for (&self.objects.triggers) |*trigger| {
