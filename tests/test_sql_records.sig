@@ -458,9 +458,9 @@ fn nestedRecords() !void {
     try expect("SELECT ROW(ROW(ROW(ROW(ROW(ROW(ROW(ROW(1)))))))) ", "(\"(\"\"(\"\"\"\"(\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(1)\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\")\"\"\"\")\"\")\")");
     try expect("SELECT ROW(ROW(ROW(ROW(ROW(ROW(ROW(1)))))))", "(\"(\"\"(\"\"\"\"(\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"(1)\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\")\"\"\"\"\"\"\"\")\"\"\"\")\"\")\")");
     try fails("SELECT ROW(ROW(1,NULL),3) = ROW(ROW(1,NULL),3)", error.UndefinedFunction);
-    // PostgreSQL 18.7 answers t; kept 0A000 until the pinned row
-    // membership oracle (test_sql_row_membership) is re-recorded.
-    try fails("SELECT ROW(1, ROW(2,3)) IN (ROW(1, ROW(2,3)), ROW(0, ROW(0,0)))", error.UnsupportedStatement);
+    // A nested row in a row IN list compares as records (checked against
+    // native PostgreSQL 18.7; membership oracle re-recorded).
+    try expect("SELECT ROW(1, ROW(2,3)) IN (ROW(1, ROW(2,3)), ROW(0, ROW(0,0)))", "t");
     try expect("SELECT ROW(1, ROW(2,3)) IS DISTINCT FROM ROW(1, ROW(2,NULL::int))", "t");
     try expect("SELECT ROW(ROW(1,2)) BETWEEN ROW(ROW(0,0)) AND ROW(ROW(5,5))", "t");
     try run("CREATE FUNCTION nc5g() RETURNS TEXT LANGUAGE plpgsql AS $$DECLARE r record; BEGIN SELECT ROW(7,'w')::npt AS q INTO r; RETURN (r.q).y; END$$");

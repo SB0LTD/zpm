@@ -121,7 +121,7 @@ class AuditTests(unittest.TestCase):
         report = json.loads((root / 'membership_oracle.json').read_text(encoding='utf8'))
         self.assertEqual(report['failures'], [])
         self.assertEqual(report['matrix_queries'], 2916)
-        self.assertEqual(report['extra_probes'], 41)
+        self.assertEqual(report['extra_probes'], 42)
         for key, path in [('contract_sha256', root.parent / 'test_sql_row_membership.sig'),
                           ('oracle_script_sha256', root / 'verify_membership_oracle.py')]:
             self.assertEqual(report[key], hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest())
@@ -158,7 +158,9 @@ class AuditTests(unittest.TestCase):
             count += 1
         self.assertEqual(count, 4160)
         self.assertEqual(f'{digest:x}', report['matrix_fnv64'])
-        self.assertTrue(report['unsupported_examples'])
+        # Nested records are supported since B11 wave 6 (records lane), so the
+        # constructor-predicate contract has no unsupported examples left.
+        self.assertEqual(report['unsupported_examples'], [])
 
     def test_quantified_oracle_identity(self):
         root = Path(__file__).parent

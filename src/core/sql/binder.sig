@@ -5562,13 +5562,6 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindRowIn(context: *const Context, scope: *const Scope, id: u16) Error!void {
             const n = context.node(id);
             const original = n.a;
-            // A nested row in a row IN list stays 0A000 until the pinned
-            // membership oracle is re-recorded (records lane; PostgreSQL
-            // compares the pair as records).
-            var nested = context.node(original).b;
-            while (nested != none) : (nested = context.node(nested).next) {
-                if (context.node(nested).kind == .row_constructor) return error.UnsupportedStatement;
-            }
             try bindRowFields(context, scope, original);
             var item = n.b;
             var head: u16 = none;
