@@ -6524,16 +6524,16 @@ pub fn Exec(comptime config: types.Config) type {
         /// Walks one span, appending the visible versions WHERE keeps. A
         /// backward walk restores heap order within runs of equal keys (a
         /// stable sort's tie order); `stop` ends at LIMIT rows.
-        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
-            const which: usize = query.index.which;
-            const backward = query.index.backward;
+        fn walkSpan(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, found: *usize, stop: u64, session: *const value_module.Session, stats: *ReadStats) Error!void {
+            const which: usize = path.which;
+            const backward = path.backward;
             var scan = S.indexScan(table, which, span, backward);
             var run_start = found.*;
             while (S.scanNext(table, which, &scan)) |version| {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
                 if (backward and found.* != run_start and !S.sameIndexKey(table, which, indices[found.* - 1], version)) {
                     reverseRun(indices[run_start..found.*]);
                     if (found.* >= stop) return;
@@ -6583,8 +6583,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Equality through a hash index: the chain's visible versions
         /// WHERE keeps, in heap order.
-        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
-            const which: usize = query.index.which;
+        fn hashCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, which: usize, where: u16, snap: storage.Snapshot, span: *const S.Span, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!usize {
             var cells: [config.columns]V.Cell = @splat(.null_value);
             cells[table.indexes[which].keys[0]] = span.cells[0];
             var scan = S.hashScan(table, which, &cells);
@@ -6593,7 +6592,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try session.checkpoint();
                 stats.index_entries += 1;
                 if (S.visibleAt(table, table.versions[version].rowSlot(), snap) != version) continue;
-                if (!try keep(ctx, query.where, S.borrowVersionRow(table, version, row_scratch))) continue;
+                if (!try keep(ctx, where, S.borrowVersionRow(table, version, row_scratch))) continue;
                 if (found == indices.len) return error.WorkspaceCapacity;
                 indices[found] = version;
                 found += 1;
@@ -6606,7 +6605,33 @@ pub fn Exec(comptime config: types.Config) type {
         /// ORDER BY, else in heap order (a scan's order). Null when a bound
         /// cannot be evaluated: the caller scans, as without the index.
         fn indexCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, locking: bool, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
-            const path = &query.index;
+            // Only an ordered walk without row locks can stop at LIMIT.
+            const stop: u64 = if (query.index.ordered and !locking) query.limit else 0xffffffffffffffff;
+            return pathCandidates(ctx, table, row_scratch, &query.index, query.where, stop, snap, indices, session, stats);
+        }
+
+        /// The visible versions of an UPDATE / DELETE target that an index
+        /// path finds (wave 6 planner), in heap order: the rows a scan
+        /// would visit, in the scan's order, minus rows the path rules out.
+        /// WHERE is not applied here (the caller re-checks it per row, with
+        /// any FROM / USING rows). Null when a bound cannot be evaluated or
+        /// the candidates overflow `indices`: the caller scans instead.
+        pub fn dmlCandidates(ctx: *E.Context, table: *const S.Table, path: *const B.IndexPath, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+            if (path.which == B.no_index or !S.hasIndexHash(table, path.which) or table.indexes[path.which].hash != path.hash) return null;
+            var row_scratch: S.VersionRowScratch = undefined;
+            var unordered = path.*;
+            unordered.ordered = false;
+            unordered.backward = false;
+            return pathCandidates(ctx, table, &row_scratch, &unordered, none, 0xffffffffffffffff, snap, indices, session, stats) catch |err| switch (err) {
+                error.WorkspaceCapacity => null,
+                else => err,
+            };
+        }
+
+        /// Candidates of index path `path`, WHERE `where` applied: in index
+        /// order when the path serves ORDER BY (stopping at `stop` rows),
+        /// else in heap order. Null when a bound cannot be evaluated.
+        fn pathCandidates(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, path: *const B.IndexPath, where: u16, stop: u64, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
             var span: S.Span = .{};
             ctx.row = null;
             // Bounds are row-independent; a bound that fails to evaluate
@@ -6626,17 +6651,15 @@ pub fn Exec(comptime config: types.Config) type {
             }
             stats.index_scans += 1;
             if (empty) return 0;
-            if (path.hash) return try hashCandidates(ctx, table, row_scratch, query, snap, &span, indices, session, stats);
-            // Only an ordered walk without row locks can stop at LIMIT.
-            const stop: u64 = if (path.ordered and !locking) query.limit else 0xffffffffffffffff;
+            if (path.hash) return try hashCandidates(ctx, table, row_scratch, path.which, where, snap, &span, indices, session, stats);
             var found: usize = 0;
             if (path.list != none) {
                 span.eq = path.eq_count + 1;
                 for (values[0..value_count]) |*value| {
                     span.cells[path.eq_count] = value.*;
-                    try walkSpan(ctx, table, row_scratch, query, snap, &span, indices, &found, stop, session, stats);
+                    try walkSpan(ctx, table, row_scratch, path, where, snap, &span, indices, &found, stop, session, stats);
                 }
-            } else try walkSpan(ctx, table, row_scratch, query, snap, &span, indices, &found, stop, session, stats);
+            } else try walkSpan(ctx, table, row_scratch, path, where, snap, &span, indices, &found, stop, session, stats);
             if (!path.ordered) heapOrder(table, indices[0..found]);
             return found;
         }

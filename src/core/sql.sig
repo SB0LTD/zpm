@@ -2319,6 +2319,11 @@ pub fn Database(comptime config: Config) type {
         routine_volatility: u8 = 0,
         /// PostgreSQL's errdetail of the last view error (lastErrorDetail).
         error_detail: []const u8 = "",
+        /// Index walks of UPDATE / DELETE targets and unique-index probes
+        /// through a tree (ON CONFLICT arbiters, UNIQUE checks) since the
+        /// top-level statement began (wave 6 planner); contracts read it to
+        /// prove an index path was taken.
+        dml_index_walks: usize = 0,
         /// A RETURN QUERY / set-returning SQL body asks the next routine
         /// statement to keep all its rows (consumed by that statement).
         row_staging: ?*RowStaging = null,
@@ -2873,6 +2878,7 @@ pub fn Database(comptime config: Config) type {
             self.pending_notices.clear();
             self.cascade_count = 0;
             self.cascade_used = 0;
+            self.dml_index_walks = 0;
             // GRANT / REVOKE scratch (privileges lane) carries nothing over.
             self.privilege_scratch.column_count = 0;
             // A logical copy has fresh session/execution state. In particular,
@@ -3737,6 +3743,7 @@ pub fn Database(comptime config: Config) type {
             const mode = execution_options.mode;
             const explain = execution_options.explain;
             self.workspace.query.read_stats = .{};
+            if (self.nested_depth == 0) self.dml_index_walks = 0;
             try self.session.checkpoint();
             if (explain != null and self.dialect != .postgres) return error.UnsupportedStatement;
             switch (parsed.*) {
@@ -16028,7 +16035,10 @@ pub fn Database(comptime config: Config) type {
                     break :blk S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap);
                 },
                 .constraint => |index| S.uniqueCheck(table, &table.constraints[index], cells, 0xffffffff, snap),
-                .index => |which| try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control),
+                .index => |which| blk: {
+                    if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
+                    break :blk try S.indexUniqueCheck(table, which, cells, 0xffffffff, snap, self.session.control);
+                },
             };
             switch (state) {
                 .free => {},
@@ -16081,6 +16091,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     if (!changed) continue;
                 }
+                if (S.hasIndexTree(table, which)) self.dml_index_walks += 1;
                 switch (try S.indexUniqueCheck(table, which, cells, own_slot, snap, self.session.control)) {
                     .free => {},
                     .taken => |version| {
@@ -16858,11 +16869,34 @@ pub fn Database(comptime config: Config) type {
                 .empty => {},
                 .slot => |hit| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, hit.row, snap, joined),
                 .scan => {
+                    if (try self.dmlIndexRows(&ctx, update.table, &update.index, snap)) |versions| {
+                        for (versions) |version| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
                     const high = table.row_high;
                     for (0..high) |row| affected += try self.updateSlot(slot, &ctx, &row_scratch, update, @intCast(row), snap, joined);
                 },
             }
             return affected;
+        }
+
+        /// UPDATE / DELETE through an index path (wave 6 planner): the
+        /// target's candidate versions in heap order, so rows are visited
+        /// in a scan's order and WHERE, SET and key checks interleave as
+        /// they do there. They stay in the query workspace until the
+        /// statement ends (nested statements keep refs below their floor).
+        /// Null to scan: no path, a bound that cannot be evaluated, or more
+        /// candidates than the workspace holds.
+        noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]const u32 {
+            if (path.which == B.no_index) return null;
+            const work = &self.workspace.query;
+            if (work.ref_high <= work.ref_low) return null;
+            const room = work.refs[work.ref_low..work.ref_high];
+            const count = (try X.dmlCandidates(ctx, &self.tables[table_index], path, snap, room, &self.session, &work.read_stats)) orelse return null;
+            const start = work.ref_low;
+            work.ref_low += count;
+            self.dml_index_walks += 1;
+            return work.refs[start..][0..count];
         }
 
         fn updateSlot(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, update: *const B.Update, row: u32, snap: Snapshot, joined: ?Joined) Error!usize {
@@ -16977,6 +17011,10 @@ pub fn Database(comptime config: Config) type {
                 .empty => {},
                 .slot => |hit| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, hit.row, snap, joined),
                 .scan => {
+                    if (try self.dmlIndexRows(&ctx, delete.table, &delete.index, snap)) |versions| {
+                        for (versions) |version| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, table.versions[version].rowSlot(), snap, joined);
+                        return affected;
+                    }
                     const high = table.row_high;
                     for (0..high) |row| affected += try self.deleteSlot(slot, &ctx, &row_scratch, delete, @intCast(row), snap, joined);
                 },

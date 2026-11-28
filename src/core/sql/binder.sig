@@ -161,12 +161,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// column offsets[i + 1] of each joined row.
         pub const Update = struct { table: usize, values: [config.columns]u16, where: u16, key: u16, returning: Returning = .{}, defaults: [config.columns]u16 = @splat(none), generated: [config.columns]u16 = @splat(none), checks: [config.table_constraints]u16 = @splat(none), from: u16 = none, offsets: [config.relations]u16 = @splat(0),
             /// WHERE CURRENT OF cursor (B11 wave 5), resolved when it runs.
-            current_of: ?ast.Ident = null };
+            current_of: ?ast.Ident = null,
+            /// Index walk over the target's rows (wave 6 planner): its
+            /// candidates are visited in heap order, as a scan visits them.
+            index: IndexPath = .{} };
 
         /// DELETE ... USING: like Update.from.
         pub const Delete = struct { table: usize, where: u16, key: u16, returning: Returning = .{}, using: u16 = none, offsets: [config.relations]u16 = @splat(0),
             /// WHERE CURRENT OF cursor (B11 wave 5), resolved when it runs.
-            current_of: ?ast.Ident = null };
+            current_of: ?ast.Ident = null,
+            /// Index walk over the target's rows (wave 6 planner).
+            index: IndexPath = .{} };
 
         /// Binds an UPDATE FROM / DELETE USING list as `SELECT * FROM items`
         /// and adds every item to the statement scope after the target
@@ -13058,6 +13063,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.current_of = update.current_of;
                     // The key probe reads relation 0 only: no probe with FROM.
                     out.key = if (out.from != none) none else primaryKey(context, entry, out.where);
+                    if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     const needed = assignedDefaults(context, &out.values);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
@@ -13084,6 +13090,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
                     out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete);
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
+                    if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     return setBound(bound, .delete, out);
                 },
                 .control => {
