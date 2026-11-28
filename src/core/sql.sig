@@ -23363,8 +23363,19 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// A signature typmod: a type modifier is dropped (-1); the
+        /// negative identities of regclass, int2vector and the like stay.
+        fn signatureTypmod(typmod: i32) i32 {
+            return if (typmod >= 0) -1 else typmod;
+        }
+
         fn routineFromDefinition(source: []const u8, definition: *const R.CreateRoutine, item: *RC.Routine) Error!void {
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = definition.return_typmod, .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            // pg_proc keeps no type modifiers (B11 wave 6): `numeric(10,2)`
+            // or `varchar(3)` in a signature is numeric or varchar, so
+            // neither arguments nor results are rounded or truncated. A
+            // RETURNS SETOF table keeps its columns' (the row type's).
+            const keep = definition.rowtype;
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -23373,7 +23384,7 @@ pub fn Database(comptime config: Config) type {
                     const input = item.arg_count;
                     item.arg_names[input] = arg.name;
                     item.arg_oids[input] = arg.oid;
-                    item.arg_typmods[input] = arg.typmod;
+                    item.arg_typmods[input] = signatureTypmod(arg.typmod);
                     item.arg_modes[input] = arg.mode;
                     item.arg_count += 1;
                     if (arg.default.end != 0) {
@@ -23390,7 +23401,7 @@ pub fn Database(comptime config: Config) type {
                     const output = item.out_count;
                     item.out_names[output] = arg.name;
                     item.out_oids[output] = arg.oid;
-                    item.out_typmods[output] = arg.typmod;
+                    item.out_typmods[output] = if (keep) arg.typmod else signatureTypmod(arg.typmod);
                     item.out_inputs[output] = if (arg.mode == 'b') @intCast(item.arg_count - 1) else 0xff;
                     item.out_count += 1;
                 }
