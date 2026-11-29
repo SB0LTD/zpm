@@ -1663,6 +1663,32 @@ pub fn Database(comptime config: Config) type {
             effective:[]const u8=&.{},
             snapshot:Snapshot=.{.csn=0},
             last_result_reused: bool = false,
+            /// Largest computed value a detached read may build out of line
+            /// (bindValueMemory); 0 keeps every value within a text cell.
+            max_value_bytes: usize = 0,
+
+            /// Value memory of a detached read (value-heap lane, B12 wave 7):
+            /// `scratch` is this context's statement value region, where
+            /// computed values longer than a text cell go during a run, each
+            /// at most `max_value` bytes (and Config.max_value_bytes). Stored
+            /// values are read through the database's heap. Without a binding
+            /// the database's limit applies and spills use the context's inline
+            /// region. The limit lives in the context, so a caller that refills
+            /// `session` per request keeps it.
+            pub fn bindValueMemory(self: *Context, scratch: []u8, max_value: usize) void {
+                self.workspace.query.value_region = scratch;
+                self.max_value_bytes = @min(max_value, config.max_value_bytes);
+            }
+
+            /// The run's value limit, installed in the context's session: the
+            /// bound one, else the database's (so a context that binds no
+            /// scratch still reads stored out-of-line values and spills into
+            /// its inline workspace region).
+            fn valueLimit(self: *Context, db: *const Self) usize {
+                const limit = if (self.max_value_bytes != 0) self.max_value_bytes else db.session.max_value_bytes;
+                self.session.max_value_bytes = limit;
+                return limit;
+            }
 
             pub fn backingBytes(rows:usize) Error!usize {
                 return Context.backingBytesFor(rows,try Self.queryReferenceCount(rows));
@@ -2005,6 +2031,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &db.tables[plan.select.table.?];
                 if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
                 self.workspace.query.read_stats = .{};
+                _ = self.valueLimit(db);
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
                 try db.enumResult(result);
@@ -2066,6 +2093,18 @@ pub fn Database(comptime config: Config) type {
                 }
                 self.workspace.query.views=.{.ptr=self,.rows=readViewRows};
                 self.workspace.query.read_stats=.{};
+                // Out-of-line values (value-heap lane): stored ones read
+                // through the database's heap, and computed ones longer than
+                // a text cell spill into this context's statement value
+                // region, as Database.statement arranges for its own.
+                const spills = self.valueLimit(db) != 0;
+                if (spills) {
+                    self.workspace.query.values = .{ .bytes = self.workspace.query.valueBacking() };
+                    self.session.value_bytes = &self.workspace.query.values;
+                }
+                defer if (spills) {
+                    self.session.value_bytes = null;
+                };
                 switch(plan) {
                     .simple=>|*select| try X.select(&db.tables,self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
                         &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
@@ -2353,9 +2392,6 @@ pub fn Database(comptime config: Config) type {
         active_params: ?*const B.Parameters = null,
         /// A startup option is being applied (backend-context parameters).
         setting_startup: bool = false,
-        /// Types of an extended-protocol statement's parameters while
-        /// Parse binds it (U-02, wave 7 wire lane).
-        parameter_types: [config.protocol_parameters]Type = undefined,
         statement_implicit: bool = false,
         /// Settings before the running statement's first set_config (a
         /// failed statement restores them).
@@ -5532,6 +5568,20 @@ pub fn Database(comptime config: Config) type {
             count: usize = 0,
         };
 
+        /// Two DROP list items naming the same object: equal text, with
+        /// unquoted identifier characters folded to lower case.
+        fn sameDropName(a: []const u8, b: []const u8) bool {
+            if (a.len != b.len) return false;
+            var quoted = false;
+            for (a, b) |left, right| {
+                if (left == '"') quoted = !quoted;
+                if (quoted) {
+                    if (left != right) return false;
+                } else if (types.lower(left) != types.lower(right)) return false;
+            }
+            return true;
+        }
+
         /// `DROP <kind> [IF EXISTS] a, b, ... [CASCADE | RESTRICT]` naming
         /// two or more objects: their spans (false for any other text).
         fn splitDropList(source: []const u8, list: *DropList) Error!bool {
@@ -5628,6 +5678,16 @@ pub fn Database(comptime config: Config) type {
             const tail = source[list.tail_start..];
             const item_options = options;
             var failure: ?Error = null;
+            // An object named twice is dropped once: PostgreSQL collects the
+            // objects first, so `DROP TABLE t, T, t` is not an error.
+            for (list.items[0..list.count], 0..) |span, index| {
+                for (list.items[0..index]) |earlier| {
+                    if (!sameDropName(source[earlier[0]..earlier[1]], source[span[0]..span[1]])) continue;
+                    done[index] = true;
+                    remaining -= 1;
+                    break;
+                }
+            }
             while (remaining != 0) {
                 var progress = false;
                 failure = null;
@@ -15480,6 +15540,21 @@ pub fn Database(comptime config: Config) type {
             var text: V.Text = .{ .len = @min(bytes.len, config.text_bytes) };
             @memcpy(text.bytes[0..text.len], bytes[0..text.len]);
             return .{ .text = text };
+        }
+
+        /// pg_stat_activity.query: a statement text longer than a text cell
+        /// goes to the statement's value region; without room there it is
+        /// clipped on a UTF-8 boundary, as PostgreSQL clips the text at
+        /// track_activity_query_size, so one long statement never fails the
+        /// whole view.
+        fn activityQueryCell(bytes: []const u8, sink: *X.RowSink) V.Cell {
+            if (bytes.len <= config.text_bytes) return nameCell(bytes);
+            if (sink.valueBytes()) |values| {
+                if (values.copy(bytes)) |copied| return .{ .text = V.Text.fromValueBytes(copied) } else |_| {}
+            }
+            var length: usize = config.text_bytes;
+            while (length > 0 and bytes[length] & 0xc0 == 0x80) length -= 1;
+            return nameCell(bytes[0..length]);
         }
 
         fn definitionCell(bytes: []const u8, sink: *X.RowSink) Error!V.Cell {
@@ -29568,7 +29643,7 @@ pub fn Database(comptime config: Config) type {
                 wait_type, wait_event,
                 if (visible) try objectTextCell(activity.stateText(session.state)) else .null_value,
                 .null_value, .null_value, .null_value,
-                try objectTextCell(if (visible) session.query else "<insufficient privilege>"),
+                if (visible) activityQueryCell(session.query, sink) else nameCell("<insufficient privilege>"),
                 try objectTextCell(session.backend_type),
             });
         }
@@ -29743,10 +29818,14 @@ pub fn Database(comptime config: Config) type {
                 const builder = self.raiseWith(error.InsufficientPrivilege).message("{s}", .{if (cancel) "permission denied to cancel query" else "permission denied to terminate process"});
                 return if (cancel) builder.detail("Only roles with privileges of the role whose query is being canceled or with privileges of the \"{s}\" role may cancel this query.", .{"pg_signal_backend"}).raise() else builder.detail("Only roles with privileges of the role whose process is being terminated or with privileges of the \"{s}\" role may terminate this process.", .{"pg_signal_backend"}).raise();
             }
+            // Canceling the calling backend cancels this very statement
+            // (57014), as in PostgreSQL; the server's signal would only be
+            // seen at a later checkpoint, after the statement had finished.
+            if (cancel and pid == self.sessionState().pid) return self.raiseWith(error.QueryCanceled).message("canceling statement due to user request", .{}).raise();
             if (self.activity_registry) |registry| return registry.signal(registry.ptr, @intCast(pid), signal);
             // Without a server, the only backend is this one: its own
             // statement is canceled (57014), as PostgreSQL's would be.
-            return error.QueryCanceled;
+            return self.raiseWith(error.QueryCanceled).message("canceling statement due to user request", .{}).raise();
         }
 
         /// The query sources of the bound plans, scanned while they run.
@@ -30492,9 +30571,12 @@ pub fn Database(comptime config: Config) type {
         /// an assignment, a cast, a function argument, LIMIT), else text.
         /// A declared OID this engine has no type for binds as unknown and
         /// stays as declared. `result` describes the statement's rows.
-        pub fn describeParameters(self: *Self, slot: ?u16, source: []const u8, oids: []u32, result: *Result) Error!void {
-            if (oids.len > self.parameter_types.len) return self.raiseWith(error.ProgramLimitExceeded).message("too many parameters: {d} (at most {d})", .{ oids.len, self.parameter_types.len }).raise();
-            const list = self.parameter_types[0..oids.len];
+        /// `scratch` (one byte per parameter, caller-owned: the wire
+        /// session's statement heap) holds the types while binding, so the
+        /// Database keeps no protocol-sized array of its own.
+        pub fn describeParameters(self: *Self, slot: ?u16, source: []const u8, oids: []u32, scratch: []u8, result: *Result) Error!void {
+            if (oids.len > scratch.len) return self.raiseWith(error.ProgramLimitExceeded).message("too many parameters: {d} (at most {d})", .{ oids.len, scratch.len }).raise();
+            const list: []Type = @as([*]Type, @ptrCast(scratch.ptr))[0..oids.len];
             for (oids, list) |oid, *ty| ty.* = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
             var params: B.Parameters = .{ .count = oids.len, .inferred = list };
             self.active_params = &params;

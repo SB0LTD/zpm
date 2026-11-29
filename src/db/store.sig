@@ -1492,6 +1492,11 @@ pub fn Store(comptime Raw: type) type {
                     .mysql => .mysql,
                     .tds => .tds,
                 };
+                // The value limit Database.bindValueMemory set (value-heap
+                // lane) is the database's, not a per-call session value:
+                // the reassignment below must not reset it to 0.
+                const keeps_value_limit = comptime has_session and @hasField(@TypeOf(raw.session), "max_value_bytes");
+                const max_value_bytes = if (comptime keeps_value_limit) raw.session.max_value_bytes else 0;
                 if (comptime has_session) raw.session = .{
                     .zone = self.settings.zone,
                     .xml_document = self.settings.xml_document,
@@ -1504,6 +1509,7 @@ pub fn Store(comptime Raw: type) type {
                     .mysql_keep_zero = self.mysql_keep_zero,
                     .mysql_last_insert_id = self.mysql_last_insert_id,
                 };
+                if (comptime keeps_value_limit) raw.session.max_value_bytes = max_value_bytes;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
@@ -2120,7 +2126,8 @@ pub fn Store(comptime Raw: type) type {
             /// 0 in `oids` becomes the type the statement gives that $n.
             /// Transaction and session commands take no parameters (their
             /// unspecified ones are text); the rows are described in `result`.
-            pub fn describeParameters(self: *Connection, source: []const u8, oids: []u32, result: *Result) !void {
+            /// `scratch` holds one byte per parameter while binding.
+            pub fn describeParameters(self: *Connection, source: []const u8, oids: []u32, scratch: []u8, result: *Result) !void {
                 if (comptime !@hasDecl(Raw, "describeParameters")) return error.UnsupportedStatement;
                 if (self.id == 0) return error.InvalidConnection;
                 const raw = self.db();
@@ -2136,7 +2143,7 @@ pub fn Store(comptime Raw: type) type {
                     return self.describe(source, result);
                 }
                 if (self.failed) return error.TransactionFailed;
-                return raw.describeParameters(self.tx, source, oids, result);
+                return raw.describeParameters(self.tx, source, oids, scratch, result);
             }
 
             /// Parse and bind without executing (PostgreSQL Describe).

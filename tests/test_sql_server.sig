@@ -373,7 +373,43 @@ fn tornTails() !void {
     try check(log.checksum("123456789") == 0xcbf43926);
 }
 
+var value_heap: [1 << 20]u8 align(16) = undefined;
+var value_scratch: [1 << 20]u8 align(16) = undefined;
+var result_values: [1 << 20]u8 = undefined;
+
+/// Store connections keep the database's bound value limit (wave 7
+/// integration): long values go out of line through Store, as they do
+/// through Database, and a statement longer than a text cell never fails
+/// pg_stat_activity (out of line when value memory is bound, clipped on a
+/// UTF-8 boundary otherwise).
+fn storeValues() !void {
+    var store: Store = .{};
+    try store.database.bindValueMemory(&value_heap, &value_scratch, 1 << 20);
+    var connection: Store.Connection = .{ .store = &store, .id = 1 };
+    var out: DB.Result = .{};
+    out.bindValueMemory(&result_values);
+    try connection.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)", &out);
+    try connection.execute("INSERT INTO docs VALUES (1, repeat('x', 5000))", &out);
+    try connection.execute("SELECT length(body), body = repeat('x', 5000) FROM docs", &out);
+    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 5000 and out.rows[0].cells[1].boolean);
+    try connection.execute("UPDATE docs SET body = body || repeat('y', 3000) WHERE id = 1", &out);
+    try connection.execute("SELECT length(body) FROM docs", &out);
+    try check(out.rows[0].cells[0].integer == 8000);
+    const own = "SELECT length(query), state FROM pg_stat_activity";
+    try connection.execute(own, &out);
+    try check(out.row_count == 1 and out.rows[0].cells[0].integer == own.len);
+
+    // Without bound value memory the statement's own workspace value region
+    // still carries the full text.
+    var plain: Store = .{};
+    var other: Store.Connection = .{ .store = &plain, .id = 1 };
+    var small: DB.Result = .{};
+    try other.execute(own, &small);
+    try check(small.row_count == 1 and small.rows[0].cells[0].integer == own.len);
+}
+
 pub fn main(init: std.process.Init) !void {
+    try storeValues();
     try groupCommit();
     try fkSharers();
     try detachedSessionFunctions();

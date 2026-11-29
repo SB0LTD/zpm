@@ -42,8 +42,8 @@ const DB = struct {
         return self.status;
     }
     /// Parse analysis of untyped parameters (U-02) by the engine's binder.
-    pub fn describeParameters(self: *@This(), source: []const u8, oids: []u32, result: *Result) !void {
-        return self.raw.describeParameters(null, source, oids, result);
+    pub fn describeParameters(self: *@This(), source: []const u8, oids: []u32, scratch: []u8, result: *Result) !void {
+        return self.raw.describeParameters(null, source, oids, scratch, result);
     }
 };
 const Session = pg.Session(DB);
