@@ -2396,6 +2396,207 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
             return 0;
         }
 
+        // ---- binary I/O (tsvectorsend/recv, tsquerysend/recv; U-37) -----
+
+        /// What the binary codecs report (pg_types maps them to SQLSTATEs:
+        /// short or malformed messages 08P01, PostgreSQL's elog checks
+        /// XX000, values this text form cannot hold 22P03).
+        pub const BinaryError = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, InternalError };
+
+        /// tsvectorsend: entry count, then each lexeme NUL-terminated, its
+        /// position count and positions (weight << 14 | position).
+        pub fn vectorSend(text: []const u8, out: []u8) BinaryError!usize {
+            if (out.len < 4) return error.BufferTooSmall;
+            var at: usize = 4;
+            var count: u32 = 0;
+            var cursor: VectorCursor = .{ .text = text };
+            while (cursor.next()) |item| {
+                count += 1;
+                if (out.len - at < item.len + 3 + 2 * item.count) return error.BufferTooSmall;
+                var bytes: QuotedBytes = .{ .raw = item.raw };
+                while (bytes.next()) |byte| {
+                    out[at] = byte;
+                    at += 1;
+                }
+                out[at] = 0;
+                std.mem.writeInt(u16, out[at + 1 ..][0..2], @intCast(item.count), .big);
+                at += 3;
+                var positions: PositionCursor = .{ .raw = item.positions };
+                while (positions.next()) |position| {
+                    std.mem.writeInt(u16, out[at..][0..2], @intCast(@as(u32, position.weight) << 14 | (position.value & 0x3fff)), .big);
+                    at += 2;
+                }
+            }
+            std.mem.writeInt(u32, out[0..4], count, .big);
+            return at;
+        }
+
+        /// tsvectorrecv: lexemes may come in any order (they are sorted);
+        /// each one's positions must ascend. An empty lexeme or position 0
+        /// has no text form here (22P03); a repeated lexeme merges.
+        pub noinline fn vectorReceive(bytes: []const u8, out: *Out) BinaryError!void {
+            if (bytes.len < 4) return error.ProtocolViolation;
+            const count = std.mem.readInt(i32, bytes[0..4], .big);
+            if (count < 0) return error.InternalError;
+            var vector: Vector = .{};
+            var at: usize = 4;
+            var index: i32 = 0;
+            while (index < count) : (index += 1) {
+                const end = std.mem.indexOfScalarPos(u8, bytes, at, 0) orelse return error.ProtocolViolation;
+                const lexeme = bytes[at..end];
+                at = end + 1;
+                if (bytes.len - at < 2) return error.ProtocolViolation;
+                const npos = std.mem.readInt(u16, bytes[at..][0..2], .big);
+                at += 2;
+                // MAXSTRLEN and MAXNUMPOS.
+                if (lexeme.len > 2047 or npos > max_positions_per_lexeme) return error.InternalError;
+                if (lexeme.len == 0) return error.InvalidBinaryRepresentation;
+                const entry = vector.add(lexeme) catch return error.ProtocolViolation;
+                var previous: u16 = 0;
+                for (0..npos) |position_index| {
+                    if (bytes.len - at < 2) return error.ProtocolViolation;
+                    const position = std.mem.readInt(u16, bytes[at..][0..2], .big);
+                    at += 2;
+                    if (position_index > 0 and positionValue(position) <= positionValue(previous)) return error.InternalError;
+                    if (positionValue(position) == 0) return error.InvalidBinaryRepresentation;
+                    vector.addPosition(entry, position) catch return error.ProtocolViolation;
+                    previous = position;
+                }
+            }
+            if (at != bytes.len) return error.InvalidBinaryRepresentation;
+            writeVector(&vector, out, max_positions_per_lexeme) catch return error.ProtocolViolation;
+        }
+
+        /// tsquerysend: item count, then the items in PostgreSQL's prefix
+        /// order (an operator, its right operand, then its left): an
+        /// operand is 1, weight bits, prefix flag and the NUL-terminated
+        /// word; an operator 2, its number and, for <N>, the distance.
+        pub noinline fn querySend(text: []const u8, out: []u8) BinaryError!usize {
+            var query: Query = .{};
+            readQuery(text, &query, .as_is) catch return error.ProtocolViolation;
+            if (out.len < 4) return error.BufferTooSmall;
+            const root = query.root orelse {
+                std.mem.writeInt(u32, out[0..4], 0, .big);
+                return 4;
+            };
+            std.mem.writeInt(u32, out[0..4], @intCast(query.count), .big);
+            var at: usize = 4;
+            var stack: [max_nodes + 2]u16 = undefined;
+            stack[0] = root;
+            var depth: usize = 1;
+            while (depth > 0) {
+                depth -= 1;
+                const n = query.nodes[stack[depth]];
+                if (n.kind == .operand) {
+                    const word = query.bytes[n.start..][0..n.len];
+                    if (out.len - at < 4 + word.len) return error.BufferTooSmall;
+                    out[at] = 1;
+                    out[at + 1] = n.weight;
+                    out[at + 2] = @intFromBool(n.prefix);
+                    @memcpy(out[at + 3 ..][0..word.len], word);
+                    out[at + 3 + word.len] = 0;
+                    at += 4 + word.len;
+                    continue;
+                }
+                if (out.len - at < 4) return error.BufferTooSmall;
+                out[at] = 2;
+                out[at + 1] = operatorNumber(n.kind);
+                at += 2;
+                if (n.kind == .phrase) {
+                    std.mem.writeInt(u16, out[at..][0..2], n.distance, .big);
+                    at += 2;
+                }
+                if (depth + 2 > stack.len) return error.ProtocolViolation;
+                if (n.kind != .not) {
+                    stack[depth] = n.left;
+                    depth += 1;
+                }
+                stack[depth] = n.right;
+                depth += 1;
+            }
+            return at;
+        }
+
+        /// tsqueryrecv: the items are checked as PostgreSQL does (weight
+        /// bits, operator numbers, a well-formed prefix tree: XX000), then
+        /// built bottom-up from the last item.
+        pub noinline fn queryReceive(bytes: []const u8, out: *Out) BinaryError!void {
+            if (bytes.len < 4) return error.ProtocolViolation;
+            const size = std.mem.readInt(u32, bytes[0..4], .big);
+            var query: Query = .{};
+            if (size > query.nodes.len) return error.ProtocolViolation;
+            var starts: [max_nodes]u32 = undefined;
+            var at: usize = 4;
+            for (0..size) |index| {
+                if (at >= bytes.len) return error.ProtocolViolation;
+                starts[index] = @intCast(at);
+                const kind = bytes[at];
+                at += 1;
+                switch (kind) {
+                    1 => {
+                        if (bytes.len - at < 2) return error.ProtocolViolation;
+                        if (bytes[at] > 0xF) return error.InternalError;
+                        at += 2;
+                        const end = std.mem.indexOfScalarPos(u8, bytes, at, 0) orelse return error.ProtocolViolation;
+                        if (end - at > 2047) return error.InternalError;
+                        if (end == at) return error.InvalidBinaryRepresentation;
+                        at = end + 1;
+                    },
+                    2 => {
+                        if (at >= bytes.len) return error.ProtocolViolation;
+                        const number = bytes[at];
+                        at += 1;
+                        if (number < 1 or number > 4 or index == size - 1) return error.InternalError;
+                        if (number == 4) {
+                            if (bytes.len - at < 2) return error.ProtocolViolation;
+                            const distance = std.mem.readInt(i16, bytes[at..][0..2], .big);
+                            if (distance < 0 or distance > max_position + 1) return error.InvalidBinaryRepresentation;
+                            at += 2;
+                        }
+                    },
+                    else => return error.InternalError,
+                }
+            }
+            if (at != bytes.len) return error.InvalidBinaryRepresentation;
+            // Reversed, the prefix order is a postfix one: left, right, node.
+            var values: [max_nodes]u16 = undefined;
+            var count: usize = 0;
+            var index: usize = size;
+            while (index > 0) {
+                index -= 1;
+                var p: usize = starts[index];
+                const kind = bytes[p];
+                p += 1;
+                if (kind == 1) {
+                    const weight = bytes[p];
+                    const prefix = bytes[p + 1] != 0;
+                    p += 2;
+                    const end = std.mem.indexOfScalarPos(u8, bytes, p, 0) orelse return error.ProtocolViolation;
+                    values[count] = query.operand(bytes[p..end], weight, prefix) catch return error.ProtocolViolation;
+                    count += 1;
+                    continue;
+                }
+                const number = bytes[p];
+                if (number == 1) {
+                    if (count < 1) return error.InternalError;
+                    values[count - 1] = query.node(.{ .kind = .not, .right = values[count - 1] }) catch return error.ProtocolViolation;
+                    continue;
+                }
+                if (count < 2) return error.InternalError;
+                const distance: u16 = if (number == 4) @intCast(std.mem.readInt(i16, bytes[p + 1 ..][0..2], .big)) else 0;
+                const kind_of: Kind = switch (number) {
+                    2 => .@"and",
+                    3 => .@"or",
+                    else => .phrase,
+                };
+                values[count - 2] = query.node(.{ .kind = kind_of, .left = values[count - 2], .right = values[count - 1], .distance = distance }) catch return error.ProtocolViolation;
+                count -= 1;
+            }
+            if (count > 1) return error.InternalError;
+            query.root = if (count == 1) values[0] else null;
+            writeQuery(&query, out) catch return error.ProtocolViolation;
+        }
+
         // ---- @@ -----------------------------------------------------------
 
         const Ternary = enum { no, yes, maybe };

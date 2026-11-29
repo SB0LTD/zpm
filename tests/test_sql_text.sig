@@ -1333,13 +1333,50 @@ fn textSearch() !void {
     try controlled("SELECT to_tsvector('simple', 'alpha beta-gamma http://x.org/a 1.2.3 x@y.com') @@ to_tsquery('simple', 'beta <-> gamma | x.org')", "t");
     try controlled("SELECT id FROM docs WHERE tsv @@ to_tsquery('simple', '(fat & !rat) | (lean <-> rat)') ORDER BY id", "1;2");
 
-    // Wire: text both ways; binary forms are not provided (0A000).
+    // Wire: text both ways, and PostgreSQL's binary forms (tsvectorsend /
+    // tsvectorrecv, tsquerysend / tsqueryrecv; B11 wave 7, U-37). Bytes
+    // from native PostgreSQL 18.7.
     try exec("SELECT 'a:1 b'::tsvector, 'a & b'::tsquery");
     try check(Wire.oid(.tsvector) == 3614 and Wire.oid(.tsquery) == 3615 and Wire.length(.tsvector) == -1);
     try sendText(&result.rows[0].cells[0], "'a':1 'b'");
     try sendText(&result.rows[0].cells[1], "'a' & 'b'");
+    try sendBinary(&result.rows[0].cells[0], .tsvector, &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0, 1, 'b', 0, 0, 0 });
+    try sendBinary(&result.rows[0].cells[1], .tsquery, &.{ 0, 0, 0, 3, 2, 2, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 });
+    try exec("SELECT 'a:1A b'::tsvector, ''::tsvector, 'it''s:3,1B b\\\\c'::tsvector, 'a & !b <-> c:*A'::tsquery, ''::tsquery, '(a | b) <3> c'::tsquery");
+    const vector_bytes = [_][]const u8{
+        &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0xc0, 1, 'b', 0, 0, 0 },
+        &.{ 0, 0, 0, 0 },
+        &.{ 0, 0, 0, 2, 'b', '\\', 'c', 0, 0, 0, 'i', 't', '\'', 's', 0, 0, 2, 0x80, 1, 0, 3 },
+    };
+    const query_bytes = [_][]const u8{
+        &.{ 0, 0, 0, 6, 2, 2, 2, 4, 0, 1, 1, 8, 1, 'c', 0, 2, 1, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 },
+        &.{ 0, 0, 0, 0 },
+        &.{ 0, 0, 0, 5, 2, 4, 0, 3, 1, 0, 0, 'c', 0, 2, 3, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 },
+    };
+    const vector_texts = [_][]const u8{ "'a':1A 'b'", "", "'b\\\\c' 'it''s':1B,3" };
+    const query_texts = [_][]const u8{ "'a' & !'b' <-> 'c':*A", "", "( 'a' | 'b' ) <3> 'c'" };
+    for (vector_bytes, vector_texts, 0..) |bytes, text, column| {
+        try sendBinary(&result.rows[0].cells[column], .tsvector, bytes);
+        try receive(bytes, .tsvector, text);
+    }
+    for (query_bytes, query_texts, 3..) |bytes, text, column| {
+        try sendBinary(&result.rows[0].cells[column], .tsquery, bytes);
+        try receive(bytes, .tsquery, text);
+    }
+    // tsvectorrecv sorts lexemes; tsqueryrecv rebuilds the tree.
+    try receive(&.{ 0, 0, 0, 2, 'b', 0, 0, 0, 'a', 0, 0, 1, 0, 2 }, .tsvector, "'a':2 'b'");
+    try receive(&.{ 0, 0, 0, 3, 2, 4, 0, 2, 1, 0, 0, 'y', 0, 1, 4, 0, 'x', 0 }, .tsquery, "'x':B <2> 'y'");
     var out: [64]u8 = undefined;
-    try check(if (Wire.sendBinary(&result.rows[0].cells[0], .tsvector, &db.session, &out)) |_| false else |err| err == error.UnsupportedBinaryType);
+    // Misordered positions, a negative count, a bad weight bitmap, an
+    // operator without operands and extra nodes are XX000; short messages
+    // 08P01; trailing bytes 22P03.
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0, 2, 0, 2, 0, 1 }, .tsvector, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0xff, 0xff, 0xff, 0xff }, .tsvector, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 1, 16, 0, 'a', 0 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 2, 2 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 2, 1, 0, 0, 'a', 0, 1, 0, 0, 'b', 0 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0 }, .tsvector, &out)) |_| false else |err| err == error.ProtocolViolation);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0, 0, 9 }, .tsvector, &out)) |_| false else |err| err == error.InvalidBinaryRepresentation);
 
     // Durability: change-record value tags 28 (tsvector) and 29 (tsquery)
     // carry the canonical text, re-read on replay.
