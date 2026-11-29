@@ -450,7 +450,7 @@ fn timers() !void {
 fn noticeCapacity() !void {
     try fresh();
     const bytes = try run(0, "DO $$ DECLARE i int; BEGIN FOR i IN 1..40 LOOP RAISE NOTICE 'n%', i; END LOOP; END $$");
-    try check((try frameCount(bytes, 'N')) == 16);
+    try check((try frameCount(bytes, 'N')) == 40);
     try check((try frameCount(bytes, 'C')) == 1 and (try frameCount(bytes, 'E')) == 0);
     try check(std.mem.eql(u8, try responseField(bytes, 'N', 'M'), "n1"));
     // A notice longer than a text value (512 bytes here) is cut at a
