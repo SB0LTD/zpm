@@ -1737,7 +1737,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // as PostgreSQL's ProcessCompletedNotifies), then changed reported
             // settings, before ReadyForQuery.
             try writeNotifications(db, w);
-            if (@hasDecl(DB, "takeParameterChanges")) try reportParameters(db, w, db.takeParameterChanges());
+            // A read on a detached context runs no SET or role change, so no
+            // reported setting can have changed: skip formatting and
+            // comparing all of them (round 3, cheap statements).
+            const detached = comptime @hasField(DB, "read_context");
+            if (@hasDecl(DB, "takeParameterChanges")) {
+                if (!detached or db.read_context == null) try reportParameters(db, w, db.takeParameterChanges());
+            }
             const p = try w.begin('Z');
             try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
             w.end(p);
