@@ -681,8 +681,10 @@ pub const no_inner_collation: u32 = 0xffff_ffff;
 pub const collation_name_capacity: usize = 16;
 
 /// The member layout of an aggregate_input node (its `integer`): value
-/// argument count in bits 0..3, sort key count in bits 4..11, then per key
-/// two bits at 12 + 2 * index: DESC and NULLS FIRST.
+/// argument count in bits 0..4 (a hypothetical-set aggregate has as many
+/// direct arguments as keys, up to 24; B12 wave 7, RB-31), sort key count
+/// in bits 5..12, then per key two bits at 13 + 2 * index: DESC and NULLS
+/// FIRST.
 pub const AggregateInput = struct {
     values: usize = 1,
     keys: usize = 0,
@@ -690,21 +692,21 @@ pub const AggregateInput = struct {
     nulls_first: u64 = 0,
 
     pub fn encode(self: *const AggregateInput) i64 {
-        var word: u64 = @as(u64, @intCast(self.values)) | (@as(u64, @intCast(self.keys)) << 4);
-        for (0..self.keys) |index| {
-            word |= ((self.descending >> @intCast(index)) & 1) << @intCast(12 + 2 * index);
-            word |= ((self.nulls_first >> @intCast(index)) & 1) << @intCast(13 + 2 * index);
+        var word: u64 = @as(u64, @intCast(self.values & 31)) | (@as(u64, @intCast(self.keys & 0xff)) << 5);
+        for (0..@min(self.keys, 24)) |index| {
+            word |= ((self.descending >> @intCast(index)) & 1) << @intCast(13 + 2 * index);
+            word |= ((self.nulls_first >> @intCast(index)) & 1) << @intCast(14 + 2 * index);
         }
         return @bitCast(word);
     }
 
     pub fn decode(raw: i64) AggregateInput {
         const word: u64 = @bitCast(raw);
-        var out: AggregateInput = .{ .values = @intCast(word & 15), .keys = @intCast((word >> 4) & 0xff) };
+        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff) };
         if (out.keys > 24) out.keys = 24;
         for (0..out.keys) |index| {
-            out.descending |= ((word >> @intCast(12 + 2 * index)) & 1) << @intCast(index);
-            out.nulls_first |= ((word >> @intCast(13 + 2 * index)) & 1) << @intCast(index);
+            out.descending |= ((word >> @intCast(13 + 2 * index)) & 1) << @intCast(index);
+            out.nulls_first |= ((word >> @intCast(14 + 2 * index)) & 1) << @intCast(index);
         }
         return out;
     }
@@ -1479,9 +1481,13 @@ pub fn Ast(comptime config: types.Config) type {
             listen: Ident,
             unlisten: struct { name: Ident = .{}, all: bool = false },
             notify: struct { channel: Ident, payload: ?lexer.Quoted = null },
+            /// DISCARD { ALL | TEMP | PLANS | SEQUENCES } (U-12, wave 7 wire lane).
+            discard: DiscardTarget,
         };
     };
 }
+
+pub const DiscardTarget = enum { all, temp, plans, sequences };
 
 pub const CopyDirection = enum { from, to };
 pub const CopyFormat = enum { text, csv, binary };

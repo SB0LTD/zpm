@@ -11,7 +11,7 @@
 //! formats) are tried when the PostgreSQL syntax does not parse. Errors are
 //! PostgreSQL's: malformed text 22007, a field out of range 22015, a result
 //! beyond the interval range 22008. IntervalStyle is postgres. Infinite
-//! intervals (PostgreSQL 17) are not represented: 'infinity' is 0A000.
+//! intervals (PostgreSQL 17) are read by temporal.parseIntervalTyped.
 const std = @import("std");
 const types = @import("types.sig");
 const Error = types.Error;
@@ -811,7 +811,9 @@ fn mapped(err: Fail) Error {
     return switch (err) {
         error.BadFormat => error.InvalidDatetimeFormat,
         error.FieldOverflow => error.IntervalFieldOverflow,
-        error.Infinite => error.UnsupportedStatement,
+        // 'infinity' alone is read by temporal.parseIntervalTyped; next to
+        // other fields it is DecodeInterval's syntax error (RB-32).
+        error.Infinite => error.InvalidDatetimeFormat,
     };
 }
 

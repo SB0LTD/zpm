@@ -448,7 +448,9 @@ pub fn Routines(comptime config: types.Config) type {
                 return if (grant) .grant_execute else .revoke_execute;
             }
             if (cursor.is("do")) {
-                const next = cursor.peek() catch return null;
+                // A body that does not scan (an unterminated $$) is still a
+                // DO statement: its parse reports scan.l's 42601 (RB-35).
+                const next = cursor.peek() catch return .do_block;
                 if (next.kind == .string or (next.kind == .word and types.keyword(next.raw(source), "language"))) return .do_block;
                 return null;
             }

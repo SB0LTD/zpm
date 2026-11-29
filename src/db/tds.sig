@@ -556,8 +556,10 @@ pub fn Session(comptime DB: type) type {
                             try writer.number((try utf16Length(value.slice())) * 2, 2);
                             try writer.unicode(value.slice());
                         },
-                        // textify() rendered every other type as text.
-                        else => unreachable,
+                        // textify() rendered every other type as text; a cell
+                        // that disagrees with its column is an engine bug,
+                        // not UB (B12 wave 7, RB-10).
+                        else => return error.UnsupportedValue,
                     };
                 }
             }
@@ -1057,20 +1059,44 @@ pub fn Session(comptime DB: type) type {
             } else try writer.failure(40510, "Unsupported TDS transaction manager operation");
         }
 
+        /// sp_reset_connection: DISCARD ALL's session reset (cursors,
+        /// prepared statements, settings, temporary objects, locks), after
+        /// a rollback unless the client keeps its transaction.
+        fn resetConnection(self: *Self, db: *DB, end_transaction: bool) void {
+            if (end_transaction) {
+                if (comptime @hasDecl(DB, "rollbackTransaction")) db.rollbackTransaction() catch {};
+            }
+            if (comptime @hasDecl(DB, "transactionStatus")) {
+                if (db.transactionStatus() != 'I') return;
+            }
+            db.execute("DISCARD ALL", &self.result) catch {};
+        }
+
         pub fn handle(self: *Self, db: *DB, input: []const u8, out: []u8) Error!Reply {
             // TDS BIT parameters arrive as integer 0/1 (design §4.2).
             if (@hasField(DB, "dialect")) db.dialect = .tds;
             if (self.state == .closed) return error.InvalidState;
             if (input.len < 8) return .{};
             const packet_length = be16(input[2..4]);
-            if (packet_length < 8 or input[7] != 0 or input[1] & 0xfe != 0) return error.MalformedPacket;
+            // Status: EOM 0x01, IGNORE 0x02, RESETCONNECTION 0x08,
+            // RESETCONNECTIONSKIPTRAN 0x10 (MS-TDS 2.2.3.1.2).
+            const status = input[1];
+            if (packet_length < 8 or input[7] != 0 or status & ~@as(u8, 0x1b) != 0) return error.MalformedPacket;
             if (input.len < packet_length) return .{};
             if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
             const payload = input[8..packet_length];
             if (payload.len > self.message.len - self.message_len) return error.RequestTooLarge;
             if (self.message_len != 0 and (input[0] != self.message_type or input[6] != self.next_packet_id)) return error.InvalidSequence;
-            const final = input[1] & 1 != 0;
+            const final = status & 1 != 0;
             if (!final and payload.len == 0) return error.MalformedPacket;
+            // A pooled connection is reset before its next request (RB-23):
+            // the transaction ends unless SKIPTRAN, then the session's state.
+            if (self.message_len == 0 and self.state == .ready and status & 0x18 != 0) self.resetConnection(db, status & 0x08 != 0);
+            // IGNORE with EOM: the client abandoned the message.
+            if (final and status & 0x02 != 0) {
+                self.message_len = 0;
+                return .{ .consumed = packet_length };
+            }
             const saved_len = self.message_len;
             const saved_id = self.next_packet_id;
             if (!final or self.message_len != 0) {

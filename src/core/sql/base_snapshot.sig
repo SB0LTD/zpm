@@ -470,7 +470,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var header: [header_size]u8 = undefined;
             try readExact(file, 0, &header, length);
             const csn = std.mem.readInt(u64, header[8..16], .little);
-            if (csn == 0 or csn != expected_csn) return error.InvalidSnapshotImage;
+            // The last csn cannot be followed by a WAL record (RB-10).
+            if (csn == 0 or csn == std.math.maxInt(u64) or csn != expected_csn) return error.InvalidSnapshotImage;
 
             var offset: u64 = header_size;
             var sequence_count: u32 = 0;

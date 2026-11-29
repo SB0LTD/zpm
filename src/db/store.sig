@@ -108,6 +108,74 @@ pub const BatchIterator = struct {
 
 pub const DateOrder = enum { mdy, dmy, ymd };
 
+/// IntervalStyle (U-05, wave 7 wire lane): PostgreSQL's four output styles.
+pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, iso_8601 };
+
+/// client_encoding values this server converts (none: SQL_ASCII passes
+/// the server's UTF-8 through, as PostgreSQL does).
+pub const ClientEncoding = enum(u8) {
+    utf8,
+    sql_ascii,
+
+    pub fn label(self: ClientEncoding) []const u8 {
+        return switch (self) {
+            .utf8 => "UTF8",
+            .sql_ascii => "SQL_ASCII",
+        };
+    }
+};
+
+/// What a client_encoding name means (U-04): PostgreSQL's
+/// clean_encoding_name (letters and digits only, any case) and its alias
+/// table. `other` is an encoding PostgreSQL knows that needs a conversion
+/// this server does not have (0A000); null is no encoding at all (22023).
+pub const EncodingName = union(enum) { supported: ClientEncoding, other: []const u8 };
+
+pub fn encodingName(value: []const u8) ?EncodingName {
+    var cleaned: [32]u8 = undefined;
+    var length: usize = 0;
+    for (value) |byte| {
+        const lowered = lowerByte(byte);
+        if (!((lowered >= 'a' and lowered <= 'z') or (lowered >= '0' and lowered <= '9'))) continue;
+        if (length == cleaned.len) return null;
+        cleaned[length] = lowered;
+        length += 1;
+    }
+    const name = cleaned[0..length];
+    if (same(name, "utf8") or same(name, "unicode")) return .{ .supported = .utf8 };
+    if (same(name, "sqlascii")) return .{ .supported = .sql_ascii };
+    // pg_encname_tbl (encnames.c): names whose conversions are not here.
+    const others = [_][2][]const u8{
+        .{ "abc", "WIN1258" },        .{ "alt", "WIN866" },          .{ "big5", "BIG5" },          .{ "euccn", "EUC_CN" },
+        .{ "eucjis2004", "EUC_JIS_2004" }, .{ "eucjp", "EUC_JP" },   .{ "euckr", "EUC_KR" },       .{ "euctw", "EUC_TW" },
+        .{ "gb18030", "GB18030" },    .{ "gbk", "GBK" },             .{ "iso88591", "LATIN1" },    .{ "iso885910", "LATIN6" },
+        .{ "iso885913", "LATIN7" },   .{ "iso885914", "LATIN8" },    .{ "iso885915", "LATIN9" },   .{ "iso885916", "LATIN10" },
+        .{ "iso88592", "LATIN2" },    .{ "iso88593", "LATIN3" },     .{ "iso88594", "LATIN4" },    .{ "iso88595", "ISO_8859_5" },
+        .{ "iso88596", "ISO_8859_6" }, .{ "iso88597", "ISO_8859_7" }, .{ "iso88598", "ISO_8859_8" }, .{ "iso88599", "LATIN5" },
+        .{ "johab", "JOHAB" },        .{ "koi8", "KOI8R" },          .{ "koi8r", "KOI8R" },        .{ "koi8u", "KOI8U" },
+        .{ "latin1", "LATIN1" },      .{ "latin10", "LATIN10" },     .{ "latin2", "LATIN2" },      .{ "latin3", "LATIN3" },
+        .{ "latin4", "LATIN4" },      .{ "latin5", "LATIN5" },       .{ "latin6", "LATIN6" },      .{ "latin7", "LATIN7" },
+        .{ "latin8", "LATIN8" },      .{ "latin9", "LATIN9" },       .{ "mskanji", "SJIS" },       .{ "muleinternal", "MULE_INTERNAL" },
+        .{ "shiftjis", "SJIS" },      .{ "shiftjis2004", "SHIFT_JIS_2004" }, .{ "sjis", "SJIS" },  .{ "tcvn", "WIN1258" },
+        .{ "tcvn5712", "WIN1258" },   .{ "uhc", "UHC" },             .{ "vscii", "WIN1258" },      .{ "win", "WIN1251" },
+        .{ "win1250", "WIN1250" },    .{ "win1251", "WIN1251" },     .{ "win1252", "WIN1252" },    .{ "win1253", "WIN1253" },
+        .{ "win1254", "WIN1254" },    .{ "win1255", "WIN1255" },     .{ "win1256", "WIN1256" },    .{ "win1257", "WIN1257" },
+        .{ "win1258", "WIN1258" },    .{ "win866", "WIN866" },       .{ "win874", "WIN874" },      .{ "win932", "SJIS" },
+        .{ "win936", "GBK" },         .{ "win949", "UHC" },          .{ "win950", "BIG5" },        .{ "windows1250", "WIN1250" },
+        .{ "windows1251", "WIN1251" }, .{ "windows1252", "WIN1252" }, .{ "windows1253", "WIN1253" }, .{ "windows1254", "WIN1254" },
+        .{ "windows1255", "WIN1255" }, .{ "windows1256", "WIN1256" }, .{ "windows1257", "WIN1257" }, .{ "windows1258", "WIN1258" },
+        .{ "windows866", "WIN866" },  .{ "windows874", "WIN874" },   .{ "windows932", "SJIS" },    .{ "windows936", "GBK" },
+        .{ "windows949", "UHC" },     .{ "windows950", "BIG5" },
+    };
+    for (others) |entry| if (same(name, entry[0])) return .{ .other = entry[1] };
+    return null;
+}
+
+/// The server_version this wire reports: the PostgreSQL release whose
+/// behaviour the engine implements (U-42).
+pub const server_version = "18.7";
+pub const server_version_num = "180007";
+
 /// PostgreSQL client order, with INFO independently visible to the client.
 pub const ClientMessageLevel = enum {
     debug5, debug4, debug3, debug2, debug1, log, info, notice, warning, @"error", fatal, panic,
@@ -158,7 +226,8 @@ pub const ClientNotice = struct {
 /// B11 wave 6), sent in order before its CommandComplete: at most
 /// `entries` notices with `capacity` bytes of text in all. A notice past
 /// either is dropped and a long one is cut at a UTF-8 boundary: a
-/// diagnostic never fails a statement.
+/// diagnostic never fails a statement. Dropped notices are reported by a
+/// final WARNING (LIM-20, wave 7 wire lane), never silently.
 pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
     if (entries == 0 or capacity == 0 or capacity > std.math.maxInt(u32)) @compileError("notice queue capacities must be non-zero");
     return struct {
@@ -177,6 +246,8 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         used: usize = 0,
         dropped: usize = 0,
         bytes: [capacity]u8 = undefined,
+        /// The WARNING that counts dropped notices.
+        overflow: [96]u8 = undefined,
 
         pub fn clear(self: *Self) void {
             self.head = 0;
@@ -215,8 +286,15 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         }
 
         /// The oldest queued notice; its texts stay valid until `clear`.
+        /// After the last one, a WARNING when notices were dropped.
         pub fn pop(self: *Self) ?ClientNotice {
-            if (self.len == 0) return null;
+            if (self.len == 0) {
+                if (self.dropped == 0) return null;
+                const count = self.dropped;
+                self.dropped = 0;
+                const text = std.fmt.bufPrint(&self.overflow, "{d} more notices were not sent: the session's notice queue holds {d}", .{ count, entries }) catch "notices were not sent";
+                return .{ .level = .warning, .state = "01000", .message = text };
+            }
             const entry = &self.items[self.head];
             self.head += 1;
             self.len -= 1;
@@ -249,8 +327,10 @@ pub fn SettingsOf(comptime Zone: type) type {
         /// xmlbinary = hex (B11 wave 5 xml lane; base64 by default).
         xml_binary_hex: bool = false,
         client_min_messages: ClientMessageLevel = .notice,
-        application_name: [64]u8 = @splat(0),
-        application_name_len: u8 = 0,
+        /// application_name as SHOW reports it: at most 63 bytes of the
+        /// value (whole characters), non-ASCII bytes as \xHH (pg_clean_ascii).
+        application_name: [application_name_bytes]u8 = @splat(0),
+        application_name_len: u16 = 0,
         /// TimeZone as SHOW reports it, and the resolved zone.
         timezone: [64]u8 = [_]u8{ 'U', 'T', 'C' } ++ @as([61]u8, @splat(0)),
         timezone_len: u8 = 3,
@@ -258,6 +338,8 @@ pub fn SettingsOf(comptime Zone: type) type {
         date_order: DateOrder = .mdy,
         extra_float_digits: i8 = 1,
         explicit_default_tablespace: bool = false,
+        interval_style: IntervalStyle = .postgres,
+        client_encoding: ClientEncoding = .utf8,
 
         pub fn applicationName(self: *const Self) []const u8 {
             return self.application_name[0..self.application_name_len];
@@ -276,6 +358,12 @@ pub fn SettingsOf(comptime Zone: type) type {
         }
     };
 }
+
+/// application_name: NAMEDATALEN - 1 bytes, each possibly escaped as \xHH.
+const application_name_bytes = 63 * 4;
+
+/// Bytes of one reported setting value (application_name escaped).
+pub const reported_value_bytes = application_name_bytes;
 
 /// ParameterStatus names, in the order the codec reports them.
 pub const reported_parameters = [_][]const u8{ "application_name", "client_encoding", "DateStyle", "integer_datetimes", "IntervalStyle", "server_encoding", "server_version", "standard_conforming_strings", "TimeZone" };
@@ -360,7 +448,69 @@ pub const deadlock_timeout_ms: u32 = 1000;
 
 /// Settings this store implements; the engine owns the others it knows
 /// (transaction_*, default_transaction_*, search_path, placeholders).
-const Parameter = enum { lock_timeout, statement_timeout, idle_in_transaction_session_timeout, transaction_timeout, deadlock_timeout, timezone, xmloption, application_name, client_encoding, client_min_messages, standard_conforming_strings, datestyle, intervalstyle, extra_float_digits, default_table_access_method, default_tablespace, server_version, server_encoding, integer_datetimes, xmlbinary };
+const Parameter = enum { lock_timeout, statement_timeout, idle_in_transaction_session_timeout, transaction_timeout, deadlock_timeout, timezone, xmloption, application_name, client_encoding, client_min_messages, standard_conforming_strings, datestyle, intervalstyle, extra_float_digits, default_table_access_method, default_tablespace, server_version, server_encoding, integer_datetimes, xmlbinary, server_version_num };
+
+/// IntervalStyle by name, any case.
+fn intervalStyle(value: []const u8) ?IntervalStyle {
+    inline for (@typeInfo(IntervalStyle).@"enum".field_names) |name| {
+        if (sameInsensitive(value, name)) return @field(IntervalStyle, name);
+    }
+    return null;
+}
+
+/// check_application_name: at most NAMEDATALEN - 1 bytes of whole UTF-8
+/// characters, then pg_clean_ascii (bytes outside 32..126 as \xHH).
+fn cleanApplicationName(value: []const u8, out: *[application_name_bytes]u8) u16 {
+    const kept = clippedName(value);
+    const hex = "0123456789abcdef";
+    var length: usize = 0;
+    for (value[0..kept]) |byte| {
+        if (byte >= 32 and byte <= 126) {
+            out[length] = byte;
+            length += 1;
+        } else {
+            out[length..][0..4].* = .{ '\\', 'x', hex[byte >> 4], hex[byte & 15] };
+            length += 4;
+        }
+    }
+    return @intCast(length);
+}
+
+/// pg_mbcliplen(value, NAMEDATALEN - 1): whole characters only.
+fn clippedName(value: []const u8) usize {
+    if (value.len <= 63) return value.len;
+    var length: usize = 63;
+    while (length > 0 and (value[length] & 0xc0) == 0x80) length -= 1;
+    return length;
+}
+
+/// Bytes of one startup `options` item (an unescaped `-c name=value`).
+const startup_option_bytes = 4096;
+
+/// pg_split_opts: white-space separated items, `\` escaping the next byte.
+const StartupOptions = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *StartupOptions, out: *[startup_option_bytes]u8) error{ProgramLimitExceeded}!?[]const u8 {
+        while (self.at < self.text.len and whitespace(self.text[self.at])) self.at += 1;
+        if (self.at == self.text.len) return null;
+        var length: usize = 0;
+        while (self.at < self.text.len and !whitespace(self.text[self.at])) {
+            if (self.text[self.at] == '\\' and self.at + 1 < self.text.len) self.at += 1;
+            if (length == out.len) return error.ProgramLimitExceeded;
+            out[length] = self.text[self.at];
+            length += 1;
+            self.at += 1;
+        }
+        return out[0..length];
+    }
+};
+
+/// Read-only (internal) settings: SET and startup options are 55P02.
+fn readOnly(which: Parameter) bool {
+    return which == .server_version or which == .server_encoding or which == .integer_datetimes or which == .server_version_num;
+}
 
 fn parameter(name: []const u8) ?Parameter {
     inline for (@typeInfo(Parameter).@"enum".field_names) |field| {
@@ -531,7 +681,8 @@ pub fn Store(comptime Raw: type) type {
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
     const MessageNotice = if (@hasDecl(Raw, "MessageNotice")) Raw.MessageNotice else void;
-    const Notices = NoticeQueue(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity);
+    // A session's notices per statement (LIM-20): at least 128 and 16 KiB.
+    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 128), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 16384));
     const PreparedWal = if (@hasDecl(Raw, "PreparedWal")) Raw.PreparedWal else void;
     return struct {
         const Self = @This();
@@ -815,7 +966,7 @@ pub fn Store(comptime Raw: type) type {
         };
 
         const SavedSettings = struct { current: Settings, base: Settings };
-        const ReportedValue = struct { bytes: [64]u8 = @splat(0), len: u8 = 0, valid: bool = false };
+        const ReportedValue = struct { bytes: [reported_value_bytes]u8 = @splat(0), len: u16 = 0, valid: bool = false };
 
         pub const Connection = struct {
             pub const detached_primary_key = if (@hasDecl(Raw, "ReadContext")) @hasDecl(Raw.ReadContext, "primaryKeyMatches") else false;
@@ -999,7 +1150,7 @@ pub fn Store(comptime Raw: type) type {
             fn providerSet(context: ?*anyopaque, name: []const u8, value: []const u8, local: bool, reset: bool) ExecutionError!bool {
                 const self: *Connection = @ptrCast(@alignCast(context.?));
                 const which = parameter(name) orelse return false;
-                self.applySet(which, local, reset, value) catch |err| return switch (err) {
+                self.setParameter(which, local, reset, value) catch |err| return switch (err) {
                     error.UnsupportedStatement => error.UnsupportedStatement,
                     error.UndefinedSetting => error.UndefinedSetting,
                     error.ObjectNotInPrerequisiteState => error.ObjectNotInPrerequisiteState,
@@ -1009,6 +1160,22 @@ pub fn Store(comptime Raw: type) type {
                     if (which == .extra_float_digits) self.store.database.session.extra_float_digits = self.settings.extra_float_digits;
                 }
                 return true;
+            }
+
+            /// SET [LOCAL] / RESET / set_config of a store setting, with
+            /// PostgreSQL's errors (guc.c) and notices.
+            fn setParameter(self: *Connection, which: Parameter, local: bool, reset: bool, value: []const u8) !void {
+                if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
+                self.applySet(which, local, reset, value) catch |err| return switch (err) {
+                    error.InvalidSettingValue => self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value }),
+                    else => err,
+                };
+                // check_application_name keeps NAMEDATALEN - 1 bytes.
+                if (which == .application_name and !reset and clippedName(value) < value.len) {
+                    var notice: [1024]u8 = undefined;
+                    const text = std.fmt.bufPrint(&notice, "identifier \"{s}\" will be truncated to \"{s}\"", .{ value, value[0..clippedName(value)] }) catch "identifier will be truncated";
+                    self.queueNotice(.notice, "42622", .{ text, "", "", "" });
+                }
             }
 
             /// SET [LOCAL] of a store setting (DEFAULT when `reset`).
@@ -1038,21 +1205,24 @@ pub fn Store(comptime Raw: type) type {
             pub const copy_line_bytes = Raw.copy_line_bytes;
             pub const sql_transaction_controls = true;
 
+            pub const parameter_value_bytes = reported_value_bytes;
+
             pub fn reportedParameters() []const []const u8 {
                 return &reported_parameters;
             }
 
             /// Current value of reported_parameters[index].
-            pub fn parameterValue(self: *const Connection, index: usize, out: *[64]u8) []const u8 {
+            pub fn parameterValue(self: *const Connection, index: usize, out: *[parameter_value_bytes]u8) []const u8 {
                 const value: []const u8 = switch (index) {
                     0 => self.settings.applicationName(),
-                    1, 5 => "UTF8",
+                    1 => self.settings.client_encoding.label(),
+                    5 => "UTF8",
                     2 => self.settings.dateStyle(),
                     3, 7 => "on",
-                    4 => "postgres",
-                    6 => "16.0",
+                    4 => @tagName(self.settings.interval_style),
+                    6 => server_version,
                     8 => self.settings.timeZone(),
-                    else => unreachable,
+                    else => "",
                 };
                 @memcpy(out[0..value.len], value);
                 return out[0..value.len];
@@ -1063,7 +1233,7 @@ pub fn Store(comptime Raw: type) type {
             pub fn takeParameterChanges(self: *Connection) u16 {
                 var mask: u16 = 0;
                 for (&self.reported, 0..) |*entry, index| {
-                    var buffer: [64]u8 = undefined;
+                    var buffer: [parameter_value_bytes]u8 = undefined;
                     const current = self.parameterValue(index, &buffer);
                     if (!entry.valid or !same(entry.bytes[0..entry.len], current)) {
                         mask |= @as(u16, 1) << @intCast(index);
@@ -1111,6 +1281,7 @@ pub fn Store(comptime Raw: type) type {
                 var session: Raw.SessionValues = .{.zone=self.settings.zone,.xml_document=self.settings.xml_document,.xml_binary_hex=self.settings.xml_binary_hex,.transaction_us=statement_us,.statement_us=statement_us,
                     .clock=self.store.wall_clock,.database=if(self.database_len==0) "postgres" else self.database_name[0..self.database_len],.control=execution_control};
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
+                if (comptime @hasField(Raw.SessionValues, "interval_style")) session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
                     session.public_schema_on_path = self.engine_session.values.publicSchemaOnPath();
                 }
@@ -1134,6 +1305,7 @@ pub fn Store(comptime Raw: type) type {
                 if (self.dialect != .postgres or
                     self.store.max_query_work != 0 or self.settings.statement_timeout_ms != 0 or
                     self.settings.lock_timeout_ms != 0 or self.settings.xml_document or self.settings.xml_binary_hex or self.settings.date_order != .mdy or
+                    self.settings.interval_style != .postgres or
                     !same(self.settings.timeZone(), "UTC") or settings.isolation != .read_committed or
                     settings.read_only or settings.deferrable or !same(settings.search_path.slice(), "\"$user\", public") or
                     !same(settings.text_search_config.slice(), "pg_catalog.english")) return false;
@@ -1174,6 +1346,7 @@ pub fn Store(comptime Raw: type) type {
                     .mysql_last_insert_id = self.mysql_last_insert_id,
                 };
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_control) raw.session.control = if (self.running_statement) &self.execution else null;
                 if (comptime has_engine_session) {
                     raw.session_state = &self.engine_session;
@@ -1539,8 +1712,20 @@ pub fn Store(comptime Raw: type) type {
                 return self.pending.wait_start_ns;
             }
 
-            /// Applies one startup parameter (`options` with `-c name=value`
-            /// / `--name=value` items, or application_name).
+            /// `err` described with a SQLSTATE other than its own mapping.
+            fn describedState(self: *Connection, comptime err: anytype, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) @TypeOf(err) {
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).state(state);
+                return err;
+            }
+
+            /// Applies one startup-packet parameter as PostgreSQL's
+            /// process_startup_options does (U-01, wave 7 wire lane):
+            /// `database`, `user`, `replication` and `options` (`-c
+            /// name=value`, `-cname=value` and `--name=value` items split at
+            /// white space, `\` escaping the next byte) are protocol keys;
+            /// every other key is a setting, applied through the same path as
+            /// an `options` item. A name PostgreSQL does not know is 42704
+            /// (FATAL at startup); `_pq_.` protocol options are the codec's.
             pub fn startupParameter(self: *Connection, key: []const u8, value: []const u8) !void {
                 if (same(key, "database")) {
                     if (value.len > self.database_name.len) return error.InvalidSettingValue;
@@ -1548,43 +1733,61 @@ pub fn Store(comptime Raw: type) type {
                     self.database_len = @intCast(value.len);
                     return;
                 }
-                if (same(key, "application_name")) {
-                    try self.assign(&self.settings, .application_name, value, true);
-                } else if (same(key, "options")) {
-                    var index: usize = 0;
-                    while (index < value.len) {
-                        while (index < value.len and whitespace(value[index])) index += 1;
-                        if (index == value.len) break;
-                        var start = index;
-                        while (index < value.len and !whitespace(value[index])) index += 1;
-                        var item = value[start..index];
+                if (same(key, "user") or std.mem.startsWith(u8, key, "_pq_.")) return;
+                if (same(key, "replication")) {
+                    // replication=false is an ordinary connection; a WAL
+                    // sender (true / database) does not exist here.
+                    if (sameInsensitive(value, "false") or sameInsensitive(value, "off") or sameInsensitive(value, "no") or same(value, "0")) return;
+                    return self.described(error.UnsupportedStatement, "replication connections are not supported", .{});
+                }
+                if (same(key, "options")) {
+                    var items: StartupOptions = .{ .text = value };
+                    var item_bytes: [startup_option_bytes]u8 = undefined;
+                    var value_bytes: [startup_option_bytes]u8 = undefined;
+                    while (try items.next(&item_bytes)) |first| {
+                        var item = first;
+                        var long = false;
                         if (same(item, "-c")) {
-                            while (index < value.len and whitespace(value[index])) index += 1;
-                            start = index;
-                            while (index < value.len and !whitespace(value[index])) index += 1;
-                            item = value[start..index];
+                            const following = (try items.next(&value_bytes)) orelse
+                                return self.described(error.Syntax, "-c requires a value", .{});
+                            item = following;
                         } else if (item.len > 2 and item[0] == '-' and item[1] == 'c') {
                             item = item[2..];
                         } else if (item.len > 2 and item[0] == '-' and item[1] == '-') {
                             item = item[2..];
-                        } else return error.InvalidSettingValue;
+                            long = true;
+                        } else return self.described(error.Syntax, "invalid command-line argument for server process: {s}", .{item});
                         var equals: usize = 0;
                         while (equals < item.len and item[equals] != '=') equals += 1;
-                        if (equals == 0 or equals == item.len) return error.InvalidSettingValue;
-                        const name = item[0..equals];
-                        const option = item[equals + 1 ..];
-                        if (parameter(name)) |which| {
-                            try self.assign(&self.settings, which, option, true);
-                        } else {
-                            if (comptime @hasDecl(Raw, "sessionStartupSetting")) {
-                                if (try self.db().sessionStartupSetting(name, option)) continue;
-                            }
-                            return error.UndefinedSetting;
-                        }
+                        if (equals == item.len) return self.described(error.Syntax, "{s}{s} requires a value", .{ if (long) "--" else "-c ", item });
+                        if (equals == 0) return self.described(error.UndefinedSetting, "unrecognized configuration parameter \"\"", .{});
+                        // ParseLongOption: '-' in a name is '_'.
+                        var name_bytes: [startup_option_bytes]u8 = undefined;
+                        for (item[0..equals], 0..) |byte, index| name_bytes[index] = if (byte == '-') '_' else byte;
+                        try self.startupSetting(name_bytes[0..equals], item[equals + 1 ..]);
                     }
-                } else return;
+                } else try self.startupSetting(key, value);
                 self.base = self.settings;
                 self.startup = self.settings;
+            }
+
+            /// One startup setting (a packet key or an `options` item).
+            fn startupSetting(self: *Connection, name: []const u8, value: []const u8) !void {
+                if (parameter(name)) |which| {
+                    if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
+                    self.assign(&self.settings, which, value, true) catch |err| return self.settingFailure(err, which, value);
+                    return;
+                }
+                if (comptime @hasDecl(Raw, "sessionStartupSetting")) {
+                    if (try self.db().sessionStartupSetting(name, value)) return;
+                }
+                return self.described(error.UndefinedSetting, "unrecognized configuration parameter \"{s}\"", .{name});
+            }
+
+            /// PostgreSQL's text for a store setting's failed assignment.
+            fn settingFailure(self: *Connection, err: anyerror, which: Parameter, value: []const u8) anyerror {
+                if (err == error.InvalidSettingValue) return self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
+                return err;
             }
 
             fn assign(self: *Connection, target: *Settings, which: Parameter, value: []const u8, is_default: bool) !void {
@@ -1593,11 +1796,7 @@ pub fn Store(comptime Raw: type) type {
                     .statement_timeout => target.statement_timeout_ms = if (is_default and value.len == 0) 0 else try parseMilliseconds(value),
                     .idle_in_transaction_session_timeout => target.idle_in_transaction_session_timeout_ms = if (is_default and value.len == 0) 0 else try parseGucTimeout(value),
                     .transaction_timeout => target.transaction_timeout_ms = if (is_default and value.len == 0) 0 else try parseGucTimeout(value),
-                    .application_name => {
-                        const length = @min(value.len, 63);
-                        @memcpy(target.application_name[0..length], value[0..length]);
-                        target.application_name_len = @intCast(length);
-                    },
+                    .application_name => target.application_name_len = cleanApplicationName(value, &target.application_name),
                     .timezone => try self.assignZone(target, value),
                     .xmloption => {
                         if ((is_default and value.len == 0) or sameInsensitive(value, "content")) {
@@ -1613,7 +1812,16 @@ pub fn Store(comptime Raw: type) type {
                             target.xml_binary_hex = true;
                         } else return error.InvalidSettingValue;
                     },
-                    .client_encoding => if (!(value.len == 0 or sameInsensitive(value, "UTF8") or sameInsensitive(value, "UTF-8"))) return error.InvalidSettingValue,
+                    .client_encoding => {
+                        if (value.len == 0 and is_default) {
+                            target.client_encoding = .utf8;
+                            return;
+                        }
+                        switch (encodingName(value) orelse return error.InvalidSettingValue) {
+                            .supported => |encoding| target.client_encoding = encoding,
+                            .other => |name| return self.described(error.UnsupportedStatement, "conversion between {s} and UTF8 is not supported", .{name}),
+                        }
+                    },
                     .client_min_messages => target.client_min_messages = if (is_default and value.len == 0) .notice else
                         ClientMessageLevel.threshold(value) orelse return error.InvalidSettingValue,
                     .standard_conforming_strings => if (!(value.len == 0 or sameInsensitive(value, "on") or sameInsensitive(value, "true"))) return error.InvalidSettingValue,
@@ -1632,8 +1840,8 @@ pub fn Store(comptime Raw: type) type {
                         target.explicit_default_tablespace = value.len != 0;
                     },
                     .extra_float_digits => target.extra_float_digits = if (is_default and value.len == 0) 1 else try parseExtraFloatDigits(value),
-                    .intervalstyle => if (!(value.len == 0 or sameInsensitive(value, "postgres"))) return error.InvalidSettingValue,
-                    .deadlock_timeout, .server_version, .server_encoding, .integer_datetimes => return error.InvalidSettingValue,
+                    .intervalstyle => target.interval_style = if (value.len == 0 and is_default) .postgres else intervalStyle(value) orelse return error.InvalidSettingValue,
+                    .deadlock_timeout, .server_version, .server_encoding, .integer_datetimes, .server_version_num => return error.InvalidSettingValue,
                 }
             }
 
@@ -1702,15 +1910,17 @@ pub fn Store(comptime Raw: type) type {
                     .timezone => self.settings.timeZone(),
                     .xmloption => if (self.settings.xml_document) "document" else "content",
                     .xmlbinary => if (self.settings.xml_binary_hex) "hex" else "base64",
-                    .client_encoding, .server_encoding => "UTF8",
+                    .client_encoding => self.settings.client_encoding.label(),
+                    .server_encoding => "UTF8",
                     .client_min_messages => @tagName(self.settings.client_min_messages),
                     .standard_conforming_strings, .integer_datetimes => "on",
                     .datestyle => self.settings.dateStyle(),
-                    .intervalstyle => "postgres",
+                    .intervalstyle => @tagName(self.settings.interval_style),
                     .default_table_access_method => "heap",
                     .default_tablespace => if (self.settings.explicit_default_tablespace) "pg_default" else "",
                     .extra_float_digits => return std.fmt.bufPrint(out, "{d}", .{self.settings.extra_float_digits}) catch unreachable,
-                    .server_version => "16.0",
+                    .server_version => server_version,
+                    .server_version_num => server_version_num,
                 };
                 @memcpy(out[0..value.len], value);
                 return out[0..value.len];
@@ -1734,6 +1944,29 @@ pub fn Store(comptime Raw: type) type {
                 @memcpy(text.bytes[0..length], value[0..length]);
                 result.row_count = 1;
                 result.rows[0].cells[0] = .{ .text = text };
+            }
+
+            /// Parse analysis of an extended-protocol statement (U-02): each
+            /// 0 in `oids` becomes the type the statement gives that $n.
+            /// Transaction and session commands take no parameters (their
+            /// unspecified ones are text); the rows are described in `result`.
+            pub fn describeParameters(self: *Connection, source: []const u8, oids: []u32, result: *Result) !void {
+                if (comptime !@hasDecl(Raw, "describeParameters")) return error.UnsupportedStatement;
+                if (self.id == 0) return error.InvalidConnection;
+                const raw = self.db();
+                const command = try raw.control(source);
+                if (command != .none) {
+                    if (self.failed) switch (command) {
+                        .commit, .rollback, .rollback_to, .commit_chain, .rollback_chain => {},
+                        else => return error.TransactionFailed,
+                    };
+                    for (oids) |*oid| if (oid.* == 0) {
+                        oid.* = 25;
+                    };
+                    return self.describe(source, result);
+                }
+                if (self.failed) return error.TransactionFailed;
+                return raw.describeParameters(self.tx, source, oids, result);
             }
 
             /// Parse and bind without executing (PostgreSQL Describe).
@@ -1914,7 +2147,7 @@ pub fn Store(comptime Raw: type) type {
                         const value = if (set.kind == .default) "" else if (set.kind == .word and
                             (which == .default_table_access_method or which == .default_tablespace))
                             placementName(set.value.slice(), &placement_word) else set.value.slice();
-                        try self.applySet(which, set.local, set.kind == .default, value);
+                        try self.setParameter(which, set.local, set.kind == .default, value);
                         result.clear(0);
                         result.command = .set;
                     },
@@ -1984,6 +2217,8 @@ pub fn Store(comptime Raw: type) type {
                         target.zone = source.zone;
                     },
                     .datestyle => target.date_order = source.date_order,
+                    .intervalstyle => target.interval_style = source.interval_style,
+                    .client_encoding => target.client_encoding = source.client_encoding,
                     .extra_float_digits => target.extra_float_digits = source.extra_float_digits,
                     .default_tablespace => target.explicit_default_tablespace = source.explicit_default_tablespace,
                     else => {},
@@ -2106,8 +2341,19 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.checkExecutionTimeout() catch |err| {
                     self.terminal(implicit);
+                    // statement_timeout's text, not a user's cancel (RB-33).
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
                     return err;
                 };
+                // DISCARD ALL resets this connection's settings too (RESET
+                // ALL; U-12). Outside a block they become the session's.
+                if (comptime @hasField(Raw, "outcome") and @hasField(@TypeOf(self.store.database.outcome.command), "discard_all")) {
+                    if (self.store.database.outcome.command == .discard_all) {
+                        self.settings = self.startup;
+                        self.base = self.startup;
+                        self.refreshTransactionTimeout();
+                    }
+                }
                 return self.finish(slot, implicit, result);
             }
 
@@ -2435,7 +2681,9 @@ pub fn Store(comptime Raw: type) type {
                 self.notices.clear();
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
                 if (self.id == 0) return error.InvalidConnection;
-                if (source.len == 0 or source.len > max_statement_bytes) return error.Syntax;
+                if (source.len == 0) return error.Syntax;
+                // A program limit, not a syntax error (54000; B12 wave 7, LIM-35).
+                if (source.len > max_statement_bytes) return self.described(error.ProgramLimitExceeded, "statement is too long: {d} bytes, maximum is {d}", .{ source.len, max_statement_bytes });
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
                     if(!self.detachedIdentity() or self.failed or self.in_transaction or self.tx!=null or !self.autocommit or self.pending.active or self.settings.transaction_timeout_ms != 0 or
                         context.database==null or context.database.?!=&self.store.database or !same(source,context.source)) return error.InvalidParameterValue;

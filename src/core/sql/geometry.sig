@@ -944,7 +944,9 @@ pub fn valid(bytes: []const u8) bool {
     return switch (kindOf(bytes)) {
         .lseg => bytes.len == 33,
         .line => bytes.len == 25 and !(fpZero(word(bytes, 0)) and fpZero(word(bytes, 1))),
-        .circle => bytes.len == 25 and !(word(bytes, 2) < 0.0),
+        // circle(point, radius) keeps any radius, as PostgreSQL stores it
+        // (only circle_in rejects a negative one; B12 wave 7, RB-02).
+        .circle => bytes.len == 25,
         .path, .polygon => bytes.len >= 6 and bytes[1] <= 1 and (kindOf(bytes) == .path or bytes[1] == 1) and
             count(bytes) >= 1 and bytes.len == 6 + count(bytes) * 16,
     };

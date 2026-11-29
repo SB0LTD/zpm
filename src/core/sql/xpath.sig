@@ -21,6 +21,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const tree_module = @import("xml_tree.sig");
 const float_text = @import("float_text.sig");
+const sort_module = @import("sort.sig");
 const Error = types.Error;
 const Tree = tree_module.Tree;
 const none = tree_module.none;
@@ -1029,6 +1030,15 @@ fn unite(ctx: *Context, mark: usize, left: []u32, right: []u32) Error![]u32 {
     return compact(ctx, mark, ctx.space.slots(start, count));
 }
 
+/// Document order of two nodes for sort.sig's merge sort.
+const DocumentOrder = struct {
+    ctx: *Context,
+    pub fn order(self: DocumentOrder, a: u32, b: u32) Error!i8 {
+        try self.ctx.checkpoint();
+        return tree_module.order(self.ctx.tree, a, b);
+    }
+};
+
 /// Sorts a node set into document order and removes duplicates in place.
 fn normalize(ctx: *Context, items: []u32) Error!usize {
     if (items.len < 2) return items.len;
@@ -1037,7 +1047,26 @@ fn normalize(ctx: *Context, items: []u32) Error!usize {
         if (tree_module.order(ctx.tree, items[index - 1], items[index]) >= 0) sorted = false;
     }
     if (sorted) return items.len;
-    // Insertion sort (no std.sort), dropping duplicates.
+    // A stable merge sort (sort.sig, O(n log n): B12 wave 7, LIM-41) with
+    // its scratch from the evaluation space, then adjacent duplicates go.
+    const mark = ctx.space.mark();
+    defer ctx.space.release(mark);
+    if (ctx.space.alignNodes()) |_| {
+        const start = ctx.space.mark();
+        if (ctx.space.take(items.len * 4)) |_| {
+            const scratch = ctx.space.slots(start, items.len);
+            _ = try sort_module.mergeSort(items, scratch, DocumentOrder{ .ctx = ctx });
+            var unique: usize = 1;
+            for (items[1..]) |item| {
+                if (tree_module.order(ctx.tree, items[unique - 1], item) == 0) continue;
+                items[unique] = item;
+                unique += 1;
+            }
+            return unique;
+        } else |_| {}
+    } else |_| {}
+    // No room for the scratch: insertion sort (no std.sort), dropping
+    // duplicates.
     var count: usize = 0;
     for (items) |item| {
         try ctx.checkpoint();

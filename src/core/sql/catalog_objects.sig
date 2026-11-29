@@ -3258,6 +3258,8 @@ pub fn Objects(comptime config: types.Config) type {
             const parent = o.oid >= first_oid;
             if (parent and o.text_len != 1) return false;
             if (!parent and (o.text_len != 0 or o.flags == 0)) return false;
+            // A grantee row's OID is its objtype byte (replayed bytes: RB-10).
+            if (!parent and o.oid > 0xff) return false;
             const objtype: u8 = if (parent) o.text[0] else @intCast(o.oid);
             if (!defaultObjtype(objtype)) return false;
             if (objtype == 'n' and o.sub != 0) return false;
