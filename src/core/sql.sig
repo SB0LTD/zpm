@@ -545,6 +545,12 @@ pub fn Database(comptime config: Config) type {
                 mem_init_module.initInPlace(Result, self);
             }
 
+            /// initInPlace on memory that holds only zero bytes (fresh .bss
+            /// or a new mapping): touches only the non-zero defaults.
+            pub fn initFresh(self: *Result) void {
+                mem_init_module.initFresh(Result, self);
+            }
+
             /// Only active ranges are observable; avoid clearing unused row capacity.
             pub fn clear(self: *Result, affected: usize) void {
                 self.values.used = 0;
@@ -1704,6 +1710,12 @@ pub fn Database(comptime config: Config) type {
             pub fn initInPlace(self:*Context) void {
                 mem_init_module.initInPlace(Context,self);
             }
+            /// initInPlace on memory that holds only zero bytes (a fresh
+            /// mapping for a read worker): only the non-zero defaults are
+            /// written, so the context's zero pages stay unbacked.
+            pub fn initFresh(self:*Context) void {
+                mem_init_module.initFresh(Context,self);
+            }
             pub fn backingBytes(rows:usize) Error!usize {
                 return Context.backingBytesFor(rows,try Self.queryReferenceCount(rows));
             }
@@ -2344,6 +2356,13 @@ pub fn Database(comptime config: Config) type {
         /// copies all of it (mem_init.sig).
         pub fn initInPlace(self: *Self) void {
             mem_init_module.initInPlace(Self, self);
+        }
+
+        /// initInPlace on memory that holds only zero bytes (a fresh .bss
+        /// global or a new mapping): only the non-zero defaults are written,
+        /// so the database's zero pages stay unbacked until used.
+        pub fn initFresh(self: *Self) void {
+            mem_init_module.initFresh(Self, self);
         }
 
         tables: [config.tables]S.Table = @splat(.{}),
