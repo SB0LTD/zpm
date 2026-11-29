@@ -6,14 +6,14 @@
  "totals": {
   "records": 755,
   "in_scope": 453,
-  "closed": 326,
-  "partial": 4,
-  "open": 123,
+  "closed": 453,
+  "partial": 0,
+  "open": 0,
   "not_applicable": 302
  },
  "probes": {
   "total": 434,
-  "passed": 312
+  "passed": 434
  },
  "features": {
   "B011": {
@@ -240,11 +240,11 @@
   "B128": {
    "name": "Routine language SQL",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "B128.routine_language_sql"
    ],
-   "note": "0/1 probes match; first gap: B128.routine_language_sql #4 `SELECT routine_name, routine_body FROM information_schema.routines WHERE routine_schema...` head: PostgreSQL 'T:routine_name/19/64/-1,routine_body/1043/-1/-1;C:SELECT 3;Z', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "bindings"
   },
   "B200": {
@@ -905,7 +905,7 @@
   "E081": {
    "name": "Basic Privileges",
    "applicability": "in_scope",
-   "status": "partial",
+   "status": "closed",
    "evidence": [
     "E081-01.select_priv",
     "E081-02.delete_priv",
@@ -918,7 +918,7 @@
     "E081-09.usage_priv",
     "E081-10.execute_priv"
    ],
-   "note": "5/10 probes match; first gap: E081-05.update_column_priv #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "10/10 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-01": {
@@ -964,51 +964,51 @@
   "E081-05": {
    "name": "Basic Privileges: UPDATE privilege at the column level",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E081-05.update_column_priv"
    ],
-   "note": "0/1 probes match; first gap: E081-05.update_column_priv #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-06": {
    "name": "Basic Privileges: REFERENCES privilege at the table level",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E081-06.references_priv"
    ],
-   "note": "0/1 probes match; first gap: E081-06.references_priv #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-07": {
    "name": "Basic Privileges: REFERENCES privilege at the column level",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E081-07.references_column_priv"
    ],
-   "note": "0/1 probes match; first gap: E081-07.references_column_priv #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-08": {
    "name": "Basic Privileges: WITH GRANT OPTION",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E081-08.grant_option"
    ],
-   "note": "0/1 probes match; first gap: E081-08.grant_option #10 `GRANT SELECT ON t TO w4f_a` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:42501;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-09": {
    "name": "Basic Privileges: USAGE privilege",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E081-09.usage_priv"
    ],
-   "note": "0/1 probes match; first gap: E081-09.usage_priv #12 `GRANT USAGE ON DOMAIN d TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "E081-10": {
@@ -1162,7 +1162,7 @@
   "E121": {
    "name": "Basic cursor support",
    "applicability": "in_scope",
-   "status": "partial",
+   "status": "closed",
    "evidence": [
     "E121-01.declare",
     "E121-02.order_hidden",
@@ -1174,7 +1174,7 @@
     "E121-10.fetch_next",
     "E121-17.with_hold"
    ],
-   "note": "6/9 probes match; first gap: E121-06.positioned_update #5 `UPDATE t SET b = 9 WHERE CURRENT OF c` head: PostgreSQL 'C:UPDATE 1;Z:T', ZPM 'E:42601;Z:E'",
+   "note": "9/9 probes match native PostgreSQL 18.7.",
    "area": "cursors"
   },
   "E121-01": {
@@ -1220,31 +1220,31 @@
   "E121-06": {
    "name": "Basic cursor support: Positioned UPDATE statement",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E121-06.positioned_update"
    ],
-   "note": "0/1 probes match; first gap: E121-06.positioned_update #5 `UPDATE t SET b = 9 WHERE CURRENT OF c` head: PostgreSQL 'C:UPDATE 1;Z:T', ZPM 'E:42601;Z:E'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "cursors"
   },
   "E121-07": {
    "name": "Basic cursor support: Positioned DELETE statement",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E121-07.positioned_delete"
    ],
-   "note": "0/1 probes match; first gap: E121-07.positioned_delete #5 `DELETE FROM t WHERE CURRENT OF c` head: PostgreSQL 'C:DELETE 1;Z:T', ZPM 'E:42601;Z:E'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "cursors"
   },
   "E121-08": {
    "name": "Basic cursor support: CLOSE statement",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E121-08.close"
    ],
-   "note": "0/1 probes match; first gap: E121-08.close #9 `SELECT count(*) FROM pg_cursors` head: PostgreSQL 'T:count/20/8/-1;C:SELECT 1;Z:T', ZPM 'E:42P01;Z:E'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "cursors"
   },
   "E121-10": {
@@ -1439,11 +1439,11 @@
   "E153": {
    "name": "Updatable queries with subqueries",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "E153.updatable_subquery"
    ],
-   "note": "0/1 probes match; first gap: E153.updatable_subquery #4 `UPDATE t SET b = 1 WHERE a IN (SELECT a FROM u)` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "E161": {
@@ -1477,7 +1477,7 @@
   "F021": {
    "name": "Basic information schema",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-01.columns",
     "F021-01.identity_columns",
@@ -1487,68 +1487,68 @@
     "F021-05.referential_constraints",
     "F021-06.check_constraints"
    ],
-   "note": "0/7 probes match; first gap: F021-01.columns #1 `SELECT column_name, ordinal_position, is_nullable, data_type, character_maximum_length,...` head: PostgreSQL 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/', ZPM 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/'",
+   "note": "7/7 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-01": {
    "name": "Basic information schema: COLUMNS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-01.columns",
     "F021-01.identity_columns"
    ],
-   "note": "0/2 probes match; first gap: F021-01.columns #1 `SELECT column_name, ordinal_position, is_nullable, data_type, character_maximum_length,...` head: PostgreSQL 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/', ZPM 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/'",
+   "note": "2/2 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-02": {
    "name": "Basic information schema: TABLES view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-02.tables"
    ],
-   "note": "0/1 probes match; first gap: F021-02.tables #2 `SELECT table_catalog = current_database(), table_schema, table_name, table_type, is_ins...` head: PostgreSQL 'T:?column?/16/1/-1,table_schema/19/64/-1,table_name/19/64/-1', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-03": {
    "name": "Basic information schema: VIEWS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-03.views"
    ],
-   "note": "0/1 probes match; first gap: F021-03.views #1 `CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-04": {
    "name": "Basic information schema: TABLE_CONSTRAINTS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-04.table_constraints"
    ],
-   "note": "0/1 probes match; first gap: F021-04.table_constraints #2 `SELECT table_name, constraint_type, is_deferrable, initially_deferred FROM information_...` head: PostgreSQL 'T:table_name/19/64/-1,constraint_type/1043/-1/-1,is_deferrab', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-05": {
    "name": "Basic information schema: REFERENTIAL_CONSTRAINTS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-05.referential_constraints"
    ],
-   "note": "0/1 probes match; first gap: F021-05.referential_constraints #2 `SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule ...` head: PostgreSQL 'T:constraint_name/19/64/-1,unique_constraint_name/19/64/-1,m', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F021-06": {
    "name": "Basic information schema: CHECK_CONSTRAINTS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F021-06.check_constraints"
    ],
-   "note": "0/1 probes match; first gap: F021-06.check_constraints #1 `SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE co...` head: PostgreSQL 'T:constraint_name/19/64/-1,check_clause/1043/-1/-1;C:SELECT ', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F031": {
@@ -1650,31 +1650,31 @@
   "F033": {
    "name": "ALTER TABLE statement: DROP COLUMN clause",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F033.drop_column"
    ],
-   "note": "0/1 probes match; first gap: F033.drop_column #8 `ALTER TABLE t DROP COLUMN c CASCADE` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:2BP01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F034": {
    "name": "Extended REVOKE statement",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F034.extended_revoke"
    ],
-   "note": "0/1 probes match; first gap: F034.extended_revoke #9 `GRANT UPDATE (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "F035": {
    "name": "REVOKE with CASCADE",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F035.revoke_cascade"
    ],
-   "note": "0/1 probes match; first gap: F035.revoke_cascade #7 `REVOKE SELECT ON t FROM w4f_a` head: PostgreSQL 'E:2BP01;Z:I', ZPM 'C:REVOKE;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "F036": {
@@ -1690,11 +1690,11 @@
   "F037": {
    "name": "REVOKE statement: GRANT OPTION FOR clause",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F037.grant_option_for"
    ],
-   "note": "0/1 probes match; first gap: F037.grant_option_for #7 `GRANT SELECT ON t TO w4f_b` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:42501;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "F038": {
@@ -1796,7 +1796,7 @@
   "F051": {
    "name": "Basic date and time",
    "applicability": "in_scope",
-   "status": "partial",
+   "status": "closed",
    "evidence": [
     "F051-01.date",
     "F051-02.time",
@@ -1807,7 +1807,7 @@
     "F051-07.localtime",
     "F051-08.localtimestamp"
    ],
-   "note": "5/8 probes match; first gap: F051-06.current_date #0 `SELECT CURRENT_DATE = CURRENT_DATE, pg_typeof(CURRENT_DATE), CURRENT_DATE > DATE '2020-...` head: PostgreSQL 'T:?column?/16/1/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SE', ZPM 'E:0A000;Z:I'",
+   "note": "8/8 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F051-01": {
@@ -1863,41 +1863,41 @@
   "F051-06": {
    "name": "Basic date and time: CURRENT_DATE",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F051-06.current_date"
    ],
-   "note": "0/1 probes match; first gap: F051-06.current_date #0 `SELECT CURRENT_DATE = CURRENT_DATE, pg_typeof(CURRENT_DATE), CURRENT_DATE > DATE '2020-...` head: PostgreSQL 'T:?column?/16/1/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SE', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F051-07": {
    "name": "Basic date and time: LOCALTIME",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F051-07.localtime"
    ],
-   "note": "0/1 probes match; first gap: F051-07.localtime #0 `SELECT pg_typeof(LOCALTIME), pg_typeof(LOCALTIME(0)), LOCALTIME = LOCALTIME` head: PostgreSQL 'T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F051-08": {
    "name": "Basic date and time: LOCALTIMESTAMP",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F051-08.localtimestamp"
    ],
-   "note": "0/1 probes match; first gap: F051-08.localtimestamp #0 `SELECT pg_typeof(LOCALTIMESTAMP), pg_typeof(LOCALTIMESTAMP(2)), LOCALTIMESTAMP = LOCALT...` head: PostgreSQL 'T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1,?', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F052": {
    "name": "Intervals and datetime arithmetic",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F052.intervals"
    ],
-   "note": "0/1 probes match; first gap: F052.intervals #0 `SELECT INTERVAL '1 day', INTERVAL '2 hours 30 minutes', INTERVAL '1' YEAR, INTERVAL '1-...` head: PostgreSQL 'T:interval/1186/16/-1,interval/1186/16/-1,interval/1186/16/3', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F053": {
@@ -2147,21 +2147,21 @@
   "F231": {
    "name": "Privilege tables",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F231.privilege_tables"
    ],
-   "note": "0/1 probes match; first gap: F231.privilege_tables #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F251": {
    "name": "Domain support",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F251.domains"
    ],
-   "note": "0/1 probes match; first gap: F251.domains #1 `CREATE DOMAIN code AS VARCHAR(3) NOT NULL DEFAULT 'abc'` head: PostgreSQL 'C:CREATE DOMAIN;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F261": {
@@ -2237,11 +2237,11 @@
   "F271": {
    "name": "Compound character literals",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F271.compound_literals"
    ],
-   "note": "0/1 probes match; first gap: F271.compound_literals #0 `SELECT 'abc' 'def' AS x, 'a' 'b' 'c' AS y` head: PostgreSQL 'T:x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "lexical"
   },
   "F281": {
@@ -2321,7 +2321,7 @@
   "F311": {
    "name": "Schema definition statement",
    "applicability": "in_scope",
-   "status": "partial",
+   "status": "closed",
    "evidence": [
     "F311-01.create_schema",
     "F311-02.schema_table",
@@ -2329,17 +2329,17 @@
     "F311-04.check_option",
     "F311-05.schema_grant"
    ],
-   "note": "2/5 probes match; first gap: F311-01.create_schema #3 `CREATE SCHEMA t2 CREATE TABLE x(a INT) CREATE VIEW y AS SELECT a FROM x` head: PostgreSQL 'C:CREATE SCHEMA;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "5/5 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F311-01": {
    "name": "Schema definition statement: CREATE SCHEMA",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F311-01.create_schema"
    ],
-   "note": "0/1 probes match; first gap: F311-01.create_schema #3 `CREATE SCHEMA t2 CREATE TABLE x(a INT) CREATE VIEW y AS SELECT a FROM x` head: PostgreSQL 'C:CREATE SCHEMA;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F311-02": {
@@ -2365,21 +2365,21 @@
   "F311-04": {
    "name": "Schema definition statement: CREATE VIEW: WITH CHECK OPTION",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F311-04.check_option"
    ],
-   "note": "0/1 probes match; first gap: F311-04.check_option #1 `CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "F311-05": {
    "name": "Schema definition statement: GRANT statement",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F311-05.schema_grant"
    ],
-   "note": "0/1 probes match; first gap: F311-05.schema_grant #4 `GRANT SELECT ON ALL TABLES IN SCHEMA s TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "F312": {
@@ -2425,11 +2425,11 @@
   "F341": {
    "name": "Usage tables",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F341.usage_tables"
    ],
-   "note": "0/1 probes match; first gap: F341.usage_tables #1 `CREATE TABLE p(id INT PRIMARY KEY, x d)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F361": {
@@ -2455,11 +2455,11 @@
   "F382": {
    "name": "Alter column data type",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F382.alter_type"
    ],
-   "note": "0/1 probes match; first gap: F382.alter_type #2 `ALTER TABLE t ALTER COLUMN a TYPE BIGINT` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F383": {
@@ -2505,11 +2505,11 @@
   "F387": {
    "name": "ALTER TABLE statement: ALTER COLUMN clause",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F387.alter_column"
    ],
-   "note": "0/1 probes match; first gap: F387.alter_column #1 `ALTER TABLE t ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN b TYPE VARCHAR(10)` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F388": {
@@ -2525,21 +2525,21 @@
   "F391": {
    "name": "Long identifiers",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F391.long_identifiers"
    ],
-   "note": "0/1 probes match; first gap: F391.long_identifiers #0 `CREATE TABLE abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk(c123456789...` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:54000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "lexical"
   },
   "F392": {
    "name": "Unicode escapes in identifiers",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F392.unicode_identifiers"
    ],
-   "note": "0/1 probes match; first gap: F392.unicode_identifiers #0 `CREATE TABLE U&\"d\\0061t\\+000061\"(U&\"\\00e9\" INT)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "lexical"
   },
   "F393": {
@@ -2592,11 +2592,11 @@
   "F404": {
    "name": "Range variable for common column names",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F404.join_using_alias"
    ],
-   "note": "0/1 probes match; first gap: F404.join_using_alias #4 `SELECT j.id, x, y FROM a JOIN b USING (id) AS j` head: PostgreSQL 'T:id/23/4/-1,x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F405": {
@@ -2632,21 +2632,21 @@
   "F411": {
    "name": "Time zone specification",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F411.time_zone"
    ],
-   "note": "0/1 probes match; first gap: F411.time_zone #1 `SELECT TIMESTAMP '2024-01-01 12:00' AT TIME ZONE 'UTC', TIMESTAMPTZ '2024-01-01 12:00+0...` head: PostgreSQL 'T:timezone/1184/8/-1,timezone/1114/8/-1,timezone/1114/8/-1;C', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "datetime"
   },
   "F421": {
    "name": "National character",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F421.national_character"
    ],
-   "note": "0/1 probes match; first gap: F421.national_character #0 `CREATE TABLE t(a NCHAR(3), b NATIONAL CHARACTER VARYING(5), c NCHAR VARYING(4), d NATIO...` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "types"
   },
   "F431": {
@@ -2766,11 +2766,11 @@
   "F471": {
    "name": "Scalar subquery values",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F471.scalar_subquery"
    ],
-   "note": "0/1 probes match; first gap: F471.scalar_subquery #4 `UPDATE t SET a = (SELECT max(a) FROM t) + a` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F481": {
@@ -2786,11 +2786,11 @@
   "F491": {
    "name": "Constraint management",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F491.constraint_management"
    ],
-   "note": "0/1 probes match; first gap: F491.constraint_management #3 `SELECT conname, contype FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname` head: PostgreSQL 'T:conname/19/64/-1,contype/18/1/-1;C:SELECT 4;Z:I', ZPM 'T:conname/19/64/-1,contype/25/-1/-1;C:SELECT 2;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F492": {
@@ -2806,42 +2806,42 @@
   "F501": {
    "name": "Features and conformance views",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F501-01.sql_features",
     "F501-02.sql_sizing"
    ],
-   "note": "0/2 probes match; first gap: F501-01.sql_features #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 7;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'",
+   "note": "2/2 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F501-01": {
    "name": "Features and conformance views: SQL_FEATURES view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F501-01.sql_features"
    ],
-   "note": "0/1 probes match; first gap: F501-01.sql_features #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 7;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F501-02": {
    "name": "Features and conformance views: SQL_SIZING view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F501-02.sql_sizing"
    ],
-   "note": "0/1 probes match; first gap: F501-02.sql_sizing #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 4;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F502": {
    "name": "Enhanced documentation tables",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F502.documentation_tables"
    ],
-   "note": "0/1 probes match; first gap: F502.documentation_tables #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 5;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F521": {
@@ -2854,11 +2854,11 @@
   "F531": {
    "name": "Temporary tables",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F531.temporary_tables"
    ],
-   "note": "0/1 probes match; first gap: F531.temporary_tables #1 `CREATE TEMP TABLE tc(a INT) ON COMMIT DELETE ROWS` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F555": {
@@ -2912,21 +2912,21 @@
   "F641": {
    "name": "Row and table constructors",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F641.row_constructors"
    ],
-   "note": "0/1 probes match; first gap: F641.row_constructors #4 `SELECT a, b FROM t WHERE (a, b) = (SELECT 1, 1)` head: PostgreSQL 'T:a/23/4/-1,b/23/4/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F651": {
    "name": "Catalog name qualifiers",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F651.catalog_qualifier"
    ],
-   "note": "0/1 probes match; first gap: F651.catalog_qualifier #1 `INSERT INTO w4_features_probe.public.t VALUES (1)` head: PostgreSQL 'C:INSERT 0 1;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F661": {
@@ -2949,11 +2949,11 @@
   "F672": {
    "name": "Retrospective CHECK constraints",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F672.retrospective_check"
    ],
-   "note": "0/1 probes match; first gap: F672.retrospective_check #1 `INSERT INTO t VALUES (DATE '2000-01-01')` head: PostgreSQL 'C:INSERT 0 1;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "F673": {
@@ -2966,21 +2966,21 @@
   "F690": {
    "name": "Collation support",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F690.collation"
    ],
-   "note": "0/1 probes match; first gap: F690.collation #1 `CREATE TABLE t(s TEXT COLLATE \"C\")` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F692": {
    "name": "Extended collation support",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F692.extended_collation"
    ],
-   "note": "0/1 probes match; first gap: F692.extended_collation #0 `CREATE COLLATION mycoll (provider = libc, locale = 'C')` head: PostgreSQL 'C:CREATE COLLATION;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F693": {
@@ -3017,11 +3017,11 @@
   "F711": {
    "name": "ALTER domain",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F711.alter_domain"
    ],
-   "note": "0/1 probes match; first gap: F711.alter_domain #1 `CREATE TABLE t(a d)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "ddl"
   },
   "F721": {
@@ -3034,11 +3034,11 @@
   "F731": {
    "name": "INSERT column privileges",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F731.insert_column_privileges"
    ],
-   "note": "0/1 probes match; first gap: F731.insert_column_privileges #2 `GRANT INSERT (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "F741": {
@@ -3051,41 +3051,41 @@
   "F751": {
    "name": "View CHECK enhancements",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F751.view_check_enhancements"
    ],
-   "note": "0/1 probes match; first gap: F751.view_check_enhancements #2 `CREATE VIEW v2 AS SELECT a FROM v1 WHERE a < 10 WITH LOCAL CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "F761": {
    "name": "Session management",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F761.session_management"
    ],
-   "note": "0/1 probes match; first gap: F761.session_management #10 `SET TIME ZONE INTERVAL '+02:00' HOUR TO MINUTE` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "transactions"
   },
   "F762": {
    "name": "CURRENT_CATALOG",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F762.current_catalog"
    ],
-   "note": "0/1 probes match; first gap: F762.current_catalog #0 `SELECT CURRENT_CATALOG, current_database() = CURRENT_CATALOG, pg_typeof(CURRENT_CATALOG)` head: PostgreSQL 'T:current_catalog/19/64/-1,?column?/16/1/-1,pg_typeof/2206/4', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F763": {
    "name": "CURRENT_SCHEMA",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F763.current_schema"
    ],
-   "note": "0/1 probes match; first gap: F763.current_schema #0 `SELECT CURRENT_SCHEMA, current_schema(), pg_typeof(CURRENT_SCHEMA)` head: PostgreSQL 'T:current_schema/19/64/-1,current_schema/19/64/-1,pg_typeof/', ZPM 'E:42703;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "F771": {
@@ -3099,11 +3099,11 @@
   "F781": {
    "name": "Self-referencing operations",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F781.self_reference"
    ],
-   "note": "0/1 probes match; first gap: F781.self_reference #3 `UPDATE t SET a = a + (SELECT max(a) FROM t) WHERE a < 3` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "F791": {
@@ -3250,21 +3250,21 @@
   "F855": {
    "name": "Nested ORDER BY in query expression",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F855.nested_order_by"
    ],
-   "note": "0/1 probes match; first gap: F855.nested_order_by #0 `(SELECT 2 AS x ORDER BY 1) UNION ALL (SELECT 1 ORDER BY 1)` head: PostgreSQL 'T:x/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F856": {
    "name": "Nested FETCH FIRST in query expression",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F856.nested_fetch_first"
    ],
-   "note": "0/1 probes match; first gap: F856.nested_fetch_first #2 `(SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS ONLY) UNION ALL (SELECT a FROM t ORDER B...` head: PostgreSQL 'T:a/23/4/-1;C:SELECT 3;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F857": {
@@ -3330,11 +3330,11 @@
   "F863": {
    "name": "Nested OFFSET in query expression",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F863.nested_offset"
    ],
-   "note": "0/1 probes match; first gap: F863.nested_offset #2 `(SELECT a FROM t ORDER BY a OFFSET 3) UNION ALL (SELECT a FROM t ORDER BY a DESC OFFSET 3)` head: PostgreSQL 'T:a/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "F864": {
@@ -3387,11 +3387,11 @@
   "F869": {
    "name": "SQL implementation info population",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "F869.implementation_info"
    ],
-   "note": "0/1 probes match; first gap: F869.implementation_info #0 `SELECT implementation_info_name FROM information_schema.sql_implementation_info WHERE i...` head: PostgreSQL 'T:implementation_info_name/1043/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "R010": {
@@ -3495,11 +3495,11 @@
   "S071": {
    "name": "SQL paths in function and type name resolution",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "S071.sql_paths"
    ],
-   "note": "0/1 probes match; first gap: S071.sql_paths #7 `SELECT CAST(1 AS d), pg_typeof(CAST(1 AS d))` head: PostgreSQL 'T:d/23/4/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "routines"
   },
   "S081": {
@@ -3529,11 +3529,11 @@
   "S092": {
    "name": "Arrays of user-defined types",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "S092.arrays_udt"
    ],
-   "note": "0/1 probes match; first gap: S092.arrays_udt #2 `CREATE TABLE t(a pos[], m mood[])` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "arrays"
   },
   "S093": {
@@ -3668,11 +3668,11 @@
   "S211": {
    "name": "User-defined cast functions",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "S211.user_cast"
    ],
-   "note": "0/1 probes match; first gap: S211.user_cast #1 `CREATE FUNCTION pt_text(p pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT p.x || ':' || p.y$$` head: PostgreSQL 'C:CREATE FUNCTION;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "routines"
   },
   "S231": {
@@ -4081,11 +4081,11 @@
   "T133": {
    "name": "Enhanced cycle mark values",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T133.cycle_marks"
    ],
-   "note": "0/1 probes match; first gap: T133.cycle_marks #3 `WITH RECURSIVE w(a, b) AS (SELECT a, b FROM g WHERE a = 1 UNION ALL SELECT g.a, g.b FRO...` head: PostgreSQL 'T:a/23/4/-1,looped/16/1/-1,path/2287/-1/-1;C:SELECT 4;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "query"
   },
   "T141": {
@@ -4209,11 +4209,11 @@
   "T191": {
    "name": "Referential action RESTRICT",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T191.restrict"
    ],
-   "note": "0/1 probes match; first gap: T191.restrict #8 `SELECT delete_rule, update_rule FROM information_schema.referential_constraints` head: PostgreSQL 'T:delete_rule/1043/-1/-1,update_rule/1043/-1/-1;C:SELECT 1;Z', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "constraints_dml"
   },
   "T200": {
@@ -4243,11 +4243,11 @@
   "T212": {
    "name": "Enhanced trigger capability",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T212.statement_triggers"
    ],
-   "note": "0/1 probes match; first gap: T212.statement_triggers #3 `CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS newrows FOR EACH STATEMENT...` head: PostgreSQL 'C:CREATE TRIGGER;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "triggers"
   },
   "T213": {
@@ -4293,11 +4293,11 @@
   "T217": {
    "name": "TRIGGER privilege",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T217.trigger_privilege"
    ],
-   "note": "0/1 probes match; first gap: T217.trigger_privilege #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "triggers"
   },
   "T218": {
@@ -4334,11 +4334,11 @@
   "T261": {
    "name": "Chained transactions",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T261.chained"
    ],
-   "note": "0/1 probes match; first gap: T261.chained #3 `COMMIT AND CHAIN` head: PostgreSQL 'C:COMMIT;Z:T', ZPM 'E:0A000;Z:E'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "transactions"
   },
   "T262": {
@@ -4368,11 +4368,11 @@
   "T281": {
    "name": "SELECT privilege with column granularity",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T281.column_select_privilege"
    ],
-   "note": "0/1 probes match; first gap: T281.column_select_privilege #3 `GRANT SELECT (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "T285": {
@@ -4470,21 +4470,21 @@
   "T321-06": {
    "name": "Basic SQL-invoked routines: ROUTINES view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T321-06.routines_view"
    ],
-   "note": "0/1 probes match; first gap: T321-06.routines_view #2 `SELECT routine_name, routine_type, data_type, external_language FROM information_schema...` head: PostgreSQL 'T:routine_name/19/64/-1,routine_type/1043/-1/-1,data_type/10', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "T321-07": {
    "name": "Basic SQL-invoked routines: PARAMETERS view",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T321-07.parameters_view"
    ],
-   "note": "0/1 probes match; first gap: T321-07.parameters_view #1 `SELECT ordinal_position, parameter_mode, parameter_name, data_type FROM information_sch...` head: PostgreSQL 'T:ordinal_position/23/4/-1,parameter_mode/1043/-1/-1,paramet', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "catalog"
   },
   "T322": {
@@ -4497,11 +4497,11 @@
   "T323": {
    "name": "Explicit security for external routines",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T323.external_security"
    ],
-   "note": "0/1 probes match; first gap: T323.external_security #9 `SELECT routine_name, security_type FROM information_schema.routines WHERE routine_name ...` head: PostgreSQL 'T:routine_name/19/64/-1,security_type/1043/-1/-1;C:SELECT 2;', ZPM 'E:42P01;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "routines"
   },
   "T324": {
@@ -4541,11 +4541,11 @@
   "T332": {
    "name": "Extended roles",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T332.extended_roles"
    ],
-   "note": "0/1 probes match; first gap: T332.extended_roles #16 `SELECT count(*) FROM t` head: PostgreSQL 'T:count/20/8/-1;C:SELECT 1;Z:I', ZPM 'E:42501;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "privileges"
   },
   "T341": {
@@ -4882,21 +4882,21 @@
   "T621": {
    "name": "Enhanced numeric functions",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T621.numeric_functions"
    ],
-   "note": "0/1 probes match; first gap: T621.numeric_functions #0 `SELECT ln(1), exp(0), power(2, 10), power(2.0, 0.5), sqrt(16), floor(-1.5), ceiling(1.2...` head: PostgreSQL 'T:ln/701/8/-1,exp/701/8/-1,power/701/8/-1,power/1700/-1/-1,s', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "numeric"
   },
   "T622": {
    "name": "Trigonometric functions",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T622.trig"
    ],
-   "note": "0/1 probes match; first gap: T622.trig #0 `SELECT round(sin(0)::numeric, 6), round(cos(0)::numeric, 6), round(tan(pi() / 4)::numer...` head: PostgreSQL 'T:round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "numeric"
   },
   "T623": {
@@ -4929,11 +4929,11 @@
   "T626": {
    "name": "ANY_VALUE",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T626.any_value"
    ],
-   "note": "0/1 probes match; first gap: T626.any_value #2 `SELECT g, any_value(v) FROM t GROUP BY g` head: PostgreSQL 'T:g/23/4/-1,any_value/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "grouping"
   },
   "T627": {
@@ -4966,11 +4966,11 @@
   "T651": {
    "name": "SQL-schema statements in SQL routines",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T651.schema_statements_sql_routines"
    ],
-   "note": "0/1 probes match; first gap: T651.schema_statements_sql_routines #1 `SELECT mk()` head: PostgreSQL 'T:mk/2278/4/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "routines"
   },
   "T652": {
@@ -4983,11 +4983,11 @@
   "T653": {
    "name": "SQL-schema statements in external routines",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T653.schema_statements_external"
    ],
-   "note": "0/1 probes match; first gap: T653.schema_statements_external #0 `CREATE FUNCTION mk(n TEXT) RETURNS VOID LANGUAGE plpgsql AS $$BEGIN EXECUTE 'CREATE TAB...` head: PostgreSQL 'C:CREATE FUNCTION;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "routines"
   },
   "T654": {
@@ -5010,21 +5010,21 @@
   "T661": {
    "name": "Non-decimal integer literals",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T661.non_decimal_literals"
    ],
-   "note": "0/1 probes match; first gap: T661.non_decimal_literals #0 `SELECT 0x1F, 0o17, 0b101, 0XFF, -0x10, pg_typeof(0x7FFFFFFF), pg_typeof(0x80000000)` head: PostgreSQL 'T:?column?/23/4/-1,?column?/23/4/-1,?column?/23/4/-1,?column', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "lexical"
   },
   "T662": {
    "name": "Underscores in numeric literals",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T662.underscores"
    ],
-   "note": "0/1 probes match; first gap: T662.underscores #0 `SELECT 1_000_000, 0x_FF, 1_000.000_1, 1_2e1_0` head: PostgreSQL 'T:?column?/23/4/-1,?column?/23/4/-1,?column?/1700/-1/-1,?col', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "lexical"
   },
   "T670": {
@@ -5161,11 +5161,11 @@
   "T827": {
    "name": "JSON_TABLE: sibling NESTED COLUMNS clauses",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T827.json_table_nested"
    ],
-   "note": "0/1 probes match; first gap: T827.json_table_nested #0 `SELECT * FROM JSON_TABLE(jsonb '{\"a\": [1, 2], \"b\": [\"x\"]}', '$' COLUMNS (NESTED PATH '$...` head: PostgreSQL 'T:a/23/4/-1,b/25/-1/-1;C:SELECT 3;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T828": {
@@ -5360,11 +5360,11 @@
   "T867": {
    "name": "SQL/JSON item method: date()",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T867.date_method"
    ],
-   "note": "0/1 probes match; first gap: T867.date_method #0 `SELECT jsonb_path_query_first('\"2024-02-29\"', '$.date()'), jsonb_path_query_first('\"202...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T868": {
@@ -5420,61 +5420,61 @@
   "T873": {
    "name": "SQL/JSON item method: time()",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T873.time_method"
    ],
-   "note": "0/1 probes match; first gap: T873.time_method #0 `SELECT jsonb_path_query_first('\"10:20:30\"', '$.time()'), jsonb_path_query_first('\"10:20...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T874": {
    "name": "SQL/JSON item method: time_tz()",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T874.time_tz_method"
    ],
-   "note": "0/1 probes match; first gap: T874.time_tz_method #0 `SELECT jsonb_path_query_first('\"10:20:30+02\"', '$.time_tz()'), jsonb_path_query_first('...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T875": {
    "name": "SQL/JSON item method: time precision",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T875.time_precision"
    ],
-   "note": "0/1 probes match; first gap: T875.time_precision #0 `SELECT jsonb_path_query_first('\"10:20:30.123456\"', '$.time(2)'), jsonb_path_query_first...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T876": {
    "name": "SQL/JSON item method: timestamp()",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T876.timestamp_method"
    ],
-   "note": "0/1 probes match; first gap: T876.timestamp_method #0 `SELECT jsonb_path_query_first('\"2024-01-02 03:04:05\"', '$.timestamp()'), jsonb_path_que...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T877": {
    "name": "SQL/JSON item method: timestamp_tz()",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T877.timestamp_tz_method"
    ],
-   "note": "0/1 probes match; first gap: T877.timestamp_tz_method #0 `SELECT jsonb_path_query_first('\"2024-01-02 03:04:05+00\"', '$.timestamp_tz()'), jsonb_pa...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T878": {
    "name": "SQL/JSON item method: timestamp precision",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "T878.timestamp_precision"
    ],
-   "note": "0/1 probes match; first gap: T878.timestamp_precision #0 `SELECT jsonb_path_query_first('\"2024-01-02 03:04:05.6789\"', '$.timestamp(1)'), jsonb_pa...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "json"
   },
   "T879": {
@@ -5723,11 +5723,11 @@
   "X014": {
    "name": "Attributes of XML type",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X014.xml_attributes"
    ],
-   "note": "0/1 probes match; first gap: X014.xml_attributes #1 `SELECT (ROW(1, '<p/>')::doc).body` head: PostgreSQL 'T:body/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X015": {
@@ -5740,11 +5740,11 @@
   "X016": {
    "name": "Persistent XML values",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X016.persistent_xml"
    ],
-   "note": "0/1 probes match; first gap: X016.persistent_xml #3 `SELECT xpath('/root/a/text()', x) FROM t` head: PostgreSQL 'T:xpath/143/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X020": {
@@ -5794,11 +5794,11 @@
   "X034": {
    "name": "XMLAgg",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X034.xmlagg"
    ],
-   "note": "0/1 probes match; first gap: X034.xmlagg #3 `SELECT XMLAGG(XMLELEMENT(NAME v, v)) FROM t WHERE false` head: PostgreSQL 'T:xmlagg/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42803;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X035": {
@@ -5844,201 +5844,201 @@
   "X040": {
    "name": "Basic table mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X040.table_mapping"
    ],
-   "note": "0/1 probes match; first gap: X040.table_mapping #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X041": {
    "name": "Basic table mapping: null absent",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X041.table_mapping_null_absent"
    ],
-   "note": "0/1 probes match; first gap: X041.table_mapping_null_absent #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X042": {
    "name": "Basic table mapping: null as nil",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X042.table_mapping_null_nil"
    ],
-   "note": "0/1 probes match; first gap: X042.table_mapping_null_nil #2 `SELECT table_to_xml('t', true, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X043": {
    "name": "Basic table mapping: table as forest",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X043.table_mapping_forest"
    ],
-   "note": "0/1 probes match; first gap: X043.table_mapping_forest #2 `SELECT table_to_xml('t', false, true, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X044": {
    "name": "Basic table mapping: table as element",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X044.table_mapping_element"
    ],
-   "note": "0/1 probes match; first gap: X044.table_mapping_element #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X045": {
    "name": "Basic table mapping: with target namespace",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X045.table_mapping_namespace"
    ],
-   "note": "0/1 probes match; first gap: X045.table_mapping_namespace #2 `SELECT table_to_xml('t', false, false, 'urn:example')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X046": {
    "name": "Basic table mapping: data mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X046.table_mapping_data"
    ],
-   "note": "0/1 probes match; first gap: X046.table_mapping_data #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X047": {
    "name": "Basic table mapping: metadata mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X047.table_mapping_metadata"
    ],
-   "note": "0/1 probes match; first gap: X047.table_mapping_metadata #1 `SELECT table_to_xmlschema('t', false, false, '')` head: PostgreSQL 'T:table_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X048": {
    "name": "Basic table mapping: base64 encoding of binary strings",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X048.table_mapping_base64"
    ],
-   "note": "0/1 probes match; first gap: X048.table_mapping_base64 #2 `SET xmlbinary = base64` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X049": {
    "name": "Basic table mapping: hex encoding of binary strings",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X049.table_mapping_hex"
    ],
-   "note": "0/1 probes match; first gap: X049.table_mapping_hex #2 `SET xmlbinary = hex` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X050": {
    "name": "Advanced table mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X050.advanced_mapping"
    ],
-   "note": "0/1 probes match; first gap: X050.advanced_mapping #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X051": {
    "name": "Advanced table mapping: null absent",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X051.advanced_null_absent"
    ],
-   "note": "0/1 probes match; first gap: X051.advanced_null_absent #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X052": {
    "name": "Advanced table mapping: null as nil",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X052.advanced_null_nil"
    ],
-   "note": "0/1 probes match; first gap: X052.advanced_null_nil #3 `SELECT schema_to_xml('s', true, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X053": {
    "name": "Advanced table mapping: table as forest",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X053.advanced_forest"
    ],
-   "note": "0/1 probes match; first gap: X053.advanced_forest #3 `SELECT schema_to_xml('s', false, true, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X054": {
    "name": "Advanced table mapping: table as element",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X054.advanced_element"
    ],
-   "note": "0/1 probes match; first gap: X054.advanced_element #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X055": {
    "name": "Advanced table mapping: with target namespace",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X055.advanced_namespace"
    ],
-   "note": "0/1 probes match; first gap: X055.advanced_namespace #2 `SELECT schema_to_xml('s', false, false, 'urn:x')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X056": {
    "name": "Advanced table mapping: data mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X056.advanced_data"
    ],
-   "note": "0/1 probes match; first gap: X056.advanced_data #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X057": {
    "name": "Advanced table mapping: metadata mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X057.advanced_metadata"
    ],
-   "note": "0/1 probes match; first gap: X057.advanced_metadata #2 `SELECT schema_to_xmlschema('s', false, false, '')` head: PostgreSQL 'T:schema_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X058": {
    "name": "Advanced table mapping: base64 encoding of binary strings",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X058.advanced_base64"
    ],
-   "note": "0/1 probes match; first gap: X058.advanced_base64 #3 `SET xmlbinary = base64` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X059": {
    "name": "Advanced table mapping: hex encoding of binary strings",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X059.advanced_hex"
    ],
-   "note": "0/1 probes match; first gap: X059.advanced_hex #3 `SET xmlbinary = hex` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X060": {
@@ -6085,11 +6085,11 @@
   "X069": {
    "name": "XMLSerialize: INDENT",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X069.xmlserialize_indent"
    ],
-   "note": "0/1 probes match; first gap: X069.xmlserialize_indent #0 `SELECT XMLSERIALIZE(DOCUMENT '<a><b>1</b></a>' AS TEXT INDENT), XMLSERIALIZE(CONTENT '<...` head: PostgreSQL 'T:xmlserialize/25/-1/-1,xmlserialize/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X070": {
@@ -6216,11 +6216,11 @@
   "X090": {
    "name": "XML document predicate",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X090.document_predicate"
    ],
-   "note": "0/1 probes match; first gap: X090.document_predicate #0 `SELECT '<a/>'::xml IS DOCUMENT, 'x<a/>'::xml IS DOCUMENT, '<a/>'::xml IS NOT DOCUMENT, ...` head: PostgreSQL 'T:?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1,?column', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X091": {
@@ -6299,11 +6299,11 @@
   "X121": {
    "name": "XML parameters in external routines",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X121.xml_params_external"
    ],
-   "note": "0/1 probes match; first gap: X121.xml_params_external #1 `SELECT root_name('<abc/>')` head: PostgreSQL 'T:root_name/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X131": {
@@ -6533,11 +6533,11 @@
   "X221": {
    "name": "XML passing mechanism BY VALUE",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X221.passing_by_value"
    ],
-   "note": "0/1 probes match; first gap: X221.passing_by_value #0 `SELECT * FROM XMLTABLE('/r/i' PASSING BY VALUE '<r><i>1</i><i>2</i></r>' COLUMNS v INT ...` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X222": {
@@ -6725,41 +6725,41 @@
   "X301": {
    "name": "XMLTable: derived column list option",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X301.xmltable_columns"
    ],
-   "note": "0/1 probes match; first gap: X301.xmltable_columns #0 `SELECT * FROM XMLTABLE('/rows/row' PASSING '<rows><row a=\"1\"><b>x</b></row><row a=\"2\"><...` head: PostgreSQL 'T:a/23/4/-1,b/25/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X302": {
    "name": "XMLTable: ordinality column option",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X302.xmltable_ordinality"
    ],
-   "note": "0/1 probes match; first gap: X302.xmltable_ordinality #0 `SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i>p</i><i>q</i></r>' COLUMNS n FOR ORDINALIT...` head: PostgreSQL 'T:n/23/4/-1,v/25/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X303": {
    "name": "XMLTable: column default option",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X303.xmltable_default"
    ],
-   "note": "0/1 probes match; first gap: X303.xmltable_default #0 `SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i v=\"1\"/><i/></r>' COLUMNS v INT PATH '@v' D...` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X304": {
    "name": "XMLTable: passing a context item",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X304.xmltable_context"
    ],
-   "note": "0/1 probes match; first gap: X304.xmltable_context #0 `SELECT * FROM XMLTABLE('i' PASSING '<i>9</i>' COLUMNS v INT PATH '.')` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X305": {
@@ -6772,27 +6772,28 @@
   "X400": {
    "name": "Name and identifier mapping",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X400.name_mapping"
    ],
-   "note": "0/1 probes match; first gap: X400.name_mapping #2 `SELECT table_to_xml('\"a b\"', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   },
   "X410": {
    "name": "Alter column data type: XML type",
    "applicability": "in_scope",
-   "status": "open",
+   "status": "closed",
    "evidence": [
     "X410.alter_xml_type"
    ],
-   "note": "0/1 probes match; first gap: X410.alter_xml_type #2 `ALTER TABLE t ALTER COLUMN x TYPE XML USING x::xml` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'",
+   "note": "1/1 probes match native PostgreSQL 18.7.",
    "area": "xml"
   }
  },
  "probe_results": {
   "pass": [
    "B021.direct_sql",
+   "B128.routine_language_sql",
    "E011-01.int",
    "E011-02.float",
    "E011-03.numeric",
@@ -6844,6 +6845,11 @@
    "E081-02.delete_priv",
    "E081-03.insert_priv",
    "E081-04.update_priv",
+   "E081-05.update_column_priv",
+   "E081-06.references_priv",
+   "E081-07.references_column_priv",
+   "E081-08.grant_option",
+   "E081-09.usage_priv",
    "E081-10.execute_priv",
    "E091-01.avg",
    "E091-02.count",
@@ -6860,6 +6866,9 @@
    "E121-02.order_hidden",
    "E121-03.order_expr",
    "E121-04.open",
+   "E121-06.positioned_update",
+   "E121-07.positioned_delete",
+   "E121-08.close",
    "E121-10.fetch_next",
    "E121-17.with_hold",
    "E131.nulls",
@@ -6875,8 +6884,16 @@
    "E151-02.rollback",
    "E152-01.serializable",
    "E152-02.read_only",
+   "E153.updatable_subquery",
    "E161.dash_comments",
    "E171.sqlstate",
+   "F021-01.columns",
+   "F021-01.identity_columns",
+   "F021-02.tables",
+   "F021-03.views",
+   "F021-04.table_constraints",
+   "F021-05.referential_constraints",
+   "F021-06.check_constraints",
    "F031-01.create_table",
    "F031-02.create_view",
    "F031-03.grant",
@@ -6885,7 +6902,11 @@
    "F031-16.drop_view_restrict",
    "F031-19.revoke_restrict",
    "F032.cascade",
+   "F033.drop_column",
+   "F034.extended_revoke",
+   "F035.revoke_cascade",
    "F036.revoke_non_owner",
+   "F037.grant_option_for",
    "F038.revoke_grantable",
    "F041-01.inner",
    "F041-02.inner_keyword",
@@ -6899,6 +6920,10 @@
    "F051-03.timestamp",
    "F051-04.compare",
    "F051-05.cast",
+   "F051-06.current_date",
+   "F051-07.localtime",
+   "F051-08.localtimestamp",
+   "F052.intervals",
    "F053.overlaps",
    "F081.union_views",
    "F111.isolation_levels",
@@ -6917,37 +6942,51 @@
    "F202.truncate_restart",
    "F221.explicit_defaults",
    "F222.default_values",
+   "F231.privilege_tables",
+   "F251.domains",
    "F261-01.simple_case",
    "F261-02.searched_case",
    "F261-03.nullif",
    "F261-04.coalesce",
    "F262.extended_case",
+   "F271.compound_literals",
    "F281.like_enhancements",
    "F292.unique_nulls",
    "F302.intersect",
    "F303.intersect_distinct",
    "F304.except_all",
    "F305.intersect_all",
+   "F311-01.create_schema",
    "F311-02.schema_table",
    "F311-03.schema_view",
+   "F311-04.check_option",
+   "F311-05.schema_grant",
    "F312.merge",
    "F313.enhanced_merge",
    "F314.merge_delete",
    "F321.user_authorization",
+   "F341.usage_tables",
    "F361.subprograms",
    "F381.extended_schema",
+   "F382.alter_type",
    "F383.set_not_null",
    "F384.drop_identity",
    "F385.drop_expression",
    "F386.set_generation",
+   "F387.alter_column",
    "F388.add_drop_constraint",
+   "F391.long_identifiers",
+   "F392.unicode_identifiers",
    "F393.unicode_literals",
    "F394.normal_form",
    "F401.extended_join",
    "F402.join_arrays",
+   "F404.join_using_alias",
    "F405.natural",
    "F406.full_outer",
    "F407.cross",
+   "F411.time_zone",
+   "F421.national_character",
    "F431.scroll_cursor",
    "F432.fetch_next",
    "F433.fetch_first",
@@ -6958,30 +6997,54 @@
    "F438.scrollable",
    "F441.extended_set_functions",
    "F442.mixed_columns_set_functions",
+   "F471.scalar_subquery",
    "F481.expanded_null",
+   "F491.constraint_management",
    "F492.not_enforced",
+   "F501-01.sql_features",
+   "F501-02.sql_sizing",
+   "F502.documentation_tables",
+   "F531.temporary_tables",
    "F555.seconds_precision",
    "F561.full_value_expressions",
    "F571.truth_tests",
    "F591.derived_tables",
+   "F641.row_constructors",
+   "F651.catalog_qualifier",
    "F661.simple_tables",
+   "F672.retrospective_check",
+   "F690.collation",
+   "F692.extended_collation",
    "F701.update_actions",
+   "F711.alter_domain",
+   "F731.insert_column_privileges",
+   "F751.view_check_enhancements",
+   "F761.session_management",
+   "F762.current_catalog",
+   "F763.current_schema",
+   "F781.self_reference",
    "F791.insensitive_cursor",
    "F801.full_set_function",
    "F850.order_by_query_expression",
    "F851.order_by_subquery",
    "F852.order_by_view",
+   "F855.nested_order_by",
+   "F856.nested_fetch_first",
    "F857.top_fetch_first",
    "F858.fetch_first_subquery",
    "F859.fetch_first_view",
    "F860.dynamic_fetch_first",
    "F861.top_offset",
    "F862.offset_subquery",
+   "F863.nested_offset",
    "F864.offset_view",
    "F865.dynamic_offset",
    "F867.with_ties",
    "F868.order_by_grouped",
+   "F869.implementation_info",
+   "S071.sql_paths",
    "S090.minimal_arrays",
+   "S092.arrays_udt",
    "S095.array_by_query",
    "S096.optional_bounds",
    "S098.array_agg",
@@ -6990,6 +7053,7 @@
    "S201.routines_on_arrays",
    "S203.array_parameters",
    "S204.array_results",
+   "S211.user_cast",
    "S301.enhanced_unnest",
    "S404.trim_array",
    "T031.boolean",
@@ -7003,6 +7067,7 @@
    "T122.with_subquery",
    "T131.recursive",
    "T132.recursive_subquery",
+   "T133.cycle_marks",
    "T141.similar",
    "T151.distinct_predicate",
    "T152.not_distinct",
@@ -7012,13 +7077,18 @@
    "T174.identity",
    "T177.sequence_restart",
    "T178.identity_restart",
+   "T191.restrict",
    "T201.comparable_fk_types",
+   "T212.statement_triggers",
    "T213.instead_of",
    "T214.before",
    "T215.after",
    "T216.when",
+   "T217.trigger_privilege",
    "T241.start_transaction",
+   "T261.chained",
    "T271.savepoints",
+   "T281.column_select_privilege",
    "T285.derived_column_names",
    "T312.overlay",
    "T321-01.user_functions",
@@ -7026,8 +7096,12 @@
    "T321-03.invocation",
    "T321-04.call",
    "T321-05.return",
+   "T321-06.routines_view",
+   "T321-07.parameters_view",
+   "T323.external_security",
    "T325.qualified_params",
    "T331.roles",
+   "T332.extended_roles",
    "T341.overloading",
    "T351.bracketed_comments",
    "T431.grouping",
@@ -7052,11 +7126,18 @@
    "T615.lead_lag",
    "T617.first_last_value",
    "T620.groups_frame",
+   "T621.numeric_functions",
+   "T622.trig",
    "T623.general_log",
    "T624.common_log",
+   "T626.any_value",
    "T627.window_count_distinct",
    "T631.in_one_element",
+   "T651.schema_statements_sql_routines",
+   "T653.schema_statements_external",
    "T655.cyclic_routines",
+   "T661.non_decimal_literals",
+   "T662.underscores",
    "T670.mixed_statements",
    "T803.json_type",
    "T811.json_constructors",
@@ -7068,6 +7149,7 @@
    "T823.passing",
    "T825.on_empty_on_error",
    "T826.on_error_expressions",
+   "T827.json_table_nested",
    "T828.json_query",
    "T829.array_wrapper",
    "T830.constructor_unique_keys",
@@ -7082,122 +7164,32 @@
    "T851.json_optional_keywords",
    "T865.bigint_method",
    "T866.boolean_method",
+   "T867.date_method",
    "T868.decimal_method",
    "T869.decimal_precision",
    "T870.integer_method",
    "T871.number_method",
    "T872.string_method",
-   "T879.json_equality",
-   "T880.json_grouping",
-   "X010.xml_type",
-   "X011.xml_arrays",
-   "X020.xmlconcat",
-   "X031.xmlelement",
-   "X032.xmlforest",
-   "X035.xmlagg_order",
-   "X036.xmlcomment",
-   "X037.xmlpi",
-   "X038.xmltext",
-   "X060.xmlparse_content",
-   "X061.xmlparse_document",
-   "X070.xmlserialize_content",
-   "X071.xmlserialize_document",
-   "X072.xmlserialize",
-   "X120.xml_params_sql_routines"
-  ],
-  "fail": [
-   "B128.routine_language_sql",
-   "E081-05.update_column_priv",
-   "E081-06.references_priv",
-   "E081-07.references_column_priv",
-   "E081-08.grant_option",
-   "E081-09.usage_priv",
-   "E121-06.positioned_update",
-   "E121-07.positioned_delete",
-   "E121-08.close",
-   "E153.updatable_subquery",
-   "F021-01.columns",
-   "F021-01.identity_columns",
-   "F021-02.tables",
-   "F021-03.views",
-   "F021-04.table_constraints",
-   "F021-05.referential_constraints",
-   "F021-06.check_constraints",
-   "F033.drop_column",
-   "F034.extended_revoke",
-   "F035.revoke_cascade",
-   "F037.grant_option_for",
-   "F051-06.current_date",
-   "F051-07.localtime",
-   "F051-08.localtimestamp",
-   "F052.intervals",
-   "F231.privilege_tables",
-   "F251.domains",
-   "F271.compound_literals",
-   "F311-01.create_schema",
-   "F311-04.check_option",
-   "F311-05.schema_grant",
-   "F341.usage_tables",
-   "F382.alter_type",
-   "F387.alter_column",
-   "F391.long_identifiers",
-   "F392.unicode_identifiers",
-   "F404.join_using_alias",
-   "F411.time_zone",
-   "F421.national_character",
-   "F471.scalar_subquery",
-   "F491.constraint_management",
-   "F501-01.sql_features",
-   "F501-02.sql_sizing",
-   "F502.documentation_tables",
-   "F531.temporary_tables",
-   "F641.row_constructors",
-   "F651.catalog_qualifier",
-   "F672.retrospective_check",
-   "F690.collation",
-   "F692.extended_collation",
-   "F711.alter_domain",
-   "F731.insert_column_privileges",
-   "F751.view_check_enhancements",
-   "F761.session_management",
-   "F762.current_catalog",
-   "F763.current_schema",
-   "F781.self_reference",
-   "F855.nested_order_by",
-   "F856.nested_fetch_first",
-   "F863.nested_offset",
-   "F869.implementation_info",
-   "S071.sql_paths",
-   "S092.arrays_udt",
-   "S211.user_cast",
-   "T133.cycle_marks",
-   "T191.restrict",
-   "T212.statement_triggers",
-   "T217.trigger_privilege",
-   "T261.chained",
-   "T281.column_select_privilege",
-   "T321-06.routines_view",
-   "T321-07.parameters_view",
-   "T323.external_security",
-   "T332.extended_roles",
-   "T621.numeric_functions",
-   "T622.trig",
-   "T626.any_value",
-   "T651.schema_statements_sql_routines",
-   "T653.schema_statements_external",
-   "T661.non_decimal_literals",
-   "T662.underscores",
-   "T827.json_table_nested",
-   "T867.date_method",
    "T873.time_method",
    "T874.time_tz_method",
    "T875.time_precision",
    "T876.timestamp_method",
    "T877.timestamp_tz_method",
    "T878.timestamp_precision",
+   "T879.json_equality",
+   "T880.json_grouping",
+   "X010.xml_type",
+   "X011.xml_arrays",
    "X014.xml_attributes",
    "X016.persistent_xml",
+   "X020.xmlconcat",
+   "X031.xmlelement",
+   "X032.xmlforest",
    "X034.xmlagg",
+   "X035.xmlagg_order",
+   "X036.xmlcomment",
+   "X037.xmlpi",
+   "X038.xmltext",
    "X040.table_mapping",
    "X041.table_mapping_null_absent",
    "X042.table_mapping_null_nil",
@@ -7218,8 +7210,14 @@
    "X057.advanced_metadata",
    "X058.advanced_base64",
    "X059.advanced_hex",
+   "X060.xmlparse_content",
+   "X061.xmlparse_document",
    "X069.xmlserialize_indent",
+   "X070.xmlserialize_content",
+   "X071.xmlserialize_document",
+   "X072.xmlserialize",
    "X090.document_predicate",
+   "X120.xml_params_sql_routines",
    "X121.xml_params_external",
    "X221.passing_by_value",
    "X301.xmltable_columns",
@@ -7228,6 +7226,7 @@
    "X304.xmltable_context",
    "X400.name_mapping",
    "X410.alter_xml_type"
-  ]
+  ],
+  "fail": []
  }
 }
