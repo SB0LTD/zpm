@@ -441,6 +441,14 @@ pub fn Exec(comptime config: types.Config) type {
                 return @ptrCast(&self.work.cells[at]);
             }
 
+            /// Base pointers of the workspace arrays, inline or external.
+            fn cellBase(self: *const Query) [*]V.Cell {
+                return if (comptime config.external_workspace) self.work.cells.ptr else &self.work.cells;
+            }
+            fn refBase(self: *const Query) [*]u32 {
+                return if (comptime config.external_storage) self.work.refs.ptr else &self.work.refs;
+            }
+
             fn laneStride(bytes: usize) usize {
                 return (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) * @sizeOf(V.Cell);
             }
@@ -4850,7 +4858,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = table.scan_values[@as(usize, join_key.column) * table.rows.len ..].ptr,
                     .key_bit = @as(u64, 1) << @intCast(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
-                    .mapping = self.work.refs[map.mapping..].ptr, .cells = self.work.cells.ptr, .state_offset = 1 + @as(usize, p.agg_count),
+                    .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = 1 + @as(usize, p.agg_count),
                     .seen_offset = record_base, .region_from = map.first_record, .region_cells = records_to - map.first_record, .shadow_from = 0 };
                 for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
                     distinct_scan.columns[index] = table.scan_values[@as(usize, item.column) * table.rows.len ..].ptr;
@@ -5139,8 +5147,8 @@ pub fn Exec(comptime config: types.Config) type {
                     .fact_bit = @as(u64, 1) << @intCast(fact_column), .fact_nonnull = scan.fact_nonnull,
                     .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .join_low = @bitCast(scan.join_low),
                     .fact_low = @bitCast(scan.fact_low), .fact_span = scan.fact_span, .stride = scan.stride,
-                    .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.work.refs.ptr,
-                    .cells = self.work.cells.ptr, .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
+                    .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.refBase(),
+                    .cells = self.cellBase(), .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
                 for (input.channels, 0..) |item, index| {
                     lanes_scan.columns[index] = table.scan_values[@as(usize, item.column) * table.rows.len ..].ptr;
                     lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
