@@ -2276,9 +2276,57 @@ pub fn Eval(comptime config: types.Config) type {
                     .routine_param => return routineValue(ctx, n),
                     .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
                     .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
-                    else => return evalFunction(ctx, n),
-
+                    else => {},
             }
+            // Functions evaluated outside evalFunction (other modules and the
+            // catalog, session, sequence and text-search helpers) are called
+            // from here through one call site, not through evalFunction:
+            // their arguments recurse through eval and their hooks run below
+            // it, and Debug gives evalFunction a slot for the result of every
+            // call in its arms (about 77 KiB), which would sit between two
+            // stack checks past stack_guard's Debug margin (RB-01). One call
+            // site keeps this frame small too. evalFunction keeps the same
+            // arms, so its switch stays total.
+            const evaluate: *const fn (*const Context, *const ast.Node) Error!V.Cell = switch (n.func) {
+                .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+                .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
+                .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
+                .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
+                .make_timestamp, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
+                .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
+                .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,
+                .array_reverse, .array_sort, .array_sample, .array_shuffle, .string_to_array, .array_width_bucket, .array_set => &array_eval.ArrayEval(config, @This()).call,
+                .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call,
+                .multirange_constructor, .multirange_of, .range_merge, .mr_call => &types_ext_eval.TypesExt(config, @This()).call,
+                .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => &types_ext_eval.TypesExt(config, @This()).xmlCall,
+                .xml_call => &xml_eval.XmlEval(config, @This()).call,
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match,
+                .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op,
+                .jsonb_path_exists_op, .jsonb_path_match_op => &json_eval.JsonEval(config, @This()).call,
+                .json_query_function => &json_eval.JsonEval(config, @This()).queryFunction,
+                .json_constructor => &json_eval.JsonEval(config, @This()).constructor,
+                .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => &regex_eval.RegexEval(config, @This()).call,
+                .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => &range_eval.RangeEval(config, @This()).call,
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
+                .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
+                .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
+                .mysql_date_add => &mysqlDateAdd,
+                .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => &functionCatalogValue,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
+                .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => &privilegeInquiry,
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => &jsonBuild,
+                else => &evalFunction,
+            };
+            return evaluate(ctx, n);
         }
 
         /// A bound row constructor's record (B11 wave 5, composite lane):
