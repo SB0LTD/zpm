@@ -104,6 +104,8 @@ const exec_module = @import("sql/exec.sig");
 const dml_module = @import("sql/dml.sig");
 const mvcc_module = @import("sql/mvcc.sig");
 const locks_module = @import("sql/locks.sig");
+const activity = @import("sql/activity.sig");
+const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
@@ -321,6 +323,12 @@ pub fn Database(comptime config: Config) type {
         pub const Cell = V.Cell;
         pub const CellTag = V.CellTag;
         pub const SqlError = types.Error;
+        /// Monitoring hook types for the server (B12 wave 7, activity.sig).
+        pub const ActivitySession = activity.Session;
+        pub const ActivityRegistry = activity.Registry;
+        pub const ActivityVisit = activity.Visit;
+        pub const ActivitySignal = activity.Signal;
+        pub const ActivityState = activity.State;
         pub const Zone = temporal_module.Zone;
         pub const SessionValues = value_module.Session;
         pub const ExecutionControl = types.ExecutionControl;
@@ -1779,6 +1787,7 @@ pub fn Database(comptime config: Config) type {
                 if (!describe_only) for (self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| {
                         if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
+                        if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
                     }
                 };
                 // Metadata-only Describe does not call evaluation hooks.
@@ -1795,7 +1804,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
-                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,
+                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
                         .pg_advisory_unlock,.pg_advisory_unlock_shared,
@@ -2492,6 +2501,16 @@ pub fn Database(comptime config: Config) type {
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
+        /// Monitoring (B12 wave 7, ddl-compat; activity.sig): the server's
+        /// session registry (installed by the server, kept across
+        /// statements), per-table and database counters, and the running
+        /// top-level statement's text.
+        activity_registry: ?activity.Registry = null,
+        table_stats: [config.tables]activity.TableStats = @splat(.{}),
+        database_stats: activity.DatabaseStats = .{},
+        activity_query: []const u8 = "",
+        /// One item's command of a multi-object DROP (B12 wave 7).
+        drop_item_text: [config.drop_item_bytes]u8 = undefined,
         /// Client messages (B11 wave 6, sql/messages.sig): the description
         /// of the running statement's error (fail / errorReport) and the
         /// record a notice is built in (notice), each with its storage.
@@ -3137,6 +3156,7 @@ pub fn Database(comptime config: Config) type {
 
         fn copyState(self: *Self, source: *const Self) void {
             if (self == source) return;
+            self.activity_query = "";
             self.oid_counter = source.oid_counter;
             self.row_layout_oids = @splat(0);
             self.row_layout_next = 0;
@@ -3713,6 +3733,7 @@ pub fn Database(comptime config: Config) type {
         pub fn publishCommit(self: *Self, slot: u16) void {
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
+            self.database_stats.xact_commit +%= 1;
             if (wrote) {
                 const csn = self.csn + 1;
                 M.stamp(self, slot, csn);
@@ -3777,6 +3798,7 @@ pub fn Database(comptime config: Config) type {
         /// Sequence log-ahead values are not rolled back: they are carried.
         pub fn abort(self: *Self, slot: u16) void {
             if (!self.active(slot)) return;
+            self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
             M.abortSlice(self, slot, 0, 0);
             self.write_pool.release(tx);
@@ -4004,7 +4026,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
+                var list: DropList = .{};
+                if (try splitDropList(source, &list)) return self.dropList(slot, source, &list, result, options);
+            }
             if (!options.@"resume") self.clearMessages();
+            self.activity_query = source;
+            defer self.activity_query = "";
             if (comptime config.external_results) if (result.rows.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_workspace) if (self.workspace.query.cells.len == 0) return error.InvalidParameterValue;
             if (comptime config.external_storage) if (self.workspace.query.refs.len == 0) return error.InvalidParameterValue;
@@ -4473,6 +4501,12 @@ pub fn Database(comptime config: Config) type {
             };
             self.outcome = .{ .affected = affected, .command = B.command(bound), .create_query_data = create_query_data,
                 .noop = bound.* == .noop or bound.* == .legacy_attribute_options };
+            switch (bound.*) {
+                .insert => |*insert| self.countTuples(insert.table, affected, 0, 0),
+                .update => |*update| self.countTuples(update.table, 0, affected, 0),
+                .delete => |*delete| self.countTuples(delete.table, 0, 0, affected),
+                else => {},
+            }
             if (bound.* == .insert) {
                 const tx = &self.txs[slot];
                 self.outcome.mysql_generated_id = tx.mysql_first_generated;
@@ -4756,6 +4790,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
+            if (!options.json) return self.explainText(slot, source, bound, snap, result, options);
             try self.validateExplain(bound);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
@@ -4807,6 +4842,299 @@ pub fn Database(comptime config: Config) type {
             result.rows[0].cells[0] = nameCell(text.slice());
             result.row_count = 1;
             self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        // ---- EXPLAIN text format (B12 wave 7, ddl-compat) ---------------
+
+        /// One output line of a text plan: PostgreSQL's indentation
+        /// (a node at depth n starts at 6n columns, its children's arrow
+        /// and its properties at 6n + 2).
+        const ExplainLines = struct {
+            result: *Result,
+            costs: bool,
+            fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
+                const result = self.result;
+                if (result.row_count == result.rows.len) return error.RowCapacity;
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
+                for (0..indent) |_| writer.add(" ");
+                if (child) writer.add("->  ");
+                writer.add(text);
+                if (self.costs) if (rows) |count| {
+                    var digits: [64]u8 = undefined;
+                    writer.add("  (cost=0.00..0.00 rows=");
+                    writer.add(std.fmt.bufPrint(&digits, "{d} width={d})", .{ count, width }) catch "0 width=0)");
+                };
+                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.row_count += 1;
+            }
+            /// A property line (Sort Key, Group Key, CTE ...) of a node at `depth`.
+            fn property(self: *ExplainLines, depth: usize, text: []const u8) Error!void {
+                const result = self.result;
+                if (result.row_count == result.rows.len) return error.RowCapacity;
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                for (0..6 * depth + 2) |_| writer.add(" ");
+                writer.add(text);
+                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.row_count += 1;
+            }
+        };
+
+        /// EXPLAIN in PostgreSQL's text format: the plan tree of the bound
+        /// query (Limit, LockRows, Sort, Unique, WindowAgg, Aggregate, joins
+        /// as the engine runs them: Nested Loop over scans, Append for
+        /// UNION ALL, Subquery / CTE / Function / Values Scan). The engine
+        /// has no cost model: costs read 0.00 with the table's row count as
+        /// the estimate. ANALYZE runs the statement and reports the rows it
+        /// returned on the top node, then Planning / Execution Time.
+        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            if (result.rows.len == 0) return error.RowCapacity;
+            const started = if (self.session.clock) |clock| clock() else null;
+            var observation: X.SelectObservation = .{ .operation = .select_plan };
+            switch (bound.*) {
+                .select => |*select| {
+                    try self.lockSelect(slot, select);
+                    if (options.analyze) try self.runBoundSelect(slot, source, select, snap, &observation);
+                },
+                .query => |root| {
+                    try self.lockSources(slot);
+                    if (options.analyze) observation = try X.observeQuery(&self.tables, source, &self.workspace.nodes,
+                        &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
+                },
+                else => return error.UnsupportedStatement,
+            }
+            const finished = if (self.session.clock) |clock| clock() else null;
+            result.clear(0);
+            result.command = .explain;
+            result.column_count = 1;
+            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
+            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
+            result.column_names[0] = name;
+            result.column_types[0] = .text;
+            result.column_typmods[0] = -1;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            switch (bound.*) {
+                .select => |*select| try self.explainSelect(select, &lines),
+                .query => |root| try self.explainPlan(root, 0, false, &lines),
+                else => unreachable,
+            }
+            if (options.analyze and result.row_count != 0) {
+                // The top node's actual rows (PostgreSQL 18 prints two decimals).
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                writer.add(result.rows[0].cells[0].text.slice());
+                var digits: [96]u8 = undefined;
+                const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
+                writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
+                result.rows[0].cells[0] = nameCell(writer.slice());
+            }
+            if (options.summary orelse options.analyze) {
+                try lines.property(0, "Planning Time: 0.000 ms");
+                result.rows[result.row_count - 1].cells[0] = nameCell("Planning Time: 0.000 ms");
+                if (options.analyze) {
+                    var buffer: [64]u8 = undefined;
+                    const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
+                    const text = std.fmt.bufPrint(&buffer, "Execution Time: {d}.{d:0>3} ms", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000) }) catch "Execution Time: 0.000 ms";
+                    try lines.property(0, text);
+                    result.rows[result.row_count - 1].cells[0] = nameCell(text);
+                }
+            }
+            self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        /// The single-table path's plan.
+        fn explainSelect(self: *Self, select: *const B.Select, lines: *ExplainLines) Error!void {
+            var depth: usize = 0;
+            const rows: usize = if (select.table) |index| liveRows(&self.tables[index]) else 1;
+            const width = 4 * select.count;
+            if (select.limit != 0xffffffffffffffff) {
+                try lines.line(depth, false, "Limit", @min(rows, select.limit), width);
+                depth += 1;
+            }
+            if (select.lock.strength != .none) {
+                try lines.line(depth, depth != 0, "LockRows", rows, width);
+                depth += 1;
+            }
+            const operation = X.plannedOperation(select) orelse .table_scan;
+            if (select.order_count != 0 and operation != .ordered_scan and operation != .primary_walk) {
+                try lines.line(depth, depth != 0, "Sort", rows, width);
+                depth += 1;
+            }
+            try self.explainScan(select.table, select.key != ast.none or operation == .primary_lookup, if (operation == .index_scan or operation == .index_only_scan or operation == .bitmap_heap_scan) select.index.which else B.no_index, depth, rows, width, lines);
+        }
+
+        fn explainScan(self: *Self, table_index: ?usize, primary: bool, index_which: u8, depth: usize, rows: usize, width: usize, lines: *ExplainLines) Error!void {
+            var buffer: [256]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            const index = table_index orelse return lines.line(depth, depth != 0, "Result", 1, width);
+            const table = &self.tables[index];
+            if (primary) {
+                const key = try indexName(table);
+                writer.add("Index Scan using ");
+                writer.add(key.slice());
+                writer.add(" on ");
+            } else if (index_which != B.no_index and index_which < table.index_count) {
+                writer.add("Index Scan using ");
+                writer.add(table.indexes[index_which].name.slice());
+                writer.add(" on ");
+            } else writer.add("Seq Scan on ");
+            writer.add(table.name.slice());
+            try lines.line(depth, depth != 0, writer.slice(), if (primary) 1 else rows, width);
+        }
+
+        /// A general plan at `depth` (`child`: drawn under an arrow).
+        fn explainPlan(self: *Self, plan_id: u16, start: usize, child: bool, lines: *ExplainLines) Error!void {
+            const plans = &self.workspace.plans;
+            const p = &plans.items[plan_id];
+            var depth = start;
+            var arrow = child;
+            const width = 4 * p.count;
+            const rows = self.planRows(plan_id);
+            if (p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != ast.none) {
+                try lines.line(depth, arrow, "Limit", @min(rows, p.limit), width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.locking) {
+                try lines.line(depth, arrow, "LockRows", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.order_count != 0) {
+                try lines.line(depth, arrow, "Sort", rows, width);
+                var keys: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &keys };
+                writer.add("Sort Key: ");
+                for (p.order[0..p.order_count], 0..) |key, position| {
+                    if (position != 0) writer.add(", ");
+                    writer.add(if (key.column < p.count) p.names[key.column].slice() else "?column?");
+                    if (key.descending) writer.add(" DESC");
+                }
+                try lines.property(depth, writer.slice());
+                depth += 1;
+                arrow = true;
+            }
+            if (p.set_op != .none) {
+                const name = switch (p.set_op) {
+                    .@"union" => if (p.set_all) "Append" else "HashAggregate",
+                    .intersect => "HashSetOp Intersect",
+                    .except => "HashSetOp Except",
+                    .none => unreachable,
+                };
+                try lines.line(depth, arrow, name, rows, width);
+                if (!(p.set_op == .@"union" and p.set_all)) {
+                    try lines.line(depth + 1, true, "Append", rows, width);
+                    depth += 1;
+                }
+                try self.explainPlan(p.left, depth + 1, true, lines);
+                try self.explainPlan(p.right, depth + 1, true, lines);
+                return;
+            }
+            if (p.distinct != .none) {
+                try lines.line(depth, arrow, if (p.distinct == .on) "Unique" else "HashAggregate", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.window_count != 0) {
+                try lines.line(depth, arrow, "WindowAgg", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.grouped) {
+                try lines.line(depth, arrow, if (p.key_count == 0) "Aggregate" else "HashAggregate", if (p.key_count == 0) 1 else rows, width);
+                if (p.key_count != 0) {
+                    var keys: [256]u8 = undefined;
+                    var writer: CatalogTextWriter = .{ .out = &keys };
+                    writer.add("Group Key: ");
+                    for (p.keys[0..p.key_count], 0..) |key, position| {
+                        if (position != 0) writer.add(", ");
+                        const node = &self.workspace.nodes.nodes[key];
+                        if (node.kind == .column and node.level == 0 and node.relation < p.source_count) {
+                            writer.add(self.explainColumnName(p, node.relation, node.column));
+                        } else writer.add("?column?");
+                    }
+                    try lines.property(depth, writer.slice());
+                }
+                depth += 1;
+                arrow = true;
+            }
+            if (p.values != ast.none) return lines.line(depth, arrow, "Values Scan on \"*VALUES*\"", rows, width);
+            if (p.function != ast.none) return lines.line(depth, arrow, "Function Scan", rows, width);
+            if (p.source_count == 0) return lines.line(depth, arrow, "Result", 1, width);
+            try self.explainJoin(p, p.source_count, depth, arrow, lines);
+        }
+
+        /// Left-deep nested loops over the first `count` FROM items.
+        fn explainJoin(self: *Self, p: *const B.Plan, count: usize, depth: usize, arrow: bool, lines: *ExplainLines) Error!void {
+            if (count == 1) return self.explainSource(p, 0, depth, arrow, lines);
+            const source = &p.sources[count - 1];
+            const name = switch (source.join) {
+                .left => "Nested Loop Left Join",
+                .right => "Nested Loop Right Join",
+                .full => "Nested Loop Full Join",
+                else => "Nested Loop",
+            };
+            try lines.line(depth, arrow, name, self.sourcesRows(p), 4 * p.count);
+            try self.explainJoin(p, count - 1, depth + 1, true, lines);
+            try self.explainSource(p, count - 1, depth + 1, true, lines);
+        }
+
+        fn explainSource(self: *Self, p: *const B.Plan, position: usize, depth: usize, arrow: bool, lines: *ExplainLines) Error!void {
+            const source = &p.sources[position];
+            if (source.table) |index| {
+                const primary = source.probe != ast.none and position != 0;
+                return self.explainScan(index, primary, source.index.which, depth, liveRows(&self.tables[index]), 4 * self.tables[index].column_count, lines);
+            }
+            var buffer: [256]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            const plans = &self.workspace.plans;
+            if (source.cte != B.no_cte) {
+                writer.add("CTE Scan on ");
+                writer.add(plans.ctes[source.cte].name.slice());
+                return lines.line(depth, arrow, writer.slice(), 1, 4);
+            }
+            if (source.view) |view| {
+                writer.add("Function Scan on ");
+                writer.add(@tagName(view));
+                return lines.line(depth, arrow, writer.slice(), 1, 4);
+            }
+            if (source.plan == ast.none) return lines.line(depth, arrow, "Result", 1, 4);
+            const child = &plans.items[source.plan];
+            if (child.function != ast.none) return lines.line(depth, arrow, "Function Scan", 1, 4);
+            if (child.values != ast.none) return lines.line(depth, arrow, "Values Scan on \"*VALUES*\"", 1, 4);
+            try lines.line(depth, arrow, "Subquery Scan", self.planRows(source.plan), 4 * child.count);
+            try self.explainPlan(source.plan, depth + 1, true, lines);
+        }
+
+        /// The output name of column `column` of FROM item `relation`.
+        fn explainColumnName(self: *Self, p: *const B.Plan, relation: usize, column: usize) []const u8 {
+            const source = &p.sources[relation];
+            if (source.table) |index| {
+                const table = &self.tables[index];
+                if (column < table.column_count) return table.columns[column].name.slice();
+            } else if (source.plan != ast.none) {
+                const child = &self.workspace.plans.items[source.plan];
+                if (column < child.count) return child.names[column].slice();
+            }
+            return "?column?";
+        }
+
+        /// A plan's row estimate: the largest table it reads.
+        fn planRows(self: *Self, plan_id: u16) usize {
+            const plans = &self.workspace.plans;
+            if (plan_id >= plans.len) return 1;
+            return self.sourcesRows(&plans.items[plan_id]);
+        }
+
+        fn sourcesRows(self: *Self, p: *const B.Plan) usize {
+            var rows: usize = 1;
+            for (p.sources[0..p.source_count]) |*source| if (source.table) |index| {
+                rows = @max(rows, liveRows(&self.tables[index]));
+            };
+            return rows;
         }
 
         /// Data-modifying WITH entries (B11): each runs exactly once, in
@@ -5185,6 +5513,170 @@ pub fn Database(comptime config: Config) type {
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             // ALTER DEFAULT PRIVILEGES ... ON SCHEMAS (privileges lane).
             if (schema.private_usage) try self.applyDefaultAcl(slot, 'n', .schema_acl, schema.oid, owner, 0, snap);
+        }
+
+        // ---- multi-object DROP (B12 wave 7, ddl-compat) ------------------
+
+        const DropList = struct {
+            /// `DROP <kind> [IF EXISTS] ` and the trailing ` CASCADE` /
+            /// ` RESTRICT` (or nothing), as source spans.
+            head_end: usize = 0,
+            tail_start: usize = 0,
+            items: [config.drop_list_items][2]usize = undefined,
+            count: usize = 0,
+        };
+
+        /// `DROP <kind> [IF EXISTS] a, b, ... [CASCADE | RESTRICT]` naming
+        /// two or more objects: their spans (false for any other text).
+        fn splitDropList(source: []const u8, list: *DropList) Error!bool {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = config.text_bytes, .dialect = .postgres };
+            const first = tokens.next() catch return false;
+            if (first.kind != .word or !types.keyword(first.raw(source), "drop")) return false;
+            // The kind: its words up to the first item.
+            const kinds = [_][]const []const u8{
+                &.{"table"}, &.{"view"}, &.{ "materialized", "view" }, &.{"index"}, &.{"sequence"}, &.{ "foreign", "table" },
+                &.{"function"}, &.{"procedure"}, &.{"routine"}, &.{"aggregate"}, &.{"type"}, &.{"domain"}, &.{"schema"},
+                &.{"collation"}, &.{"conversion"}, &.{"extension"}, &.{"role"}, &.{"user"}, &.{"group"}, &.{"statistics"},
+                &.{"server"}, &.{"publication"},
+            };
+            var token = tokens.next() catch return false;
+            const matched = for (kinds) |kind| {
+                var probe = tokens;
+                var current = token;
+                var ok = true;
+                for (kind, 0..) |word, position| {
+                    if (position != 0) current = probe.next() catch return false;
+                    if (current.kind != .word or !types.keyword(current.raw(source), word)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    tokens = probe;
+                    break true;
+                }
+            } else false;
+            if (!matched) return false;
+            token = tokens.next() catch return false;
+            const concurrently = token.kind == .word and types.keyword(token.raw(source), "concurrently");
+            if (concurrently) token = tokens.next() catch return false;
+            if (token.kind == .word and types.keyword(token.raw(source), "if")) {
+                const exists = tokens.next() catch return false;
+                if (exists.kind != .word or !types.keyword(exists.raw(source), "exists")) return false;
+                token = tokens.next() catch return false;
+            }
+            list.head_end = token.start - token.prefix;
+            list.tail_start = source.len;
+            var depth: usize = 0;
+            var item_start = list.head_end;
+            var last_end = item_start;
+            while (true) {
+                if (token.kind == .end or (token.kind == .symbol and token.symbol == .semicolon and depth == 0)) break;
+                if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                if (token.kind == .symbol and token.symbol == .rparen and depth != 0) depth -= 1;
+                if (depth == 0 and token.kind == .symbol and token.symbol == .comma) {
+                    if (list.count == list.items.len) return error.StatementTooComplex;
+                    list.items[list.count] = .{ item_start, last_end };
+                    list.count += 1;
+                    token = tokens.next() catch return false;
+                    item_start = token.start - token.prefix;
+                    continue;
+                }
+                if (depth == 0 and token.kind == .word and (types.keyword(token.raw(source), "cascade") or types.keyword(token.raw(source), "restrict"))) {
+                    const after = tokens.next() catch return false;
+                    if (after.kind == .end or (after.kind == .symbol and after.symbol == .semicolon)) {
+                        list.tail_start = token.start;
+                        break;
+                    }
+                    last_end = token.end + token.suffix;
+                    token = after;
+                    continue;
+                }
+                last_end = token.end + token.suffix;
+                token = tokens.next() catch return false;
+            }
+            if (list.count == 0) return false;
+            if (list.count == list.items.len) return error.StatementTooComplex;
+            list.items[list.count] = .{ item_start, last_end };
+            list.count += 1;
+            // PostgreSQL: "DROP INDEX CONCURRENTLY does not support dropping
+            // multiple objects" (0A000).
+            if (concurrently) return error.UnsupportedStatement;
+            return true;
+        }
+
+        /// A DROP naming several objects (PostgreSQL drops them together,
+        /// in one statement): each runs as its own command of the
+        /// transaction, in statement order; one that other listed objects
+        /// still depend on is retried after them. Any failure undoes every
+        /// item. A lock wait is reported at once (55P03): the list is not
+        /// resumed after a park.
+        noinline fn dropList(self: *Self, slot: u16, source: []const u8, list: *const DropList, result: *Result, options: StatementOptions) Error!void {
+            if (!self.active(slot)) return error.NoActiveTransaction;
+            const tx = &self.txs[slot];
+            const write_start = tx.write_len;
+            const lock_start = tx.lock_len;
+            var done: [config.drop_list_items]bool = @splat(false);
+            var remaining = list.count;
+            const head = source[0..list.head_end];
+            const tail = source[list.tail_start..];
+            const item_options = options;
+            var failure: ?Error = null;
+            while (remaining != 0) {
+                var progress = false;
+                failure = null;
+                for (list.items[0..list.count], 0..) |span, index| {
+                    if (done[index]) continue;
+                    const item = source[span[0]..span[1]];
+                    const length = head.len + item.len + 1 + tail.len;
+                    if (length > self.drop_item_text.len) return error.StatementTooComplex;
+                    @memcpy(self.drop_item_text[0..head.len], head);
+                    @memcpy(self.drop_item_text[head.len..][0..item.len], item);
+                    self.drop_item_text[head.len + item.len] = ' ';
+                    @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
+                    self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                        if (err == error.WouldBlock) {
+                            self.abortStatement(slot);
+                            tx.pin = null;
+                            tx.waiting_for = .{};
+                            tx.fresh = false;
+                            self.setTableWait(slot, null);
+                        }
+                        if (err == error.DependentObjects and failure == null) {
+                            failure = err;
+                            continue;
+                        }
+                        M.abortSlice(self, slot, write_start, lock_start);
+                        self.wake_epoch +%= 1;
+                        return if (err == error.WouldBlock) error.LockNotAvailable else err;
+                    };
+                    done[index] = true;
+                    remaining -= 1;
+                    progress = true;
+                }
+                if (!progress) break;
+            }
+            if (remaining != 0) {
+                M.abortSlice(self, slot, write_start, lock_start);
+                self.wake_epoch +%= 1;
+                // The first item still depended on, described again.
+                for (list.items[0..list.count], 0..) |span, index| {
+                    if (done[index]) continue;
+                    const item = source[span[0]..span[1]];
+                    const length = head.len + item.len + 1 + tail.len;
+                    @memcpy(self.drop_item_text[0..head.len], head);
+                    @memcpy(self.drop_item_text[head.len..][0..item.len], item);
+                    self.drop_item_text[head.len + item.len] = ' ';
+                    @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
+                    self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                        M.abortSlice(self, slot, write_start, lock_start);
+                        return err;
+                    };
+                    M.abortSlice(self, slot, write_start, lock_start);
+                    break;
+                }
+                return failure orelse error.DependentObjects;
+            }
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
@@ -14846,7 +15338,17 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (view == .pg_settings) return settingRows(self.sessionState(), sink);
             if (view == .pg_cursors) return self.cursorRows(sink);
+            if (monitorView(view)) return self.monitorRows(view, sink);
             return self.fillViewRows(&self.session,self.seq_snap,&self.workspace.nodes,view,sink);
+        }
+
+        /// Views computed from live server state (never on a detached read).
+        fn monitorView(view: catalog_module.View) bool {
+            return switch (view) {
+                .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
+                .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
+                else => false,
+            };
         }
 
         const ClassProperties = struct {
@@ -15250,6 +15752,7 @@ pub fn Database(comptime config: Config) type {
         /// Bootstrap and fixed catalog views; true when the view was one of them.
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
             if (view == .pg_settings or view == .pg_cursors) return error.UnsupportedStatement;
+            if (monitorView(view)) return error.UnsupportedStatement;
             if (view == .sequence_state) return error.UnsupportedStatement;
             // Parameter grants have no persisted objects. Stock tools still
             // discover the typed catalog before exporting global roles.
@@ -17600,7 +18103,24 @@ pub fn Database(comptime config: Config) type {
         /// the statement snapshot. A change of populated state rewrites the
         /// definition first (ALTER TABLE copy, durable op 12).
         fn refreshView(self: *Self, slot: u16, refresh: *const B.Refresh, source: []const u8, snap: Snapshot) Error!usize {
-            try self.lockTable(slot, refresh.slot, .access_exclusive);
+            if (refresh.concurrently) {
+                // CONCURRENTLY (B12 wave 7): a populated view with a unique
+                // index over plain columns and no WHERE clause, refreshed
+                // under EXCLUSIVE, so readers keep the old rows (MVCC) until
+                // the refresh commits.
+                const view = &self.tables[refresh.slot];
+                if (!view.populated) return self.raiseWith(error.UnsupportedStatement).message("CONCURRENTLY cannot be used when the materialized view is not populated", .{}).raise();
+                var unique = false;
+                for (view.indexes[0..view.index_count]) |*index| {
+                    if (!index.unique or index.predicate.len != 0) continue;
+                    var plain = true;
+                    for (index.keyColumns()) |key| plain = plain and key != S.expression_key;
+                    unique = unique or plain;
+                }
+                if (!unique) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot refresh materialized view \"{s}.{s}\" concurrently", .{ self.namespaceName(view.namespace), view.name.slice() })
+                    .hint("Create a unique index with no WHERE clause on one or more columns of the materialized view.", .{}).raise();
+            }
+            try self.lockTable(slot, refresh.slot, if (refresh.concurrently) .exclusive else .access_exclusive);
             if (refresh.with_data) try self.lockSources(slot);
             var index = refresh.slot;
             if (self.tables[index].populated != refresh.with_data) {
@@ -19863,6 +20383,7 @@ pub fn Database(comptime config: Config) type {
             self.seq_slot = slot;
             self.seq_snap = snap;
             self.workspace.query.views = .{ .ptr = self, .rows = &viewRows, .sequence_rows = &sequenceRows };
+            self.workspace.query.row_locker = .{ .ptr = self, .lock = &generalRowLock };
             self.session_hook = .{ .ptr = self, .call = &sessionCall };
             self.session.engine = &self.session_hook;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
@@ -20033,6 +20554,36 @@ pub fn Database(comptime config: Config) type {
             for (plans.items[0..plans.len]) |*plan| {
                 for (plan.sources[0..plan.source_count]) |*item| if (item.table) |table| try self.lockTable(slot, table, .access_share);
             }
+            // Tables whose rows a locking clause locks take ROW SHARE, as
+            // PostgreSQL's FOR UPDATE / SHARE does (B12 wave 7).
+            for (plans.items[0..plans.len]) |*plan| {
+                if (!plan.locking and !plan.carry) continue;
+                for (plan.sources[0..plan.source_count], 0..) |*item, index| {
+                    const table = item.table orelse continue;
+                    if (plan.lock_strength[index] != .none or (plan.carry and plan.carry_sources.isSet(index))) try self.lockTable(slot, table, .row_share);
+                }
+            }
+        }
+
+        /// Whether a bound statement's plans lock rows (B12 wave 7).
+        fn plansLock(plans: *const B.Plans) bool {
+            for (plans.items[0..plans.len]) |*plan| if (plan.locking) return true;
+            return false;
+        }
+
+        /// The general engine's row locks (SELECT ... FOR UPDATE / SHARE
+        /// over joins, subqueries, CTEs and views; B12 wave 7, ddl-compat):
+        /// the single-table path's RowLocker for one base row.
+        fn generalRowLock(ptr: *anyopaque, table_index: usize, version: u32, snap: Snapshot, strength: ast.LockStrength, wait: ast.LockWait) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const mode: locks_module.RowMode = switch (strength) {
+                .update, .none => .update,
+                .no_key_update => .no_key_update,
+                .share => .share,
+                .key_share => .key_share,
+            };
+            const locker: RowLocker = .{ .db = self, .slot = snap.slot, .snap = snap, .mode = mode, .wait = wait };
+            return locker.lock(table_index, version);
         }
 
         /// MERGE (PostgreSQL ExecMerge under READ COMMITTED): the source rows
@@ -20746,7 +21297,7 @@ pub fn Database(comptime config: Config) type {
         fn readOnlyCheck(bound: *const B.Bound, plans: *const B.Plans) Error!void {
             switch (bound.*) {
                 .select => |*select| if (select.lock.strength != .none) return error.ReadOnlyTransaction,
-                .query => if (plans.dml_len != 0) return error.ReadOnlyTransaction,
+                .query => if (plans.dml_len != 0 or plansLock(plans)) return error.ReadOnlyTransaction,
                 .set_constraints, .control => {},
                 else => return error.ReadOnlyTransaction,
             }
@@ -22227,47 +22778,225 @@ pub fn Database(comptime config: Config) type {
             return .{ .cursors = self.cursors.openCount(), .cursor_rows = self.cursors.used_rows, .listeners = listeners, .pending_notifications = self.notify.pendingCount(), .queued_notifications = self.notify.head - self.notify.tail(), .advisory_locks = self.locks.advisoryUsed(), .serializable_records = self.ssi.used() };
         }
 
+        // ---- maintenance (B12 wave 7, ddl-compat) ------------------------
+
+        /// VACUUM / ANALYZE / REINDEX / CLUSTER / CHECKPOINT. VACUUM
+        /// compacts dead versions (FULL and FREEZE alike); ANALYZE rebuilds
+        /// the table statistics; CLUSTER compacts the table; REINDEX checks
+        /// its targets and privileges and has nothing to rebuild (indexes
+        /// are maintained with every write); CHECKPOINT has nothing to
+        /// flush in the engine (durability belongs to the change log).
+        /// Command tags, privileges, transaction-block rules and errors are
+        /// PostgreSQL's.
+        noinline fn maintenance(self: *Self, slot: u16, source: []const u8, spec: *const ast.Maintenance, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            const tag: types.CommandTag = switch (spec.operation) {
+                .vacuum => .vacuum,
+                .analyze => .analyze,
+                .reindex => .reindex,
+                .cluster => .cluster,
+                .checkpoint => .checkpoint,
+            };
+            if (spec.bad_option) |span| {
+                const words: []const u8 = switch (spec.operation) {
+                    .vacuum => "VACUUM",
+                    .analyze => "ANALYZE",
+                    .reindex => "REINDEX",
+                    .cluster => "CLUSTER",
+                    .checkpoint => "CHECKPOINT",
+                };
+                return self.raiseWith(error.Syntax).message("unrecognized {s} option \"{s}\"", .{ words, source[span.start..][0..span.len] }).position(span.start).raise();
+            }
+            if (spec.columns_without_analyze) return self.raiseWith(error.Syntax).message("ANALYZE option must be specified when a column list is provided", .{}).raise();
+            const role = self.session.role;
+            switch (spec.operation) {
+                .checkpoint => {
+                    if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, 4544, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to execute {s} command", .{"CHECKPOINT"}).detail("Only roles with privileges of the \"{s}\" role may execute this command.", .{"pg_checkpoint"}).raise();
+                },
+                .vacuum, .analyze => {
+                    if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
+                    if (spec.target_count == 0) {
+                        // Every table of the database the role may maintain.
+                        for (0..config.tables) |index| {
+                            const table = &self.tables[index];
+                            if (!table.live or (table.relkind != 'r' and table.relkind != 'm')) continue;
+                            if (self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                            if (self.temporaryNamespace(table.namespace) and table.namespace != self.ownTempNamespace()) continue;
+                            try self.maintainTable(slot, index, spec, false, snap);
+                        }
+                    } else for (spec.targets[0..spec.target_count]) |*item| {
+                        const context = self.bindContext(source, .standard, snap);
+                        const index = try B.resolveQualified(&context, item.schema, item.name);
+                        const table = &self.tables[index];
+                        if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return error.WrongObjectType;
+                        for (spec.columns[item.column_start..][0..item.column_count]) |column| {
+                            const name = identName(source, column);
+                            var known = false;
+                            for (table.columns[0..table.column_count]) |*entry| known = known or std.mem.eql(u8, entry.name.slice(), name.slice());
+                            if (!known) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise();
+                        }
+                        // A partitioned or inheritance parent: every member
+                        // (ONLY: the parent alone).
+                        if (!item.only and (table.relkind == 'p' or self.hasChildren(table.oid, snap))) {
+                            for (0..config.tables) |member| {
+                                if (member == index or !self.tables[member].live or self.tables[member].relkind == 'p') continue;
+                                if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(self.tables[member].namespace, self.tables[member].name.slice(), snap) == null) continue;
+                                try self.maintainTable(slot, member, spec, true, snap);
+                            }
+                        }
+                        if (table.relkind != 'p') try self.maintainTable(slot, index, spec, true, snap);
+                    }
+                },
+                .reindex => {
+                    if (spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
+                    switch (spec.reindex) {
+                        .index, .table => {
+                            const context = self.bindContext(source, .standard, snap);
+                            const item = &spec.targets[0];
+                            const found = (try self.reindexTarget(&context, source, item, snap)) orelse return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{identName(source, item.name).slice()}).raise();
+                            const table = &self.tables[found.table];
+                            if (spec.reindex == .index and found.index == null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not an index", .{identName(source, item.name).slice()}).raise();
+                            if (spec.reindex == .table and found.index != null) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a table or materialized view", .{identName(source, item.name).slice()}).raise();
+                            if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for {s} {s}", .{ if (found.index != null) "index" else "table", identName(source, item.name).slice() }).raise();
+                            try self.lockTable(slot, found.table, if (spec.concurrently) .share_update_exclusive else .share);
+                        },
+                        .schema => {
+                            const name = identName(source, spec.targets[0].name);
+                            const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
+                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
+                            if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
+                        },
+                        .database, .system => {
+                            if (spec.database) |ident| {
+                                const name = identName(source, ident);
+                                if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
+                            }
+                            if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
+                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
+                            if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
+                                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
+                        },
+                        .none => return error.Syntax,
+                    }
+                },
+                .cluster => {
+                    if (spec.target_count == 0) {
+                        // Re-clusters the tables clustered before: the engine
+                        // records none (pg_index.indisclustered stays false).
+                        if (!self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
+                    } else {
+                        const context = self.bindContext(source, .standard, snap);
+                        const item = &spec.targets[0];
+                        const index = try B.resolveQualified(&context, item.schema, item.name);
+                        const table = &self.tables[index];
+                        if (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p') return self.raiseWith(error.WrongObjectType).message("cannot cluster \"{s}\"", .{table.name.slice()}).raise();
+                        if (!self.maintainPermitted(role, table, snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied for table {s}", .{table.name.slice()}).raise();
+                        const using = spec.using orelse return self.raiseWith(error.UndefinedObject).message("there is no previously clustered index for table \"{s}\"", .{table.name.slice()}).raise();
+                        const index_name = identName(source, using);
+                        if (!namesIndex(table, index_name.slice())) return self.raiseWith(error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ index_name.slice(), table.name.slice() }).raise();
+                        try self.lockTable(slot, index, .access_exclusive);
+                        try self.compactTable(table);
+                    }
+                },
+            }
+            self.outcome = .{ .command = tag, .noop = true };
+        }
+
+        /// The relation (and index) a REINDEX INDEX / TABLE names.
+        const ReindexFound = struct { table: usize, index: ?usize };
+        fn reindexTarget(self: *Self, context: *const B.Context, source: []const u8, item: *const ast.MaintenanceTarget, snap: Snapshot) Error!?ReindexFound {
+            if (B.resolveQualified(context, item.schema, item.name)) |table| return .{ .table = table, .index = null } else |err| if (err != error.TableNotFound) return err;
+            const name = identName(source, item.name);
+            for (0..config.tables) |slot| {
+                const table = &self.tables[slot];
+                if (!table.live or self.catalog.findIn(table.namespace, table.name.slice(), snap) == null) continue;
+                if (namesIndex(table, name.slice())) return .{ .table = slot, .index = 0 };
+            }
+            return null;
+        }
+
+        /// Whether `name` is one of the table's indexes: CREATE INDEX ones,
+        /// PRIMARY KEY / UNIQUE constraint indexes and the implicit
+        /// `<table>_pkey`.
+        fn namesIndex(table: *const S.Table, name: []const u8) bool {
+            for (table.indexes[0..table.index_count]) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return true;
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if ((constraint.kind == .primary or constraint.kind == .unique) and std.mem.eql(u8, constraint.name.slice(), name)) return true;
+            }
+            if (table.primary_column != null) {
+                const primary = indexName(table) catch return false;
+                if (std.mem.eql(u8, primary.slice(), name)) return true;
+            }
+            return false;
+        }
+
+        /// vacuum_is_permitted_for_relation (PostgreSQL 17+): the database
+        /// owner, a superuser or MAINTAIN on the relation.
+        fn maintainPermitted(self: *const Self, role: u32, table: *const S.Table, snap: Snapshot) bool {
+            return self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
+                self.catalog_objects.superuser(role, snap) or
+                self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
+        }
+
+        /// One table of VACUUM / ANALYZE: without the privilege a WARNING
+        /// and the table is skipped.
+        fn maintainTable(self: *Self, slot: u16, index: usize, spec: *const ast.Maintenance, named: bool, snap: Snapshot) Error!void {
+            _ = named;
+            const table = &self.tables[index];
+            if (!self.maintainPermitted(self.session.role, table, snap)) {
+                self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
+                return;
+            }
+            try self.lockTable(slot, index, if (spec.full) .access_exclusive else .share_update_exclusive);
+            const stats = self.tableStats(index);
+            const now = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+            if (spec.operation == .vacuum) {
+                try self.compactTable(table);
+                stats.vacuum_count +%= 1;
+                stats.last_vacuum_us = now;
+                stats.ins_since_vacuum = 0;
+            }
+            if (spec.operation == .analyze or spec.analyze) {
+                if (table.summary.valid) try self.analyzeTable(table);
+                stats.analyze_count +%= 1;
+                stats.last_analyze_us = now;
+                stats.mod_since_analyze = 0;
+            }
+        }
+
+        /// Whether table `member` is a partition or inheritance child,
+        /// at any depth, of the table with `root_oid`.
+        fn descendsFrom(self: *const Self, member: usize, root_oid: u32) bool {
+            var oid = self.tables[member].parent;
+            var steps: usize = 0;
+            while (oid != 0 and steps < config.tables) : (steps += 1) {
+                if (oid == root_oid) return true;
+                oid = for (&self.tables) |*entry| {
+                    if (entry.live and entry.oid == oid) break entry.parent;
+                } else 0;
+            }
+            return false;
+        }
+
+        /// Reclaims versions no snapshot can see (VACUUM, VACUUM FULL, CLUSTER).
+        fn compactTable(self: *Self, table: *S.Table) Error!void {
+            var points: SnapshotPoints = undefined;
+            self.snapshotPoints(&points);
+            var first: usize = 0;
+            while (first < table.version_high) {
+                const count = @min(table.version_high - first, 256);
+                try self.session.checkpoints(count);
+                _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
+                first += count;
+            }
+        }
+
         // ---- statements --------------------------------------------------
 
         fn runControl(self: *Self, slot: u16, source: []const u8, command: ast.Control, snap: Snapshot, result: *Result) Error!void {
             switch (command) {
-                .maintenance => |spec| {
-                    if (self.dialect != .postgres) return error.UnsupportedStatement;
-                    if (spec.operation == .vacuum and !self.statement_implicit) return error.ActiveSqlTransaction;
-                    const context = self.bindContext(source, .standard, snap);
-                    const index = try B.resolveQualified(&context, spec.schema, spec.name);
-                    const table = &self.tables[index];
-                    if (table.relkind != 'r' and table.relkind != 'm') return error.WrongObjectType;
-                    if (self.hasChildren(table.oid, snap)) return error.UnsupportedStatement;
-                    // vacuum_is_permitted_for_relation (PostgreSQL 17+): the
-                    // database owner or MAINTAIN on the relation; otherwise a
-                    // WARNING and the relation is skipped.
-                    const role = self.session.role;
-                    const permitted = self.catalog_objects.memberOf(role, CO.database_owner, true, snap) or
-                        self.catalog_objects.superuser(role, snap) or
-                        self.catalog_objects.tablePrivilegeMask(role, table.oid, snap) & CO.priv_maintain != 0;
-                    if (!permitted) {
-                        self.privilegeWarning("01000", "permission denied to {s} \"{s}\", skipping it", .{ if (spec.operation == .vacuum) "vacuum" else "analyze", table.name.slice() });
-                        self.outcome = .{ .command = if (spec.operation == .vacuum) .vacuum else .analyze, .noop = true };
-                        return;
-                    }
-                    try self.lockTable(slot, index, .share_update_exclusive);
-                    if (spec.operation == .analyze) {
-                        try self.analyzeTable(table);
-                        self.outcome = .{ .command = .analyze, .noop = true };
-                        return;
-                    }
-                    var points: SnapshotPoints = undefined;
-                    self.snapshotPoints(&points);
-                    var first: usize = 0;
-                    while (first < table.version_high) {
-                        const count = @min(table.version_high - first, 256);
-                        try self.session.checkpoints(count);
-                        _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
-                        first += count;
-                    }
-                    self.outcome = .{ .command = .vacuum, .noop = true };
-                },
+                .maintenance => |*spec| try self.maintenance(slot, source, spec, snap),
                 // Already in a transaction block: PostgreSQL warns and ignores it.
                 // An implicit (autocommit) statement cannot open a block: it
                 // would commit at once while the caller believes it is open.
@@ -22743,6 +23472,7 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
+                .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },
                 .my_temp_schema => return .{ .integer = self.ownTempNamespace() },
                 .other_temp_schema => return .{ .integer = @intFromBool(x >= 0 and x <= 0xffffffff and self.otherTempNamespace(@intCast(x))) },
                 .recovery_status => return .{ .integer = @intFromBool(self.startupRecoveryActive()) },
@@ -24873,12 +25603,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn alterRoutineOwner(self: *Self, slot: u16, source: []const u8, change: *const R.AlterOwner, snap: Snapshot) Error!void {
-            const index = (try self.findRoutineTarget(slot, &change.routine, snap)) orelse return error.UndefinedFunction;
+            const index = (try self.findRoutineTarget(slot, &change.routine, snap)) orelse {
+                try self.routineMissing(&change.routine);
+                return error.UndefinedFunction;
+            };
             const old = &self.objects.routines[index];
             var latest = snap;
             latest.csn = self.csn;
             if (!old.stamp.visible(latest)) return error.SerializationFailure;
             if (!self.ownsRoutine(old, latest)) return error.InsufficientPrivilege;
+            if (change.action != .owner) return self.alterRoutine(slot, index, change, snap, latest);
             const owner = try self.objectRole(source, change.owner, snap);
             if (owner == CO.public_role) return error.UndefinedObject;
             try self.checkLargeAclRole(slot, owner, snap);
@@ -24902,6 +25636,92 @@ pub fn Database(comptime config: Config) type {
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
             self.createdObject(slot, .routine, next, snap);
+        }
+
+        /// ALTER FUNCTION / PROCEDURE RENAME TO, SET SCHEMA and the action
+        /// list (B12 wave 7, ddl-compat): a new version of the routine,
+        /// logged like OWNER TO. A name or schema already holding the same
+        /// signature is 42723.
+        noinline fn alterRoutine(self: *Self, slot: u16, index: usize, change: *const R.AlterOwner, snap: Snapshot, latest: Snapshot) Error!void {
+            const old = &self.objects.routines[index];
+            var updated = old.*;
+            switch (change.action) {
+                .owner => unreachable,
+                .rename, .set_schema => {
+                    if (change.action == .rename) {
+                        updated.name = change.new_name;
+                    } else {
+                        updated.namespace = namespaceFor(&self.catalog, change.new_name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{change.new_name.slice()}).raise();
+                        if (!self.privilegedRole(latest)) try bindNamespaceCreate(self, self.session.role, updated.namespace, latest, true);
+                    }
+                    if (updated.namespace == old.namespace and types.same(updated.name.slice(), old.name.slice())) return;
+                    if (self.objects.findRoutine(updated.namespace, updated.name.slice(), updated.args(), snap) != null) {
+                        _ = self.raiseWith(error.DuplicateFunction);
+                        const report = &self.messages;
+                        report.print(.message, "{s} {s}(", .{ if (old.kind == 'p') "procedure" else "function", updated.name.slice() });
+                        for (updated.args(), 0..) |oid, position| {
+                            if (position != 0) report.append(.message, ", ");
+                            var type_name: [type_text_bytes]u8 = undefined;
+                            report.append(.message, self.signatureTypeName(oid, &type_name) catch "?");
+                        }
+                        report.appendPrint(.message, ") already exists in schema \"{s}\"", .{self.namespaceName(updated.namespace)});
+                        return error.DuplicateFunction;
+                    }
+                },
+                .attributes => {
+                    if (change.volatility != 0) updated.volatility = change.volatility;
+                    if (change.strict) |strict| updated.strict = strict;
+                    if (change.security_definer) |definer| updated.security_definer = definer;
+                    if (change.reset_all) {
+                        updated.setting_count = 0;
+                        updated.settings_len = 0;
+                    }
+                    var at: usize = 0;
+                    while (at < change.settings_len) {
+                        const end = std.mem.indexOfScalarPos(u8, change.settings[0..change.settings_len], at, 0) orelse break;
+                        const entry = change.settings[at..end];
+                        at = end + 1;
+                        const equals = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                        const name = entry[0..equals];
+                        const value = entry[equals + 1 ..];
+                        try removeSetting(&updated, name);
+                        // SET name TO DEFAULT and RESET name remove it.
+                        if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "default")) continue;
+                        const length = entry.len + 1;
+                        if (updated.settings_len + length > updated.settings.len or updated.setting_count == 255) return error.TextCapacity;
+                        @memcpy(updated.settings[updated.settings_len..][0..entry.len], entry);
+                        updated.settings[updated.settings_len + entry.len] = 0;
+                        updated.settings_len += length;
+                        updated.setting_count += 1;
+                    }
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            const next = try self.objectSlot(.routine);
+            try self.dropObject(slot, .routine, index, snap);
+            self.objects.routines[next] = updated;
+            self.createdObject(slot, .routine, next, snap);
+        }
+
+        /// Drops setting `name` from a routine's proconfig list.
+        fn removeSetting(routine: anytype, name: []const u8) Error!void {
+            var read: usize = 0;
+            var write: usize = 0;
+            var count: usize = 0;
+            while (read < routine.settings_len) {
+                const end = std.mem.indexOfScalarPos(u8, routine.settings[0..routine.settings_len], read, 0) orelse return error.InvalidChangeRecord;
+                const entry = routine.settings[read..end];
+                const next = end + 1;
+                const equals = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+                if (!std.ascii.eqlIgnoreCase(entry[0..equals], name)) {
+                    std.mem.copyForwards(u8, routine.settings[write..][0 .. next - read], routine.settings[read..next]);
+                    write += next - read;
+                    count += 1;
+                }
+                read = next;
+            }
+            routine.settings_len = write;
+            routine.setting_count = count;
         }
 
         fn dropRoutine(self: *Self, slot: u16, drop: *const R.DropRoutine, snap: Snapshot) Error!void {
@@ -28264,6 +29084,414 @@ pub fn Database(comptime config: Config) type {
             if (scanned) |index| self.markScan(index);
             if (bound.* == .insert) markTable(&self.use_tables, bound.insert.table);
             self.noteUses();
+            self.countScans(bound);
+        }
+
+        // ---- monitoring (B12 wave 7, ddl-compat) --------------------------
+
+        /// The counters of table slot `index`, reset when the slot now
+        /// holds another table.
+        fn tableStats(self: *Self, index: usize) *activity.TableStats {
+            const stats = &self.table_stats[index];
+            const oid = self.tables[index].oid;
+            if (stats.oid != oid) stats.* = .{ .oid = oid };
+            return stats;
+        }
+
+        fn countTuples(self: *Self, index: usize, inserted: usize, updated: usize, deleted: usize) void {
+            if (index >= config.tables) return;
+            const stats = self.tableStats(index);
+            stats.n_tup_ins +%= @intCast(inserted);
+            stats.n_tup_upd +%= @intCast(updated);
+            stats.n_tup_del +%= @intCast(deleted);
+            stats.mod_since_analyze +%= @intCast(inserted + updated + deleted);
+            stats.ins_since_vacuum +%= @intCast(inserted);
+        }
+
+        /// One sequential or index scan per table a bound statement reads
+        /// (PostgreSQL counts scans initiated); a sequential scan reads the
+        /// table's live rows.
+        fn countScans(self: *Self, bound: *const B.Bound) void {
+            const now = self.session.statement_us;
+            switch (bound.*) {
+                .select => |*select| if (select.table) |index| self.countScan(index, select.key != ast.none or X.plannedOperation(select) != null, now),
+                .update => |*update| self.countScan(update.table, update.key != ast.none or update.index.which != B.no_index, now),
+                .delete => |*delete| self.countScan(delete.table, delete.key != ast.none or delete.index.which != B.no_index, now),
+                else => {},
+            }
+            const plans = &self.workspace.plans;
+            for (plans.items[0..plans.len]) |*plan| {
+                for (plan.sources[0..plan.source_count]) |*item| if (item.table) |index| {
+                    self.countScan(index, item.index.which != B.no_index or item.probe != ast.none or item.index_probe != ast.none, now);
+                };
+            }
+        }
+
+        fn countScan(self: *Self, index: usize, indexed: bool, now: ?i64) void {
+            if (index >= config.tables) return;
+            const stats = self.tableStats(index);
+            if (indexed) {
+                stats.idx_scan +%= 1;
+                stats.last_idx_scan_us = now;
+            } else {
+                stats.seq_scan +%= 1;
+                stats.last_seq_scan_us = now;
+                stats.seq_tup_read +%= @intCast(liveRows(&self.tables[index]));
+            }
+        }
+
+        fn liveRows(table: *const S.Table) usize {
+            return if (table.summary.valid) @intCast(@max(table.summary.rows, 0)) else table.row_used;
+        }
+
+        /// The current database's OID: the cluster catalog's entry for the
+        /// session's database, else PostgreSQL's `postgres` (5).
+        fn currentDatabaseOid(self: *const Self) u32 {
+            const provider = self.catalog.databases orelse return 5;
+            for (0..provider.capacity) |index| {
+                const entry = provider.row(provider.context, index) orelse continue;
+                if (provider.use_session_database_name or types.same(entry.name, self.session.database)) return entry.oid;
+            }
+            return 5;
+        }
+
+        /// The running session as the registry would report it (no registry).
+        fn ownActivity(self: *Self, out: *activity.Session) void {
+            const state = self.sessionState();
+            out.* = .{
+                .pid = @bitCast(state.pid),
+                .engine_session = state.id,
+                .database_oid = self.currentDatabaseOid(),
+                .database = self.session.database,
+                .role = state.sessionUser(),
+                .backend_start_us = null,
+                .xact_start_us = self.session.transaction_us,
+                .query_start_us = self.session.statement_us,
+                .state_change_us = self.session.statement_us,
+                .state = .active,
+                .query = activity.clipQuery(self.activity_query),
+                .slot = self.seq_slot,
+            };
+        }
+
+        /// Visits every session: the registry's, else the running one.
+        fn eachSession(self: *Self, visit: activity.Visit) Error!void {
+            if (self.activity_registry) |registry| return registry.sessions(registry.ptr, visit);
+            var own: activity.Session = undefined;
+            self.ownActivity(&own);
+            try visit.each(visit.context, &own);
+        }
+
+        /// pg_stat_activity, pg_locks, pg_stat_* and pg_statio_* rows.
+        noinline fn monitorRows(self: *Self, view: catalog_module.View, sink: *X.RowSink) Error!void {
+            switch (view) {
+                .pg_stat_activity => {
+                    const Visitor = struct {
+                        db: *Self,
+                        sink: *X.RowSink,
+                        fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                            const visitor: *@This() = @ptrCast(@alignCast(context));
+                            try visitor.db.activityRow(session, visitor.sink);
+                        }
+                    };
+                    var visitor: Visitor = .{ .db = self, .sink = sink };
+                    try self.eachSession(.{ .context = &visitor, .each = &Visitor.each });
+                },
+                .pg_locks => try self.lockRows(sink),
+                .pg_stat_database => {
+                    const Counter = struct {
+                        oid: u32,
+                        count: i64 = 0,
+                        fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                            const counter: *@This() = @ptrCast(@alignCast(context));
+                            if (session.database_oid == counter.oid) counter.count += 1;
+                        }
+                    };
+                    const oid = self.currentDatabaseOid();
+                    var counter: Counter = .{ .oid = oid };
+                    try self.eachSession(.{ .context = &counter, .each = &Counter.each });
+                    var inserted: i64 = 0;
+                    var updated: i64 = 0;
+                    var deleted: i64 = 0;
+                    var returned: i64 = 0;
+                    for (0..config.tables) |index| {
+                        const stats = &self.table_stats[index];
+                        if (stats.oid == 0 or stats.oid != self.tables[index].oid) continue;
+                        inserted +%= stats.n_tup_ins;
+                        updated +%= stats.n_tup_upd;
+                        deleted +%= stats.n_tup_del;
+                        returned +%= stats.seq_tup_read;
+                    }
+                    const db_stats = self.database_stats;
+                    // The shared-objects row (datid 0) and the current database.
+                    try self.databaseStatsRow(0, null, 0, .{}, 0, 0, 0, 0, sink);
+                    try self.databaseStatsRow(oid, self.session.database, counter.count, db_stats, returned, inserted, updated, deleted, sink);
+                },
+                .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables => {
+                    const io = view == .pg_statio_all_tables or view == .pg_statio_user_tables;
+                    for (0..config.tables) |index| {
+                        const table = &self.tables[index];
+                        if (!self.monitoredTable(table)) continue;
+                        if (io) {
+                            try self.tableIoRow(table, sink);
+                        } else try self.tableStatsRow(index, sink);
+                    }
+                },
+                .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => {
+                    const io = view == .pg_statio_all_indexes or view == .pg_statio_user_indexes;
+                    for (0..config.tables) |index| {
+                        const table = &self.tables[index];
+                        if (!self.monitoredTable(table)) continue;
+                        if (table.primary_column != null and S.primaryConstraint(table) == null) {
+                            const name = try indexName(table);
+                            try self.indexStatsRow(table, name.slice(), table.primary_constraint_oid, io, sink);
+                        }
+                        for (table.constraints[0..table.constraint_count]) |*constraint| {
+                            if (constraint.kind != .primary and constraint.kind != .unique) continue;
+                            try self.indexStatsRow(table, constraint.name.slice(), if (constraint.kind == .primary) table.primary_constraint_oid else constraint.oid, io, sink);
+                        }
+                        for (table.indexes[0..table.index_count]) |*entry| try self.indexStatsRow(table, entry.name.slice(), entry.oid, io, sink);
+                    }
+                },
+                else => return error.UnsupportedStatement,
+            }
+        }
+
+        /// A table the statement's snapshot can see (and an ordinary,
+        /// materialized, partitioned or TOAST-free table: PostgreSQL's
+        /// relkind r / m / p rows).
+        fn monitoredTable(self: *const Self, table: *const S.Table) bool {
+            if (!table.live or (table.relkind != 'r' and table.relkind != 'm' and table.relkind != 'p')) return false;
+            return self.catalog.findIn(table.namespace, table.name.slice(), self.seq_snap) != null;
+        }
+
+        /// Whether the viewer may see another session's details
+        /// (PostgreSQL HAS_PGSTAT_PERMISSIONS: a superuser, pg_read_all_stats
+        /// or a member of the session's role).
+        fn statsVisible(self: *const Self, role: u32) bool {
+            const viewer = self.session.role;
+            const snap = self.seq_snap;
+            return self.catalog_objects.superuser(viewer, snap) or self.catalog_objects.memberOf(viewer, 3375, true, snap) or
+                self.catalog_objects.memberOf(viewer, role, true, snap);
+        }
+
+        noinline fn activityRow(self: *Self, session: *const activity.Session, sink: *X.RowSink) Error!void {
+            const snap = self.seq_snap;
+            const role_name = self.catalog_objects.roleName(session.role, snap);
+            const visible = self.statsVisible(session.role);
+            const stamp = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |us| .{ .timestamptz = us } else .null_value;
+                }
+            }.of;
+            var wait_type: Cell = .null_value;
+            var wait_event: Cell = .null_value;
+            if (visible) if (session.slot) |slot| if (slot < config.transactions and session.database_oid == self.currentDatabaseOid() and self.txs[slot].active) {
+                const tx = &self.txs[slot];
+                if (tx.table_wait != null) {
+                    wait_type = try objectTextCell("Lock");
+                    wait_event = try objectTextCell("relation");
+                } else if (tx.waiting_for.any()) {
+                    wait_type = try objectTextCell("Lock");
+                    wait_event = try objectTextCell("transactionid");
+                }
+            };
+            var address: Cell = .null_value;
+            if (visible and session.client_addr.len != 0) {
+                if (network.parse(session.client_addr, false)) |parsed| address = .{ .inet = parsed } else |_| {}
+            }
+            try sink.add(&.{
+                intCell(session.database_oid), nameCell(session.database), intCell(session.pid), .null_value,
+                intCell(session.role), if (role_name) |name| nameCell(name) else .null_value,
+                try objectTextCell(session.application_name), address,
+                if (visible and session.client_hostname.len != 0) try objectTextCell(session.client_hostname) else .null_value,
+                if (visible) (if (session.client_port) |port| intCell(port) else .null_value) else .null_value,
+                if (visible) stamp(session.backend_start_us) else .null_value,
+                if (visible) stamp(session.xact_start_us) else .null_value,
+                if (visible) stamp(session.query_start_us) else .null_value,
+                if (visible) stamp(session.state_change_us) else .null_value,
+                wait_type, wait_event,
+                if (visible) try objectTextCell(activity.stateText(session.state)) else .null_value,
+                .null_value, .null_value, .null_value,
+                try objectTextCell(if (visible) session.query else "<insufficient privilege>"),
+                try objectTextCell(session.backend_type),
+            });
+        }
+
+        /// pg_locks: every transaction's virtualxid lock, the table locks
+        /// held and awaited, and advisory locks (row locks live on rows, as
+        /// in PostgreSQL). The registry maps transactions and sessions to
+        /// backend pids.
+        noinline fn lockRows(self: *Self, sink: *X.RowSink) Error!void {
+            const database = self.currentDatabaseOid();
+            var pids: [config.transactions]?i32 = @splat(null);
+            const Mapper = struct {
+                pids: *[config.transactions]?i32,
+                database: u32,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const mapper: *@This() = @ptrCast(@alignCast(context));
+                    const slot = session.slot orelse return;
+                    if (session.database_oid == mapper.database and slot < config.transactions) mapper.pids[slot] = session.pid;
+                }
+            };
+            var mapper: Mapper = .{ .pids = &pids, .database = database };
+            try self.eachSession(.{ .context = &mapper, .each = &Mapper.each });
+            for (0..config.transactions) |slot| {
+                const tx = &self.txs[slot];
+                if (!tx.active) continue;
+                var vxid_buffer: [32]u8 = undefined;
+                const vxid = std.fmt.bufPrint(&vxid_buffer, "{d}/{d}", .{ slot + 1, tx.epoch }) catch unreachable;
+                const pid: Cell = if (pids[slot]) |pid| intCell(pid) else .null_value;
+                try sink.add(&.{ try objectTextCell("virtualxid"), .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid),
+                    .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell("ExclusiveLock"),
+                    boolCell(true), boolCell(true), .null_value });
+                for (0..config.tables) |table| {
+                    const modes = self.locks.modes[table][slot];
+                    if (modes == 0) continue;
+                    var bit: u16 = 1;
+                    while (bit <= 128) : (bit <<= 1) {
+                        if (modes & bit == 0) continue;
+                        try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[table].oid), .null_value, .null_value, .null_value,
+                            .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intCast(bit))),
+                            boolCell(true), boolCell(false), .null_value });
+                    }
+                }
+                if (tx.table_wait) |waiting| {
+                    try sink.add(&.{ try objectTextCell("relation"), intCell(database), intCell(self.tables[waiting.table].oid), .null_value, .null_value, .null_value,
+                        .null_value, .null_value, .null_value, .null_value, try objectTextCell(vxid), pid, try objectTextCell(activity.tableModeName(@intFromEnum(waiting.mode))),
+                        boolCell(false), boolCell(false), .null_value });
+                }
+            }
+            for (&self.locks.advisory) |*entry| {
+                if (!entry.used) continue;
+                const key: u64 = @bitCast(entry.key.key);
+                for (entry.holders[0..entry.count]) |holder| {
+                    var pid: Cell = .null_value;
+                    if (holder.xact) {
+                        if (holder.slot < config.transactions) if (pids[holder.slot]) |value| {
+                            pid = intCell(value);
+                        };
+                    } else pid = try self.sessionPid(holder.session);
+                    try sink.add(&.{ try objectTextCell("advisory"), intCell(database), .null_value, .null_value, .null_value, .null_value,
+                        .null_value, intCell(@intCast(key >> 32)), intCell(@intCast(key & 0xffffffff)), intCell(if (entry.key.pair) 2 else 1),
+                        .null_value, pid, try objectTextCell(if (holder.exclusive) "ExclusiveLock" else "ShareLock"),
+                        boolCell(true), boolCell(false), .null_value });
+                }
+            }
+        }
+
+        /// The pid of engine session `id` (null when unknown).
+        fn sessionPid(self: *Self, id: u64) Error!Cell {
+            const Finder = struct {
+                id: u64,
+                pid: ?i32 = null,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const finder: *@This() = @ptrCast(@alignCast(context));
+                    if (session.engine_session == finder.id) finder.pid = session.pid;
+                }
+            };
+            var finder: Finder = .{ .id = id };
+            try self.eachSession(.{ .context = &finder, .each = &Finder.each });
+            return if (finder.pid) |pid| intCell(pid) else .null_value;
+        }
+
+        noinline fn databaseStatsRow(self: *Self, oid: u32, name: ?[]const u8, backends: i64, stats: activity.DatabaseStats, returned: i64, inserted: i64, updated: i64, deleted: i64, sink: *X.RowSink) Error!void {
+            _ = self;
+            const zero = intCell(0);
+            const nothing: Cell = .{ .float8 = 0 };
+            try sink.add(&.{
+                intCell(oid), if (name) |text| nameCell(text) else .null_value, if (name != null) intCell(backends) else zero,
+                intCell(stats.xact_commit), intCell(stats.xact_rollback), zero, zero, intCell(returned), zero,
+                intCell(inserted), intCell(updated), intCell(deleted), zero, zero, zero, intCell(stats.deadlocks),
+                if (name != null) zero else .null_value, .null_value, nothing, nothing,
+                if (name != null) nothing else .null_value, if (name != null) nothing else .null_value, if (name != null) nothing else .null_value,
+                if (name != null) zero else .null_value, if (name != null) zero else .null_value, if (name != null) zero else .null_value, if (name != null) zero else .null_value,
+                zero, zero, .null_value,
+            });
+        }
+
+        noinline fn tableStatsRow(self: *Self, index: usize, sink: *X.RowSink) Error!void {
+            const table = &self.tables[index];
+            const stats = self.tableStats(index);
+            const live: i64 = @intCast(liveRows(table));
+            const versions: i64 = @intCast(table.version_used);
+            const stamp = struct {
+                fn of(value: ?i64) Cell {
+                    return if (value) |us| .{ .timestamptz = us } else .null_value;
+                }
+            }.of;
+            const zero = intCell(0);
+            const nothing: Cell = .{ .float8 = 0 };
+            try sink.add(&.{
+                intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
+                intCell(stats.seq_scan), stamp(stats.last_seq_scan_us), intCell(stats.seq_tup_read),
+                if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                stamp(stats.last_idx_scan_us), if (table.index_count != 0 or table.primary_column != null or table.constraint_count != 0) intCell(stats.idx_scan) else .null_value,
+                intCell(stats.n_tup_ins), intCell(stats.n_tup_upd), intCell(stats.n_tup_del), zero, zero,
+                intCell(live), intCell(@max(versions - live, 0)), intCell(stats.mod_since_analyze), intCell(stats.ins_since_vacuum),
+                stamp(stats.last_vacuum_us), .null_value, stamp(stats.last_analyze_us), .null_value,
+                intCell(stats.vacuum_count), zero, intCell(stats.analyze_count), zero,
+                nothing, nothing, nothing, nothing,
+            });
+        }
+
+        /// pg_statio_*_tables: the engine keeps rows in memory and reads no
+        /// blocks (0), and has no TOAST tables (NULL).
+        noinline fn tableIoRow(self: *Self, table: *const S.Table, sink: *X.RowSink) Error!void {
+            const zero = intCell(0);
+            const indexed = table.index_count != 0 or table.primary_column != null or table.constraint_count != 0;
+            try sink.add(&.{
+                intCell(table.oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()),
+                zero, zero, if (indexed) zero else .null_value, if (indexed) zero else .null_value,
+                .null_value, .null_value, .null_value, .null_value,
+            });
+        }
+
+        /// pg_stat_*_indexes / pg_statio_*_indexes: the engine counts scans
+        /// per table, not per index (0).
+        noinline fn indexStatsRow(self: *Self, table: *const S.Table, name: []const u8, oid: u32, io: bool, sink: *X.RowSink) Error!void {
+            const zero = intCell(0);
+            if (io) {
+                try sink.add(&.{ intCell(table.oid), intCell(oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(name), zero, zero });
+            } else {
+                try sink.add(&.{ intCell(table.oid), intCell(oid), nameCell(self.namespaceName(table.namespace)), nameCell(table.name.slice()), nameCell(name), zero, .null_value, zero, zero });
+            }
+        }
+
+        /// pg_cancel_backend / pg_terminate_backend (PostgreSQL
+        /// pg_signal_backend): a superuser's backend only for superusers;
+        /// otherwise members of the backend's role or of pg_signal_backend.
+        /// An unknown pid is a WARNING and false.
+        noinline fn signalBackend(self: *Self, pid: i64, signal: activity.Signal) Error!bool {
+            const Finder = struct {
+                pid: i64,
+                role: ?u32 = null,
+                fn each(context: *anyopaque, session: *const activity.Session) Error!void {
+                    const finder: *@This() = @ptrCast(@alignCast(context));
+                    if (session.pid == finder.pid) finder.role = session.role;
+                }
+            };
+            var finder: Finder = .{ .pid = pid };
+            try self.eachSession(.{ .context = &finder, .each = &Finder.each });
+            const role = finder.role orelse {
+                self.notice(.warning).message("PID {d} is not a PostgreSQL backend process", .{pid}).send();
+                return false;
+            };
+            const caller = self.session.role;
+            const snap = self.seq_snap;
+            const cancel = signal == .cancel;
+            if (self.catalog_objects.superuser(role, snap) and !self.catalog_objects.superuser(caller, snap)) {
+                const builder = self.raiseWith(error.InsufficientPrivilege).message("{s}", .{if (cancel) "permission denied to cancel query" else "permission denied to terminate process"});
+                return if (cancel) builder.detail("Only roles with the {s} attribute may cancel queries of roles with the {s} attribute.", .{ "SUPERUSER", "SUPERUSER" }).raise() else builder.detail("Only roles with the {s} attribute may terminate processes of roles with the {s} attribute.", .{ "SUPERUSER", "SUPERUSER" }).raise();
+            }
+            if (!self.catalog_objects.superuser(caller, snap) and !self.catalog_objects.memberOf(caller, role, true, snap) and !self.catalog_objects.memberOf(caller, 4200, true, snap)) {
+                const builder = self.raiseWith(error.InsufficientPrivilege).message("{s}", .{if (cancel) "permission denied to cancel query" else "permission denied to terminate process"});
+                return if (cancel) builder.detail("Only roles with privileges of the role whose query is being canceled or with privileges of the \"{s}\" role may cancel this query.", .{"pg_signal_backend"}).raise() else builder.detail("Only roles with privileges of the role whose process is being terminated or with privileges of the \"{s}\" role may terminate this process.", .{"pg_signal_backend"}).raise();
+            }
+            if (self.activity_registry) |registry| return registry.signal(registry.ptr, @intCast(pid), signal);
+            // Without a server, the only backend is this one: its own
+            // statement is canceled (57014), as PostgreSQL's would be.
+            return error.QueryCanceled;
         }
 
         /// The query sources of the bound plans, scanned while they run.

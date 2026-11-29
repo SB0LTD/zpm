@@ -171,6 +171,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// System-view rows (catalog.sig View) for this statement; set by
             /// the Database before it runs a query (kept across resets).
             views: ?ViewHook = null,
+            /// Row locks of locking plans (B12 wave 7, ddl-compat); set by
+            /// the Database with `views`.
+            row_locker: ?RowLockHook = null,
             /// RETURNING rows of data-modifying WITH entries (B11), held at
             /// the top of the workspace across resets until the statement ends.
             pinned_cells: usize = 0,
@@ -217,6 +220,15 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.memo = .none;
                 }
             }
+        };
+
+        /// Locks one base row version for the snapshot's transaction
+        /// (SELECT ... FOR UPDATE / SHARE in the general engine, B12 wave 7):
+        /// the newest version now locked, or null when the row is skipped
+        /// (SKIP LOCKED, or deleted meanwhile). A wait parks the statement.
+        pub const RowLockHook = struct {
+            ptr: *anyopaque,
+            lock: *const fn (ptr: *anyopaque, table_index: usize, version: u32, snap: storage.Snapshot, strength: ast.LockStrength, wait: ast.LockWait) Error!?u32,
         };
 
         /// Produces a system view's rows into the workspace at scan time.
@@ -5740,6 +5752,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn core(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                if (p.locking or p.carry) return self.lockedRows(p, outer);
                 if (p.unnest_column != none and !p.grouped) {
                     const tuples = try self.join(p, outer);
                     return self.finish(p, try self.project(p, tuples, outer));
@@ -5798,6 +5811,198 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (try self.projectCatalog(p, outer)) |rows| return rows;
                 return self.joinedRows(p, outer);
+            }
+
+            // ---- row locking (B12 wave 7, ddl-compat) -------------------
+
+            /// A locking plan (PostgreSQL LockRows below Limit): every joined
+            /// tuple is projected with its tuple index after the carried
+            /// cells, the rows are sorted, then locked in output order until
+            /// OFFSET + LIMIT rows hold their locks (rows skipped by OFFSET
+            /// are locked too, as in PostgreSQL). A row a concurrent
+            /// transaction changed is re-checked on its newest version
+            /// (EvalPlanQual: the WHERE and inner join conditions) and
+            /// re-projected; one that no longer qualifies, or that SKIP
+            /// LOCKED passes over, is left out. A plan whose rows an
+            /// enclosing clause locks (`carry`) appends the base rows of its
+            /// FROM items to each row.
+            noinline fn lockedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                const tuples = try self.join(p, outer);
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                const stride = p.width + p.carry_count + 1;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    const at = try self.cells(stride);
+                    try self.writeProjection(p, &ctx, at);
+                    self.work.cells[at + p.width + p.carry_count] = .{ .integer = @intCast(index) };
+                    try self.push(&list, at);
+                }
+                try self.sortRows(list, p.order[0..p.order_count]);
+                if (p.locking) {
+                    const hook = self.work.row_locker orelse return error.UnsupportedStatement;
+                    const wanted: u64 = if (p.limit > 0xffffffffffffffff - p.offset) 0xffffffffffffffff else p.offset + p.limit;
+                    const items = self.handles(list);
+                    var kept: u32 = 0;
+                    for (0..items.len) |position| {
+                        if (kept >= wanted) break;
+                        const at = items[position];
+                        if (!try self.lockTuple(p, &hook, tuples, at, &ctx, &tuple_rows)) continue;
+                        items[kept] = at;
+                        kept += 1;
+                    }
+                    list.count = kept;
+                }
+                if (p.carry) for (self.handles(list)) |at| self.writeCarry(p, tuples, at);
+                const skip: u32 = if (p.offset >= list.count) list.count else @intCast(p.offset);
+                list.start += skip;
+                list.count -= skip;
+                if (p.limit < list.count) list.count = @intCast(p.limit);
+                if (p.with_ties and p.ties_limit < list.count) list.count = try self.withTies(p, list);
+                return list;
+            }
+
+            fn tupleIndex(self: *const Query, p: *const B.Plan, at: u32) usize {
+                return @intCast(self.work.cells[at + p.width + p.carry_count].integer);
+            }
+
+            /// The carried cells of a locking or carrying plan's row: each
+            /// carried table's version (table index << 32 | version) and a
+            /// derived item's own carried cells, in FROM order.
+            fn writeCarry(self: *Query, p: *const B.Plan, tuples: Tuples, at: u32) void {
+                const base = tuples.start + self.tupleIndex(p, at) * tuples.width;
+                var cursor: usize = at + p.width;
+                for (0..p.source_count) |index| {
+                    if (!p.carry_sources.isSet(index)) continue;
+                    const handle = self.work.refs[base + index];
+                    const source = &p.sources[index];
+                    if (source.table) |table| {
+                        self.work.cells[cursor] = if (handle == absent) .null_value else .{ .integer = @intCast((@as(u64, table) << 32) | handle) };
+                        cursor += 1;
+                    } else {
+                        const child = &self.plans.items[source.plan];
+                        for (0..child.carry_count) |k| self.work.cells[cursor + k] = if (handle == absent) .null_value else self.work.cells[handle + child.width + k];
+                        cursor += child.carry_count;
+                    }
+                }
+            }
+
+            /// Locks the rows of one output row's tuple; false when the row
+            /// is left out (skipped, deleted, or no longer qualifying).
+            fn lockTuple(self: *Query, p: *const B.Plan, hook: *const RowLockHook, tuples: Tuples, at: u32, ctx: *E.Context, tuple_rows: *TupleRows) Error!bool {
+                const tuple = self.tupleIndex(p, at);
+                const base = tuples.start + tuple * tuples.width;
+                var changed = false;
+                for (0..p.source_count) |index| {
+                    const strength = p.lock_strength[index];
+                    if (strength == .none) continue;
+                    const handle = self.work.refs[base + index];
+                    if (handle == absent) continue;
+                    const source = &p.sources[index];
+                    if (source.table) |table| {
+                        const newest = (try hook.lock(hook.ptr, table, handle, self.snap, strength, p.lock_wait[index])) orelse return false;
+                        if (newest != handle) {
+                            self.work.refs[base + index] = newest;
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    const child = &self.plans.items[source.plan];
+                    var versions: [B.lock_carry_capacity]V.Cell = undefined;
+                    var row_changed = false;
+                    for (0..child.carry_count) |k| {
+                        const cell = self.work.cells[handle + child.width + k];
+                        versions[k] = cell;
+                        if (cell != .integer) continue;
+                        const code: u64 = @bitCast(cell.integer);
+                        const table: u64 = code >> 32;
+                        const version: u32 = @truncate(code);
+                        const newest = (try hook.lock(hook.ptr, @intCast(table), version, self.snap, strength, p.lock_wait[index])) orelse return false;
+                        if (newest == version) continue;
+                        versions[k] = .{ .integer = @bitCast((table << 32) | newest) };
+                        row_changed = true;
+                    }
+                    if (!row_changed) continue;
+                    // EvalPlanQual through the derived table: its row is
+                    // rebuilt from the newest versions of its base rows.
+                    const rebuilt = (try self.rebuildRow(source.plan, versions[0..child.carry_count], ctx.outer)) orelse return false;
+                    self.work.refs[base + index] = rebuilt;
+                    changed = true;
+                }
+                if (!changed) return true;
+                self.setTuple(p, ctx, tuple_rows, tuples, tuple);
+                for (p.sources[1..p.source_count]) |*source| {
+                    if (source.on == none or source.join != .inner) continue;
+                    if ((try E.truth(ctx, source.on)) != true) return false;
+                }
+                if (!try keep(ctx, p.where, null)) return false;
+                try self.writeProjection(p, ctx, at);
+                return true;
+            }
+
+            /// Whether a plan's rows can carry these cells' tables.
+            fn carries(self: *const Query, plan_id: u16, cells_in: []const V.Cell) bool {
+                const c = &self.plans.items[plan_id];
+                if (c.set_op != .none) return self.carries(c.left, cells_in) or self.carries(c.right, cells_in);
+                var cursor: usize = 0;
+                for (0..c.source_count) |index| {
+                    if (!c.carry_sources.isSet(index)) continue;
+                    const source = &c.sources[index];
+                    if (source.table) |table| {
+                        if (cursor >= cells_in.len) return false;
+                        const cell = cells_in[cursor];
+                        if (cell == .integer and (@as(u64, @bitCast(cell.integer)) >> 32) != table) return false;
+                        cursor += 1;
+                    } else {
+                        const width = self.plans.items[source.plan].carry_count;
+                        if (cursor + width > cells_in.len or !self.carries(source.plan, cells_in[cursor..][0..width])) return false;
+                        cursor += width;
+                    }
+                }
+                return cursor == cells_in.len;
+            }
+
+            /// EvalPlanQual inside a derived table: its row rebuilt from the
+            /// carried base rows `versions` (newest locked versions), or null
+            /// when it no longer qualifies. A derived table reading anything
+            /// but tables and derived tables (a function, a WITH query) or a
+            /// LATERAL item cannot be rebuilt: 40001.
+            noinline fn rebuildRow(self: *Query, plan_id: u16, versions: []const V.Cell, outer: ?*const E.Context) Error!?u32 {
+                const c = &self.plans.items[plan_id];
+                if (c.set_op != .none) {
+                    if (self.carries(c.left, versions)) return self.rebuildRow(c.left, versions, outer);
+                    return self.rebuildRow(c.right, versions, outer);
+                }
+                if (c.function != none or c.values != none or c.correlated) return error.SerializationFailure;
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                var cursor: usize = 0;
+                for (0..c.source_count) |index| {
+                    const source = &c.sources[index];
+                    if (!c.carry_sources.isSet(index) or source.lateral) return error.SerializationFailure;
+                    if (source.table) |table| {
+                        const cell = versions[cursor];
+                        cursor += 1;
+                        const version: u32 = if (cell == .integer) @truncate(@as(u64, @bitCast(cell.integer))) else 0;
+                        ctx.tuple[index] = if (cell == .integer) S.borrowVersionRow(&self.tables[table], version, &tuple_rows[index]) else null;
+                    } else {
+                        const width = self.plans.items[source.plan].carry_count;
+                        const row_at = (try self.rebuildRow(source.plan, versions[cursor..][0..width], outer)) orelse return null;
+                        cursor += width;
+                        ctx.tuple[index] = self.row(row_at);
+                    }
+                }
+                for (c.sources[1..c.source_count]) |*source| {
+                    if (source.on == none or source.join != .inner) continue;
+                    if ((try E.truth(&ctx, source.on)) != true) return null;
+                }
+                if (!try keep(&ctx, c.where, null)) return null;
+                const at = try self.cells(c.width + c.carry_count + 1);
+                try self.writeProjection(c, &ctx, at);
+                @memcpy(self.work.cells[at + c.width ..][0..c.carry_count], versions);
+                self.work.cells[at + c.width + c.carry_count] = .null_value;
+                return at;
             }
 
             fn joinedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {

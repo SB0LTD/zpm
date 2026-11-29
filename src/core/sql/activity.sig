@@ -1,0 +1,139 @@
+//! Server activity for the monitoring views (B12 wave 7, ddl-compat):
+//! pg_stat_activity, pg_locks, pg_stat_database and the backend signal
+//! functions (pg_cancel_backend, pg_terminate_backend).
+//!
+//! The engine knows its own transactions, locks and the running session;
+//! the server knows every connection. A server installs a `Registry` on
+//! each database (Database.activity_registry): `sessions` reports every
+//! client session of the whole server once per call, and `signal`
+//! delivers a cancel or terminate request to one backend. Store.Connection
+//! fills most of a `Session` from its own state (activitySession); the
+//! server adds what only it knows (client address and port, connection
+//! start). Without a registry the views show the running session alone.
+//!
+//! The per-table counters of pg_stat_*_tables live in the Database
+//! (`TableStats`, one per table slot, reset when the slot holds another
+//! table): statistics, not durable state, as PostgreSQL's cumulative
+//! statistics are.
+const types = @import("types.sig");
+
+pub const Error = types.Error;
+
+/// pg_stat_activity.state.
+pub const State = enum { active, idle, idle_in_transaction, idle_in_transaction_aborted, fastpath_function_call, disabled };
+
+pub fn stateText(state: State) []const u8 {
+    return switch (state) {
+        .active => "active",
+        .idle => "idle",
+        .idle_in_transaction => "idle in transaction",
+        .idle_in_transaction_aborted => "idle in transaction (aborted)",
+        .fastpath_function_call => "fastpath function call",
+        .disabled => "disabled",
+    };
+}
+
+/// One client session as pg_stat_activity shows it. Slices stay valid
+/// during the `Visit` call that receives the session.
+pub const Session = struct {
+    /// Backend process id (the BackendKeyData pid).
+    pid: i32 = 0,
+    /// The engine session's id (Database session state `id`): owner of its
+    /// session-level advisory locks; 0 when unknown.
+    engine_session: u64 = 0,
+    database_oid: u32 = 0,
+    database: []const u8 = "",
+    /// Session user OID (usesysid).
+    role: u32 = 0,
+    application_name: []const u8 = "",
+    /// Client address text (inet input syntax); empty for a Unix socket or
+    /// unknown (NULL).
+    client_addr: []const u8 = "",
+    client_hostname: []const u8 = "",
+    /// -1 for a Unix socket, as PostgreSQL; null when unknown.
+    client_port: ?i32 = null,
+    /// PostgreSQL-epoch microseconds.
+    backend_start_us: ?i64 = null,
+    xact_start_us: ?i64 = null,
+    query_start_us: ?i64 = null,
+    state_change_us: ?i64 = null,
+    state: State = .idle,
+    /// The running or last statement (track_activity_query_size bytes).
+    query: []const u8 = "",
+    /// The engine transaction slot of the session's open or parked
+    /// transaction in `database_oid`'s engine (pg_locks pid, wait events).
+    slot: ?u16 = null,
+    backend_type: []const u8 = "client backend",
+};
+
+/// Receives the sessions of one `Registry.sessions` call.
+pub const Visit = struct {
+    context: *anyopaque,
+    each: *const fn (context: *anyopaque, session: *const Session) Error!void,
+};
+
+pub const Signal = enum { cancel, terminate };
+
+pub const Registry = struct {
+    ptr: *anyopaque,
+    /// Every client session of the server, each passed to `visit.each`.
+    sessions: *const fn (ptr: *anyopaque, visit: Visit) Error!void,
+    /// Delivers the request to backend `pid` (the engine checked the
+    /// caller's privileges); false when no such backend exists. Cancel
+    /// interrupts the running statement (57014); terminate ends the
+    /// connection (FATAL 57P01) after its current statement is aborted.
+    signal: *const fn (ptr: *anyopaque, pid: i32, signal: Signal) bool,
+};
+
+/// track_activity_query_size: bytes of statement text kept per session.
+pub const query_bytes = 1024;
+
+/// The longest prefix of `text` below track_activity_query_size that ends
+/// on a UTF-8 character boundary (PostgreSQL pg_mbcliplen).
+pub fn clipQuery(text: []const u8) []const u8 {
+    if (text.len < query_bytes) return text;
+    var end: usize = query_bytes - 1;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+/// Cumulative counters of one table (pg_stat_all_tables).
+pub const TableStats = struct {
+    /// The table these counters belong to (0: none yet).
+    oid: u32 = 0,
+    seq_scan: i64 = 0,
+    last_seq_scan_us: ?i64 = null,
+    seq_tup_read: i64 = 0,
+    idx_scan: i64 = 0,
+    last_idx_scan_us: ?i64 = null,
+    n_tup_ins: i64 = 0,
+    n_tup_upd: i64 = 0,
+    n_tup_del: i64 = 0,
+    mod_since_analyze: i64 = 0,
+    ins_since_vacuum: i64 = 0,
+    last_vacuum_us: ?i64 = null,
+    last_analyze_us: ?i64 = null,
+    vacuum_count: i64 = 0,
+    analyze_count: i64 = 0,
+};
+
+/// Cumulative counters of the database (pg_stat_database).
+pub const DatabaseStats = struct {
+    xact_commit: i64 = 0,
+    xact_rollback: i64 = 0,
+    deadlocks: i64 = 0,
+};
+
+/// PostgreSQL's lock mode name of one locks.TableMode bit.
+pub fn tableModeName(bit: u8) []const u8 {
+    return switch (bit) {
+        1 => "AccessShareLock",
+        2 => "RowExclusiveLock",
+        4 => "AccessExclusiveLock",
+        8 => "RowShareLock",
+        16 => "ShareUpdateExclusiveLock",
+        32 => "ShareLock",
+        64 => "ShareRowExclusiveLock",
+        else => "ExclusiveLock",
+    };
+}

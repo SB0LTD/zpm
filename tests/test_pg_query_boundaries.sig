@@ -91,7 +91,7 @@ fn grammarWithoutEffects() !void {
     try check(try db.preflightPostgresBatch("COPY target (id) FROM STDIN; SELECT 9") == 2);
     const quoted_body = "CREATE FUNCTION deferred_body() RETURNS int LANGUAGE sql AS 'SELECT 1 +'; SELECT 1;";
     try check(try db.preflightPostgresBatch(quoted_body) == 2);
-    if (db.preflightPostgresBatch("INSERT INTO target VALUES (1); COMMIT; VACUUM")) |_| {
+    if (db.preflightPostgresBatch("INSERT INTO target VALUES (1); COMMIT; LOAD 'auto_explain'")) |_| {
         return error.UnsupportedBatchAccepted;
     } else |err| try check(err == error.UnsupportedStatement);
     for ([_][]const u8{
