@@ -18325,8 +18325,9 @@ pub fn Database(comptime config: Config) type {
 
         /// Parked statements queued for (table, rowid) ahead of `slot` whose
         /// requested strength conflicts with `mode`. A transaction that
-        /// already holds a lock on the row re-locks or upgrades in place
-        /// without queueing (PostgreSQL takes no tuple lock then).
+        /// already holds a lock on the row (or wrote it, see target())
+        /// re-locks, upgrades or updates in place without queueing
+        /// (PostgreSQL takes no tuple lock then).
         fn rowWaitersAhead(self: *const Self, slot: u16, table_index: usize, rowid: u64, mode: locks_module.RowMode, waits: *L.Set) void {
             if (!self.row_waiters.any()) return;
             const own_seq = if (self.txs[slot].row_wait) |wait| (if (wait.table == table_index and wait.rowid == rowid) wait.seq else std.math.maxInt(u64)) else std.math.maxInt(u64);
@@ -18440,7 +18441,10 @@ pub fn Database(comptime config: Config) type {
                 }
                 const rowid = table.rows[entry.rowSlot()].rowid;
                 self.locks.rowHolders(table_index, rowid, slot, mode, waits);
-                self.rowWaitersAhead(slot, table_index, rowid, mode, waits);
+                // A version this transaction wrote is its own (an implicit
+                // row lock): it does not queue behind waiters for the row.
+                const written = if (entry.pendingCreation()) |creation| snap.own(creation.tx) else false;
+                if (!written) self.rowWaitersAhead(slot, table_index, rowid, mode, waits);
                 if (waits.any()) return .wait;
                 return .{ .ready = current };
             }

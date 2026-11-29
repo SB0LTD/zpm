@@ -551,7 +551,8 @@ fn parking() !void {
 // after the holder commits and before the parked statement is re-delivered,
 // a later request for that row waits behind it (NOWAIT 55P03, SKIP LOCKED
 // skips it), as PostgreSQL's waiter holds the tuple lock while it sleeps.
-// Waiters for one row run in wait order; a holder re-locks in place.
+// Waiters for one row run in wait order; a holder re-locks or updates in
+// place.
 fn rowWaitQueue() !void {
     var store: Store = .{};
     var a = Store.Connection{ .store = &store, .id = 1 };
@@ -616,6 +617,19 @@ fn rowWaitQueue() !void {
     try b.commitTransaction();
     try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
     try check(out.row_count == 1);
+    try quiescent(&store);
+
+    // The writer a statement waits for updates its row again in place.
+    try a.beginTransaction();
+    try a.execute("UPDATE t SET n = 1 WHERE id = 3", &out);
+    try blocks(&b, "UPDATE t SET n = n + 10 WHERE id = 3", &out);
+    try a.execute("UPDATE t SET n = 2 WHERE id = 3", &out);
+    try check(out.affected_rows == 1);
+    try a.commitTransaction();
+    try b.execute("UPDATE t SET n = n + 10 WHERE id = 3", &out);
+    try check(out.affected_rows == 1);
+    try c.execute("SELECT n FROM t WHERE id = 3", &out);
+    try check(out.rows[0].cells[0].integer == 12);
     try quiescent(&store);
 
     // A canceled waiter leaves the queue: the row is free again.
