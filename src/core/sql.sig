@@ -2417,9 +2417,11 @@ pub fn Database(comptime config: Config) type {
         /// Bumped whenever locks are released or a transaction ends; parked
         /// callers re-deliver their statement when it changes.
         wake_epoch: u64 = 0,
-        /// FIFO order of table-lock waiters.
+        /// FIFO order of table-lock and row waiters.
         wait_counter: u64 = 0,
         exclusive_table_waiters: L.Set = .{},
+        /// Transactions whose parked statement waits for a row (row_wait).
+        row_waiters: L.Set = .{},
         /// Outcome of the last completed statement (written to the caller's
         /// result after the statement, or after commit for autocommit).
         outcome: Outcome = .{},
@@ -3350,6 +3352,7 @@ pub fn Database(comptime config: Config) type {
             self.wake_epoch = 0;
             self.wait_counter = 0;
             self.exclusive_table_waiters = .{};
+            self.row_waiters = .{};
             self.outcome = .{};
             self.dialect = .postgres;
             // Bound out-of-line value memory stays bound (value-heap lane).
@@ -3581,6 +3584,7 @@ pub fn Database(comptime config: Config) type {
                 tx.fresh = false;
                 tx.waiting_for = .{};
                 self.setTableWait(slot, null);
+                self.setRowWait(slot, null);
                 tx.seq_dirty = .{};
                 tx.copy_table = null;
                 tx.copy_rows = 0;
@@ -3930,6 +3934,7 @@ pub fn Database(comptime config: Config) type {
             tx.fresh = false;
             tx.waiting_for = .{};
             self.setTableWait(slot, null);
+            self.setRowWait(slot, null);
             for (&self.txs) |*other| other.waiting_for.remove(slot);
             self.wake_epoch +%= 1;
         }
@@ -3988,6 +3993,7 @@ pub fn Database(comptime config: Config) type {
             tx.fresh = false;
             tx.waiting_for = .{};
             self.setTableWait(slot, null);
+            self.setRowWait(slot, null);
         }
 
         pub fn parked(self: *const Self, slot: u16) bool {
@@ -4276,6 +4282,11 @@ pub fn Database(comptime config: Config) type {
             tx.sub_len -= 1;
             tx.waiting_for = .{};
             self.setTableWait(slot, null);
+            // Statements queued behind this one's row wait re-check now.
+            if (tx.row_wait != null) {
+                self.setRowWait(slot, null);
+                self.wake_epoch +%= 1;
+            }
             if (!options.hold_result) self.writeOutcome(result);
         }
 
@@ -18269,6 +18280,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn park(self: *Self, slot: u16, waits: L.Set) Error {
+            // A wait for anything but a row (parkRow) leaves no row queued.
+            self.setRowWait(slot, null);
             // A CALL / DO whose COMMIT or ROLLBACK already ended a
             // transaction cannot park: the re-delivered statement would run
             // the committed part again, and nothing else runs while it
@@ -18283,6 +18296,54 @@ pub fn Database(comptime config: Config) type {
             }
             self.txs[slot].waiting_for = waits;
             return error.WouldBlock;
+        }
+
+        fn setRowWait(self: *Self, slot: usize, waiting: ?M.RowWait) void {
+            self.txs[slot].row_wait = waiting;
+            if (waiting != null) self.row_waiters.add(slot) else self.row_waiters.remove(slot);
+        }
+
+        /// Parks a statement that waits for a row (target() returned .wait)
+        /// and queues it for that row, like a table-lock wait: a request
+        /// that arrives later and conflicts waits behind it, also after the
+        /// holder has gone and before the parked statement is re-delivered
+        /// (PostgreSQL's waiter holds the tuple lock while it sleeps). A
+        /// re-parked statement keeps its place for the same row.
+        fn parkRow(self: *Self, slot: u16, waits: L.Set, table_index: usize, version: u32, mode: locks_module.RowMode) Error {
+            const table = &self.tables[table_index];
+            const rowid = table.rows[table.versions[version].rowSlot()].rowid;
+            const previous = self.txs[slot].row_wait;
+            const err = self.park(slot, waits);
+            if (err != error.WouldBlock) return err;
+            const seq = if (previous) |wait| (if (wait.table == table_index and wait.rowid == rowid and wait.mode == mode) wait.seq else null) else null;
+            self.setRowWait(slot, .{ .table = @intCast(table_index), .rowid = rowid, .mode = mode, .seq = seq orelse blk: {
+                self.wait_counter += 1;
+                break :blk self.wait_counter;
+            } });
+            return err;
+        }
+
+        /// Parked statements queued for (table, rowid) ahead of `slot` whose
+        /// requested strength conflicts with `mode`. A transaction that
+        /// already holds a lock on the row re-locks or upgrades in place
+        /// without queueing (PostgreSQL takes no tuple lock then).
+        fn rowWaitersAhead(self: *const Self, slot: u16, table_index: usize, rowid: u64, mode: locks_module.RowMode, waits: *L.Set) void {
+            if (!self.row_waiters.any()) return;
+            const own_seq = if (self.txs[slot].row_wait) |wait| (if (wait.table == table_index and wait.rowid == rowid) wait.seq else std.math.maxInt(u64)) else std.math.maxInt(u64);
+            var ahead: L.Set = .{};
+            for (self.row_waiters.bits, 0..) |word, index| {
+                var bits = word;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const other = index * 64 + @ctz(bits);
+                    if (other == slot or other >= config.transactions) continue;
+                    const tx = &self.txs[other];
+                    if (!tx.active or tx.pin == null) continue;
+                    const wait = tx.row_wait orelse continue;
+                    if (wait.table == table_index and wait.rowid == rowid and wait.seq < own_seq and L.rowConflict(mode, wait.mode)) ahead.add(other);
+                }
+            }
+            if (!ahead.any() or self.locks.holdsRow(table_index, rowid, slot, .key_share)) return;
+            for (ahead.bits, 0..) |word, index| waits.bits[index] |= word;
         }
 
         fn tableConflict(a: locks_module.TableMode, b: locks_module.TableMode) bool {
@@ -18377,7 +18438,9 @@ pub fn Database(comptime config: Config) type {
                     // keeps every key column (FOR NO KEY UPDATE strength).
                     if (mode != .key_share or !keysKept(table, current)) waits.add(deletion.tx.slot);
                 }
-                self.locks.rowHolders(table_index, table.rows[entry.rowSlot()].rowid, slot, mode, waits);
+                const rowid = table.rows[entry.rowSlot()].rowid;
+                self.locks.rowHolders(table_index, rowid, slot, mode, waits);
+                self.rowWaitersAhead(slot, table_index, rowid, mode, waits);
                 if (waits.any()) return .wait;
                 return .{ .ready = current };
             }
@@ -18439,7 +18502,7 @@ pub fn Database(comptime config: Config) type {
                     .wait => switch (self.wait) {
                         .nowait => return db.raiseWith(error.LockNotAvailable).message("could not obtain lock on row in relation \"{s}\"", .{db.tables[table_index].name.slice()}).raise(),
                         .skip_locked => return null,
-                        .block => return db.park(self.slot, waits),
+                        .block => return db.parkRow(self.slot, waits, table_index, version, self.mode),
                     },
                     .ready => |newest| {
                         const table = &db.tables[table_index];
@@ -19409,7 +19472,7 @@ pub fn Database(comptime config: Config) type {
             }
             var waits: L.Set = .{};
             const goal = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
-                .wait => return self.park(slot, waits),
+                .wait => return self.parkRow(slot, waits, table_index, version, .write),
                 .ready => |newest| newest,
                 .skip, .authored => return error.CardinalityViolation,
             };
@@ -19509,7 +19572,7 @@ pub fn Database(comptime config: Config) type {
             var waits: L.Set = .{};
             const version = switch (try self.target(slot, table_index, conflict, snap, .write, &waits)) {
                 .ready => |latest| latest,
-                .wait => return self.park(slot, waits),
+                .wait => return self.parkRow(slot, waits, table_index, conflict, .write),
                 .skip, .authored => return error.SerializationFailure,
             };
             try self.reserveWrites(slot, 2);
@@ -20060,7 +20123,7 @@ pub fn Database(comptime config: Config) type {
                     if (entry.hasDeletion() and (entry.deletionCsn() != 0 or entry.deletionOwnedBy(snap))) continue;
                     var waits: L.Set = .{};
                     switch (try self.target(slot, child_index, version, snap, .write, &waits)) {
-                        .wait => return self.park(slot, waits),
+                        .wait => return self.parkRow(slot, waits, child_index, version, .write),
                         .skip, .authored => continue,
                         .ready => |newest| goal = newest,
                     }
@@ -21154,7 +21217,7 @@ pub fn Database(comptime config: Config) type {
             var waits: L.Set = .{};
             const plan = try self.target(slot, merge.table, version, snap, .write, &waits);
             const goal = switch (plan) {
-                .wait => return self.park(slot, waits),
+                .wait => return self.parkRow(slot, waits, merge.table, version, .write),
                 .authored => return error.CardinalityViolation,
                 .skip => return,
                 .ready => |newest| newest,
@@ -21324,7 +21387,7 @@ pub fn Database(comptime config: Config) type {
             if (!try self.keepJoined(ctx, update.where, joined, old_cells)) return 0;
             const goal = switch (plan) {
                 .skip, .authored => return 0,
-                .wait => return self.park(slot, waits),
+                .wait => return self.parkRow(slot, waits, update.table, version, .no_key_update),
                 .ready => |newest| newest,
             };
             if (goal != version) {
@@ -21445,7 +21508,7 @@ pub fn Database(comptime config: Config) type {
             if (!try self.keepJoined(ctx, delete.where, joined, old_cells)) return 0;
             const goal = switch (plan) {
                 .skip, .authored => return 0,
-                .wait => return self.park(slot, waits),
+                .wait => return self.parkRow(slot, waits, delete.table, version, .write),
                 .ready => |newest| newest,
             };
             if (goal != version) {

@@ -128,6 +128,15 @@ Row locks (server lane, B12 wave 7, LIM-05):
   (pool_reserve_divisor, RB-15) and it already holds its share.
 - Size row_locks for the bulk loads you expect. One child statement locks one
   entry per distinct parent row.
+- A statement parked on a row (SELECT FOR ..., UPDATE, DELETE, MERGE, ON
+  CONFLICT, foreign-key actions) keeps its place for that row, as table-lock
+  waits do: until it runs again, a later conflicting request for the row
+  waits behind it (NOWAIT fails with 55P03, SKIP LOCKED skips the row), also
+  after the holder has ended. Waiters for one row run in wait order. In
+  PostgreSQL the waiter holds the tuple lock while it sleeps; here the caller
+  may re-deliver the parked statement some time after the wake. A
+  transaction that already holds a lock on the row re-locks or upgrades in
+  place without queueing.
 
 ## Durability
 
