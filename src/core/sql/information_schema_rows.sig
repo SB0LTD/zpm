@@ -1680,6 +1680,10 @@ pub fn Rows(comptime config: types.Config) type {
                     user: ?*const RC.Routine = null,
                     builtin_args: []const u32 = &.{},
                     owner_only: bool = false,
+                    /// A built-in's OUT parameters and parameter names
+                    /// (pg_get_sequence_data; catalog.BuiltinCallback).
+                    builtin_outs: []const u32 = &.{},
+                    builtin_names: []const []const u8 = &.{},
                 };
 
                 /// Every routine pg_proc lists, in its order.
@@ -1689,7 +1693,8 @@ pub fn Rows(comptime config: types.Config) type {
                         const callback = catalog.builtin_callbacks[position];
                         return .{ .oid = callback.oid, .name = callback.name, .language = callback.language, .volatility = callback.volatility,
                             .strict = callback.strict, .result = callback.result, .source = callback.source orelse callback.name,
-                            .builtin_args = callback.args, .owner_only = callback.owner_execute_only };
+                            .builtin_args = callback.args, .owner_only = callback.owner_execute_only,
+                            .builtin_outs = callback.outs, .builtin_names = callback.names };
                     }
                     position -= catalog.builtin_callbacks.len;
                     if (position < catalog.access_methods.len) {
@@ -1801,6 +1806,12 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn typeUdtName(oid: u32) []const u8 {
                     if (types.typeFromOid(oid)) |data_type| return udtName(data_type);
+                    // OID alias types without a DataType (regclass ...):
+                    // the typname is the display name.
+                    switch (oid) {
+                        2202, 2205, 2206, 4089, 4096 => if (types.regtypeName(oid)) |name| return name,
+                        else => {},
+                    }
                     return pseudoTypeName(oid);
                 }
 
@@ -1898,8 +1909,14 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                     var pair: [2]u32 = undefined;
                     const args = if (operatorRoutine(index) != null) operatorArguments(index, &pair) else routine.builtin_args;
-                    for (args) |oid| {
-                        out[count] = .{ .oid = oid, .mode = 'i', .name = "" };
+                    for (args, 0..) |oid, position| {
+                        if (count == out.len) break;
+                        out[count] = .{ .oid = oid, .mode = 'i', .name = if (position < routine.builtin_names.len) routine.builtin_names[position] else "" };
+                        count += 1;
+                    }
+                    for (routine.builtin_outs, args.len..) |oid, position| {
+                        if (count == out.len) break;
+                        out[count] = .{ .oid = oid, .mode = 'o', .name = if (position < routine.builtin_names.len) routine.builtin_names[position] else "" };
                         count += 1;
                     }
                     return out[0..count];
