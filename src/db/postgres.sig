@@ -1384,6 +1384,36 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
         }
 
+        /// A detached Describe of a portal followed, in the same input, by
+        /// an unlimited Execute of that portal and Sync (psycopg's shape
+        /// for its first executions): all three run under the caller's one
+        /// read ownership on the plan it bound for the Describe, so Describe
+        /// costs a copy of the row description, not another parse and bind.
+        pub fn handleDetachedDescribeExecuteSync(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
+            const described = try self.handle(db, input, output);
+            if (input.len < 7 or input[0] != 'D' or input[5] != 'P' or described.consumed == 0 or
+                described.close or described.blocked or described.cancel != null or !self.detachedReady()) return described;
+            const size = read32(input[1..5]);
+            if (size < 6 or @as(usize, size) + 1 != described.consumed) return described;
+            const name = input[6..described.consumed - 1];
+            const next = input[described.consumed..];
+            if (next.len < 5 or next[0] != 'E') return described;
+            const execute_size = read32(next[1..5]);
+            if (@as(usize, execute_size) + 1 > next.len or execute_size != 4 + name.len + 1 + 4) return described;
+            const body = next[5 .. @as(usize, execute_size) + 1];
+            if (!equal(body[0..name.len], name) or body[name.len] != 0 or read32(body[name.len + 1 ..][0..4]) != 0) return described;
+            const remaining = output[described.written..];
+            if (remaining.len < try self.requiredCapacity()) return described;
+            const rest = try self.handleDetachedExecuteSync(db, next, remaining);
+            return .{
+                .consumed = described.consumed + rest.consumed,
+                .written = described.written + rest.written,
+                .close = rest.close,
+                .blocked = rest.blocked,
+                .cancel = rest.cancel,
+            };
+        }
+
         fn dispatchFrame(self: *Self, db: *DB, tag: u8, body: []const u8, output: []u8, total: usize) error{BufferTooSmall}!Reply {
             self.waiting_for_command = false;
             self.bad_text_len = 0;

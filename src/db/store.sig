@@ -706,6 +706,7 @@ pub fn Store(comptime Raw: type) type {
     const LazyLevel = if (lazy_blocks) @FieldType(@FieldType(EngineSession, "values"), "isolation") else void;
     const lazy_table_count = if (lazy_blocks) @typeInfo(@FieldType(Raw, "tables")).array.len else 0;
     const LazyTables = [(lazy_table_count + 63) / 64]u64;
+    const PrimaryKeyPlans = if (@hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "PrimaryKeyCache")) Raw.ReadContext.PrimaryKeyCache else void;
     const NotificationType = if (has_engine_session) Raw.Notification else struct {};
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
@@ -1253,6 +1254,9 @@ pub fn Store(comptime Raw: type) type {
             lazy_tables: LazyTables = @splat(0),
             /// Counted in Store.lazy_pending.
             lazy_registered: bool = false,
+            /// This connection's retained prepared PK plans (round 3), lent
+            /// to the reactor's read context for each of its requests.
+            primary_key_plans: PrimaryKeyPlans = if (PrimaryKeyPlans == void) {} else .{},
             /// pg_stat_activity (B12 wave 7, ddl-compat): the running or last
             /// statement's text (track_activity_query_size bytes) and when
             /// the session last changed state (PostgreSQL-epoch us).
@@ -1792,6 +1796,11 @@ pub fn Store(comptime Raw: type) type {
                 self.lazy_snapshot = null;
                 @memset(&self.lazy_tables, 0);
                 self.failed = true;
+            }
+
+            /// This connection's retained PK plans, for its read context.
+            pub fn primaryKeyPlans(self: *Connection) ?*PrimaryKeyPlans {
+                return if (comptime PrimaryKeyPlans == void) null else &self.primary_key_plans;
             }
 
             /// Reinstall this connection's session after a writer has
@@ -2443,6 +2452,14 @@ pub fn Store(comptime Raw: type) type {
                         error.QueryCanceled,error.QueryWorkLimit=>return err,
                         else=>{},
                     };
+                    // The reactor bound this request's statement already (a
+                    // portal or statement Describe, round 3): describe that
+                    // plan, a copy of its row description, and keep it for
+                    // the Execute that may follow in the same request. Only
+                    // an executable plan of this request is ever retained,
+                    // so its source is stable for the request.
+                    if (context.prepared != null and context.preparation_error == null and
+                        context.database == &self.store.database and same(source, context.source)) return context.describeResult(result);
                     // Describe may receive a transient interpolation buffer;
                     // never inspect a source retained from an earlier call.
                     return context.describe(&self.store.database,source,.{.csn=self.store.database.csn},result);

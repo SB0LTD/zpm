@@ -1668,8 +1668,26 @@ pub fn Database(comptime config: Config) type {
                 database: *const Self,
                 plan: PrimaryKeyPlan,
             };
-            cached_primary_key: ?CachedPrimaryKey = null,
+            pub const primary_key_cache_entries = 8;
+            /// Retained PK plans (round 3, server lane): a client that cycles
+            /// through a set of prepared lookups finds each one without
+            /// parsing or binding it again. Fixed capacity, the oldest entry
+            /// replaced first; an entry is revalidated on every use (csn,
+            /// table identity and key type, role and settings), so a schema
+            /// change or any commit re-prepares it.
+            pub const PrimaryKeyCache = struct {
+                entries: [primary_key_cache_entries]CachedPrimaryKey = undefined,
+                len: usize = 0,
+                next: usize = 0,
+            };
+            /// The context's own plans, used when the caller lends none.
+            own_primary_keys: PrimaryKeyCache = .{},
+            /// The caller's per-connection plans for the current request.
+            primary_key_cache: ?*PrimaryKeyCache = null,
             primary_key_cache_hits: usize = 0,
+            /// Statements parsed and bound (executable or for Describe):
+            /// zero in a steady state of retained PK plans.
+            prepare_count: usize = 0,
             workspace:Workspace=.{},
             session:value_module.Session=.{},
             /// Enum labels of a detached read (domains lane): read-only.
@@ -1817,6 +1835,7 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
+                self.prepare_count +%= 1;
                 try self.validate(db,source,null);
                 self.prepared=null;
                 self.preparation_error=null;self.database=db;self.source=source;self.snapshot=snapshot;
@@ -1917,21 +1936,16 @@ pub fn Database(comptime config: Config) type {
                     .smallint, .integer32, .integer => {},
                     else => return false,
                 }
-                if (self.cached_primary_key) |*cached| {
-                    if (cached.database == db and snapshotMatches(cached.plan.snapshot, snapshot) and
-                        self.primaryKeyTableCurrent(db, &cached.plan) and cached.plan.data_type == parameter and
-                        types.same(cached.source[0..cached.len], source))
-                    {
-                        try self.validate(db, source, null);
-                        try self.session.checkpoint();
-                        self.database = db;
-                        self.source = source;
-                        self.effective = source;
-                        self.snapshot = snapshot;
-                        self.prepared = .{ .primary_key = cached.plan };
-                        self.primary_key_cache_hits +%= 1;
-                        return true;
-                    }
+                if (self.findCachedKey(db, source, snapshot, parameter)) |cached| {
+                    try self.validate(db, source, null);
+                    try self.session.checkpoint();
+                    self.database = db;
+                    self.source = source;
+                    self.effective = source;
+                    self.snapshot = snapshot;
+                    self.prepared = .{ .primary_key = cached.plan };
+                    self.primary_key_cache_hits +%= 1;
+                    return true;
                 }
                 var params: B.Parameters = .{ .count = 1 };
                 params.types[0] = types.typeOfData(parameter);
@@ -1978,11 +1992,55 @@ pub fn Database(comptime config: Config) type {
                     .snapshot = snapshot,
                 };
                 self.prepared = .{ .primary_key = plan };
-                if (source.len <= primary_key_source_capacity) {
-                    self.cached_primary_key = .{ .len=source.len, .database=db, .plan=plan };
-                    @memcpy(self.cached_primary_key.?.source[0..source.len], source);
-                }
+                self.rememberKey(db, source, &plan);
                 return true;
+            }
+
+            fn keyCache(self: *Context) *PrimaryKeyCache {
+                return self.primary_key_cache orelse &self.own_primary_keys;
+            }
+
+            fn keyCacheView(self: *const Context) *const PrimaryKeyCache {
+                return self.primary_key_cache orelse &self.own_primary_keys;
+            }
+
+            /// The retained plan for this text and key type, if it is still
+            /// current for `snapshot`.
+            fn findCachedKey(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const CachedPrimaryKey {
+                const cache = self.keyCacheView();
+                for (cache.entries[0..cache.len]) |*cached| {
+                    if (cached.len != source.len or cached.database != db or cached.plan.data_type != parameter or
+                        !types.same(cached.source[0..cached.len], source)) continue;
+                    if (!snapshotMatches(cached.plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, &cached.plan)) return null;
+                    return cached;
+                }
+                return null;
+            }
+
+            /// Keep a freshly bound plan: in place of a stale one for the
+            /// same text, else in a free entry, else in place of the oldest.
+            fn rememberKey(self: *Context, db: *const Self, source: []const u8, plan: *const PrimaryKeyPlan) void {
+                if (source.len > primary_key_source_capacity) return;
+                const cache = self.keyCache();
+                var at = cache.len;
+                for (cache.entries[0..cache.len], 0..) |*cached, index| {
+                    if (cached.len == source.len and cached.database == db and cached.plan.data_type == plan.data_type and
+                        types.same(cached.source[0..cached.len], source))
+                    {
+                        at = index;
+                        break;
+                    }
+                }
+                if (at == cache.len) {
+                    if (cache.len < primary_key_cache_entries) {
+                        cache.len += 1;
+                    } else {
+                        at = cache.next;
+                        cache.next = (cache.next + 1) % primary_key_cache_entries;
+                    }
+                }
+                cache.entries[at] = .{ .len = source.len, .database = db, .plan = plan.* };
+                @memcpy(cache.entries[at].source[0..source.len], source);
             }
 
             /// An installed plan must match the owned template and parameter
@@ -2034,12 +2092,9 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn cachedKeyPlan(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const PrimaryKeyPlan {
-                const cached = if (self.cached_primary_key) |*entry| entry else return null;
-                const plan = &cached.plan;
-                if (cached.database != db or plan.data_type != parameter or db.detachedReadsBlocked() or
-                    !snapshotMatches(plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, plan) or
-                    !types.same(cached.source[0..cached.len], source)) return null;
-                return plan;
+                if (db.detachedReadsBlocked()) return null;
+                const cached = self.findCachedKey(db, source, snapshot, parameter) orelse return null;
+                return &cached.plan;
             }
 
             /// Valid only while the caller retains the read gate and leaves
