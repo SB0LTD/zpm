@@ -4584,6 +4584,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn runExplain(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
+            if (!options.json) return self.explainText(slot, source, bound, snap, result, options);
             try self.validateExplain(bound);
             const prefix = "[{\"Plan\":{\"Node Type\":\"";
             const actual_rows = ",\"Actual Rows\":";
@@ -4635,6 +4636,299 @@ pub fn Database(comptime config: Config) type {
             result.rows[0].cells[0] = nameCell(text.slice());
             result.row_count = 1;
             self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        // ---- EXPLAIN text format (B12 wave 7, ddl-compat) ---------------
+
+        /// One output line of a text plan: PostgreSQL's indentation
+        /// (a node at depth n starts at 6n columns, its children's arrow
+        /// and its properties at 6n + 2).
+        const ExplainLines = struct {
+            result: *Result,
+            costs: bool,
+            fn line(self: *ExplainLines, depth: usize, child: bool, text: []const u8, rows: ?usize, width: usize) Error!void {
+                const result = self.result;
+                if (result.row_count == result.rows.len) return error.RowCapacity;
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
+                for (0..indent) |_| writer.add(" ");
+                if (child) writer.add("->  ");
+                writer.add(text);
+                if (self.costs) if (rows) |count| {
+                    var digits: [64]u8 = undefined;
+                    writer.add("  (cost=0.00..0.00 rows=");
+                    writer.add(std.fmt.bufPrint(&digits, "{d} width={d})", .{ count, width }) catch "0 width=0)");
+                };
+                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.row_count += 1;
+            }
+            /// A property line (Sort Key, Group Key, CTE ...) of a node at `depth`.
+            fn property(self: *ExplainLines, depth: usize, text: []const u8) Error!void {
+                const result = self.result;
+                if (result.row_count == result.rows.len) return error.RowCapacity;
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                for (0..6 * depth + 2) |_| writer.add(" ");
+                writer.add(text);
+                result.rows[result.row_count].cells[0] = nameCell(writer.slice());
+                result.row_count += 1;
+            }
+        };
+
+        /// EXPLAIN in PostgreSQL's text format: the plan tree of the bound
+        /// query (Limit, LockRows, Sort, Unique, WindowAgg, Aggregate, joins
+        /// as the engine runs them: Nested Loop over scans, Append for
+        /// UNION ALL, Subquery / CTE / Function / Values Scan). The engine
+        /// has no cost model: costs read 0.00 with the table's row count as
+        /// the estimate. ANALYZE runs the statement and reports the rows it
+        /// returned on the top node, then Planning / Execution Time.
+        noinline fn explainText(self: *Self, slot: u16, source: []const u8, bound: *const B.Bound, snap: Snapshot, result: *Result, options: P.Explain) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            if (result.rows.len == 0) return error.RowCapacity;
+            const started = if (self.session.clock) |clock| clock() else null;
+            var observation: X.SelectObservation = .{ .operation = .select_plan };
+            switch (bound.*) {
+                .select => |*select| {
+                    try self.lockSelect(slot, select);
+                    if (options.analyze) try self.runBoundSelect(slot, source, select, snap, &observation);
+                },
+                .query => |root| {
+                    try self.lockSources(slot);
+                    if (options.analyze) observation = try X.observeQuery(&self.tables, source, &self.workspace.nodes,
+                        &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
+                },
+                else => return error.UnsupportedStatement,
+            }
+            const finished = if (self.session.clock) |clock| clock() else null;
+            result.clear(0);
+            result.command = .explain;
+            result.column_count = 1;
+            var name: Name = .{ .len = @min(config.name_bytes, explain_column.len) };
+            @memcpy(name.bytes[0..name.len], explain_column[0..name.len]);
+            result.column_names[0] = name;
+            result.column_types[0] = .text;
+            result.column_typmods[0] = -1;
+            var lines: ExplainLines = .{ .result = result, .costs = options.costs };
+            switch (bound.*) {
+                .select => |*select| try self.explainSelect(select, &lines),
+                .query => |root| try self.explainPlan(root, 0, false, &lines),
+                else => unreachable,
+            }
+            if (options.analyze and result.row_count != 0) {
+                // The top node's actual rows (PostgreSQL 18 prints two decimals).
+                var buffer: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &buffer };
+                writer.add(result.rows[0].cells[0].text.slice());
+                var digits: [96]u8 = undefined;
+                const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
+                writer.add(std.fmt.bufPrint(&digits, " (actual time=0.000..{d}.{d:0>3} rows={d}.00 loops=1)", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000), observation.rows }) catch "");
+                result.rows[0].cells[0] = nameCell(writer.slice());
+            }
+            if (options.summary orelse options.analyze) {
+                try lines.property(0, "Planning Time: 0.000 ms");
+                result.rows[result.row_count - 1].cells[0] = nameCell("Planning Time: 0.000 ms");
+                if (options.analyze) {
+                    var buffer: [64]u8 = undefined;
+                    const elapsed: u64 = if (started != null and finished != null) @intCast(@max(finished.? - started.?, 0)) else 0;
+                    const text = std.fmt.bufPrint(&buffer, "Execution Time: {d}.{d:0>3} ms", .{ @divTrunc(elapsed, 1000), @rem(elapsed, 1000) }) catch "Execution Time: 0.000 ms";
+                    try lines.property(0, text);
+                    result.rows[result.row_count - 1].cells[0] = nameCell(text);
+                }
+            }
+            self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        /// The single-table path's plan.
+        fn explainSelect(self: *Self, select: *const B.Select, lines: *ExplainLines) Error!void {
+            var depth: usize = 0;
+            const rows: usize = if (select.table) |index| liveRows(&self.tables[index]) else 1;
+            const width = 4 * select.count;
+            if (select.limit != 0xffffffffffffffff) {
+                try lines.line(depth, false, "Limit", @min(rows, select.limit), width);
+                depth += 1;
+            }
+            if (select.lock.strength != .none) {
+                try lines.line(depth, depth != 0, "LockRows", rows, width);
+                depth += 1;
+            }
+            const operation = X.plannedOperation(select) orelse .table_scan;
+            if (select.order_count != 0 and operation != .ordered_scan and operation != .primary_walk) {
+                try lines.line(depth, depth != 0, "Sort", rows, width);
+                depth += 1;
+            }
+            try self.explainScan(select.table, select.key != ast.none or operation == .primary_lookup, if (operation == .index_scan or operation == .index_only_scan or operation == .bitmap_heap_scan) select.index.which else B.no_index, depth, rows, width, lines);
+        }
+
+        fn explainScan(self: *Self, table_index: ?usize, primary: bool, index_which: u8, depth: usize, rows: usize, width: usize, lines: *ExplainLines) Error!void {
+            var buffer: [256]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            const index = table_index orelse return lines.line(depth, depth != 0, "Result", 1, width);
+            const table = &self.tables[index];
+            if (primary) {
+                const key = try indexName(table);
+                writer.add("Index Scan using ");
+                writer.add(key.slice());
+                writer.add(" on ");
+            } else if (index_which != B.no_index and index_which < table.index_count) {
+                writer.add("Index Scan using ");
+                writer.add(table.indexes[index_which].name.slice());
+                writer.add(" on ");
+            } else writer.add("Seq Scan on ");
+            writer.add(table.name.slice());
+            try lines.line(depth, depth != 0, writer.slice(), if (primary) 1 else rows, width);
+        }
+
+        /// A general plan at `depth` (`child`: drawn under an arrow).
+        fn explainPlan(self: *Self, plan_id: u16, start: usize, child: bool, lines: *ExplainLines) Error!void {
+            const plans = &self.workspace.plans;
+            const p = &plans.items[plan_id];
+            var depth = start;
+            var arrow = child;
+            const width = 4 * p.count;
+            const rows = self.planRows(plan_id);
+            if (p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != ast.none) {
+                try lines.line(depth, arrow, "Limit", @min(rows, p.limit), width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.locking) {
+                try lines.line(depth, arrow, "LockRows", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.order_count != 0) {
+                try lines.line(depth, arrow, "Sort", rows, width);
+                var keys: [256]u8 = undefined;
+                var writer: CatalogTextWriter = .{ .out = &keys };
+                writer.add("Sort Key: ");
+                for (p.order[0..p.order_count], 0..) |key, position| {
+                    if (position != 0) writer.add(", ");
+                    writer.add(if (key.column < p.count) p.names[key.column].slice() else "?column?");
+                    if (key.descending) writer.add(" DESC");
+                }
+                try lines.property(depth, writer.slice());
+                depth += 1;
+                arrow = true;
+            }
+            if (p.set_op != .none) {
+                const name = switch (p.set_op) {
+                    .@"union" => if (p.set_all) "Append" else "HashAggregate",
+                    .intersect => "HashSetOp Intersect",
+                    .except => "HashSetOp Except",
+                    .none => unreachable,
+                };
+                try lines.line(depth, arrow, name, rows, width);
+                if (!(p.set_op == .@"union" and p.set_all)) {
+                    try lines.line(depth + 1, true, "Append", rows, width);
+                    depth += 1;
+                }
+                try self.explainPlan(p.left, depth + 1, true, lines);
+                try self.explainPlan(p.right, depth + 1, true, lines);
+                return;
+            }
+            if (p.distinct != .none) {
+                try lines.line(depth, arrow, if (p.distinct == .on) "Unique" else "HashAggregate", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.window_count != 0) {
+                try lines.line(depth, arrow, "WindowAgg", rows, width);
+                depth += 1;
+                arrow = true;
+            }
+            if (p.grouped) {
+                try lines.line(depth, arrow, if (p.key_count == 0) "Aggregate" else "HashAggregate", if (p.key_count == 0) 1 else rows, width);
+                if (p.key_count != 0) {
+                    var keys: [256]u8 = undefined;
+                    var writer: CatalogTextWriter = .{ .out = &keys };
+                    writer.add("Group Key: ");
+                    for (p.keys[0..p.key_count], 0..) |key, position| {
+                        if (position != 0) writer.add(", ");
+                        const node = &self.workspace.nodes.nodes[key];
+                        if (node.kind == .column and node.level == 0 and node.relation < p.source_count) {
+                            writer.add(self.explainColumnName(p, node.relation, node.column));
+                        } else writer.add("?column?");
+                    }
+                    try lines.property(depth, writer.slice());
+                }
+                depth += 1;
+                arrow = true;
+            }
+            if (p.values != ast.none) return lines.line(depth, arrow, "Values Scan on \"*VALUES*\"", rows, width);
+            if (p.function != ast.none) return lines.line(depth, arrow, "Function Scan", rows, width);
+            if (p.source_count == 0) return lines.line(depth, arrow, "Result", 1, width);
+            try self.explainJoin(p, p.source_count, depth, arrow, lines);
+        }
+
+        /// Left-deep nested loops over the first `count` FROM items.
+        fn explainJoin(self: *Self, p: *const B.Plan, count: usize, depth: usize, arrow: bool, lines: *ExplainLines) Error!void {
+            if (count == 1) return self.explainSource(p, 0, depth, arrow, lines);
+            const source = &p.sources[count - 1];
+            const name = switch (source.join) {
+                .left => "Nested Loop Left Join",
+                .right => "Nested Loop Right Join",
+                .full => "Nested Loop Full Join",
+                else => "Nested Loop",
+            };
+            try lines.line(depth, arrow, name, self.sourcesRows(p), 4 * p.count);
+            try self.explainJoin(p, count - 1, depth + 1, true, lines);
+            try self.explainSource(p, count - 1, depth + 1, true, lines);
+        }
+
+        fn explainSource(self: *Self, p: *const B.Plan, position: usize, depth: usize, arrow: bool, lines: *ExplainLines) Error!void {
+            const source = &p.sources[position];
+            if (source.table) |index| {
+                const primary = source.probe != ast.none and position != 0;
+                return self.explainScan(index, primary, source.index.which, depth, liveRows(&self.tables[index]), 4 * self.tables[index].column_count, lines);
+            }
+            var buffer: [256]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            const plans = &self.workspace.plans;
+            if (source.cte != B.no_cte) {
+                writer.add("CTE Scan on ");
+                writer.add(plans.ctes[source.cte].name.slice());
+                return lines.line(depth, arrow, writer.slice(), 1, 4);
+            }
+            if (source.view) |view| {
+                writer.add("Function Scan on ");
+                writer.add(@tagName(view));
+                return lines.line(depth, arrow, writer.slice(), 1, 4);
+            }
+            if (source.plan == ast.none) return lines.line(depth, arrow, "Result", 1, 4);
+            const child = &plans.items[source.plan];
+            if (child.function != ast.none) return lines.line(depth, arrow, "Function Scan", 1, 4);
+            if (child.values != ast.none) return lines.line(depth, arrow, "Values Scan on \"*VALUES*\"", 1, 4);
+            try lines.line(depth, arrow, "Subquery Scan", self.planRows(source.plan), 4 * child.count);
+            try self.explainPlan(source.plan, depth + 1, true, lines);
+        }
+
+        /// The output name of column `column` of FROM item `relation`.
+        fn explainColumnName(self: *Self, p: *const B.Plan, relation: usize, column: usize) []const u8 {
+            const source = &p.sources[relation];
+            if (source.table) |index| {
+                const table = &self.tables[index];
+                if (column < table.column_count) return table.columns[column].name.slice();
+            } else if (source.plan != ast.none) {
+                const child = &self.workspace.plans.items[source.plan];
+                if (column < child.count) return child.names[column].slice();
+            }
+            return "?column?";
+        }
+
+        /// A plan's row estimate: the largest table it reads.
+        fn planRows(self: *Self, plan_id: u16) usize {
+            const plans = &self.workspace.plans;
+            if (plan_id >= plans.len) return 1;
+            return self.sourcesRows(&plans.items[plan_id]);
+        }
+
+        fn sourcesRows(self: *Self, p: *const B.Plan) usize {
+            var rows: usize = 1;
+            for (p.sources[0..p.source_count]) |*source| if (source.table) |index| {
+                rows = @max(rows, liveRows(&self.tables[index]));
+            };
+            return rows;
         }
 
         /// Data-modifying WITH entries (B11): each runs exactly once, in
@@ -24671,12 +24965,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn alterRoutineOwner(self: *Self, slot: u16, source: []const u8, change: *const R.AlterOwner, snap: Snapshot) Error!void {
-            const index = (try self.findRoutineTarget(slot, &change.routine, snap)) orelse return error.UndefinedFunction;
+            const index = (try self.findRoutineTarget(slot, &change.routine, snap)) orelse {
+                try self.routineMissing(&change.routine);
+                return error.UndefinedFunction;
+            };
             const old = &self.objects.routines[index];
             var latest = snap;
             latest.csn = self.csn;
             if (!old.stamp.visible(latest)) return error.SerializationFailure;
             if (!self.ownsRoutine(old, latest)) return error.InsufficientPrivilege;
+            if (change.action != .owner) return self.alterRoutine(slot, index, change, snap, latest);
             const owner = try self.objectRole(source, change.owner, snap);
             if (owner == CO.public_role) return error.UndefinedObject;
             try self.checkLargeAclRole(slot, owner, snap);
@@ -24700,6 +24998,92 @@ pub fn Database(comptime config: Config) type {
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
             self.createdObject(slot, .routine, next, snap);
+        }
+
+        /// ALTER FUNCTION / PROCEDURE RENAME TO, SET SCHEMA and the action
+        /// list (B12 wave 7, ddl-compat): a new version of the routine,
+        /// logged like OWNER TO. A name or schema already holding the same
+        /// signature is 42723.
+        noinline fn alterRoutine(self: *Self, slot: u16, index: usize, change: *const R.AlterOwner, snap: Snapshot, latest: Snapshot) Error!void {
+            const old = &self.objects.routines[index];
+            var updated = old.*;
+            switch (change.action) {
+                .owner => unreachable,
+                .rename, .set_schema => {
+                    if (change.action == .rename) {
+                        updated.name = change.new_name;
+                    } else {
+                        updated.namespace = namespaceFor(&self.catalog, change.new_name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{change.new_name.slice()}).raise();
+                        if (!self.privilegedRole(latest)) try bindNamespaceCreate(self, self.session.role, updated.namespace, latest, true);
+                    }
+                    if (updated.namespace == old.namespace and types.same(updated.name.slice(), old.name.slice())) return;
+                    if (self.objects.findRoutine(updated.namespace, updated.name.slice(), updated.args(), snap) != null) {
+                        _ = self.raiseWith(error.DuplicateFunction);
+                        const report = &self.messages;
+                        report.print(.message, "{s} {s}(", .{ if (old.kind == 'p') "procedure" else "function", updated.name.slice() });
+                        for (updated.args(), 0..) |oid, position| {
+                            if (position != 0) report.append(.message, ", ");
+                            var type_name: [type_text_bytes]u8 = undefined;
+                            report.append(.message, self.signatureTypeName(oid, &type_name) catch "?");
+                        }
+                        report.appendPrint(.message, ") already exists in schema \"{s}\"", .{self.namespaceName(updated.namespace)});
+                        return error.DuplicateFunction;
+                    }
+                },
+                .attributes => {
+                    if (change.volatility != 0) updated.volatility = change.volatility;
+                    if (change.strict) |strict| updated.strict = strict;
+                    if (change.security_definer) |definer| updated.security_definer = definer;
+                    if (change.reset_all) {
+                        updated.setting_count = 0;
+                        updated.settings_len = 0;
+                    }
+                    var at: usize = 0;
+                    while (at < change.settings_len) {
+                        const end = std.mem.indexOfScalarPos(u8, change.settings[0..change.settings_len], at, 0) orelse break;
+                        const entry = change.settings[at..end];
+                        at = end + 1;
+                        const equals = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                        const name = entry[0..equals];
+                        const value = entry[equals + 1 ..];
+                        try removeSetting(&updated, name);
+                        // SET name TO DEFAULT and RESET name remove it.
+                        if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "default")) continue;
+                        const length = entry.len + 1;
+                        if (updated.settings_len + length > updated.settings.len or updated.setting_count == 255) return error.TextCapacity;
+                        @memcpy(updated.settings[updated.settings_len..][0..entry.len], entry);
+                        updated.settings[updated.settings_len + entry.len] = 0;
+                        updated.settings_len += length;
+                        updated.setting_count += 1;
+                    }
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            const next = try self.objectSlot(.routine);
+            try self.dropObject(slot, .routine, index, snap);
+            self.objects.routines[next] = updated;
+            self.createdObject(slot, .routine, next, snap);
+        }
+
+        /// Drops setting `name` from a routine's proconfig list.
+        fn removeSetting(routine: anytype, name: []const u8) Error!void {
+            var read: usize = 0;
+            var write: usize = 0;
+            var count: usize = 0;
+            while (read < routine.settings_len) {
+                const end = std.mem.indexOfScalarPos(u8, routine.settings[0..routine.settings_len], read, 0) orelse return error.InvalidChangeRecord;
+                const entry = routine.settings[read..end];
+                const next = end + 1;
+                const equals = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+                if (!std.ascii.eqlIgnoreCase(entry[0..equals], name)) {
+                    std.mem.copyForwards(u8, routine.settings[write..][0 .. next - read], routine.settings[read..next]);
+                    write += next - read;
+                    count += 1;
+                }
+                read = next;
+            }
+            routine.settings_len = write;
+            routine.setting_count = count;
         }
 
         fn dropRoutine(self: *Self, slot: u16, drop: *const R.DropRoutine, snap: Snapshot) Error!void {

@@ -240,7 +240,16 @@ pub fn Parser(comptime config: types.Config) type {
             return null;
         }
 
-        pub const Explain = struct { analyze: bool = false };
+        /// EXPLAIN options (B12 wave 7, ddl-compat adds the text format,
+        /// the unparenthesized form and PostgreSQL's other options).
+        pub const Explain = struct {
+            analyze: bool = false,
+            json: bool = false,
+            costs: bool = true,
+            verbose: bool = false,
+            /// SUMMARY: Planning / Execution Time lines (default: ANALYZE).
+            summary: ?bool = null,
+        };
         pub const Parsed = struct { command: Ast.Statement, explain: ?Explain = null };
 
         /// EXPLAIN uses the normal statement parser and original source spans.
@@ -262,16 +271,17 @@ pub fn Parser(comptime config: types.Config) type {
             const pool = self.pool;
             if (options.mode != .standard or !try self.takeRaw("explain")) return .{ .command = try self.statement() };
             const explain = try self.explainOptions();
-            if (!self.isWord("SELECT")) return error.UnsupportedStatement;
+            if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             const command = try self.statement();
             const root = switch (command) {
                 .select, .query => |index| index,
                 else => return error.UnsupportedStatement,
             };
+            // FORMAT JSON describes one simple plan node.
             const selected = &pool.queries[root];
-            if (pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
+            if (explain.json and (pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
                 selected.distinct or selected.distinct_on_count != 0 or selected.group_count != 0 or
-                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none)
+                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none))
                 return error.UnsupportedStatement;
             return .{ .command = command, .explain = explain };
         }
@@ -285,30 +295,56 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
         }
 
+        /// `EXPLAIN [ANALYZE] [VERBOSE]` or `EXPLAIN (option [value], ...)`.
+        /// FORMAT TEXT (the default) and JSON; COSTS, VERBOSE, SUMMARY
+        /// apply; BUFFERS, SETTINGS, WAL, TIMING, MEMORY, SERIALIZE and
+        /// GENERIC_PLAN are accepted (no extra lines). YAML and XML are 0A000.
         fn explainOptions(self: *Self) Error!Explain {
-            if (!try self.takeSymbol(.lparen)) return error.UnsupportedStatement;
             var options: Explain = .{};
+            if (!try self.takeSymbol(.lparen)) {
+                if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) options.analyze = true;
+                if (try self.takeRaw("verbose")) options.verbose = true;
+                return options;
+            }
             var have_format = false;
             var have_analyze = false;
             while (true) {
                 if (try self.takeRaw("format")) {
                     if (have_format or self.current.kind != .word) return error.Syntax;
-                    if (!try self.takeRaw("json")) return error.UnsupportedStatement;
+                    if (try self.takeRaw("json")) options.json = true else if (!try self.takeRaw("text")) return error.UnsupportedStatement;
                     have_format = true;
-                } else if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) {
-                    if (have_analyze) return error.Syntax;
-                    have_analyze = true;
-                    options.analyze = true;
+                } else if (self.current.kind == .word) {
+                    const word = self.current.raw(self.source);
+                    const analyze = types.keyword(word, "analyze") or types.keyword(word, "analyse");
+                    if (analyze and have_analyze) return error.Syntax;
+                    try self.advance();
+                    var on = true;
                     if (try self.takeRaw("false") or try self.takeRaw("off") or try self.takeExplainDigit("0")) {
-                        options.analyze = false;
+                        on = false;
                     } else if (!try self.takeRaw("true") and !try self.takeRaw("on")) {
                         _ = try self.takeExplainDigit("1");
                     }
-                } else if (self.current.kind == .word) return error.UnsupportedStatement else return error.Syntax;
+                    if (analyze) {
+                        have_analyze = true;
+                        options.analyze = on;
+                    } else if (types.keyword(word, "costs")) {
+                        options.costs = on;
+                    } else if (types.keyword(word, "verbose")) {
+                        options.verbose = on;
+                    } else if (types.keyword(word, "summary")) {
+                        options.summary = on;
+                    } else {
+                        const known = [_][]const u8{ "buffers", "settings", "wal", "timing", "memory", "serialize", "generic_plan" };
+                        var found = false;
+                        for (known) |name| found = found or types.keyword(word, name);
+                        if (!found) return error.Syntax;
+                        // SERIALIZE takes NONE / TEXT / BINARY.
+                        if (types.keyword(word, "serialize")) _ = (try self.takeRaw("none")) or (try self.takeRaw("text")) or (try self.takeRaw("binary"));
+                    }
+                } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
-            if (!have_format) return error.UnsupportedStatement;
             return options;
         }
 

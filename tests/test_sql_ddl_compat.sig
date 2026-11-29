@@ -462,6 +462,56 @@ fn smallForms() !void {
     try fails("UPDATE t1 SET (a, b) = (SELECT 1)", error.Syntax, "number of columns does not match number of values");
 }
 
+// ---- U-22: ALTER FUNCTION forms ------------------------------------------
+
+fn alterFunctions() !void {
+    try exec("CREATE FUNCTION f1(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a + 1'");
+    try exec("CREATE FUNCTION f2(a INT) RETURNS INT LANGUAGE sql AS 'SELECT a + 2'");
+    try exec("ALTER FUNCTION f1(INT) SET search_path = public, pg_temp");
+    try exec("ALTER FUNCTION f1(INT) SECURITY DEFINER");
+    try exec("ALTER FUNCTION f1(INT) IMMUTABLE STRICT");
+    try expect("SELECT provolatile, proisstrict, prosecdef FROM pg_proc WHERE proname = 'f1'", "i|t|t");
+    try expect("SELECT array_length(proconfig, 1) FROM pg_proc WHERE proname = 'f1'", "1");
+    try exec("ALTER FUNCTION f1(INT) RESET search_path");
+    try expect("SELECT array_length(proconfig, 1) FROM pg_proc WHERE proname = 'f1'", "NULL");
+    try exec("ALTER FUNCTION f1(INT) SET search_path = pg_catalog SET search_path TO DEFAULT");
+    try expect("SELECT array_length(proconfig, 1) FROM pg_proc WHERE proname = 'f1'", "NULL");
+    try exec("ALTER FUNCTION f1(INT) SET search_path = public");
+    try exec("ALTER FUNCTION f1(INT) RESET ALL");
+    try expect("SELECT array_length(proconfig, 1) FROM pg_proc WHERE proname = 'f1'", "NULL");
+    try fails("ALTER FUNCTION f1(INT) RENAME TO f2", error.DuplicateFunction, "function f2(integer) already exists in schema \"public\"");
+    try exec("ALTER FUNCTION f1(INT) RENAME TO f3");
+    try expect("SELECT f3(1)", "2");
+    try exec("CREATE SCHEMA s9");
+    try exec("ALTER FUNCTION f3(INT) SET SCHEMA s9");
+    try expect("SELECT s9.f3(5)", "6");
+    try fails("ALTER FUNCTION f3(INT) COST 10", error.UndefinedFunction, "function f3(integer) does not exist");
+    try exec("ALTER FUNCTION s9.f3(INT) CALLED ON NULL INPUT SECURITY INVOKER VOLATILE COST 10 PARALLEL SAFE LEAKPROOF RESTRICT");
+    try expect("SELECT provolatile, proisstrict, prosecdef FROM pg_proc WHERE proname = 'f3'", "v|f|f");
+}
+
+// ---- U-18: EXPLAIN --------------------------------------------------------
+
+fn explainForms() !void {
+    try exec("CREATE TABLE ea (id INT PRIMARY KEY, v INT, g INT)");
+    try exec("CREATE TABLE eb (id INT PRIMARY KEY, a_id INT, w TEXT)");
+    try expect("EXPLAIN (COSTS OFF) SELECT 1", "Result");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea", "Seq Scan on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea WHERE id = 1", "Index Scan using ea_pkey on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT g, count(*) FROM ea GROUP BY g", "HashAggregate;  Group Key: g;  ->  Seq Scan on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT count(*) FROM ea", "Aggregate;  ->  Seq Scan on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea UNION ALL SELECT * FROM ea", "Append;  ->  Seq Scan on ea;  ->  Seq Scan on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT ea.id FROM ea JOIN eb ON eb.a_id = ea.id ORDER BY 1 LIMIT 3", "Limit;  ->  Sort;        Sort Key: id;        ->  Nested Loop;              ->  Seq Scan on ea;              ->  Seq Scan on eb");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea JOIN eb ON eb.a_id = ea.id FOR UPDATE", "LockRows;  ->  Nested Loop;        ->  Seq Scan on ea;        ->  Seq Scan on eb");
+    try expect("EXPLAIN SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=0 width=12)");
+    try exec("INSERT INTO ea VALUES (1, 1, 1), (2, 2, 1)");
+    try expect("EXPLAIN ANALYZE SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=2 width=12) (actual time=0.000..0.000 rows=2.00 loops=1);Planning Time: 0.000 ms;Execution Time: 0.000 ms");
+    try expect("EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS) SELECT g FROM ea WHERE v > 1", "Seq Scan on ea (actual time=0.000..0.000 rows=1.00 loops=1)");
+    try expect("EXPLAIN VERBOSE SELECT 1", "Result  (cost=0.00..0.00 rows=1 width=4)");
+    try fails("EXPLAIN (FORMAT YAML) SELECT 1", error.UnsupportedStatement, null);
+    try fails("EXPLAIN (BOGUS) SELECT 1", error.Syntax, null);
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "row locking", .run = &rowLocking },
@@ -472,6 +522,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "monitoring", .run = &monitoring },
         .{ .name = "family columns", .run = &familyColumns },
         .{ .name = "small forms", .run = &smallForms },
+        .{ .name = "alter function", .run = &alterFunctions },
+        .{ .name = "explain", .run = &explainForms },
     };
     for (sections) |section| {
         section.run() catch |err| {
