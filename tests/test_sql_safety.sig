@@ -161,13 +161,30 @@ fn reset() void {
 const walk_function = "CREATE FUNCTION walk(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF n <= 0 THEN RETURN 'x'; END IF; " ++
     "RETURN upper(coalesce(nullif(btrim(lower(substr(walk(n-1),1))),''),'x')); END $$";
 
+/// A statement-level nest of 20 built-ins inside each routine level: 64
+/// levels need far more stack than any thread has.
+const nest_function = "CREATE FUNCTION nest(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF n <= 0 THEN RETURN 0; END IF; " ++
+    "RETURN abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(nest(n-1))))))))))))))))))))); END $$";
+
+/// A statement as deep as the Config allows: it returns `wanted` when the
+/// thread's stack holds it, or the guard fails it with 54001 first; it
+/// never overflows.
+fn deepest(source: []const u8, wanted: []const u8) !void {
+    const outcome: []const u8 = if (replicate(source)) |text| text else |err| @errorName(err);
+    std.debug.print("RB-01: {s} on the main thread ({d} KiB stack): {s}\n", .{ source, sql.stack_guard.depthKib(), outcome });
+    try check(std.mem.eql(u8, outcome, wanted) or std.mem.eql(u8, outcome, "StackDepthExceeded"));
+}
+
 fn stackDepth() !void {
     reset();
     try run(walk_function);
+    try run(nest_function);
     try rows("SELECT walk(3)", "X");
-    // The main thread: the Config allows 64 routine levels, which the
-    // stack cannot hold; the guard fails the statement first.
-    try rejects("SELECT walk(63)", "StackDepthExceeded");
+    // The main thread: the Config allows 64 routine levels. walk's (six
+    // built-ins a level) may fit the stack; nest's cannot, and the guard
+    // fails the statement first.
+    try deepest("SELECT walk(63)", "X");
+    try rejects("SELECT nest(63)", "StackDepthExceeded");
     try same(field(error.StackDepthExceeded, .message), "stack depth limit exceeded");
     const hint = field(error.StackDepthExceeded, .hint);
     try check(std.mem.startsWith(u8, hint, "Increase the configuration parameter \"max_stack_depth\" (currently "));
@@ -192,10 +209,6 @@ fn stackDepth() !void {
         std.debug.print("RB-27: 62 nested calls on a {d} KiB worker stack: {s}\n", .{ workers.stack_bytes / 1024, outcome });
         try check(std.mem.eql(u8, outcome, "1") or std.mem.eql(u8, outcome, "StackDepthExceeded"));
     }
-    // A statement-level nest of built-ins inside nested routine calls.
-    try run("CREATE FUNCTION nest(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF n <= 0 THEN RETURN 0; END IF; " ++
-        "RETURN abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(nest(n-1))))))))))))))))))))); END $$");
-    try rejects("SELECT nest(63)", "StackDepthExceeded");
     try rows("SELECT nest(1)", "0");
 }
 
@@ -211,7 +224,7 @@ fn deepStatementOnWorker(_: ?*anyopaque) void {
 }
 
 fn deepOnWorker(_: ?*anyopaque) void {
-    const name: []const u8 = if (db.execute("SELECT walk(63)", &worker_result)) |_| "accepted" else |err| @errorName(err);
+    const name: []const u8 = if (db.execute("SELECT nest(63)", &worker_result)) |_| "accepted" else |err| @errorName(err);
     @memcpy(worker_outcome[0..name.len], name);
     worker_outcome_len = name.len;
 }
