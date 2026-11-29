@@ -85,6 +85,28 @@ groups, typed present groups, the narrow and general factor folds, dimension
 group IDs (numeric, formatted DATE, ROLLUP), dimension DISTINCT, nested
 producer/consumer folds, the projected filter scan and integer top-K.
 
+The dense folds read their key columns in place: the dimension fold's join and
+fact keys (widths 1 and 2), the present-group key and the DISTINCT fold's key
+and member (widths 1, 2 and 4) are loaded at their stored width and turned into
+domain indexes with one wrapping add, instead of being decoded into an index
+block first. The width is known when the scan starts, so the dispatch is one
+switch per range; width 8 and wider keys keep the decoded block path.
+
+A dense DISTINCT fold with one DISTINCT channel whose published hull lies inside
+its bitmap domain and at most two SUMs runs compact: each lane adds into arrays
+indexed by record ordinal (rows, i128 totals, then one bitmap per record), the
+layout of the oracle loop, and the arrays are added into the records once after
+the scan (`StreamStats.compact_folds`). Record ordinals come from the dimension
+map before the scan; a map whose records are not contiguous keeps the record
+path.
+
+The projected top-K (one NOT NULL integral key, current committed table) keeps
+the heap root's stored offset: offsets order like their values (width 8 stores
+the raw i64 and compares signed), so once the heap is full one data-parallel
+compare of 64 stored keys with the root drops every slot that cannot enter, and
+ranks are built only for the rest. A key equal to the root never enters, which
+keeps slot order on ties.
+
 ## Projected filter output and dimension maps
 
 - A projected filter scan whose targets are all projected columns (integers or
@@ -102,8 +124,12 @@ producer/consumer folds, the projected filter scan and integer top-K.
 
 `StreamStats.scan_bytes` and `ReadStats.scan_bytes` count the bytes of narrow
 scan columns the dense kernels and the projected filter read (rows x widths);
-`StreamStats.projected_maps` and `ReadStats.projected_filter_slots` count the
-projection paths. `contract-sql-narrow-scan` asserts the byte counts equal
-`rows x (sum of the widths each kernel reads)` and that every row is visited
-once, and checks hand-written oracle loops over the narrow columns against the
-SQL answers of the reviewer's star-schema queries and the two-predicate filter.
+`StreamStats.projected_maps`, `StreamStats.compact_folds` and
+`ReadStats.projected_filter_slots` count the projection paths, and
+`ReadStats.result_cell_bytes` the bytes a projected filter writes into result
+cells (16 per cell). `contract-sql-narrow-scan` asserts the byte counts equal
+`rows x (sum of the widths each kernel reads)` (the top-K: `rows x width`), that
+every row is visited once and that dense DISTINCT folds compact, and checks
+hand-written oracle loops over the narrow columns against the SQL answers of
+the reviewer's star-schema queries, the two-predicate filter and ascending and
+descending top-10, before and after deletes.
