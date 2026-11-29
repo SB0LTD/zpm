@@ -14,6 +14,8 @@ const threads = @import("worker_thread");
 pub const available = threads.available;
 /// `task(arg, lane, lanes)` runs once per lane, lane in [0, lanes).
 pub const Task = *const fn (arg: *anyopaque, lane: usize, lanes: usize) void;
+/// Pause iterations a helper keeps polling after a job (tens of microseconds).
+const linger_spins: usize = 2000;
 
 pub fn LanePool(comptime capacity: usize) type {
     if (capacity > 64) @compileError("lane pools track idle helpers in one 64-bit word");
@@ -85,9 +87,17 @@ pub fn LanePool(comptime capacity: usize) type {
             // `posted` starts at 0 before the thread does; a job may already
             // be waiting when this thread first runs.
             var seen: u32 = 0;
+            // A statement often runs several lane phases back to back. Stay
+            // awake briefly after a job so the next one skips a wakeup.
+            var linger: usize = 0;
             while (true) {
                 const posted = helper.posted.load(.acquire);
                 if (posted == seen) {
+                    if (linger != 0) {
+                        linger -= 1;
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
                     threads.waitForChange(&helper.posted, seen, 1000);
                     continue;
                 }
@@ -97,6 +107,7 @@ pub fn LanePool(comptime capacity: usize) type {
                 helper.job = null;
                 job.task(job.arg, helper.lane, job.lanes);
                 if (job.pending.fetchSub(1, .acq_rel) == 1) threads.wakeAll(&job.pending);
+                linger = linger_spins;
             }
         }
 

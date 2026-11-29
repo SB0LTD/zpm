@@ -3434,10 +3434,19 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 /// Every slot live and every input present: resolve records
                 /// for a block first, then fold one channel at a time.
+                fn denseMode(scan: *const DistinctScan) bool {
+                    return scan.dense and scan.key_nonnull and scan.all_present;
+                }
+                /// Every slot live and every input present: resolve record
+                /// states for a block first, then fold one channel at a time.
+                /// Non-DISTINCT counts equal the record's rows here and are
+                /// set once after the scan (denseCounts).
                 fn denseRange(scan: *DistinctScan, index: usize, start: usize, end: usize) bool {
                     const block_rows = 1024;
-                    const shift = scan.delta(index);
-                    var bases: [block_rows]u32 = undefined;
+                    const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                    const state_shift = (scan.delta(index) + scan.state_offset) * @sizeOf(V.Cell);
+                    const seen_shift = (scan.seen_offset - scan.state_offset) * @sizeOf(V.Cell);
+                    var states: [block_rows][*]u8 = undefined;
                     var offsets: [block_rows]u16 = undefined;
                     var lane_stats = scan.stats[index];
                     defer scan.stats[index] = lane_stats;
@@ -3449,46 +3458,53 @@ pub fn Exec(comptime config: types.Config) type {
                         for (scan.key[block..][0..count], 0..) |key, offset| {
                             const record = scan.mapping[@intCast(@as(u64, @bitCast(key)) -% scan.low)];
                             if (record == absent) continue;
-                            bases[kept] = @intCast(@as(usize, record) + shift);
+                            states[kept] = cell_bytes + @as(usize, record) * @sizeOf(V.Cell) + state_shift;
                             offsets[kept] = @intCast(offset);
                             kept += 1;
                         }
                         lane_stats.grouped += kept;
-                        for (bases[0..kept]) |base| {
-                            const bytes: [*]u8 = @ptrCast(&scan.cells[@as(usize, base) + scan.state_offset]);
-                            factorRows(bytes).* += 1;
-                        }
+                        for (states[0..kept]) |state| factorRows(state).* += 1;
                         for (scan.transitions, 0..) |item, channel| {
                             const column = scan.columns[channel][block..];
                             if (scan.distinct[channel]) {
                                 lane_stats.distinct += kept;
                                 const domain = scan.domains[channel];
-                                for (bases[0..kept], offsets[0..kept]) |base, offset| {
-                                    const value = @as(i128, column[offset]) - domain.base;
-                                    if (value < 0 or value >= domain.span) return false;
-                                    const position: usize = @intCast(value);
-                                    const seen: [*]align(@alignOf(V.Cell)) u64 = @ptrCast(&scan.cells[@as(usize, base) + scan.seen_offset]);
-                                    seen[domain.offset + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                                const low: u64 = @bitCast(domain.base);
+                                for (states[0..kept], offsets[0..kept]) |state, offset| {
+                                    // Unsigned offsets reject values on both sides of the domain.
+                                    const position = @as(u64, @bitCast(column[offset])) -% low;
+                                    if (position >= domain.span) return false;
+                                    const seen: [*]u64 = @ptrCast(@alignCast(state + seen_shift));
+                                    seen[domain.offset + @as(usize, @intCast(position / 64))] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
                                 }
                                 continue;
                             }
-                            const sum = item.kind == .sum_integer or item.kind == .sum_wide;
-                            for (bases[0..kept], offsets[0..kept]) |base, offset| {
-                                const bytes: [*]u8 = @ptrCast(&scan.cells[@as(usize, base) + scan.state_offset]);
-                                const state = &factorStates(bytes, scan.transitions.len)[channel];
-                                state.count += 1;
-                                if (sum) state.total += column[offset];
+                            if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                            const at = factor_header + channel * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total");
+                            for (states[0..kept], offsets[0..kept]) |state, offset| {
+                                const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + at));
+                                total.* += column[offset];
                             }
                         }
                     }
                     return true;
+                }
+                /// After a dense scan every non-DISTINCT channel counted every row.
+                fn denseCounts(scan: *const DistinctScan, records: []const u32) void {
+                    for (records) |record| {
+                        const bytes: [*]u8 = @ptrCast(&scan.cells[@as(usize, record) + scan.state_offset]);
+                        const rows = factorRows(bytes).*;
+                        for (factorStates(bytes, scan.transitions.len), 0..) |*state, channel| {
+                            if (!scan.distinct[channel]) state.count = rows;
+                        }
+                    }
                 }
                 fn begin(scan: *DistinctScan, index: usize) void {
                     const bytes: [*]u8 = @ptrCast(&scan.cells[scan.region_from + scan.delta(index)]);
                     @memset(bytes[0 .. scan.region_cells * @sizeOf(V.Cell)], 0);
                 }
                 fn range(scan: *DistinctScan, index: usize, _: usize, start: usize, end: usize) bool {
-                    if (scan.dense and scan.key_nonnull and scan.all_present) return scan.denseRange(index, start, end);
+                    if (scan.denseMode()) return scan.denseRange(index, start, end);
                     const table = scan.table;
                     const shift = scan.delta(index);
                     var lane_stats = scan.stats[index];
@@ -3820,26 +3836,29 @@ pub fn Exec(comptime config: types.Config) type {
                             .no, .unknown => continue,
                             .unsupported => return false,
                         }
-                        var hash: usize = 2166136261;
+                        var lane_hash: usize = 2166136261;
                         for (scan.group_keys, 0..) |id, column| {
                             key_cells[column] = E.columnRef(&ctx, &scan.pool.nodes[id]);
-                            hash = (hash ^ (if (key_cells[column].* == .null_value) @as(usize, 0x9e3779b9) else V.hash(key_cells[column]))) *% 16777619;
+                            lane_hash = (lane_hash ^ laneHash(key_cells[column])) *% 16777619;
                         }
-                        var slot = hash & (lane_label_slots - 1);
+                        var slot = lane_hash & (lane_label_slots - 1);
                         const local: u32 = probe: while (true) : (slot = (slot + 1) & (lane_label_slots - 1)) {
                             const entry = lane.slots[slot];
                             if (entry == 0) {
                                 if (lane.count == lane_labels) return false;
                                 const created: u32 = @intCast(lane.count);
-                                for (key_cells[0..width], 0..) |cell, column| labels[created * width + column] = cell.*;
+                                var hash: usize = 2166136261;
+                                for (key_cells[0..width], 0..) |cell, column| {
+                                    labels[created * width + column] = cell.*;
+                                    hash = (hash ^ globalHash(cell)) *% 16777619;
+                                }
                                 lane.hashes[created] = hash;
                                 lane.slots[slot] = created + 1;
                                 lane.count += 1;
                                 break :probe created;
                             }
-                            if (lane.hashes[entry - 1] != hash) continue;
                             for (key_cells[0..width], 0..) |cell, column| {
-                                if (V.compare(cell, &labels[(entry - 1) * width + column]) != 0) continue :probe;
+                                if (!laneSame(cell, &labels[(entry - 1) * width + column])) continue :probe;
                             }
                             break :probe entry - 1;
                         };
@@ -4493,6 +4512,44 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
 
+            /// Lane-private label identity: exact bytes for text (no collation
+            /// work per key), the SQL comparison for other values. Labels that
+            /// SQL compares equal still meet when the statement's thread interns
+            /// lane labels with the ordinary hash and comparison.
+            fn laneHash(cell: *const V.Cell) usize {
+                switch (cell.*) {
+                    .null_value => return 0x9e3779b9,
+                    .text => |*text| {
+                        const bytes = text.slice();
+                        var hash: u64 = (@as(u64, bytes.len) +% 0x9E3779B97F4A7C15) *% 0xff51afd7ed558ccd;
+                        var at: usize = 0;
+                        while (at + 8 <= bytes.len) : (at += 8) {
+                            const word: u64 = @bitCast(bytes[at..][0..8].*);
+                            hash = (hash ^ word) *% 0xc4ceb9fe1a85ec53;
+                            hash ^= hash >> 29;
+                        }
+                        var tail: u64 = 0;
+                        for (bytes[at..], 0..) |byte, shift| tail |= @as(u64, byte) << @intCast(shift * 8);
+                        hash = (hash ^ tail) *% 0xff51afd7ed558ccd;
+                        return @truncate(hash ^ (hash >> 32));
+                    },
+                    else => return V.hash(cell),
+                }
+            }
+            fn laneSame(a: *const V.Cell, b: *const V.Cell) bool {
+                if (a.* == .text and b.* == .text) return bytesEqual(a.text.slice(), b.text.slice());
+                if (a.* == .null_value or b.* == .null_value) return a.* == .null_value and b.* == .null_value;
+                return V.compare(a, b) == 0;
+            }
+            fn bytesEqual(a: []const u8, b: []const u8) bool {
+                if (a.len != b.len) return false;
+                for (a, b) |x, y| if (x != y) return false;
+                return true;
+            }
+            fn globalHash(cell: *const V.Cell) usize {
+                return if (cell.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(cell);
+            }
+
             /// Labels one lane may intern before the map falls back to the
             /// sequential dictionary.
             const lane_labels: usize = 1024;
@@ -4568,20 +4625,19 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                         }
                         const value = E.columnRef(&ctx, &scan.label);
-                        const hash = if (value.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(value);
-                        var slot = hash & (lane_label_slots - 1);
+                        var slot = laneHash(value) & (lane_label_slots - 1);
                         const local: u32 = while (true) : (slot = (slot + 1) & (lane_label_slots - 1)) {
                             const entry = lane.slots[slot];
                             if (entry == 0) {
                                 if (lane.count == lane_labels) return false;
                                 const created: u32 = @intCast(lane.count);
                                 labels[created] = value.*;
-                                lane.hashes[created] = hash;
+                                lane.hashes[created] = globalHash(value);
                                 lane.slots[slot] = created + 1;
                                 lane.count += 1;
                                 break created;
                             }
-                            if (lane.hashes[entry - 1] == hash and V.compare(value, &labels[entry - 1]) == 0) break entry - 1;
+                            if (laneSame(value, &labels[entry - 1])) break entry - 1;
                         };
                         scan.mapping[key_index] = @as(u32, @intCast(index)) << 16 | local;
                     }
@@ -4830,6 +4886,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (seen, more) |*word, extra| word.* |= extra;
                     }
                 }
+                if (distinct_scan.denseMode()) distinct_scan.denseCounts(self.work.refs[map.dictionary..][0..map.groups]);
                 // Each distinct membership update is charged as before.
                 try self.session.checkpoints(distinct_updates);
                 if(map.groups>1) {
@@ -5003,7 +5060,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 const column = scan.columns[channel][block..];
                                 const at = factorHeader(Aggregate) + channel * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total");
                                 for (states[0..kept], offsets[0..kept]) |state, offset| {
-                                    const total: *@FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at));
+                                    const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at));
                                     total.* += column[offset];
                                 }
                             }
@@ -5648,6 +5705,14 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn numericOf(self: *Query, value: i128) Error!V.Cell {
+                if (comptime config.numeric_digits >= 39) {
+                    // |i128| < 10^39 always fits: build what numeric_in would
+                    // parse from the decimal text (scale 0, no negative zero)
+                    // without formatting and reparsing every group's sum.
+                    var number: numeric_module.Numeric = .{ .negative = value < 0 };
+                    number.setCoef(@abs(value));
+                    return .{ .numeric = number };
+                }
                 var digits: [48]u8 = undefined;
                 var index: usize = digits.len;
                 var magnitude: u128 = if (value < 0) @intCast(-value) else @intCast(value);
