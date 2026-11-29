@@ -1255,8 +1255,10 @@ pub fn Store(comptime Raw: type) type {
             /// Counted in Store.lazy_pending.
             lazy_registered: bool = false,
             /// This connection's retained prepared PK plans (round 3), lent
-            /// to the reactor's read context for each of its requests.
-            primary_key_plans: PrimaryKeyPlans = if (PrimaryKeyPlans == void) {} else .{},
+            /// to the reactor's read context for each of its requests. The
+            /// owner provides the storage (a server's client slot), so the
+            /// connection itself stays small for embedders and stacks.
+            primary_key_plans: ?*PrimaryKeyPlans = null,
             /// pg_stat_activity (B12 wave 7, ddl-compat): the running or last
             /// statement's text (track_activity_query_size bytes) and when
             /// the session last changed state (PostgreSQL-epoch us).
@@ -1800,8 +1802,18 @@ pub fn Store(comptime Raw: type) type {
 
             /// This connection's retained PK plans, for its read context.
             pub fn primaryKeyPlans(self: *Connection) ?*PrimaryKeyPlans {
-                return if (comptime PrimaryKeyPlans == void) null else &self.primary_key_plans;
+                return if (comptime PrimaryKeyPlans == void) null else self.primary_key_plans;
             }
+
+            /// The owner's storage for this connection's retained PK plans
+            /// (a fresh connection starts with none).
+            pub fn bindPrimaryKeyPlans(self: *Connection, plans: *PrimaryKeyPlans) void {
+                if (comptime PrimaryKeyPlans == void) return;
+                plans.* = .{};
+                self.primary_key_plans = plans;
+            }
+
+            pub const PrimaryKeyPlanStorage = PrimaryKeyPlans;
 
             /// Reinstall this connection's session after a writer has
             /// materialized other connections' lazy blocks.

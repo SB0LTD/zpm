@@ -126,6 +126,37 @@ pub fn main() !void {
     try check(DB.pathStats().versions_visited <= 2);
     try check(DB.pathStats().hash_probes <= 2);
 
+    // Retained plans (round 3): the same text, at the same csn and with the
+    // same session, runs again without parsing or binding, from whatever
+    // buffer it arrives in; another text or a commit binds again.
+    {
+        const scan = "SELECT COUNT(*) FROM t WHERE grp = 3";
+        var arrived: [3][64]u8 = undefined;
+        const prepared_before = context.prepare_count;
+        const reused_before = context.plan_reuses;
+        for (&arrived) |*buffer| {
+            @memcpy(buffer[0..scan.len], scan);
+            try context.prepare(&db, buffer[0..scan.len], snap());
+            try context.run(&result);
+            try check(result.row_count == 1 and result.rows[0].cells[0].integer == 410);
+        }
+        try check(context.prepare_count - prepared_before == 1);
+        try check(context.plan_reuses - reused_before == 2);
+        try context.prepare(&db, "SELECT COUNT(*) FROM t WHERE grp = 4", snap());
+        try check(context.prepare_count - prepared_before == 2);
+        try run("UPDATE t SET val = val WHERE id = 3");
+        try context.prepare(&db, "SELECT COUNT(*) FROM t WHERE grp = 4", snap());
+        try check(context.prepare_count - prepared_before == 3);
+        try context.run(&result);
+        try check(result.rows[0].cells[0].integer == 410);
+        // Describe-only binding takes the workspace: nothing is retained.
+        try context.describe(&db, scan, snap(), &result);
+        try context.prepare(&db, scan, snap());
+        try check(context.prepare_count - prepared_before == 5);
+        // The commit above made the PK plan stale: bind it again.
+        try check(try context.preparePrimaryKey(&db, lookup, snap(), .integer32));
+    }
+
     // Informational: nanoseconds per cached view (Linux clock).
     const loops = 200000;
     const began = now();

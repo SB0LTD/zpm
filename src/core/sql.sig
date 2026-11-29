@@ -1667,6 +1667,11 @@ pub fn Database(comptime config: Config) type {
                 len: usize,
                 database: *const Self,
                 plan: PrimaryKeyPlan,
+                /// The text binds, but not as a primary-key lookup (a filter
+                /// with one integer parameter, say): remembered so that its
+                /// requests do not parse and bind it once more only to learn
+                /// that again. Only csn, role and settings of `plan` are set.
+                negative: bool = false,
             };
             pub const primary_key_cache_entries = 8;
             /// Retained PK plans (round 3, server lane): a client that cycles
@@ -1680,6 +1685,31 @@ pub fn Database(comptime config: Config) type {
                 len: usize = 0,
                 next: usize = 0,
             };
+            pub const retained_source_capacity = 1024;
+            const BindingProfile = struct {
+                zone: @FieldType(value_module.Session, "zone"),
+                restricted_relation_kinds: @FieldType(value_module.Session, "restricted_relation_kinds"),
+                xml_document: bool,
+                xml_binary_hex: bool,
+                public_schema_on_path: bool,
+                row_security: bool,
+                synchronize_seqscans: bool,
+                quote_all_identifiers: bool,
+                text_search_config: u8,
+                role: u32,
+                session_role: u32,
+                max_value_bytes: usize,
+            };
+            const Retained = struct {
+                source: [retained_source_capacity]u8 = undefined,
+                len: usize = 0,
+                database: *const Self,
+                snapshot: Snapshot,
+                csn: u64,
+                plan: Plan,
+                profile: BindingProfile,
+                floor_values: usize,
+            };
             /// The context's own plans, used when the caller lends none.
             own_primary_keys: PrimaryKeyCache = .{},
             /// The caller's per-connection plans for the current request.
@@ -1688,6 +1718,17 @@ pub fn Database(comptime config: Config) type {
             /// Statements parsed and bound (executable or for Describe):
             /// zero in a steady state of retained PK plans.
             prepare_count: usize = 0,
+            /// The last executable plan this context bound (round 3, server
+            /// lane): a request for the same text, at the same csn and
+            /// snapshot, with the same binding-relevant session values, runs
+            /// it again without parsing or binding. Run only reads the AST
+            /// and plans (its scratch is the workspace's query state and the
+            /// value region above the folded constants), so the plan stays
+            /// valid until any other preparation reuses the workspace, which
+            /// drops it.
+            retained: ?Retained = null,
+            /// Requests served from the retained plan.
+            plan_reuses: usize = 0,
             workspace:Workspace=.{},
             session:value_module.Session=.{},
             /// Enum labels of a detached read (domains lane): read-only.
@@ -1835,6 +1876,11 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
+                if (!describe_only and params == null) {
+                    if (try self.reuseRetained(db, source, snapshot)) return;
+                }
+                self.retained = null;
+                const profile_before = if (!describe_only and params == null) self.bindingProfile() else null;
                 self.prepare_count +%= 1;
                 try self.validate(db,source,null);
                 self.prepared=null;
@@ -1854,6 +1900,67 @@ pub fn Database(comptime config: Config) type {
                 };
                 self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return err;};
                 if (spills) work.floor_values = work.values.used;
+                if (!describe_only and params == null) self.retain(db, source, snapshot, profile_before);
+            }
+
+            fn bindingProfile(self: *const Context) ?BindingProfile {
+                const s = &self.session;
+                // Binding that may call back into the session keeps no plan.
+                if (s.resolver.lookup != null or s.params != null or s.engine != null or s.routines != null or
+                    s.routine_frame != null or s.regproc_numeric_output or self.dialect != .postgres) return null;
+                return .{
+                    .zone = s.zone,
+                    .restricted_relation_kinds = s.restricted_relation_kinds,
+                    .xml_document = s.xml_document,
+                    .xml_binary_hex = s.xml_binary_hex,
+                    .public_schema_on_path = s.public_schema_on_path,
+                    .row_security = s.row_security,
+                    .synchronize_seqscans = s.synchronize_seqscans,
+                    .quote_all_identifiers = s.quote_all_identifiers,
+                    .text_search_config = s.text_search_config,
+                    .role = s.role,
+                    .session_role = s.session_role,
+                    .max_value_bytes = s.max_value_bytes,
+                };
+            }
+
+            /// Keep the plan just bound when it can be run again as is: no
+            /// view expansion (its text is the request's), not a PK plan,
+            /// an ordinary snapshot.
+            fn retain(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, profile_before: ?BindingProfile) void {
+                const plan = self.prepared orelse return;
+                if (plan == .primary_key or source.len > retained_source_capacity or snapshot.epoch != 0 or
+                    self.effective.ptr != source.ptr or self.effective.len != source.len) return;
+                // The session as the caller handed it in: binding itself sets
+                // some values (the literal limit), so compare the request's.
+                const profile = profile_before orelse return;
+                self.retained = .{ .len = source.len, .database = db, .snapshot = snapshot, .csn = db.csn, .plan = plan,
+                    .profile = profile, .floor_values = self.workspace.query.floor_values };
+                @memcpy(self.retained.?.source[0..source.len], source);
+            }
+
+            /// Install the retained plan for this request if nothing it was
+            /// bound against has changed. False: prepare as usual.
+            fn reuseRetained(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot) Error!bool {
+                const kept = if (self.retained) |*entry| entry else return false;
+                if (kept.database != db or kept.csn != db.csn or kept.len != source.len or !snapshotMatches(kept.snapshot, snapshot) or
+                    db.detachedReadsBlocked() or !types.same(kept.source[0..kept.len], source)) return false;
+                const profile = self.bindingProfile() orelse return false;
+                if (!std.meta.eql(profile, kept.profile)) return false;
+                try self.validate(db, source, null);
+                try self.session.checkpoint();
+                self.prepared = kept.plan;
+                self.preparation_error = null;
+                self.database = db;
+                self.source = source;
+                self.effective = source;
+                self.snapshot = snapshot;
+                self.workspace.query.floor_values = kept.floor_values;
+                // As prepareBody leaves them for run().
+                self.session.sequences = null;
+                self.session.domains = &self.domain_hook;
+                self.plan_reuses +%= 1;
+                return true;
             }
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
@@ -1937,6 +2044,7 @@ pub fn Database(comptime config: Config) type {
                     else => return false,
                 }
                 if (self.findCachedKey(db, source, snapshot, parameter)) |cached| {
+                    if (cached.negative) return false;
                     try self.validate(db, source, null);
                     try self.session.checkpoint();
                     self.database = db;
@@ -1947,6 +2055,14 @@ pub fn Database(comptime config: Config) type {
                     self.primary_key_cache_hits +%= 1;
                     return true;
                 }
+                const bound_key = try self.bindPrimaryKey(db, source, snapshot, parameter);
+                if (!bound_key) self.rememberNotKey(db, source, snapshot, parameter);
+                return bound_key;
+            }
+
+            /// Parse and bind `source` as a PK lookup (prepared and retained
+            /// on success). False: it is not one.
+            fn bindPrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) Error!bool {
                 var params: B.Parameters = .{ .count = 1 };
                 params.types[0] = types.typeOfData(parameter);
                 // As with SQL PREPARE, bind types before runtime values exist.
@@ -2005,16 +2121,43 @@ pub fn Database(comptime config: Config) type {
             }
 
             /// The retained plan for this text and key type, if it is still
-            /// current for `snapshot`.
+            /// current for `snapshot` (or a current "not a PK lookup").
             fn findCachedKey(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const CachedPrimaryKey {
                 const cache = self.keyCacheView();
                 for (cache.entries[0..cache.len]) |*cached| {
                     if (cached.len != source.len or cached.database != db or cached.plan.data_type != parameter or
                         !types.same(cached.source[0..cached.len], source)) continue;
+                    if (cached.negative) return if (self.keySettingsCurrent(db, &cached.plan)) cached else null;
                     if (!snapshotMatches(cached.plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, &cached.plan)) return null;
                     return cached;
                 }
                 return null;
+            }
+
+            /// No commit, role or setting change since `plan` was decided.
+            fn keySettingsCurrent(self: *const Context, db: *const Self, plan: *const PrimaryKeyPlan) bool {
+                return plan.prepared_csn == db.csn and self.session.role == plan.role and self.dialect == .postgres and
+                    self.session.public_schema_on_path == plan.public_schema_on_path and self.session.row_security == plan.row_security and
+                    std.meta.eql(self.session.restricted_relation_kinds, plan.restricted_relation_kinds);
+            }
+
+            /// Remember that `source` is not a PK lookup (until the next
+            /// commit or a role or setting change).
+            fn rememberNotKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) void {
+                var plan: PrimaryKeyPlan = undefined;
+                plan.data_type = parameter;
+                plan.role = self.session.role;
+                plan.public_schema_on_path = self.session.public_schema_on_path;
+                plan.row_security = self.session.row_security;
+                plan.restricted_relation_kinds = self.session.restricted_relation_kinds;
+                plan.prepared_csn = db.csn;
+                plan.snapshot = snapshot;
+                self.rememberKey(db, source, &plan);
+                const cache = self.keyCache();
+                for (cache.entries[0..cache.len]) |*cached| {
+                    if (cached.len == source.len and cached.database == db and cached.plan.data_type == parameter and
+                        types.same(cached.source[0..cached.len], source)) cached.negative = true;
+                }
             }
 
             /// Keep a freshly bound plan: in place of a stale one for the
@@ -2039,7 +2182,7 @@ pub fn Database(comptime config: Config) type {
                         cache.next = (cache.next + 1) % primary_key_cache_entries;
                     }
                 }
-                cache.entries[at] = .{ .len = source.len, .database = db, .plan = plan.* };
+                cache.entries[at] = .{ .len = source.len, .database = db, .plan = plan.*, .negative = false };
                 @memcpy(cache.entries[at].source[0..source.len], source);
             }
 
@@ -2094,6 +2237,7 @@ pub fn Database(comptime config: Config) type {
             fn cachedKeyPlan(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const PrimaryKeyPlan {
                 if (db.detachedReadsBlocked()) return null;
                 const cached = self.findCachedKey(db, source, snapshot, parameter) orelse return null;
+                if (cached.negative) return null;
                 return &cached.plan;
             }
 
