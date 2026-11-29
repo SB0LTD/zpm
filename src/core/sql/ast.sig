@@ -257,7 +257,15 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // regprocedure input and output, to_regprocedure (B11 wave 6).
     to_regprocedure, regprocedure_in, regprocedure_out,
     // Backend signals (B12 wave 7, ddl-compat; activity.sig).
-    pg_cancel_backend, pg_terminate_backend };
+    pg_cancel_backend, pg_terminate_backend,
+    // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
+    // sha*, encode, decode, format, make_interval, random, gen_random_uuid,
+    // ... `integer` holds a functions_builtin.Fn (bits 0-7) and flags; the
+    // member is the function's pg_proc.provolatile.
+    builtin_immutable, builtin_stable, builtin_volatile,
+    // JSON set-returning functions and string_to_table (B11 wave 7,
+    // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
+    json_set_call };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -342,6 +350,8 @@ pub fn jsonFunction(func: Func) bool {
 pub fn canRepeatFunction(func: Func) bool {
     return switch (func) {
         .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // STABLE wave-7 built-ins repeat within a statement.
+        .builtin_stable => true,
         else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
             func == .extract_tz or func == .date_part_tz or func == .date_trunc_tz or func == .overlaps_tz or
             func == .to_date or func == .to_number or func == .to_timestamp,
@@ -383,6 +393,7 @@ pub fn immutableBuiltin(func: Func) bool {
         .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
         .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
         .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
+        .builtin_immutable => true,
         else => jsonFunction(func),
     };
 }
@@ -429,7 +440,7 @@ pub fn strictFunction(func: Func) bool {
 /// Set-returning built-ins (wave 4 text-json): bound only as a FROM item
 /// or inside one target of a select list.
 pub fn setFunction(func: Func) bool {
-    return func == .regexp_matches or func == .regexp_split_to_table or func == .jsonb_path_query;
+    return func == .regexp_matches or func == .regexp_split_to_table or func == .jsonb_path_query or func == .json_set_call;
 }
 
 /// A set-returning call a select list expands (ProjectSet): the built-ins,
@@ -966,7 +977,9 @@ pub fn Ast(comptime config: types.Config) type {
         /// (element [ASC|DESC] [NULLS FIRST|LAST], ...) [INCLUDE (columns)]
         /// [NULLS [NOT] DISTINCT] [WHERE predicate]. An element is a column
         /// (`column`) or an expression (`expression` source span).
-        pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null };
+        pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null,
+            /// The element's operator class name (B11 wave 7, functions lane).
+            opclass: ?Ident = null };
         pub const CreateIndex = struct {
             unique: bool = false,
             /// CREATE INDEX CONCURRENTLY (ddl-dml, wave 4): never inside a
@@ -984,6 +997,9 @@ pub fn Ast(comptime config: types.Config) type {
             predicate_node: u16 = none,
             /// USING hash (B11 wave 5); btree otherwise.
             hash: bool = false,
+            /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
+            /// an index_catalog.Method; 0 btree or hash).
+            method: u8 = 0,
         };
 
         /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name
@@ -1102,6 +1118,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (lower(email))` infers a unique expression index).
             expressions: [config.columns]u16 = undefined,
             expression_count: usize = 0,
+            /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
+            /// functions lane): infers a partial unique index it implies.
+            index_where: u16 = none,
         };
 
         pub const Insert = struct {

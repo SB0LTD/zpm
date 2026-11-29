@@ -22,7 +22,7 @@ const std = @import("std");
 const sql = @import("sql");
 const pg_types = @import("pg_types");
 
-const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 256, .integer_bits = 32, .nulls_first_ascending = false, .sequences = 8, .expr_nodes = 1024, .work_rows = 256, .result_rows = 48 });
+const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 16, .name_bytes = 32, .text_bytes = 256, .integer_bits = 32, .nulls_first_ascending = false, .sequences = 8, .expr_nodes = 1024, .work_rows = 512, .result_rows = 48 });
 const Io = DB.Io;
 const Wire = pg_types.Types(DB.Result);
 var assertions: usize = 0;
@@ -1311,7 +1311,8 @@ fn textSearch() !void {
     // A non-literal configuration has no regconfig to resolve.
     try rejects("SELECT to_tsvector(name, 'x') FROM (VALUES ('simple')) v(name)", error.UndefinedFunction);
 
-    // No comparison, ordering or grouping operators here (42883).
+    // Comparison, ordering and grouping follow tsvector_cmp / tsquery_cmp
+    // (B11 wave 7, functions lane; native PostgreSQL 18.7 results).
     try exec("CREATE TABLE docs(id INT PRIMARY KEY, body TEXT, tsv TSVECTOR, q TSQUERY)");
     try exec("INSERT INTO docs VALUES (1, 'The fat cat', to_tsvector('simple', 'The fat cat'), 'fat & cat'), (2, 'A lean rat', to_tsvector('simple', 'A lean rat'), to_tsquery('simple', 'rat <-> !cat')), (3, NULL, NULL, NULL)");
     try rows("SELECT id, tsv FROM docs ORDER BY id", "1|'cat':3 'fat':2 'the':1;2|'a':1 'lean':2 'rat':3;3|NULL");
@@ -1321,9 +1322,9 @@ fn textSearch() !void {
     try rows("SELECT tsv::text, q::text FROM docs WHERE id = 2", "'a':1 'lean':2 'rat':3|'rat' <-> !'cat'");
     try rows("SELECT data_type FROM information_schema.columns WHERE table_name = 'docs' AND column_name IN ('tsv', 'q') ORDER BY column_name", "tsquery;tsvector");
     try rows("SELECT typname, typlen, typcategory, typarray FROM pg_type WHERE oid IN (3614, 3615) ORDER BY oid", "tsvector|-1|U|3643;tsquery|-1|U|3645");
-    try rejects("SELECT tsv FROM docs ORDER BY tsv", error.UndefinedFunction);
-    try rejects("SELECT DISTINCT q FROM docs", error.UndefinedFunction);
-    try rejects("SELECT tsv = tsv FROM docs", error.UndefinedFunction);
+    try rows("SELECT tsv FROM docs ORDER BY tsv", "'a':1 'lean':2 'rat':3;'cat':3 'fat':2 'the':1;NULL");
+    try rows("SELECT DISTINCT q FROM docs ORDER BY q", "'fat' & 'cat';'rat' <-> !'cat';NULL");
+    try rows("SELECT id, tsv = tsv, tsv < (SELECT tsv FROM docs WHERE id = 1) FROM docs ORDER BY id", "1|t|f;2|t|t;3|NULL|NULL");
     try rejects("INSERT INTO docs VALUES (4, 'x', 'a:0', NULL)", error.Syntax);
     try rejects("INSERT INTO docs VALUES (4, 'x', NULL, 'a &'), (5, 'y', NULL, NULL)", error.Syntax);
     try rejects("INSERT INTO docs VALUES (4, 'x', 'a'::text, NULL)", error.TypeMismatch);
@@ -1333,13 +1334,50 @@ fn textSearch() !void {
     try controlled("SELECT to_tsvector('simple', 'alpha beta-gamma http://x.org/a 1.2.3 x@y.com') @@ to_tsquery('simple', 'beta <-> gamma | x.org')", "t");
     try controlled("SELECT id FROM docs WHERE tsv @@ to_tsquery('simple', '(fat & !rat) | (lean <-> rat)') ORDER BY id", "1;2");
 
-    // Wire: text both ways; binary forms are not provided (0A000).
+    // Wire: text both ways, and PostgreSQL's binary forms (tsvectorsend /
+    // tsvectorrecv, tsquerysend / tsqueryrecv; B11 wave 7, U-37). Bytes
+    // from native PostgreSQL 18.7.
     try exec("SELECT 'a:1 b'::tsvector, 'a & b'::tsquery");
     try check(Wire.oid(.tsvector) == 3614 and Wire.oid(.tsquery) == 3615 and Wire.length(.tsvector) == -1);
     try sendText(&result.rows[0].cells[0], "'a':1 'b'");
     try sendText(&result.rows[0].cells[1], "'a' & 'b'");
+    try sendBinary(&result.rows[0].cells[0], .tsvector, &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0, 1, 'b', 0, 0, 0 });
+    try sendBinary(&result.rows[0].cells[1], .tsquery, &.{ 0, 0, 0, 3, 2, 2, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 });
+    try exec("SELECT 'a:1A b'::tsvector, ''::tsvector, 'it''s:3,1B b\\\\c'::tsvector, 'a & !b <-> c:*A'::tsquery, ''::tsquery, '(a | b) <3> c'::tsquery");
+    const vector_bytes = [_][]const u8{
+        &.{ 0, 0, 0, 2, 'a', 0, 0, 1, 0xc0, 1, 'b', 0, 0, 0 },
+        &.{ 0, 0, 0, 0 },
+        &.{ 0, 0, 0, 2, 'b', '\\', 'c', 0, 0, 0, 'i', 't', '\'', 's', 0, 0, 2, 0x80, 1, 0, 3 },
+    };
+    const query_bytes = [_][]const u8{
+        &.{ 0, 0, 0, 6, 2, 2, 2, 4, 0, 1, 1, 8, 1, 'c', 0, 2, 1, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 },
+        &.{ 0, 0, 0, 0 },
+        &.{ 0, 0, 0, 5, 2, 4, 0, 3, 1, 0, 0, 'c', 0, 2, 3, 1, 0, 0, 'b', 0, 1, 0, 0, 'a', 0 },
+    };
+    const vector_texts = [_][]const u8{ "'a':1A 'b'", "", "'b\\\\c' 'it''s':1B,3" };
+    const query_texts = [_][]const u8{ "'a' & !'b' <-> 'c':*A", "", "( 'a' | 'b' ) <3> 'c'" };
+    for (vector_bytes, vector_texts, 0..) |bytes, text, column| {
+        try sendBinary(&result.rows[0].cells[column], .tsvector, bytes);
+        try receive(bytes, .tsvector, text);
+    }
+    for (query_bytes, query_texts, 3..) |bytes, text, column| {
+        try sendBinary(&result.rows[0].cells[column], .tsquery, bytes);
+        try receive(bytes, .tsquery, text);
+    }
+    // tsvectorrecv sorts lexemes; tsqueryrecv rebuilds the tree.
+    try receive(&.{ 0, 0, 0, 2, 'b', 0, 0, 0, 'a', 0, 0, 1, 0, 2 }, .tsvector, "'a':2 'b'");
+    try receive(&.{ 0, 0, 0, 3, 2, 4, 0, 2, 1, 0, 0, 'y', 0, 1, 4, 0, 'x', 0 }, .tsquery, "'x':B <2> 'y'");
     var out: [64]u8 = undefined;
-    try check(if (Wire.sendBinary(&result.rows[0].cells[0], .tsvector, &db.session, &out)) |_| false else |err| err == error.UnsupportedBinaryType);
+    // Misordered positions, a negative count, a bad weight bitmap, an
+    // operator without operands and extra nodes are XX000; short messages
+    // 08P01; trailing bytes 22P03.
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0, 2, 0, 2, 0, 1 }, .tsvector, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0xff, 0xff, 0xff, 0xff }, .tsvector, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 1, 16, 0, 'a', 0 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 2, 2 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 2, 1, 0, 0, 'a', 0, 1, 0, 0, 'b', 0 }, .tsquery, &out)) |_| false else |err| err == error.InternalError);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0 }, .tsvector, &out)) |_| false else |err| err == error.ProtocolViolation);
+    try check(if (Wire.receiveText(&.{ 0, 0, 0, 1, 'a', 0, 0, 0, 9 }, .tsvector, &out)) |_| false else |err| err == error.InvalidBinaryRepresentation);
 
     // Durability: change-record value tags 28 (tsvector) and 29 (tsquery)
     // carry the canonical text, re-read on replay.

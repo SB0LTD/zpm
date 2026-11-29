@@ -393,6 +393,9 @@ pub const Function = struct {
     variadic: bool = false,
     /// The result is the type of the first argument (min, max, ...).
     polymorphic: bool = false,
+    /// A VARIADIC "any" function's leading fixed parameters (`args`
+    /// holds their types; B11 wave 7: format(text, VARIADIC "any")).
+    variadic_from: u8 = 0,
     aggregate: bool = false,
 };
 
@@ -417,6 +420,33 @@ pub const functions = [_]Function{
     .{ .name = "right", .args = &.{ TEXT, INT4 }, .result = TEXT },
     .{ .name = "repeat", .args = &.{ TEXT, INT4 }, .result = TEXT },
     .{ .name = "concat", .args = &.{ANY}, .result = TEXT, .variadic = true },
+    // B11 wave 7 (functions lane): functions_builtin.sig.
+    .{ .name = "md5", .args = &.{BYTEA}, .result = TEXT },
+    .{ .name = "sha224", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha256", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha384", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha512", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "encode", .args = &.{ BYTEA, TEXT }, .result = TEXT },
+    .{ .name = "decode", .args = &.{ TEXT, TEXT }, .result = BYTEA },
+    .{ .name = "format", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "format", .args = &.{ TEXT, ANY }, .result = TEXT, .variadic = true, .variadic_from = 1 },
+    .{ .name = "num_nulls", .args = &.{ANY}, .result = INT4, .variadic = true },
+    .{ .name = "num_nonnulls", .args = &.{ANY}, .result = INT4, .variadic = true },
+    .{ .name = "quote_nullable", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "json_typeof", .args = &.{JSON}, .result = TEXT },
+    .{ .name = "json_array_length", .args = &.{JSON}, .result = INT4 },
+    .{ .name = "make_interval", .args = &.{ INT4, INT4, INT4, INT4, INT4, INT4, FLOAT8 }, .result = INTERVAL },
+    .{ .name = "random", .args = &.{ INT4, INT4 }, .result = INT4 },
+    .{ .name = "random", .args = &.{ INT8, INT8 }, .result = INT8 },
+    .{ .name = "random", .args = &.{ NUMERIC, NUMERIC }, .result = NUMERIC },
+    .{ .name = "random_normal", .args = &.{ FLOAT8, FLOAT8 }, .result = FLOAT8 },
+    .{ .name = "uuidv4", .args = &.{}, .result = UUID },
+    .{ .name = "uuidv7", .args = &.{}, .result = UUID },
+    .{ .name = "uuidv7", .args = &.{INTERVAL}, .result = UUID },
+    .{ .name = "uuid_extract_version", .args = &.{UUID}, .result = INT2 },
+    .{ .name = "uuid_extract_timestamp", .args = &.{UUID}, .result = TIMESTAMPTZ },
+    .{ .name = "txid_current", .args = &.{}, .result = INT8 },
+    .{ .name = "txid_current_if_assigned", .args = &.{}, .result = INT8 },
     .{ .name = "abs", .args = &.{INT2}, .result = INT2 },
     .{ .name = "abs", .args = &.{INT4}, .result = INT4 },
     .{ .name = "abs", .args = &.{INT8}, .result = INT8 },
@@ -479,8 +509,9 @@ pub fn function(name: []const u8, inputs: []const u32) ?Function {
         if (candidate.variadic) {
             if (candidates.len == max_candidates) return null;
             indexes[candidates.len] = index;
+            if (inputs.len <= candidate.variadic_from) continue;
             var sig: Signature = .{ .count = inputs.len, .result = candidate.result };
-            for (sig.args[0..inputs.len]) |*arg| arg.* = ANY;
+            for (sig.args[0..inputs.len], 0..) |*arg, position| arg.* = if (position < candidate.variadic_from) candidate.args[position] else ANY;
             _ = candidates.add(sig);
             continue;
         }

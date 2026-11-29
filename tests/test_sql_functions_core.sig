@@ -654,7 +654,8 @@ fn temporals() void {
     rejects("SELECT make_date(2013,13,1)",error.DatetimeFieldOverflow);
     rejects("SELECT make_timestamp(2013,7,15,25,0,0)",error.DatetimeFieldOverflow);
     rejects("SELECT make_timestamp(2013,7,15,24,0,0.5)",error.DatetimeFieldOverflow);
-    rejects("SELECT age(timestamp 'infinity',timestamp '2001-01-01')",error.DatetimeFieldOverflow);
+    // PostgreSQL 17+ infinite intervals (B12 wave 7, safety lane): native 18.7 returns infinity.
+    value("SELECT age(timestamp 'infinity',timestamp '2001-01-01')",1186,"infinity");
     rejects("SELECT age(timestamp '2001-01-01')",error.ClockUnavailable);
     rejects("SELECT justify_days(interval '2147483647 months 30 days')",error.DatetimeFieldOverflow);
     report("temporal",before);

@@ -74,7 +74,9 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     _pg_foreign_data_wrappers, _pg_foreign_servers, _pg_foreign_table_columns, _pg_foreign_tables, _pg_user_mappings,
     // Monitoring (B12 wave 7, ddl-compat; activity.sig).
     pg_stat_activity, pg_locks, pg_stat_all_tables, pg_stat_user_tables, pg_statio_all_tables, pg_statio_user_tables,
-    pg_stat_database, pg_stat_all_indexes, pg_stat_user_indexes, pg_statio_all_indexes, pg_statio_user_indexes };
+    pg_stat_database, pg_stat_all_indexes, pg_stat_user_indexes, pg_statio_all_indexes, pg_statio_user_indexes,
+    // B11 wave 7 (functions lane): the extensions CREATE EXTENSION offers.
+    pg_available_extensions };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -150,6 +152,11 @@ pub const access_methods = [_]struct { oid: u32, name: []const u8, kind: u8, han
     .{ .oid = heap_access_method, .name = "heap", .kind = 't', .handler = 3, .handler_name = "heap_tableam_handler", .result = 269 },
     .{ .oid = btree_access_method, .name = "btree", .kind = 'i', .handler = 330, .handler_name = "bthandler", .result = 325 },
     .{ .oid = hash_access_method, .name = "hash", .kind = 'i', .handler = 331, .handler_name = "hashhandler", .result = 325 },
+    // B11 wave 7 (functions lane): catalog-only index methods.
+    .{ .oid = 783, .name = "gist", .kind = 'i', .handler = 332, .handler_name = "gisthandler", .result = 325 },
+    .{ .oid = 2742, .name = "gin", .kind = 'i', .handler = 333, .handler_name = "ginhandler", .result = 325 },
+    .{ .oid = 3580, .name = "brin", .kind = 'i', .handler = 335, .handler_name = "brinhandler", .result = 325 },
+    .{ .oid = 4000, .name = "spgist", .kind = 'i', .handler = 334, .handler_name = "spghandler", .result = 325 },
 };
 pub const internal_type_oid: u32 = 2281;
 pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: i16, input: []const u8, storage: u8 = 'p' }{
@@ -663,7 +670,67 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks;
+} ++ overlap_callbacks ++ wave7_callbacks;
+
+/// pg_proc rows of the B11 wave 7 built-ins (functions lane,
+/// functions_builtin.sig): native OIDs, volatility, strictness and C
+/// symbols (prosrc); 2276 is "any", 2277 anyarray, 2283 anyelement.
+const wave7_callbacks = [_]BuiltinCallback{
+    .{ .oid = 2311, .name = "md5", .args = &.{25}, .result = 25, .source = "md5_text" },
+    .{ .oid = 2321, .name = "md5", .args = &.{17}, .result = 25, .source = "md5_bytea" },
+    .{ .oid = 3419, .name = "sha224", .args = &.{17}, .result = 17, .source = "sha224_bytea" },
+    .{ .oid = 3420, .name = "sha256", .args = &.{17}, .result = 17, .source = "sha256_bytea" },
+    .{ .oid = 3421, .name = "sha384", .args = &.{17}, .result = 17, .source = "sha384_bytea" },
+    .{ .oid = 3422, .name = "sha512", .args = &.{17}, .result = 17, .source = "sha512_bytea" },
+    .{ .oid = 1946, .name = "encode", .args = &.{ 17, 25 }, .result = 25, .source = "binary_encode" },
+    .{ .oid = 1947, .name = "decode", .args = &.{ 25, 25 }, .result = 17, .source = "binary_decode" },
+    .{ .oid = 3539, .name = "format", .args = &.{ 25, 2276 }, .result = 25, .volatility = 's', .strict = false, .source = "text_format" },
+    .{ .oid = 3540, .name = "format", .args = &.{25}, .result = 25, .volatility = 's', .strict = false, .source = "text_format_nv" },
+    .{ .oid = 3464, .name = "make_interval", .args = &.{ 23, 23, 23, 23, 23, 23, 701 }, .result = 1186 },
+    .{ .oid = 438, .name = "num_nulls", .args = &.{2276}, .result = 23, .strict = false, .source = "pg_num_nulls" },
+    .{ .oid = 440, .name = "num_nonnulls", .args = &.{2276}, .result = 23, .strict = false, .source = "pg_num_nonnulls" },
+    .{ .oid = 1289, .name = "quote_nullable", .args = &.{25}, .result = 25, .strict = false },
+    .{ .oid = 1290, .name = "quote_nullable", .args = &.{2283}, .result = 25, .volatility = 's', .strict = false, .language = 14, .source = "select pg_catalog.quote_nullable($1::pg_catalog.text)" },
+    .{ .oid = 3153, .name = "array_to_json", .args = &.{2277}, .result = 114, .volatility = 's' },
+    .{ .oid = 3154, .name = "array_to_json", .args = &.{ 2277, 16 }, .result = 114, .volatility = 's', .source = "array_to_json_pretty" },
+    .{ .oid = 3968, .name = "json_typeof", .args = &.{114}, .result = 25 },
+    .{ .oid = 3956, .name = "json_array_length", .args = &.{114}, .result = 23 },
+    .{ .oid = 3217, .name = "jsonb_extract_path", .args = &.{ 3802, 1009 }, .result = 3802 },
+    .{ .oid = 3940, .name = "jsonb_extract_path_text", .args = &.{ 3802, 1009 }, .result = 25 },
+    .{ .oid = 3951, .name = "json_extract_path", .args = &.{ 114, 1009 }, .result = 114 },
+    .{ .oid = 3953, .name = "json_extract_path_text", .args = &.{ 114, 1009 }, .result = 25 },
+    .{ .oid = 1598, .name = "random", .args = &.{}, .result = 701, .volatility = 'v', .source = "drandom" },
+    .{ .oid = 6339, .name = "random", .args = &.{ 23, 23 }, .result = 23, .volatility = 'v', .source = "int4random" },
+    .{ .oid = 6340, .name = "random", .args = &.{ 20, 20 }, .result = 20, .volatility = 'v', .source = "int8random" },
+    .{ .oid = 6341, .name = "random", .args = &.{ 1700, 1700 }, .result = 1700, .volatility = 'v', .source = "numeric_random" },
+    .{ .oid = 6212, .name = "random_normal", .args = &.{ 701, 701 }, .result = 701, .volatility = 'v', .source = "drandom_normal" },
+    .{ .oid = 1599, .name = "setseed", .args = &.{701}, .result = 2278, .volatility = 'v' },
+    .{ .oid = 3432, .name = "gen_random_uuid", .args = &.{}, .result = 2950, .volatility = 'v' },
+    .{ .oid = 6428, .name = "uuidv4", .args = &.{}, .result = 2950, .volatility = 'v', .source = "gen_random_uuid" },
+    .{ .oid = 6429, .name = "uuidv7", .args = &.{}, .result = 2950, .volatility = 'v' },
+    .{ .oid = 6430, .name = "uuidv7", .args = &.{1186}, .result = 2950, .volatility = 'v', .source = "uuidv7_interval" },
+    .{ .oid = 6343, .name = "uuid_extract_version", .args = &.{2950}, .result = 21 },
+    .{ .oid = 6342, .name = "uuid_extract_timestamp", .args = &.{2950}, .result = 1184 },
+    .{ .oid = 2626, .name = "pg_sleep", .args = &.{701}, .result = 2278, .volatility = 'v' },
+    .{ .oid = 3935, .name = "pg_sleep_for", .args = &.{1186}, .result = 2278, .volatility = 'v', .language = 14, .source = "select pg_catalog.pg_sleep(extract(epoch from pg_catalog.clock_timestamp() operator(pg_catalog.+) $1) operator(pg_catalog.-) extract(epoch from pg_catalog.clock_timestamp()))" },
+    .{ .oid = 3936, .name = "pg_sleep_until", .args = &.{1184}, .result = 2278, .volatility = 'v', .language = 14, .source = "select pg_catalog.pg_sleep(extract(epoch from $1) operator(pg_catalog.-) extract(epoch from pg_catalog.clock_timestamp()))" },
+    .{ .oid = 2943, .name = "txid_current", .args = &.{}, .result = 20, .volatility = 's', .source = "pg_current_xact_id" },
+    .{ .oid = 3348, .name = "txid_current_if_assigned", .args = &.{}, .result = 20, .volatility = 's', .source = "pg_current_xact_id_if_assigned" },
+    .{ .oid = 5059, .name = "pg_current_xact_id", .args = &.{}, .result = 5069, .volatility = 's' },
+    .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
+    // Text search ranking (U-30). websearch_to_tsquery(regconfig, text)
+    // has no row: there is no regconfig type here (to_tsquery's
+    // configuration is an untyped literal).
+    .{ .oid = 3703, .name = "ts_rank", .args = &.{ 1021, 3614, 3615, 23 }, .result = 700, .source = "ts_rank_wttf" },
+    .{ .oid = 3704, .name = "ts_rank", .args = &.{ 1021, 3614, 3615 }, .result = 700, .source = "ts_rank_wtt" },
+    .{ .oid = 3705, .name = "ts_rank", .args = &.{ 3614, 3615, 23 }, .result = 700, .source = "ts_rank_ttf" },
+    .{ .oid = 3706, .name = "ts_rank", .args = &.{ 3614, 3615 }, .result = 700, .source = "ts_rank_tt" },
+    .{ .oid = 3707, .name = "ts_rank_cd", .args = &.{ 1021, 3614, 3615, 23 }, .result = 700, .source = "ts_rankcd_wttf" },
+    .{ .oid = 3708, .name = "ts_rank_cd", .args = &.{ 1021, 3614, 3615 }, .result = 700, .source = "ts_rankcd_wtt" },
+    .{ .oid = 3709, .name = "ts_rank_cd", .args = &.{ 3614, 3615, 23 }, .result = 700, .source = "ts_rankcd_ttf" },
+    .{ .oid = 3710, .name = "ts_rank_cd", .args = &.{ 3614, 3615 }, .result = 700, .source = "ts_rankcd_tt" },
+    .{ .oid = 5009, .name = "websearch_to_tsquery", .args = &.{25}, .result = 3615, .volatility = 's' },
+};
 
 const RangeEntry = struct { oid: u32, subtype: u32, multirange: u32, opclass: u32, canonical: u32 };
 
@@ -914,6 +981,7 @@ const pg_publication_rel_columns = [_]ViewColumn{
 };
 const pg_publication_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("pnpubid", .oid), col("pnnspid", .oid) };
 const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .name), col("extowner", .oid), col("extnamespace", .oid), col("extrelocatable", .boolean), col("extversion", .text), col("extconfig", oid_array), col("extcondition", text_array) };
+const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
 // Monitoring views (B12 wave 7, ddl-compat): PostgreSQL 18.7's columns.
@@ -1046,6 +1114,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_stat_database => &pg_stat_database_columns,
         .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
         .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
+        .pg_available_extensions => &pg_available_extensions_columns,
         else => information_schema.columnsOf(view),
     };
 }
@@ -1059,7 +1128,8 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_cursors,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
-        .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes };
+        .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
+        .pg_available_extensions };
     const qualified = schema orelse {
         for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
         return null;
