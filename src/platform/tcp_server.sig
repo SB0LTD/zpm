@@ -213,6 +213,42 @@ pub fn send(fd: Socket, buf: []const u8) Error!?usize {
     }
 }
 
+/// Whether the peer has closed its sending side, or reset the connection,
+/// with no unread byte left: a one-byte peek (nonblocking, nothing
+/// consumed) returns zero or a reset. A would-block or unread data is
+/// "open", so a client that pipelined more requests before closing is not
+/// treated as gone until they are read. For execution checkpoints of a
+/// running statement; one system call, so callers rate-limit it.
+pub fn peerClosed(fd: Socket) bool {
+    if (fd == invalid_socket) return true;
+    var byte: [1]u8 = undefined;
+    if (is_windows) {
+        const peek: c_int = 2; // MSG_PEEK
+        const rc = win.recv(fd, &byte, 1, peek);
+        if (rc == 0) return true;
+        if (rc > 0) return false;
+        const code = win.WSAGetLastError();
+        // WSAENETRESET, WSAECONNABORTED, WSAECONNRESET, WSAESHUTDOWN.
+        return code == 10052 or code == 10053 or code == win.WSAECONNRESET or code == 10058;
+    } else if (builtin.os.tag == .linux) {
+        const rc = linux.recvfrom(fd, &byte, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => rc == 0,
+            .AGAIN, .INTR => false,
+            else => true,
+        };
+    } else if (builtin.os.tag == .macos) {
+        const rc = darwin.recv(fd, &byte, 1, darwin.MSG.PEEK | darwin.MSG.DONTWAIT);
+        if (rc == 0) return true;
+        if (rc > 0) return false;
+        return switch (darwin.errno(rc)) {
+            .AGAIN, .INTR => false,
+            else => true,
+        };
+    }
+    return false;
+}
+
 pub fn close(fd: Socket) void {
     if (fd == invalid_socket) return;
     if (is_windows) {
