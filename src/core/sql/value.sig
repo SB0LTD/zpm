@@ -1079,7 +1079,7 @@ pub fn Io(comptime config: types.Config) type {
             if (cell.* == .text) return cell.*;
             if (comptime config.text_bytes >= @sizeOf(usize)) {
                 // Out-of-line jsonb and bytea render out of line too (value-heap lane).
-                if ((cell.* == .jsonb or cell.* == .bytea) and V.outOfLine(cell) != null and session.value_bytes != null)
+                if ((cell.* == .jsonb or cell.* == .bytea) and V.outOfLine(cell) != null and spillRegion(session) != null)
                     return .{ .text = try renderIn(cell, verbose, session) };
                 if (V.largeBytes(cell) != null or (aclArray(cell) and session.value_bytes != null)) {
                     const arena = session.value_bytes orelse return error.TextCapacity;
@@ -1129,7 +1129,7 @@ pub fn Io(comptime config: types.Config) type {
                 if (err != error.TextCapacity) return err;
             }
             if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
             const available = region.available();
             const used = J.parseWide(source, available, session.control) catch |err|
                 return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
@@ -1141,6 +1141,14 @@ pub fn Io(comptime config: types.Config) type {
             }
             region.used += used;
             return .{ .jsonb = V.Text.fromValueBytes(available[0..used]) };
+        }
+
+        /// The statement value region when values may go out of line (value
+        /// memory is bound, value-heap lane); null keeps the inline-only
+        /// behaviour (TextCapacity beyond a cell).
+        pub fn spillRegion(session: *const Session) ?*types.ValueBytes {
+            if (session.max_value_bytes == 0) return null;
+            return session.value_bytes;
         }
 
         /// The longest out-of-line value a statement may build.
@@ -1158,7 +1166,7 @@ pub fn Io(comptime config: types.Config) type {
                 return text;
             }
             if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
             if (bytes.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
             // A value the region already holds is not copied again.
             const base = @intFromPtr(region.bytes.ptr);
@@ -1175,7 +1183,7 @@ pub fn Io(comptime config: types.Config) type {
                 return .{ .bytea = bytes };
             } else |err| if (err != error.TextCapacity) return err;
             if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
             const available = region.available();
             const len = bytea.parse(input, available) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
             if (len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
@@ -1186,7 +1194,7 @@ pub fn Io(comptime config: types.Config) type {
         /// A cell's text output out of line in the statement value region
         /// (value-heap lane: jsonb, bytea and text longer than a cell).
         fn renderIn(cell: *const V.Cell, verbose: bool, session: *const Session) Error!V.Text {
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
             const rendered = format(cell, verbose, session, region.available()) catch |err|
                 return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
             if (rendered.len <= config.text_bytes) return V.Text.fromValueBytes(rendered);

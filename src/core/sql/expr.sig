@@ -1096,7 +1096,7 @@ pub fn Eval(comptime config: types.Config) type {
         pub fn literalValue(ctx: *const Context, quoted: lexer.Quoted) Error!V.Text {
             if (quoted.len <= config.text_bytes) return literalText(ctx.source, quoted);
             if (quoted.end - quoted.start == quoted.len) return V.Text.fromValueBytes(ctx.source[quoted.start..quoted.end]);
-            const region = ctx.session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
             const available = region.available();
             if (available.len < quoted.len) return error.WorkspaceCapacity;
             lexer.decodeQuoted(ctx.source, quoted, available[0..quoted.len]);
@@ -1583,7 +1583,7 @@ pub fn Eval(comptime config: types.Config) type {
 
         /// ->> / #>> text longer than a cell (value-heap lane).
         noinline fn jsonTextOutOfLine(ctx: *const Context, bytes: []const u8, position: usize) Error!V.Cell {
-            const region = ctx.session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
             var out: J.Text = .{ .bytes = region.available() };
             const present = J.renderText(bytes, position, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
             if (!present) return .null_value;
@@ -1749,7 +1749,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// outputs (or bytea bytes) of both operands, out of line in the
         /// statement value region.
         noinline fn concatOutOfLine(ctx: *const Context, left: *const V.Cell, right: *const V.Cell, bytes: bool) Error!V.Cell {
-            const region = ctx.session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
             const available = region.available();
             var used: usize = 0;
             // Operand bytes live below the region's used mark: never in `available`.

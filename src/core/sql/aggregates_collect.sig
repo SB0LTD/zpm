@@ -123,7 +123,7 @@ pub fn Collect(comptime config: types.Config) type {
 
         noinline fn stringAggOutOfLine(rows: Rows, binary: bool, total: usize, session: *const Session) Error!V.Cell {
             if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(session) orelse return error.TextCapacity;
             if (total > Io.outOfLineLimit(session)) return error.ProgramLimitExceeded;
             const available = region.available();
             if (total > available.len) return error.WorkspaceCapacity;
@@ -167,7 +167,7 @@ pub fn Collect(comptime config: types.Config) type {
             var buffer: [JB.buffer_bytes]u8 = undefined;
             var out: json_build.Out = .{ .bytes = &buffer };
             jsonAggInto(&out, rows, arg_ty, jsonb, session) catch |err| {
-                if (err != error.TextCapacity or session.value_bytes == null) return err;
+                if (err != error.TextCapacity or Io.spillRegion(session) == null) return err;
                 return jsonAggOutOfLine(rows, arg_ty, jsonb, session);
             };
             return jsonResult(&out, jsonb, session);
@@ -176,7 +176,7 @@ pub fn Collect(comptime config: types.Config) type {
         /// A JSON aggregate's result: inline, else out of line in the
         /// statement value region (value-heap lane).
         fn jsonResult(out: *const json_build.Out, jsonb: bool, session: *const Session) Error!V.Cell {
-            if (session.value_bytes == null) return if (jsonb) JB.jsonbOf(out, session) else JB.jsonOf(out);
+            if (Io.spillRegion(session) == null) return if (jsonb) JB.jsonbOf(out, session) else JB.jsonOf(out);
             if (jsonb) return Io.jsonbCellIn(out.slice(), session);
             return .{ .text = try Io.textIn(out.slice(), session) };
         }
@@ -184,7 +184,7 @@ pub fn Collect(comptime config: types.Config) type {
         /// The JSON text built in the statement value region (kept there),
         /// then the result (jsonb parses after it).
         noinline fn jsonAggOutOfLine(rows: Rows, arg_ty: Type, jsonb: bool, session: *const Session) Error!V.Cell {
-            const region = session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(session) orelse return error.TextCapacity;
             var out: json_build.Out = .{ .bytes = region.available() };
             jsonAggInto(&out, rows, arg_ty, jsonb, session) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
             if (out.len > Io.outOfLineLimit(session)) return error.ProgramLimitExceeded;

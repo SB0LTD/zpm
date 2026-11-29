@@ -235,7 +235,11 @@ region in the Database session too, so expressions outside a query (INSERT
 VALUES, UPDATE SET, defaults, checks) spill into it as query expressions do.
 Expressions with a long literal are not folded at bind time
 (`foldableScalar`): they evaluate at run time, where the region exists.
-Producers that spill into the region in this wave:
+Spilling requires bound value memory (`Io.spillRegion`: the session's
+`max_value_bytes` is set by `bindValueMemory`); without it every producer
+keeps its inline-only behaviour (TextCapacity beyond a cell), so builds that
+bind nothing behave exactly as before. Producers that spill into the region
+in this wave:
 
 - string literals longer than the inline threshold: raw ones (no doubled
   quote, escape or continuation) point into the SQL text, decoded ones are
@@ -339,7 +343,9 @@ Open:
   buffers), `array_agg` and array input, xml, record and range values,
   `bpchar` and `xml` input of long values, varchar(n) truncation to a long
   length.
-- Detached reads (`ReadContext`) spill into their own fixed value region.
+- Detached reads (`ReadContext`) return stored large values, but build
+  computed ones only when the caller's session sets `max_value_bytes` (and
+  then in the context's own fixed value region).
 - Routine variables and kept rows of large values (54000).
 - ALTER TABLE ADD COLUMN with a long DEFAULT (fill values stay inline).
 - One CALL that loops over large writes keeps one statement scratch.

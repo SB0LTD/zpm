@@ -99,7 +99,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
 
         noinline fn produceOutOfLine(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize) Error!V.Cell {
             if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
-            const region = ctx.session.value_bytes orelse return error.TextCapacity;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
             var out: strings.Out = .{ .bytes = region.available() };
             produce(ctx, n, cells, count, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
             if (out.len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
@@ -129,7 +129,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             }
             switch (n.func) {
                 .quote_ident, .quote_literal, .lower, .casefold, .upper, .initcap, .replace, .translate, .repeat, .reverse, .lpad, .rpad, .overlay => produce(ctx, n, &cells, count, &out) catch |err| {
-                    if (err != error.TextCapacity or ctx.session.value_bytes == null) return err;
+                    if (err != error.TextCapacity or Io.spillRegion(ctx.session) == null) return err;
                     return produceOutOfLine(ctx, n, &cells, count);
                 },
                 .char_length => return .{ .integer = @intCast(try strings.charLength(textOf(&cells[0]), control)) },
