@@ -349,10 +349,6 @@ pub const Config = struct {
     /// statement fails.
     index_key_ops: usize = 16,
     index_key_expressions: usize = 2,
-    /// Parameters of one extended-protocol statement whose types Parse
-    /// infers (B12 wave 7 wire lane; the protocol's own maximum). One
-    /// byte each in the Database; more is ProgramLimitExceeded (54000).
-    protocol_parameters: usize = 65535,
     /// Out-of-line values (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
     /// the largest single text, json, jsonb or bytea value a caller may
     /// allow through Database.bindValueMemory (PostgreSQL's 1 GB). Text

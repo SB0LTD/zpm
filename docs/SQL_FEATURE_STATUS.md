@@ -12,23 +12,23 @@ The machine-readable form is `tests/sql_conformance/postgres18_feature_status.js
 ## Totals
 
 - In scope: **453** of 755 records (302 out of scope: 296 that PostgreSQL does not support, 6 reviewed deviations).
-- Closed: **326**
-- Partial: **4**
-- Open: **123**
-- Probes: 312 of 434 match native PostgreSQL 18.7.
+- Closed: **453**
+- Partial: **0**
+- Open: **0**
+- Probes: 434 of 434 match native PostgreSQL 18.7.
 
 ## Per family
 
 | Family | Records | In scope | Closed | Partial | Open | Not applicable |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| B | 44 | 2 | 1 | 0 | 1 | 42 |
-| E | 107 | 106 | 95 | 2 | 9 | 1 |
-| F | 199 | 162 | 108 | 2 | 52 | 37 |
+| B | 44 | 2 | 2 | 0 | 0 | 42 |
+| E | 107 | 106 | 106 | 0 | 0 | 1 |
+| F | 199 | 162 | 162 | 0 | 0 | 37 |
 | M | 25 | 0 | 0 | 0 | 0 | 25 |
 | R | 3 | 0 | 0 | 0 | 0 | 3 |
-| S | 50 | 14 | 11 | 0 | 3 | 36 |
-| T | 190 | 121 | 96 | 0 | 25 | 69 |
-| X | 137 | 48 | 15 | 0 | 33 | 89 |
+| S | 50 | 14 | 14 | 0 | 0 | 36 |
+| T | 190 | 121 | 121 | 0 | 0 | 69 |
+| X | 137 | 48 | 48 | 0 | 0 | 89 |
 
 ## Reviewed deviations
 
@@ -47,187 +47,6 @@ Open and partial in-scope features, grouped by engine area. Areas are ordered by
 much applications use them; inside an area, partial features (closest to closing) come
 first, then core families (E, F) before T, S and X. Each line names the first
 mismatching probe statement, with the native PostgreSQL 18.7 response first.
-
-### Query composition: joins, subqueries, set operations, ORDER BY/FETCH/OFFSET (8)
-
-- `F404` Range variable for common column names (open). 0/1 probes match; first gap: F404.join_using_alias #4 `SELECT j.id, x, y FROM a JOIN b USING (id) AS j` head: PostgreSQL 'T:id/23/4/-1,x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'
-- `F471` Scalar subquery values (open). 0/1 probes match; first gap: F471.scalar_subquery #4 `UPDATE t SET a = (SELECT max(a) FROM t) + a` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'
-- `F641` Row and table constructors (open). 0/1 probes match; first gap: F641.row_constructors #4 `SELECT a, b FROM t WHERE (a, b) = (SELECT 1, 1)` head: PostgreSQL 'T:a/23/4/-1,b/23/4/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `F651` Catalog name qualifiers (open). 0/1 probes match; first gap: F651.catalog_qualifier #1 `INSERT INTO w4_features_probe.public.t VALUES (1)` head: PostgreSQL 'C:INSERT 0 1;Z:I', ZPM 'E:42601;Z:I'
-- `F855` Nested ORDER BY in query expression (open). 0/1 probes match; first gap: F855.nested_order_by #0 `(SELECT 2 AS x ORDER BY 1) UNION ALL (SELECT 1 ORDER BY 1)` head: PostgreSQL 'T:x/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:0A000;Z:I'
-- `F856` Nested FETCH FIRST in query expression (open). 0/1 probes match; first gap: F856.nested_fetch_first #2 `(SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS ONLY) UNION ALL (SELECT a FROM t ORDER B...` head: PostgreSQL 'T:a/23/4/-1;C:SELECT 3;Z:I', ZPM 'E:0A000;Z:I'
-- `F863` Nested OFFSET in query expression (open). 0/1 probes match; first gap: F863.nested_offset #2 `(SELECT a FROM t ORDER BY a OFFSET 3) UNION ALL (SELECT a FROM t ORDER BY a DESC OFFSET 3)` head: PostgreSQL 'T:a/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:0A000;Z:I'
-- `T133` Enhanced cycle mark values (open). 0/1 probes match; first gap: T133.cycle_marks #3 `WITH RECURSIVE w(a, b) AS (SELECT a, b FROM g WHERE a = 1 UNION ALL SELECT g.a, g.b FRO...` head: PostgreSQL 'T:a/23/4/-1,looped/16/1/-1,path/2287/-1/-1;C:SELECT 4;Z:I', ZPM 'E:0A000;Z:I'
-
-### DML and integrity constraints, MERGE, referential actions (6)
-
-- `E153` Updatable queries with subqueries (open). 0/1 probes match; first gap: E153.updatable_subquery #4 `UPDATE t SET b = 1 WHERE a IN (SELECT a FROM u)` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'
-- `F311-04` Schema definition statement: CREATE VIEW: WITH CHECK OPTION (open). 0/1 probes match; first gap: F311-04.check_option #1 `CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'
-- `F672` Retrospective CHECK constraints (open). 0/1 probes match; first gap: F672.retrospective_check #1 `INSERT INTO t VALUES (DATE '2000-01-01')` head: PostgreSQL 'C:INSERT 0 1;Z:I', ZPM 'E:0A000;Z:I'
-- `F751` View CHECK enhancements (open). 0/1 probes match; first gap: F751.view_check_enhancements #2 `CREATE VIEW v2 AS SELECT a FROM v1 WHERE a < 10 WITH LOCAL CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'
-- `F781` Self-referencing operations (open). 0/1 probes match; first gap: F781.self_reference #3 `UPDATE t SET a = a + (SELECT max(a) FROM t) WHERE a < 3` head: PostgreSQL 'C:UPDATE 2;Z:I', ZPM 'E:0A000;Z:I'
-- `T191` Referential action RESTRICT (open). 0/1 probes match; first gap: T191.restrict #8 `SELECT delete_rule, update_rule FROM information_schema.referential_constraints` head: PostgreSQL 'T:delete_rule/1043/-1/-1,update_rule/1043/-1/-1;C:SELECT 1;Z', ZPM 'E:42P01;Z:I'
-
-### DDL and schema objects: tables, views, schemas, ALTER, domains, collations (11)
-
-- `F311` Schema definition statement (partial). 2/5 probes match; first gap: F311-01.create_schema #3 `CREATE SCHEMA t2 CREATE TABLE x(a INT) CREATE VIEW y AS SELECT a FROM x` head: PostgreSQL 'C:CREATE SCHEMA;Z:I', ZPM 'E:0A000;Z:I'
-- `F033` ALTER TABLE statement: DROP COLUMN clause (open). 0/1 probes match; first gap: F033.drop_column #8 `ALTER TABLE t DROP COLUMN c CASCADE` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:2BP01;Z:I'
-- `F251` Domain support (open). 0/1 probes match; first gap: F251.domains #1 `CREATE DOMAIN code AS VARCHAR(3) NOT NULL DEFAULT 'abc'` head: PostgreSQL 'C:CREATE DOMAIN;Z:I', ZPM 'E:0A000;Z:I'
-- `F311-01` Schema definition statement: CREATE SCHEMA (open). 0/1 probes match; first gap: F311-01.create_schema #3 `CREATE SCHEMA t2 CREATE TABLE x(a INT) CREATE VIEW y AS SELECT a FROM x` head: PostgreSQL 'C:CREATE SCHEMA;Z:I', ZPM 'E:0A000;Z:I'
-- `F382` Alter column data type (open). 0/1 probes match; first gap: F382.alter_type #2 `ALTER TABLE t ALTER COLUMN a TYPE BIGINT` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'
-- `F387` ALTER TABLE statement: ALTER COLUMN clause (open). 0/1 probes match; first gap: F387.alter_column #1 `ALTER TABLE t ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN b TYPE VARCHAR(10)` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'
-- `F491` Constraint management (open). 0/1 probes match; first gap: F491.constraint_management #3 `SELECT conname, contype FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname` head: PostgreSQL 'T:conname/19/64/-1,contype/18/1/-1;C:SELECT 4;Z:I', ZPM 'T:conname/19/64/-1,contype/25/-1/-1;C:SELECT 2;Z:I'
-- `F531` Temporary tables (open). 0/1 probes match; first gap: F531.temporary_tables #1 `CREATE TEMP TABLE tc(a INT) ON COMMIT DELETE ROWS` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:42601;Z:I'
-- `F690` Collation support (open). 0/1 probes match; first gap: F690.collation #1 `CREATE TABLE t(s TEXT COLLATE "C")` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'
-- `F692` Extended collation support (open). 0/1 probes match; first gap: F692.extended_collation #0 `CREATE COLLATION mycoll (provider = libc, locale = 'C')` head: PostgreSQL 'C:CREATE COLLATION;Z:I', ZPM 'E:42601;Z:I'
-- `F711` ALTER domain (open). 0/1 probes match; first gap: F711.alter_domain #1 `CREATE TABLE t(a d)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'
-
-### Core data types, casts and literals (1)
-
-- `F421` National character (open). 0/1 probes match; first gap: F421.national_character #0 `CREATE TABLE t(a NCHAR(3), b NATIONAL CHARACTER VARYING(5), c NCHAR VARYING(4), d NATIO...` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'
-
-### Date, time, timestamp and interval (6)
-
-- `F051` Basic date and time (partial). 5/8 probes match; first gap: F051-06.current_date #0 `SELECT CURRENT_DATE = CURRENT_DATE, pg_typeof(CURRENT_DATE), CURRENT_DATE > DATE '2020-...` head: PostgreSQL 'T:?column?/16/1/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SE', ZPM 'E:0A000;Z:I'
-- `F051-06` Basic date and time: CURRENT_DATE (open). 0/1 probes match; first gap: F051-06.current_date #0 `SELECT CURRENT_DATE = CURRENT_DATE, pg_typeof(CURRENT_DATE), CURRENT_DATE > DATE '2020-...` head: PostgreSQL 'T:?column?/16/1/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SE', ZPM 'E:0A000;Z:I'
-- `F051-07` Basic date and time: LOCALTIME (open). 0/1 probes match; first gap: F051-07.localtime #0 `SELECT pg_typeof(LOCALTIME), pg_typeof(LOCALTIME(0)), LOCALTIME = LOCALTIME` head: PostgreSQL 'T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C', ZPM 'E:42703;Z:I'
-- `F051-08` Basic date and time: LOCALTIMESTAMP (open). 0/1 probes match; first gap: F051-08.localtimestamp #0 `SELECT pg_typeof(LOCALTIMESTAMP), pg_typeof(LOCALTIMESTAMP(2)), LOCALTIMESTAMP = LOCALT...` head: PostgreSQL 'T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1,?', ZPM 'E:42703;Z:I'
-- `F052` Intervals and datetime arithmetic (open). 0/1 probes match; first gap: F052.intervals #0 `SELECT INTERVAL '1 day', INTERVAL '2 hours 30 minutes', INTERVAL '1' YEAR, INTERVAL '1-...` head: PostgreSQL 'T:interval/1186/16/-1,interval/1186/16/-1,interval/1186/16/3', ZPM 'E:42601;Z:I'
-- `F411` Time zone specification (open). 0/1 probes match; first gap: F411.time_zone #1 `SELECT TIMESTAMP '2024-01-01 12:00' AT TIME ZONE 'UTC', TIMESTAMPTZ '2024-01-01 12:00+0...` head: PostgreSQL 'T:timezone/1184/8/-1,timezone/1114/8/-1,timezone/1114/8/-1;C', ZPM 'E:42601;Z:I'
-
-### Numeric functions (2)
-
-- `T621` Enhanced numeric functions (open). 0/1 probes match; first gap: T621.numeric_functions #0 `SELECT ln(1), exp(0), power(2, 10), power(2.0, 0.5), sqrt(16), floor(-1.5), ceiling(1.2...` head: PostgreSQL 'T:ln/701/8/-1,exp/701/8/-1,power/701/8/-1,power/1700/-1/-1,s', ZPM 'E:42883;Z:I'
-- `T622` Trigonometric functions (open). 0/1 probes match; first gap: T622.trig #0 `SELECT round(sin(0)::numeric, 6), round(cos(0)::numeric, 6), round(tan(pi() / 4)::numer...` head: PostgreSQL 'T:round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1', ZPM 'E:42883;Z:I'
-
-### Aggregates and grouping sets (1)
-
-- `T626` ANY_VALUE (open). 0/1 probes match; first gap: T626.any_value #2 `SELECT g, any_value(v) FROM t GROUP BY g` head: PostgreSQL 'T:g/23/4/-1,any_value/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42883;Z:I'
-
-### Transactions, savepoints, isolation and session (2)
-
-- `F761` Session management (open). 0/1 probes match; first gap: F761.session_management #10 `SET TIME ZONE INTERVAL '+02:00' HOUR TO MINUTE` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42601;Z:I'
-- `T261` Chained transactions (open). 0/1 probes match; first gap: T261.chained #3 `COMMIT AND CHAIN` head: PostgreSQL 'C:COMMIT;Z:T', ZPM 'E:0A000;Z:E'
-
-### Cursors (4)
-
-- `E121` Basic cursor support (partial). 6/9 probes match; first gap: E121-06.positioned_update #5 `UPDATE t SET b = 9 WHERE CURRENT OF c` head: PostgreSQL 'C:UPDATE 1;Z:T', ZPM 'E:42601;Z:E'
-- `E121-06` Basic cursor support: Positioned UPDATE statement (open). 0/1 probes match; first gap: E121-06.positioned_update #5 `UPDATE t SET b = 9 WHERE CURRENT OF c` head: PostgreSQL 'C:UPDATE 1;Z:T', ZPM 'E:42601;Z:E'
-- `E121-07` Basic cursor support: Positioned DELETE statement (open). 0/1 probes match; first gap: E121-07.positioned_delete #5 `DELETE FROM t WHERE CURRENT OF c` head: PostgreSQL 'C:DELETE 1;Z:T', ZPM 'E:42601;Z:E'
-- `E121-08` Basic cursor support: CLOSE statement (open). 0/1 probes match; first gap: E121-08.close #9 `SELECT count(*) FROM pg_cursors` head: PostgreSQL 'T:count/20/8/-1;C:SELECT 1;Z:T', ZPM 'E:42P01;Z:E'
-
-### Triggers (2)
-
-- `T212` Enhanced trigger capability (open). 0/1 probes match; first gap: T212.statement_triggers #3 `CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS newrows FOR EACH STATEMENT...` head: PostgreSQL 'C:CREATE TRIGGER;Z:I', ZPM 'E:0A000;Z:I'
-- `T217` TRIGGER privilege (open). 0/1 probes match; first gap: T217.trigger_privilege #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-
-### Routines: functions, procedures, PL/pgSQL, overloading (5)
-
-- `T323` Explicit security for external routines (open). 0/1 probes match; first gap: T323.external_security #9 `SELECT routine_name, security_type FROM information_schema.routines WHERE routine_name ...` head: PostgreSQL 'T:routine_name/19/64/-1,security_type/1043/-1/-1;C:SELECT 2;', ZPM 'E:42P01;Z:I'
-- `T651` SQL-schema statements in SQL routines (open). 0/1 probes match; first gap: T651.schema_statements_sql_routines #1 `SELECT mk()` head: PostgreSQL 'T:mk/2278/4/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'
-- `T653` SQL-schema statements in external routines (open). 0/1 probes match; first gap: T653.schema_statements_external #0 `CREATE FUNCTION mk(n TEXT) RETURNS VOID LANGUAGE plpgsql AS $$BEGIN EXECUTE 'CREATE TAB...` head: PostgreSQL 'C:CREATE FUNCTION;Z:I', ZPM 'E:42601;Z:I'
-- `S071` SQL paths in function and type name resolution (open). 0/1 probes match; first gap: S071.sql_paths #7 `SELECT CAST(1 AS d), pg_typeof(CAST(1 AS d))` head: PostgreSQL 'T:d/23/4/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'
-- `S211` User-defined cast functions (open). 0/1 probes match; first gap: S211.user_cast #1 `CREATE FUNCTION pt_text(p pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT p.x \|\| ':' \|\| p.y$$` head: PostgreSQL 'C:CREATE FUNCTION;Z:I', ZPM 'E:42601;Z:I'
-
-### Privileges and roles (13)
-
-- `E081` Basic Privileges (partial). 5/10 probes match; first gap: E081-05.update_column_priv #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `E081-05` Basic Privileges: UPDATE privilege at the column level (open). 0/1 probes match; first gap: E081-05.update_column_priv #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `E081-06` Basic Privileges: REFERENCES privilege at the table level (open). 0/1 probes match; first gap: E081-06.references_priv #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `E081-07` Basic Privileges: REFERENCES privilege at the column level (open). 0/1 probes match; first gap: E081-07.references_column_priv #1 `GRANT CREATE ON SCHEMA public TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `E081-08` Basic Privileges: WITH GRANT OPTION (open). 0/1 probes match; first gap: E081-08.grant_option #10 `GRANT SELECT ON t TO w4f_a` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:42501;Z:I'
-- `E081-09` Basic Privileges: USAGE privilege (open). 0/1 probes match; first gap: E081-09.usage_priv #12 `GRANT USAGE ON DOMAIN d TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `F034` Extended REVOKE statement (open). 0/1 probes match; first gap: F034.extended_revoke #9 `GRANT UPDATE (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `F035` REVOKE with CASCADE (open). 0/1 probes match; first gap: F035.revoke_cascade #7 `REVOKE SELECT ON t FROM w4f_a` head: PostgreSQL 'E:2BP01;Z:I', ZPM 'C:REVOKE;Z:I'
-- `F037` REVOKE statement: GRANT OPTION FOR clause (open). 0/1 probes match; first gap: F037.grant_option_for #7 `GRANT SELECT ON t TO w4f_b` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:42501;Z:I'
-- `F311-05` Schema definition statement: GRANT statement (open). 0/1 probes match; first gap: F311-05.schema_grant #4 `GRANT SELECT ON ALL TABLES IN SCHEMA s TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `F731` INSERT column privileges (open). 0/1 probes match; first gap: F731.insert_column_privileges #2 `GRANT INSERT (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `T281` SELECT privilege with column granularity (open). 0/1 probes match; first gap: T281.column_select_privilege #3 `GRANT SELECT (a) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `T332` Extended roles (open). 0/1 probes match; first gap: T332.extended_roles #16 `SELECT count(*) FROM t` head: PostgreSQL 'T:count/20/8/-1;C:SELECT 1;Z:I', ZPM 'E:42501;Z:I'
-
-### information_schema and catalog views (18)
-
-- `F021` Basic information schema (open). 0/7 probes match; first gap: F021-01.columns #1 `SELECT column_name, ordinal_position, is_nullable, data_type, character_maximum_length,...` head: PostgreSQL 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/', ZPM 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/'
-- `F021-01` Basic information schema: COLUMNS view (open). 0/2 probes match; first gap: F021-01.columns #1 `SELECT column_name, ordinal_position, is_nullable, data_type, character_maximum_length,...` head: PostgreSQL 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/', ZPM 'T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/'
-- `F021-02` Basic information schema: TABLES view (open). 0/1 probes match; first gap: F021-02.tables #2 `SELECT table_catalog = current_database(), table_schema, table_name, table_type, is_ins...` head: PostgreSQL 'T:?column?/16/1/-1,table_schema/19/64/-1,table_name/19/64/-1', ZPM 'E:42703;Z:I'
-- `F021-03` Basic information schema: VIEWS view (open). 0/1 probes match; first gap: F021-03.views #1 `CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION` head: PostgreSQL 'C:CREATE VIEW;Z:I', ZPM 'E:0A000;Z:I'
-- `F021-04` Basic information schema: TABLE_CONSTRAINTS view (open). 0/1 probes match; first gap: F021-04.table_constraints #2 `SELECT table_name, constraint_type, is_deferrable, initially_deferred FROM information_...` head: PostgreSQL 'T:table_name/19/64/-1,constraint_type/1043/-1/-1,is_deferrab', ZPM 'E:42703;Z:I'
-- `F021-05` Basic information schema: REFERENTIAL_CONSTRAINTS view (open). 0/1 probes match; first gap: F021-05.referential_constraints #2 `SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule ...` head: PostgreSQL 'T:constraint_name/19/64/-1,unique_constraint_name/19/64/-1,m', ZPM 'E:42P01;Z:I'
-- `F021-06` Basic information schema: CHECK_CONSTRAINTS view (open). 0/1 probes match; first gap: F021-06.check_constraints #1 `SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE co...` head: PostgreSQL 'T:constraint_name/19/64/-1,check_clause/1043/-1/-1;C:SELECT ', ZPM 'E:42P01;Z:I'
-- `F231` Privilege tables (open). 0/1 probes match; first gap: F231.privilege_tables #3 `GRANT UPDATE (b) ON t TO w4f_r` head: PostgreSQL 'C:GRANT;Z:I', ZPM 'E:0A000;Z:I'
-- `F341` Usage tables (open). 0/1 probes match; first gap: F341.usage_tables #1 `CREATE TABLE p(id INT PRIMARY KEY, x d)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'
-- `F501` Features and conformance views (open). 0/2 probes match; first gap: F501-01.sql_features #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 7;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'
-- `F501-01` Features and conformance views: SQL_FEATURES view (open). 0/1 probes match; first gap: F501-01.sql_features #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 7;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'
-- `F501-02` Features and conformance views: SQL_SIZING view (open). 0/1 probes match; first gap: F501-02.sql_sizing #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 4;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'
-- `F502` Enhanced documentation tables (open). 0/1 probes match; first gap: F502.documentation_tables #0 `SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_sc...` head: PostgreSQL 'T:column_name/19/64/-1;C:SELECT 5;Z:I', ZPM 'T:column_name/19/64/-1;C:SELECT 0;Z:I'
-- `F762` CURRENT_CATALOG (open). 0/1 probes match; first gap: F762.current_catalog #0 `SELECT CURRENT_CATALOG, current_database() = CURRENT_CATALOG, pg_typeof(CURRENT_CATALOG)` head: PostgreSQL 'T:current_catalog/19/64/-1,?column?/16/1/-1,pg_typeof/2206/4', ZPM 'E:42703;Z:I'
-- `F763` CURRENT_SCHEMA (open). 0/1 probes match; first gap: F763.current_schema #0 `SELECT CURRENT_SCHEMA, current_schema(), pg_typeof(CURRENT_SCHEMA)` head: PostgreSQL 'T:current_schema/19/64/-1,current_schema/19/64/-1,pg_typeof/', ZPM 'E:42703;Z:I'
-- `F869` SQL implementation info population (open). 0/1 probes match; first gap: F869.implementation_info #0 `SELECT implementation_info_name FROM information_schema.sql_implementation_info WHERE i...` head: PostgreSQL 'T:implementation_info_name/1043/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42P01;Z:I'
-- `T321-06` Basic SQL-invoked routines: ROUTINES view (open). 0/1 probes match; first gap: T321-06.routines_view #2 `SELECT routine_name, routine_type, data_type, external_language FROM information_schema...` head: PostgreSQL 'T:routine_name/19/64/-1,routine_type/1043/-1/-1,data_type/10', ZPM 'E:42P01;Z:I'
-- `T321-07` Basic SQL-invoked routines: PARAMETERS view (open). 0/1 probes match; first gap: T321-07.parameters_view #1 `SELECT ordinal_position, parameter_mode, parameter_name, data_type FROM information_sch...` head: PostgreSQL 'T:ordinal_position/23/4/-1,parameter_mode/1043/-1/-1,paramet', ZPM 'E:42P01;Z:I'
-
-### Arrays and user-defined type arrays (1)
-
-- `S092` Arrays of user-defined types (open). 0/1 probes match; first gap: S092.arrays_udt #2 `CREATE TABLE t(a pos[], m mood[])` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:0A000;Z:I'
-
-### SQL/JSON (8)
-
-- `T827` JSON_TABLE: sibling NESTED COLUMNS clauses (open). 0/1 probes match; first gap: T827.json_table_nested #0 `SELECT * FROM JSON_TABLE(jsonb '{"a": [1, 2], "b": ["x"]}', '$' COLUMNS (NESTED PATH '$...` head: PostgreSQL 'T:a/23/4/-1,b/25/-1/-1;C:SELECT 3;Z:I', ZPM 'E:0A000;Z:I'
-- `T867` SQL/JSON item method: date() (open). 0/1 probes match; first gap: T867.date_method #0 `SELECT jsonb_path_query_first('"2024-02-29"', '$.date()'), jsonb_path_query_first('"202...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T873` SQL/JSON item method: time() (open). 0/1 probes match; first gap: T873.time_method #0 `SELECT jsonb_path_query_first('"10:20:30"', '$.time()'), jsonb_path_query_first('"10:20...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T874` SQL/JSON item method: time_tz() (open). 0/1 probes match; first gap: T874.time_tz_method #0 `SELECT jsonb_path_query_first('"10:20:30+02"', '$.time_tz()'), jsonb_path_query_first('...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T875` SQL/JSON item method: time precision (open). 0/1 probes match; first gap: T875.time_precision #0 `SELECT jsonb_path_query_first('"10:20:30.123456"', '$.time(2)'), jsonb_path_query_first...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T876` SQL/JSON item method: timestamp() (open). 0/1 probes match; first gap: T876.timestamp_method #0 `SELECT jsonb_path_query_first('"2024-01-02 03:04:05"', '$.timestamp()'), jsonb_path_que...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T877` SQL/JSON item method: timestamp_tz() (open). 0/1 probes match; first gap: T877.timestamp_tz_method #0 `SELECT jsonb_path_query_first('"2024-01-02 03:04:05+00"', '$.timestamp_tz()'), jsonb_pa...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-- `T878` SQL/JSON item method: timestamp precision (open). 0/1 probes match; first gap: T878.timestamp_precision #0 `SELECT jsonb_path_query_first('"2024-01-02 03:04:05.6789"', '$.timestamp(1)'), jsonb_pa...` head: PostgreSQL 'T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3', ZPM 'E:0A000;Z:I'
-
-### SQL/XML (33)
-
-- `X014` Attributes of XML type (open). 0/1 probes match; first gap: X014.xml_attributes #1 `SELECT (ROW(1, '<p/>')::doc).body` head: PostgreSQL 'T:body/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'
-- `X016` Persistent XML values (open). 0/1 probes match; first gap: X016.persistent_xml #3 `SELECT xpath('/root/a/text()', x) FROM t` head: PostgreSQL 'T:xpath/143/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X034` XMLAgg (open). 0/1 probes match; first gap: X034.xmlagg #3 `SELECT XMLAGG(XMLELEMENT(NAME v, v)) FROM t WHERE false` head: PostgreSQL 'T:xmlagg/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42803;Z:I'
-- `X040` Basic table mapping (open). 0/1 probes match; first gap: X040.table_mapping #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X041` Basic table mapping: null absent (open). 0/1 probes match; first gap: X041.table_mapping_null_absent #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X042` Basic table mapping: null as nil (open). 0/1 probes match; first gap: X042.table_mapping_null_nil #2 `SELECT table_to_xml('t', true, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X043` Basic table mapping: table as forest (open). 0/1 probes match; first gap: X043.table_mapping_forest #2 `SELECT table_to_xml('t', false, true, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X044` Basic table mapping: table as element (open). 0/1 probes match; first gap: X044.table_mapping_element #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X045` Basic table mapping: with target namespace (open). 0/1 probes match; first gap: X045.table_mapping_namespace #2 `SELECT table_to_xml('t', false, false, 'urn:example')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X046` Basic table mapping: data mapping (open). 0/1 probes match; first gap: X046.table_mapping_data #2 `SELECT table_to_xml('t', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X047` Basic table mapping: metadata mapping (open). 0/1 probes match; first gap: X047.table_mapping_metadata #1 `SELECT table_to_xmlschema('t', false, false, '')` head: PostgreSQL 'T:table_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X048` Basic table mapping: base64 encoding of binary strings (open). 0/1 probes match; first gap: X048.table_mapping_base64 #2 `SET xmlbinary = base64` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'
-- `X049` Basic table mapping: hex encoding of binary strings (open). 0/1 probes match; first gap: X049.table_mapping_hex #2 `SET xmlbinary = hex` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'
-- `X050` Advanced table mapping (open). 0/1 probes match; first gap: X050.advanced_mapping #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X051` Advanced table mapping: null absent (open). 0/1 probes match; first gap: X051.advanced_null_absent #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X052` Advanced table mapping: null as nil (open). 0/1 probes match; first gap: X052.advanced_null_nil #3 `SELECT schema_to_xml('s', true, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X053` Advanced table mapping: table as forest (open). 0/1 probes match; first gap: X053.advanced_forest #3 `SELECT schema_to_xml('s', false, true, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X054` Advanced table mapping: table as element (open). 0/1 probes match; first gap: X054.advanced_element #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X055` Advanced table mapping: with target namespace (open). 0/1 probes match; first gap: X055.advanced_namespace #2 `SELECT schema_to_xml('s', false, false, 'urn:x')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X056` Advanced table mapping: data mapping (open). 0/1 probes match; first gap: X056.advanced_data #3 `SELECT schema_to_xml('s', false, false, '')` head: PostgreSQL 'T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X057` Advanced table mapping: metadata mapping (open). 0/1 probes match; first gap: X057.advanced_metadata #2 `SELECT schema_to_xmlschema('s', false, false, '')` head: PostgreSQL 'T:schema_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X058` Advanced table mapping: base64 encoding of binary strings (open). 0/1 probes match; first gap: X058.advanced_base64 #3 `SET xmlbinary = base64` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'
-- `X059` Advanced table mapping: hex encoding of binary strings (open). 0/1 probes match; first gap: X059.advanced_hex #3 `SET xmlbinary = hex` head: PostgreSQL 'C:SET;Z:I', ZPM 'E:42704;Z:I'
-- `X069` XMLSerialize: INDENT (open). 0/1 probes match; first gap: X069.xmlserialize_indent #0 `SELECT XMLSERIALIZE(DOCUMENT '<a><b>1</b></a>' AS TEXT INDENT), XMLSERIALIZE(CONTENT '<...` head: PostgreSQL 'T:xmlserialize/25/-1/-1,xmlserialize/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:0A000;Z:I'
-- `X090` XML document predicate (open). 0/1 probes match; first gap: X090.document_predicate #0 `SELECT '<a/>'::xml IS DOCUMENT, 'x<a/>'::xml IS DOCUMENT, '<a/>'::xml IS NOT DOCUMENT, ...` head: PostgreSQL 'T:?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1,?column', ZPM 'E:42601;Z:I'
-- `X121` XML parameters in external routines (open). 0/1 probes match; first gap: X121.xml_params_external #1 `SELECT root_name('<abc/>')` head: PostgreSQL 'T:root_name/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X221` XML passing mechanism BY VALUE (open). 0/1 probes match; first gap: X221.passing_by_value #0 `SELECT * FROM XMLTABLE('/r/i' PASSING BY VALUE '<r><i>1</i><i>2</i></r>' COLUMNS v INT ...` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'
-- `X301` XMLTable: derived column list option (open). 0/1 probes match; first gap: X301.xmltable_columns #0 `SELECT * FROM XMLTABLE('/rows/row' PASSING '<rows><row a="1"><b>x</b></row><row a="2"><...` head: PostgreSQL 'T:a/23/4/-1,b/25/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'
-- `X302` XMLTable: ordinality column option (open). 0/1 probes match; first gap: X302.xmltable_ordinality #0 `SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i>p</i><i>q</i></r>' COLUMNS n FOR ORDINALIT...` head: PostgreSQL 'T:n/23/4/-1,v/25/-1/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'
-- `X303` XMLTable: column default option (open). 0/1 probes match; first gap: X303.xmltable_default #0 `SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i v="1"/><i/></r>' COLUMNS v INT PATH '@v' D...` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 2;Z:I', ZPM 'E:42601;Z:I'
-- `X304` XMLTable: passing a context item (open). 0/1 probes match; first gap: X304.xmltable_context #0 `SELECT * FROM XMLTABLE('i' PASSING '<i>9</i>' COLUMNS v INT PATH '.')` head: PostgreSQL 'T:v/23/4/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'
-- `X400` Name and identifier mapping (open). 0/1 probes match; first gap: X400.name_mapping #2 `SELECT table_to_xml('"a b"', false, false, '')` head: PostgreSQL 'T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42883;Z:I'
-- `X410` Alter column data type: XML type (open). 0/1 probes match; first gap: X410.alter_xml_type #2 `ALTER TABLE t ALTER COLUMN x TYPE XML USING x::xml` head: PostgreSQL 'C:ALTER TABLE;Z:I', ZPM 'E:0A000;Z:I'
-
-### Lexical: identifiers, comments, literals (5)
-
-- `F271` Compound character literals (open). 0/1 probes match; first gap: F271.compound_literals #0 `SELECT 'abc' 'def' AS x, 'a' 'b' 'c' AS y` head: PostgreSQL 'T:x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I', ZPM 'E:42601;Z:I'
-- `F391` Long identifiers (open). 0/1 probes match; first gap: F391.long_identifiers #0 `CREATE TABLE abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk(c123456789...` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:54000;Z:I'
-- `F392` Unicode escapes in identifiers (open). 0/1 probes match; first gap: F392.unicode_identifiers #0 `CREATE TABLE U&"d\0061t\+000061"(U&"\00e9" INT)` head: PostgreSQL 'C:CREATE TABLE;Z:I', ZPM 'E:42601;Z:I'
-- `T661` Non-decimal integer literals (open). 0/1 probes match; first gap: T661.non_decimal_literals #0 `SELECT 0x1F, 0o17, 0b101, 0XFF, -0x10, pg_typeof(0x7FFFFFFF), pg_typeof(0x80000000)` head: PostgreSQL 'T:?column?/23/4/-1,?column?/23/4/-1,?column?/23/4/-1,?column', ZPM 'E:42601;Z:I'
-- `T662` Underscores in numeric literals (open). 0/1 probes match; first gap: T662.underscores #0 `SELECT 1_000_000, 0x_FF, 1_000.000_1, 1_2e1_0` head: PostgreSQL 'T:?column?/23/4/-1,?column?/23/4/-1,?column?/1700/-1/-1,?col', ZPM 'E:42601;Z:I'
-
-### Language bindings (1)
-
-- `B128` Routine language SQL (open). 0/1 probes match; first gap: B128.routine_language_sql #4 `SELECT routine_name, routine_body FROM information_schema.routines WHERE routine_schema...` head: PostgreSQL 'T:routine_name/19/64/-1,routine_body/1043/-1/-1;C:SELECT 3;Z', ZPM 'E:42P01;Z:I'
 
 ## Reproducing
 

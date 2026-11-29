@@ -24,7 +24,11 @@ fn check(ok:bool) !void { assertions+=1; if(!ok) return error.RuntimeWorkspaceCo
 pub fn main(init:std.process.Init) !void {
     try result.bindMemory(&result_bytes,32);
     try check(@sizeOf(DB)==@sizeOf(Large));
-    try check(@sizeOf(DB)<1024*1024);
+    // The image stays near 1 MiB with tables, workspace and results bound
+    // at run time. About 100 KiB of it is the embedded session state
+    // (64 KiB of shared PREPARE text and 64 prepared statements, LIM-21);
+    // binding those per session at run time is open (docs/SQL_CAPACITY.md).
+    try check(@sizeOf(DB)<1088*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
     try check(asymmetric_bytes<bytes);

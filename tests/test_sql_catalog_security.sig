@@ -373,7 +373,8 @@ fn namespacesAndExtensions() !void {
     try rejects("CREATE EXTENSION plpgsql", error.DuplicateObject, "SELECT COUNT(*) FROM pg_extension", "1");
     const noop = try replicate("CREATE EXTENSION IF NOT EXISTS plpgsql");
     try check(noop.command == .create_extension);
-    try rejects("CREATE EXTENSION pg_trgm", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
+    // pg_trgm, uuid-ossp and pgcrypto are installable since the functions lane (B12 wave 7).
+    try rejects("CREATE EXTENSION hstore", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
     try rejects("DROP EXTENSION plpgsql", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
     try rejects("COMMENT ON EXTENSION plpgsql IS 'x'", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_description", "0");
     try sameState();
@@ -1434,8 +1435,10 @@ fn capacities() !void {
     try smallFails("CREATE ROLE c IN ROLE a", error.TableCapacity);
     try small.execute("CREATE ROLE c", &result);
     try same(try queryOn(&small, "SELECT rolname FROM pg_roles WHERE oid = 10 OR oid >= 16384 ORDER BY oid"), "ramsql;a;c");
-    // Lists in one statement: eight names.
-    try smallFails("DROP ROLE IF EXISTS n1, n2, n3, n4, n5, n6, n7, n8, n9", error.ProgramLimitExceeded);
+    // Lists in one statement: Config.drop_list_items (64) names since the
+    // multi-object DROP of B12 wave 7 (ddl-compat); one more is 54001.
+    try small.execute("DROP ROLE IF EXISTS n1, n2, n3, n4, n5, n6, n7, n8, n9", &result);
+    try smallFails("DROP ROLE IF EXISTS n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18, n19, n20, n21, n22, n23, n24, n25, n26, n27, n28, n29, n30, n31, n32, n33, n34, n35, n36, n37, n38, n39, n40, n41, n42, n43, n44, n45, n46, n47, n48, n49, n50, n51, n52, n53, n54, n55, n56, n57, n58, n59, n60, n61, n62, n63, n64, n65", error.StatementTooComplex);
 }
 
 /// PostgreSQL exposes tables and columns according to distinct sets of

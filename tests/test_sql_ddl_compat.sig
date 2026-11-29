@@ -395,6 +395,13 @@ fn monitoring() !void {
         "4242|ramsql|psql|10.1.2.3|51000|active|SELECT * FROM pg_stat_activity;4343|ramsql|worker|10.1.2.4|51001|idle in transaction|UPDATE jobs SET pri = 1");
     try expect("SELECT pg_cancel_backend(4343), pg_terminate_backend(4242), pg_cancel_backend(7)", "t|t|f");
     try check(server.signalled.? == 4242 and server.signal_kind.? == .terminate);
+    // Canceling the calling backend cancels this very statement (57014), as
+    // native: the server's signal would arrive after the statement ended.
+    const own_pid = db.default_session_state.pid;
+    db.default_session_state.pid = 4242;
+    try fails("SELECT pg_cancel_backend(pg_backend_pid())", error.QueryCanceled, "canceling statement due to user request");
+    db.default_session_state.pid = own_pid;
+    try check(server.signalled.? == 4242 and server.signal_kind.? == .terminate);
     try expect("SELECT numbackends FROM pg_stat_database WHERE datname = 'postgres'", "2");
     // Another role sees its own session and not the superuser's details;
     // signalling a superuser's backend is refused.
@@ -527,6 +534,10 @@ fn dropLists() !void {
     try expect("SELECT count(*) FROM dp", "0");
     try exec("DROP TABLE IF EXISTS nosuch, dx");
     try fails("DROP TABLE dx", error.TableNotFound, null);
+    // An object named twice (case-folded) is dropped once, as native.
+    try exec("CREATE TABLE dd1 (id INT)");
+    try exec("DROP TABLE dd1, DD1, dd1");
+    try fails("DROP TABLE dd1", error.TableNotFound, null);
     try exec("CREATE FUNCTION g1() RETURNS INT LANGUAGE sql AS 'SELECT 1'");
     try exec("CREATE FUNCTION g2(INT) RETURNS INT LANGUAGE sql AS 'SELECT 1'");
     try exec("DROP FUNCTION g1(), g2(INT)");

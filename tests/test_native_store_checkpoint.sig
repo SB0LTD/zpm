@@ -444,8 +444,14 @@ pub fn main() !void {
     var corrupt_trailer = trailer;
     corrupt_trailer[0] ^= 1;
     try wal.file.appendAll(&corrupt_trailer);
+    // A damaged record that a complete frame follows stays fatal and leaves
+    // the file unchanged. A damaged final record alone is a torn tail that
+    // recovery discards (B12 wave 7, server lane, RB-17; contract-durable_log).
+    // The follower is a change record: the kind the suffix replay accepts.
+    try wal.append(change_kind, &[_]u8{ 1, 2, 3, 4 });
     try wal.file.sync();
     try refuses(&recovery, &wal.file, &image, marker, error.CorruptLogRecord);
+    wal.sequence -= 1;
     try wal.file.truncate(trailer_offset);
     try wal.file.appendAll(&trailer);
     // The last committed frame has a partial successor after the crash.

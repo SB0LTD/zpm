@@ -1977,8 +1977,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             // analysed them (never executes or locks).
                             self.result.column_count = 0;
                             self.result.row_count = 0;
+                            // The heap's free tail holds the types while
+                            // binding (compaction may move `s`: read it after).
+                            if (!self.heapEnsure(s.count)) return self.capacityError(.heap);
                             const source = self.statementSource(s);
-                            if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), &self.result);
+                            if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), self.heapTail()[0..s.count], &self.result);
                             if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
                         } else if (!nulls_fit) {
                             return self.capacityError(.heap);
@@ -2775,12 +2778,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (unknown) try self.releaseResult(db);
             const oid_at = std.mem.alignForward(usize, source.len, 4);
             const need = oid_at + total * 4;
-            if (!self.heapEnsure(need)) return self.capacityError(.heap);
+            // Inference keeps one type byte per parameter after the block,
+            // in the free tail (never committed).
+            if (!self.heapEnsure(need + if (unknown) total else 0)) return self.capacityError(.heap);
             const tail = self.heapTail();
             @memcpy(tail[0..source.len], source);
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
-            if (unknown) try self.inferParameters(db, tail[0..source.len], oids);
+            if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
             next.hash = nameHash(name);
             next.block = self.heapCommit(need, .statement, self.statementIndex(slot));
             next.len = @intCast(source.len);
@@ -2794,9 +2799,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Parse analysis of `$n` without a client type (U-02): the
         /// engine's binder gives each the type its context implies; what
         /// stays untyped is text, as an unknown-type output is.
-        fn inferParameters(self: *Self, db: *DB, source: []const u8, oids: []u32) !void {
+        fn inferParameters(self: *Self, db: *DB, source: []const u8, oids: []u32, scratch: []u8) !void {
             if (comptime @hasDecl(DB, "describeParameters")) {
-                if (!utilityStatement(source)) try db.describeParameters(source, oids, &self.result);
+                if (!utilityStatement(source)) try db.describeParameters(source, oids, scratch, &self.result);
             }
             for (oids) |*oid| if (oid.* == 0) {
                 oid.* = 25;

@@ -447,6 +447,35 @@ fn checkpointImage() !void {
     try check(restored.valueHeapStats().used_blocks == 3, @src());
 }
 
+var reader: DB.ReadContext = .{};
+var reader_scratch: [1 << 20]u8 align(16) = undefined;
+var reader_result: DB.Result = .{};
+var reader_values: [1 << 20]u8 = undefined;
+
+/// Detached reads (ReadContext) build computed out-of-line values in their
+/// own statement value region once bound, as statements do (B12 wave 7
+/// integration); stored values read back through the database's heap.
+fn detachedReads() !void {
+    try run(&db, "CREATE TABLE dr (id INT PRIMARY KEY, t TEXT)");
+    try run(&db, "INSERT INTO dr VALUES (1, repeat('d', 1000))");
+    reader_result.bindValueMemory(&reader_values);
+    try reader.prepare(&db, "SELECT length(t) FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    try check(reader_result.row_count == 1 and reader_result.rows[0].cells[0].integer == 1000, @src());
+    reader.bindValueMemory(&reader_scratch, 1 << 20);
+    try reader.prepare(&db, "SELECT length(t || 'a'), upper(t) = repeat('D', 1000) FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    try check(reader_result.rows[0].cells[0].integer == 1001 and reader_result.rows[0].cells[1].boolean, @src());
+    try reader.prepare(&db, "SELECT t || 'a' FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    const long = try text(&reader_result.rows[0].cells[0]);
+    try check(long.len == 1001 and long[1000] == 'a', @src());
+    // A second run reuses the region from its start.
+    try reader.run(&reader_result);
+    try check((try text(&reader_result.rows[0].cells[0])).len == 1001, @src());
+    try run(&db, "DROP TABLE dr");
+}
+
 pub fn main() !void {
     try heapUnits();
     try unboundDatabase();
@@ -462,5 +491,6 @@ pub fn main() !void {
     try changeRecords();
     try copiesAndResults();
     try checkpointImage();
+    try detachedReads();
     std.debug.print("value-heap contract: {d} assertions passed\n", .{assertions});
 }
