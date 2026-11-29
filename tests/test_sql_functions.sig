@@ -642,6 +642,36 @@ fn ftsRanking() void {
     report("fts-ranking",before);
 }
 
+// ---- U-30: tsvector and tsquery comparison operators ----------------------
+
+fn ftsOrder() void {
+    const before=begin("fts-order");
+    // tsquery_cmp ignores operand weights and prefix marks.
+    row("SELECT 'a:A'::tsquery = 'a'::tsquery, 'a:*'::tsquery = 'a'::tsquery, 'a & b'::tsquery = 'b & a'::tsquery, 'a & b'::tsquery < 'a | b'::tsquery, 'a <-> b'::tsquery < 'a <2> b'::tsquery",
+        &.{"t","t","f","f","f"});
+    row("SELECT 'a'::tsquery < 'b'::tsquery, 'b'::tsquery < 'a'::tsquery, 'aa'::tsquery < 'b'::tsquery, 'a'::tsquery < 'a & b'::tsquery, '!a'::tsquery < 'a'::tsquery, ''::tsquery < 'a'::tsquery",
+        &.{"t","f","f","t","f","t"});
+    row("SELECT 'a <-> b'::tsquery > 'a <2> b'::tsquery, '!a'::tsquery < '!b'::tsquery, 'a & !b'::tsquery < '!a & b'::tsquery",&.{"t","t","t"});
+    rows("SELECT x FROM (VALUES ('b'::tsquery), ('a & b'), ('a | b'), ('a <-> b'), ('!a'), ('zz'), ('a'), ('ab'), ('a <2> b'), ('b <-> a'), ('!b'), ('a & !b'), ('fat:* & rat:AB')) v(x) ORDER BY x",
+        &.{"'a'","'b'","'zz'","'ab'","!'a'","!'b'","'b' <-> 'a'","'a' <2> 'b'","'a' <-> 'b'","'a' | 'b'","'a' & 'b'","'fat':* & 'rat':AB","'a' & !'b'"});
+    rows("SELECT count(*) FROM (VALUES ('a:A'::tsquery), ('a'), ('a:*'), ('b')) v(x) GROUP BY x ORDER BY 1",&.{"1","3"});
+    value("SELECT count(DISTINCT x) FROM (VALUES ('a:A'::tsquery), ('a'), ('a:*'), ('b')) v(x)",20,"2");
+    // tsvector_cmp: stored size, lexeme count, then entries.
+    row("SELECT 'a'::tsvector < 'b'::tsvector, 'b'::tsvector < 'a'::tsvector, 'a:1'::tsvector < 'a'::tsvector, 'a:1'::tsvector < 'a:2'::tsvector, 'a:1A'::tsvector < 'a:1'::tsvector, 'a b'::tsvector < 'abc'::tsvector, 'ab'::tsvector < 'b c'::tsvector, 'a:1,2'::tsvector < 'a:1'::tsvector",
+        &.{"t","f","f","f","t","f","t","f"});
+    row("SELECT 'a'::tsvector = 'a'::tsvector, 'a:1'::tsvector <> 'a'::tsvector, 'a:1A'::tsvector >= 'a:1'::tsvector, 'a b'::tsvector <= 'b a'::tsvector",&.{"t","t","f","t"});
+    row("SELECT 'it''s:1 b\\\\c'::tsvector < 'it''s:2 b\\\\c'::tsvector, 'x:5,6,7'::tsvector > 'x:5,6,8'::tsvector, 'x:5,6,7'::tsvector > 'x:5,6,7B'::tsvector",&.{"f","t","t"});
+    rows("SELECT x FROM (VALUES ('b'::tsvector), ('a b'), ('a:1'), ('a:2'), ('a:1A'), ('a'), ('zz'), ('a:1,3'), ('ab:1'), ('')) v(x) ORDER BY x",
+        &.{"","'a'","'b'","'zz'","'a':2","'a':1A","'a':1","'ab':1","'a' 'b'","'a':1,3"});
+    rows("SELECT x FROM (VALUES ('b c'::tsvector), ('abc'), ('a:3 b'), ('a b:3'), ('ab:1,2'), ('c:1 d:1')) v(x) ORDER BY x",
+        &.{"'abc'","'b' 'c'","'ab':1,2","'a' 'b':3","'a':3 'b'","'c':1 'd':1"});
+    value("SELECT count(DISTINCT x) FROM (VALUES ('a:1'::tsvector), ('a:1'), ('a:1A'), ('a')) v(x)",20,"3");
+    // Only same-type operators exist (42883).
+    rejects("SELECT 'a'::tsvector = 'a'::tsquery",error.UndefinedFunction,null);
+    rejects("SELECT 'a'::tsvector < 'a'::text",error.UndefinedFunction,null);
+    report("fts-order",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -653,6 +683,7 @@ pub fn main(init:std.process.Init) !void {
     indexKinds();
     extensionsSection();
     ftsRanking();
+    ftsOrder();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

@@ -86,24 +86,8 @@ const Word = struct {
     }
 };
 
-/// PostgreSQL's legacy CRC-32 (pg_crc.h COMP_LEGACY_CRC32): the reflected
-/// CRC-32 table applied in the non-reflected direction.
-const crc_table = blk: {
-    @setEvalBranchQuota(10000);
-    var table: [256]u32 = undefined;
-    for (&table, 0..) |*slot, index| {
-        var c: u32 = index;
-        for (0..8) |_| c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
-        slot.* = c;
-    }
-    break :blk table;
-};
-
-fn legacyCrc(bytes: []const u8) u32 {
-    var crc: u32 = 0xFFFFFFFF;
-    for (bytes) |byte| crc = crc_table[@as(u8, @truncate(crc >> 24)) ^ byte] ^ (crc << 8);
-    return crc ^ 0xFFFFFFFF;
-}
+/// PostgreSQL's legacy CRC-32 (legacy_crc.sig).
+const legacyCrc = @import("legacy_crc.sig").legacyCrc32;
 
 fn addTrigram(out: []Trigram, count: *usize, bytes: []const u8) Error!void {
     if (count.* == out.len) return error.ProgramLimitExceeded;

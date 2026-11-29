@@ -630,8 +630,10 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // ordinary comparison operators here.
     if (a == .point or b == .point or a == .box or b == .box) return null;
     if (a == .void or b == .void) return null;
-    // xml and jsonpath have no comparison operators; tsvector/tsquery have none here.
-    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
+    // xml and jsonpath have no comparison operators; tsvector and tsquery
+    // compare only with their own type.
+    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
         return if (characterType(other)) .text else null;

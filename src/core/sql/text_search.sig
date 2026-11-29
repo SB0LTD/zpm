@@ -28,6 +28,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const snowball_english = @import("snowball_english.sig");
 const unicode_case = @import("unicode_case.sig");
+const legacy_crc = @import("legacy_crc.sig");
 const functions_string = @import("functions_string.sig");
 const Error = types.Error;
 
@@ -1095,6 +1096,186 @@ const max_word = 2047;
 const max_position = 16383;
 const max_positions_per_lexeme = 256;
 
+// ---- tsvector ordering (B11 wave 7, functions lane; U-30) ---------------
+//
+// silly_cmp_tsvector over canonical texts: the stored size first (header,
+// one WordEntry per lexeme, lexeme bytes, a 2-aligned position count and
+// the positions), then the lexeme count, then entry by entry: one with
+// positions first, the lexeme (tsCompareString), more positions first,
+// then each position (higher first) and weight (higher first).
+
+const VectorItem = struct { raw: []const u8 = "", len: usize = 0, positions: []const u8 = "", count: usize = 0 };
+
+/// The entries of a canonical tsvector text, in order.
+const VectorCursor = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *VectorCursor) ?VectorItem {
+        const text = self.text;
+        while (self.at < text.len and text[self.at] == ' ') self.at += 1;
+        if (self.at >= text.len or text[self.at] != '\'') return null;
+        self.at += 1;
+        const start = self.at;
+        var len: usize = 0;
+        while (self.at < text.len) {
+            const byte = text[self.at];
+            if (byte == '\'' and !(self.at + 1 < text.len and text[self.at + 1] == '\'')) break;
+            // '' and \x stand for one byte.
+            self.at += if (byte == '\'' or byte == '\\') 2 else 1;
+            len += 1;
+        }
+        var item: VectorItem = .{ .raw = text[start..@min(self.at, text.len)], .len = len };
+        if (self.at < text.len) self.at += 1;
+        if (self.at < text.len and text[self.at] == ':') {
+            self.at += 1;
+            const positions_start = self.at;
+            var count: usize = 1;
+            while (self.at < text.len and text[self.at] != ' ') : (self.at += 1) {
+                if (text[self.at] == ',') count += 1;
+            }
+            item.positions = text[positions_start..self.at];
+            item.count = count;
+        }
+        return item;
+    }
+};
+
+/// The unescaped bytes of a canonical quoted lexeme or operand.
+const QuotedBytes = struct {
+    raw: []const u8,
+    at: usize = 0,
+
+    fn next(self: *QuotedBytes) ?u8 {
+        if (self.at >= self.raw.len) return null;
+        const byte = self.raw[self.at];
+        if ((byte == '\'' or byte == '\\') and self.at + 1 < self.raw.len) {
+            self.at += 2;
+            return self.raw[self.at - 1];
+        }
+        self.at += 1;
+        return byte;
+    }
+};
+
+/// The positions of a canonical entry: value and weight (A = 3 ... D = 0).
+const PositionCursor = struct {
+    raw: []const u8,
+    at: usize = 0,
+
+    fn next(self: *PositionCursor) ?struct { value: u32, weight: u8 } {
+        if (self.at >= self.raw.len) return null;
+        var value: u32 = 0;
+        while (self.at < self.raw.len and self.raw[self.at] >= '0' and self.raw[self.at] <= '9') : (self.at += 1) {
+            value = @min(value * 10 + (self.raw[self.at] - '0'), 1 << 20);
+        }
+        var weight: u8 = 0;
+        if (self.at < self.raw.len) {
+            weight = switch (self.raw[self.at]) {
+                'A' => 3,
+                'B' => 2,
+                'C' => 1,
+                else => 0,
+            };
+            if (weight != 0) self.at += 1;
+        }
+        if (self.at < self.raw.len and self.raw[self.at] == ',') self.at += 1;
+        return .{ .value = value, .weight = weight };
+    }
+};
+
+/// tsCompareString (not prefix) of two canonical quoted texts.
+fn compareQuoted(a: []const u8, a_len: usize, b: []const u8, b_len: usize) i8 {
+    var x: QuotedBytes = .{ .raw = a };
+    var y: QuotedBytes = .{ .raw = b };
+    var left = @min(a_len, b_len);
+    while (left > 0) : (left -= 1) {
+        const p = x.next() orelse break;
+        const q = y.next() orelse break;
+        if (p != q) return if (p < q) -1 else 1;
+    }
+    if (a_len == b_len) return 0;
+    return if (a_len < b_len) -1 else 1;
+}
+
+/// VARSIZE of a tsvector and its lexeme count.
+fn vectorShape(text: []const u8) struct { bytes: usize, count: usize } {
+    var cursor: VectorCursor = .{ .text = text };
+    var data: usize = 0;
+    var count: usize = 0;
+    while (cursor.next()) |item| {
+        count += 1;
+        data += item.len;
+        if (item.count > 0) data = ((data + 1) & ~@as(usize, 1)) + 2 + 2 * item.count;
+    }
+    return .{ .bytes = 8 + 4 * count + data, .count = count };
+}
+
+/// tsvector_cmp over canonical texts.
+pub fn compareVectors(a: []const u8, b: []const u8) i8 {
+    const left = vectorShape(a);
+    const right = vectorShape(b);
+    if (left.bytes != right.bytes) return if (left.bytes < right.bytes) -1 else 1;
+    if (left.count != right.count) return if (left.count < right.count) -1 else 1;
+    var x: VectorCursor = .{ .text = a };
+    var y: VectorCursor = .{ .text = b };
+    while (x.next()) |p| {
+        const q = y.next() orelse return 1;
+        if ((p.count > 0) != (q.count > 0)) return if (p.count > 0) -1 else 1;
+        const order = compareQuoted(p.raw, p.len, q.raw, q.len);
+        if (order != 0) return order;
+        if (p.count == 0) continue;
+        if (p.count != q.count) return if (p.count > q.count) -1 else 1;
+        var pp: PositionCursor = .{ .raw = p.positions };
+        var qp: PositionCursor = .{ .raw = q.positions };
+        while (pp.next()) |m| {
+            const n = qp.next() orelse break;
+            if (m.value != n.value) return if (m.value > n.value) -1 else 1;
+            if (m.weight != n.weight) return if (m.weight > n.weight) -1 else 1;
+        }
+    }
+    return 0;
+}
+
+/// The bytes of a canonical tsquery that its ordering sees: the text
+/// without operand weights and prefix marks (`:*ABCD`), which tsquery_cmp
+/// ignores, so equal values hash alike.
+pub const QueryKeyBytes = struct {
+    text: []const u8,
+    at: usize = 0,
+    quoted: bool = false,
+    escaped: bool = false,
+
+    pub fn next(self: *QueryKeyBytes) ?u8 {
+        const text = self.text;
+        if (self.at >= text.len) return null;
+        const byte = text[self.at];
+        self.at += 1;
+        if (!self.quoted) {
+            if (byte == '\'') self.quoted = true;
+            return byte;
+        }
+        if (self.escaped) {
+            self.escaped = false;
+            return byte;
+        }
+        if (byte == '\\') {
+            self.escaped = true;
+        } else if (byte == '\'') {
+            if (self.at < text.len and text[self.at] == '\'') {
+                self.escaped = true;
+                return byte;
+            }
+            self.quoted = false;
+            if (self.at < text.len and text[self.at] == ':') {
+                self.at += 1;
+                while (self.at < text.len and (text[self.at] == '*' or (text[self.at] >= 'A' and text[self.at] <= 'D'))) self.at += 1;
+            }
+        }
+        return byte;
+    }
+};
+
 pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type {
     // Every query node takes at least three bytes of output text ('x',
     // ` & `), every token two of input and every position two of output:
@@ -2120,6 +2301,99 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
             const root = query.root orelse return false;
             var matcher: Matcher = .{ .vector = vector, .query = query, .control = control };
             return try matcher.execute(root, 0) != .no;
+        }
+
+        // ---- tsquery ordering (CompareTSQ; B11 wave 7, U-30) -------------
+
+        /// Items and VARSIZE of a parsed query: an 8-byte header, a
+        /// 12-byte QueryItem per node and each operand's bytes plus a NUL.
+        fn queryShape(query: *const Query) struct { items: usize, bytes: usize } {
+            if (query.root == null) return .{ .items = 0, .bytes = 8 };
+            var data: usize = 0;
+            for (query.nodes[0..query.count]) |n| {
+                if (n.kind == .operand) data += n.len + 1;
+            }
+            return .{ .items = query.count, .bytes = 8 + 12 * query.count + data };
+        }
+
+        /// QueryOperator.oper numbering (OP_NOT 1 ... OP_PHRASE 4).
+        fn operatorNumber(kind: Kind) u8 {
+            return switch (kind) {
+                .not => 1,
+                .@"and" => 2,
+                .@"or" => 3,
+                else => 4,
+            };
+        }
+
+        fn rawOrder(a: []const u8, b: []const u8) i8 {
+            return switch (std.mem.order(u8, a, b)) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            };
+        }
+
+        /// tsquery_cmp over canonical texts: node count, VARSIZE, then
+        /// QTNodeCompare (operators before operands, the higher operator
+        /// number first, the right operand before the left, phrase
+        /// distance after the operands; operands by their signed legacy
+        /// CRC, higher first, then tsCompareString). Operand weights and
+        /// prefix marks do not take part, as in PostgreSQL.
+        pub noinline fn compareQueries(a: []const u8, b: []const u8) i8 {
+            var left: Query = .{};
+            var right: Query = .{};
+            readQuery(a, &left, .as_is) catch return rawOrder(a, b);
+            readQuery(b, &right, .as_is) catch return rawOrder(a, b);
+            const x = queryShape(&left);
+            const y = queryShape(&right);
+            if (x.items != y.items) return if (x.items < y.items) -1 else 1;
+            if (x.bytes != y.bytes) return if (x.bytes < y.bytes) -1 else 1;
+            const left_root = left.root orelse return 0;
+            const right_root = right.root orelse return 0;
+            const Step = struct { a: u16, b: u16, distance: bool };
+            var stack: [max_nodes * 2 + 4]Step = undefined;
+            stack[0] = .{ .a = left_root, .b = right_root, .distance = false };
+            var depth: usize = 1;
+            while (depth > 0) {
+                depth -= 1;
+                const step = stack[depth];
+                const p = left.nodes[step.a];
+                const q = right.nodes[step.b];
+                if (step.distance) {
+                    if (p.distance != q.distance) return if (p.distance > q.distance) -1 else 1;
+                    continue;
+                }
+                const p_operand = p.kind == .operand;
+                if (p_operand != (q.kind == .operand)) return if (p_operand) 1 else -1;
+                if (p_operand) {
+                    const p_word = left.bytes[p.start..][0..p.len];
+                    const q_word = right.bytes[q.start..][0..q.len];
+                    const p_crc: i32 = @bitCast(legacy_crc.legacyCrc32(p_word));
+                    const q_crc: i32 = @bitCast(legacy_crc.legacyCrc32(q_word));
+                    if (p_crc != q_crc) return if (p_crc > q_crc) -1 else 1;
+                    switch (compareLexemes(p_word, q_word)) {
+                        .lt => return -1,
+                        .gt => return 1,
+                        .eq => continue,
+                    }
+                }
+                const p_number = operatorNumber(p.kind);
+                const q_number = operatorNumber(q.kind);
+                if (p_number != q_number) return if (p_number > q_number) -1 else 1;
+                if (depth + 3 > stack.len) return rawOrder(a, b);
+                if (p.kind == .phrase) {
+                    stack[depth] = .{ .a = step.a, .b = step.b, .distance = true };
+                    depth += 1;
+                }
+                if (p.kind != .not) {
+                    stack[depth] = .{ .a = p.left, .b = q.left, .distance = false };
+                    depth += 1;
+                }
+                stack[depth] = .{ .a = p.right, .b = q.right, .distance = false };
+                depth += 1;
+            }
+            return 0;
         }
 
         // ---- @@ -----------------------------------------------------------

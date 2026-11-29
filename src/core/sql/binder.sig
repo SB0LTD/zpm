@@ -1517,8 +1517,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (left == .json or right == .json or left == .jsonpath or right == .jsonpath or left == .refcursor or right == .refcursor) return error.UndefinedFunction;
             // point and box have no ordinary comparison operators here.
             if (geometricType(left) or geometricType(right) or left == .xml or right == .xml) return error.UndefinedFunction;
-            // tsvector / tsquery comparison operators are not provided.
-            if (left == .tsvector or right == .tsvector or left == .tsquery or right == .tsquery) return error.UndefinedFunction;
+            // tsvector and tsquery compare only with their own type.
+            if (left != right and (left == .tsvector or right == .tsvector or left == .tsquery or right == .tsquery)) return error.UndefinedFunction;
             if (types.unorderable(left) or types.unorderable(right)) return error.UndefinedFunction;
             if ((left == .macaddr and right == .macaddr8) or (left == .macaddr8 and right == .macaddr)) return error.AmbiguousFunction;
             if (left == right) return;
@@ -11778,7 +11778,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (ty == .json) return error.UndefinedFunction;
             // No btree or hash operator classes (could not identify an
             // ordering/equality operator: 42883).
-            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor or ty == .tsvector or ty == .tsquery) return error.UndefinedFunction;
+            // (tsvector and tsquery have them: B11 wave 7, U-30.)
+            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor) return error.UndefinedFunction;
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 
