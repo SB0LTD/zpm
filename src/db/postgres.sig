@@ -971,6 +971,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         pub fn handleDetachedControl(self: *Self, db: *DB, control: DetachedControl, output: []u8) error{BufferTooSmall}!?Reply {
             if (comptime ControlModes == void) return null;
             if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            // As every simple Query (exec_simple_query): the unnamed statement
+            // and portal go first. Null leaves the frame to the serialized
+            // path, which drops them the same way.
+            self.beginSimpleFrame(db, control.source) catch return null;
             const tag: []const u8 = switch (control.kind) {
                 .begin => if (db.lazyBegin(control.modes, control.source)) "BEGIN" else return null,
                 .commit => if (db.lazyEnd(true, control.source)) |committed| (if (committed) "COMMIT" else "ROLLBACK") else return null,
@@ -980,6 +984,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const frame = try w.begin('C');
             try w.string(tag);
             w.end(frame);
+            // The block's end closes its portals.
+            self.closeIdlePortals(db);
             try self.readyAfterDetachedRead(db, &w);
             return .{ .consumed = control.consumed, .written = w.at };
         }
@@ -1110,6 +1116,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             key: DetachedPrimaryKey,
             formats: []const u8,
             consumed: usize,
+            /// The Bind body (a transaction block binds its unnamed portal).
+            bind: []const u8 = &.{},
         };
 
         /// Recognize a complete unnamed Bind, unlimited Execute, and Sync.
@@ -1156,6 +1164,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .key = .{ .source = self.statementSource(stmt), .oid = oid, .key = key },
                 .formats = formats,
                 .consumed = consumed,
+                .bind = body,
             };
         }
 
@@ -1176,7 +1185,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 break :failed true;
             });
             if (!found) return null;
-            try w.empty('2');
+            // Inside a (lazy) transaction block the unnamed portal outlives
+            // Sync, run to completion, until the next Bind or the block's
+            // end, as in PostgreSQL: bind it as the ordinary path does.
+            const in_block = if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() != 'I' else false;
+            if (in_block) {
+                var bind_reader: Reader = .{ .bytes = exchange.bind };
+                self.bind(db, &bind_reader, &w) catch |err| switch (err) {
+                    error.BufferTooSmall => return error.BufferTooSmall,
+                    else => return null,
+                };
+            } else try w.empty('2');
             const bind_end = w.at;
             const columns = if (comptime KeyView == void) self.result.column_count else
                 if (view) |projection| projection.columns.len else self.result.column_count;
@@ -1185,10 +1204,20 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try writeNotice(db, &w);
             if (execution_error == null) {
                 self.commit_rolled_back = false;
-                self.writeKeyResult(db, &w, exchange.formats, view) catch |err| {
+                if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
+                    if (in_block) {
+                        const unnamed = &self.portalSlots()[0];
+                        unnamed.complete = true;
+                        unnamed.row = 0;
+                        unnamed.result_rows = row_count;
+                        unnamed.affected = 0;
+                        unnamed.rolled_back = false;
+                        unnamed.command = "select";
+                    }
+                } else |err| {
                     w.at = bind_end;
                     execution_error = err;
-                };
+                }
             }
             if (execution_error) |err| {
                 try self.writeError(db, &w, err);
@@ -1200,7 +1229,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return .{ .consumed = exchange.consumed, .written = w.at };
         }
 
-        fn writeKeyResult(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: ?KeyView) !void {
+        fn writeKeyResult(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: ?KeyView) !usize {
             const present = if (comptime KeyView == void) self.result.row_count != 0 else
                 if (view) |projection| projection.version != null else self.result.row_count != 0;
             if (comptime KeyView != void) {
@@ -1211,6 +1240,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const tag = try w.begin('C');
             try w.append(if (present) "SELECT 1\x00" else "SELECT 0\x00");
             w.end(tag);
+            return @intFromBool(present);
         }
 
         fn projectedKeyRow(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: KeyView) !void {
