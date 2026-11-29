@@ -3393,6 +3393,8 @@ pub fn Storage(comptime config: types.Config) type {
             if (table.row_high < table.rows.len) return;
             if (table.row_used == table.rows.len) _ = vacuumIntervals(table, horizon, 0, table.version_high);
             if (table.row_used == table.rows.len) return error.RowCapacity;
+            // Reuse a freed slot; compact only with half the slots free (PERF-12).
+            if (table.row_free != 0 and table.row_used * 2 > table.rows.len) return;
             compact(table);
         }
 
