@@ -26,9 +26,11 @@ const builtin = @import("builtin");
 /// Bytes kept free below the deepest check: the largest chain of frames
 /// between two checks (one nested function call with its arguments, a
 /// statement's binder or executor entry) and the operating system's own
-/// guard pages. Debug frames are several times larger, but the 4 MiB Debug
-/// stack gate leaves about 128 KiB of headroom, so Debug keeps the margin
-/// below it (Debug workers run on 16 MiB stacks).
+/// guard pages. Debug frames are several times larger: the largest Debug
+/// chain measured between two checks is about 83 KiB (an inline arm of
+/// expr.evalFunction, whose frame alone is 77 KiB; a parser leaf below
+/// expression() is about 75 KiB). Debug keeps 96 KiB, well inside the 4 MiB
+/// Debug stack gate's headroom (Debug workers run on 16 MiB stacks).
 pub const margin: usize = if (builtin.mode == .debug) 96 * 1024 else 256 * 1024;
 
 const unknown: usize = std.math.maxInt(usize);
