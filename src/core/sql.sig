@@ -13977,11 +13977,16 @@ pub fn Database(comptime config: Config) type {
             var args: []const u32 = &.{};
             var names: []const Name = &.{};
             var result: u32 = 0;
+            // A built-in's OUT parameters and parameter names (pg_proc).
+            var outs: []const u32 = &.{};
+            var parameter_names: []const []const u8 = &.{};
             for (catalog_module.builtin_callbacks) |callback| {
                 if (callback.oid != oid) continue;
                 if (kind == .function_definition) return null;
                 args = callback.args;
                 result = callback.result;
+                outs = callback.outs;
+                parameter_names = callback.names;
                 break;
             } else for (&self.objects.routines) |*routine| {
                 if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
@@ -13991,13 +13996,29 @@ pub fn Database(comptime config: Config) type {
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             if (kind == .function_result) {
                 writer.add(try functionTypeName(result));
-            } else for (args, 0..) |argument, index| {
-                if (index != 0) writer.add(", ");
-                if (names.len != 0 and names[index].len != 0) {
-                    writer.ident(names[index].slice());
-                    writer.add(" ");
+            } else {
+                for (args, 0..) |argument, index| {
+                    if (index != 0) writer.add(", ");
+                    if (names.len != 0 and names[index].len != 0) {
+                        writer.ident(names[index].slice());
+                        writer.add(" ");
+                    } else if (index < parameter_names.len and parameter_names[index].len != 0) {
+                        writer.ident(parameter_names[index]);
+                        writer.add(" ");
+                    }
+                    writer.add(try functionTypeName(argument));
                 }
-                writer.add(try functionTypeName(argument));
+                // print_function_arguments: OUT parameters follow, in the
+                // identity form too.
+                for (outs, args.len..) |argument, index| {
+                    if (index != 0) writer.add(", ");
+                    writer.add("OUT ");
+                    if (index < parameter_names.len and parameter_names[index].len != 0) {
+                        writer.ident(parameter_names[index]);
+                        writer.add(" ");
+                    }
+                    writer.add(try functionTypeName(argument));
+                }
             }
             if (writer.shortened) return error.TextCapacity;
             return writer.len;
@@ -14729,6 +14750,20 @@ pub fn Database(comptime config: Config) type {
             return error.TableNotFound;
         }
 
+        /// regclassin's 42P01 for a name that resolves to no relation
+        /// (RangeVarGetRelid): the relation as parsed, schema-qualified
+        /// when written so.
+        noinline fn regclassMissing(self: *Self, text: []const u8) Error {
+            const whitespace = " \t\r\n";
+            if (regclassSeparator(text)) |dot| {
+                const schema = namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace)) catch return error.TableNotFound;
+                const relation = namespaceIdentifier(std.mem.trim(u8, text[dot + 1 ..], whitespace)) catch return error.TableNotFound;
+                return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ schema.slice(), relation.slice() }).raise();
+            }
+            const relation = namespaceIdentifier(std.mem.trim(u8, text, whitespace)) catch return error.TableNotFound;
+            return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
         /// The first qualifier separator outside double quotes.
         fn regclassSeparator(text: []const u8) ?usize {
             var quoted = false;
@@ -15399,7 +15434,10 @@ pub fn Database(comptime config: Config) type {
                 return session.currval(session.last) orelse
                     self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
             }
-            if (kind == .regclass) return self.regclassOid(name, called);
+            if (kind == .regclass) return self.regclassOid(name, called) catch |err| {
+                if (err == error.TableNotFound and called) return self.regclassMissing(name);
+                return err;
+            };
             const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByName(name);
             const seq = &self.seqs[index];
             // nextval: USAGE or UPDATE; currval: SELECT or USAGE; setval:
@@ -15465,6 +15503,29 @@ pub fn Database(comptime config: Config) type {
                 },
                 .lastval, .regclass => unreachable,
             }
+        }
+
+        /// pg_get_sequence_data (PostgreSQL 18; sequence_data.sig): the
+        /// last_value and is_called of the sequence `oid` names, as
+        /// `SELECT last_value, is_called FROM seq` reads them in this
+        /// statement's snapshot (a sequence this transaction created or
+        /// ALTERed is its own copy). Null, a record of NULLs, as PostgreSQL
+        /// 18.7: no visible sequence of that OID (a table, view, index,
+        /// catalog or nothing), no SELECT on it for the current user
+        /// (USAGE is not enough), or another session's temporary sequence.
+        /// The catalog check is a hashed row probe per candidate slot, so
+        /// pg_dump's query over pg_sequence stays linear.
+        noinline fn sequenceData(ptr: *anyopaque, oid: u32) ?value_module.SequenceState {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (oid == 0) return null;
+            for (&self.seqs, 0..) |*seq, slot| {
+                if (!seq.live or seq.oid != oid) continue;
+                if (!self.catalog.sequenceVisible(slot, self.seq_snap)) continue;
+                if (self.otherTempNamespace(seq.namespace)) return null;
+                if (self.sequencePrivileges(slot, self.session.role, self.seq_snap) & CO.priv_select == 0) return null;
+                return .{ .last_value = seq.last_value, .is_called = seq.is_called };
+            }
+            return null;
         }
 
         /// nextval_internal's 2200H message (B12 wave 7, RB-33).
@@ -20612,7 +20673,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
@@ -30070,6 +30131,16 @@ pub fn Database(comptime config: Config) type {
         /// prorows 1000), SECURITY DEFINER (B11 wave 4) and its SET clauses
         /// (proconfig, wave 5).
         noinline fn procRowWith(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, routine: ?*const RC.Routine) Error!void {
+            var all_types: V.Text = .{};
+            var modes: V.Text = .{};
+            var names: V.Text = .{};
+            const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
+            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0);
+        }
+
+        /// A pg_proc row with its parameter list given (`defaults_oid`: the
+        /// routine whose ARGDEFAULTS reference the row carries).
+        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32) Error!void {
             var cells: [30]Cell = undefined;
             @memcpy(cells[0..13], base);
             // proargtypes: the space-separated OIDs as an oidvector.
@@ -30083,13 +30154,9 @@ pub fn Database(comptime config: Config) type {
             }
             var argtypes: V.Text = .{};
             cells[9] = try vectorCell(.oid, oids[0..count], &argtypes);
-            var all_types: V.Text = .{};
-            var modes: V.Text = .{};
-            var names: V.Text = .{};
-            const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
             var reference: [48]u8 = undefined;
             cells[23..30].* = .{ intCell(parameters.variadic), intCell(parameters.defaults), parameters.all_types, parameters.modes, parameters.names,
-                if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", routine.?.oid)) else .null_value, .null_value };
+                if (parameters.defaults != 0) try E.textCell(nodeTreeReference(&reference, "ARGDEFAULTS :oid", defaults_oid)) else .null_value, .null_value };
             // Built-in routines return one value, run as invoker, have no
             // per-routine settings, transforms or planner support callback.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
@@ -30122,13 +30189,44 @@ pub fn Database(comptime config: Config) type {
                 const acl = if (callback.owner_execute_only and sink.referencesColumn(12))
                     try self.builtinRoutineAcl(callback.oid, snapshot, sink.valueBytes())
                 else .null_value;
-                try procRow(sink, &.{
+                const base = [13]Cell{
                     intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
                     .{ .pg_internal_char = 'f' }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
                     boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
                     nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,
-                });
+                };
+                if (callback.outs.len != 0 or callback.names.len != 0) {
+                    try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names);
+                } else try procRow(sink, &base);
             }
+        }
+
+        /// A built-in's row with OUT parameters or parameter names
+        /// (pg_get_sequence_data): proallargtypes and proargmodes list the
+        /// IN then the OUT parameters, proargnames their names.
+        noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8) Error!void {
+            // Built-in signatures are short (comptime rows, not client data).
+            const total = ins.len + outs.len;
+            if (total > 8 or names.len > total) return error.ColumnCapacity;
+            var type_cells: [8]Cell = undefined;
+            var mode_cells: [8]Cell = undefined;
+            var name_cells: [8]Cell = undefined;
+            for (0..total) |position| {
+                const output = position >= ins.len;
+                type_cells[position] = intCell(if (output) outs[position - ins.len] else ins[position]);
+                mode_cells[position] = .{ .pg_internal_char = if (output) 'o' else 'i' };
+                name_cells[position] = try E.textCell(if (position < names.len) names[position] else "");
+            }
+            var all_types: V.Text = .{};
+            var modes: V.Text = .{};
+            var names_text: V.Text = .{};
+            var parameters: ProcParameters = .{};
+            if (outs.len != 0) {
+                parameters.all_types = try arrayCell(.oid, type_cells[0..total], &all_types);
+                parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
+            }
+            if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
+            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,

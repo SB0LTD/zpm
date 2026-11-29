@@ -258,7 +258,15 @@ pub const SequenceHook = struct {
     /// has_*_privilege / pg_has_role (privileges lane): null is SQL NULL
     /// (an OID naming nothing).
     privilege: ?*const fn (ptr: *anyopaque, request: *const PrivilegeRequest) Error!?bool = null,
+    /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
+    /// of sequence `oid`, null when it reads as NULLs (no such visible
+    /// sequence, no SELECT on it, another session's temporary sequence).
+    sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
 };
+
+/// A sequence's current state as `SELECT last_value, is_called FROM seq`
+/// reads it (pg_get_sequence_data).
+pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
@@ -1566,6 +1574,8 @@ pub fn Io(comptime config: types.Config) type {
                 .int2 => "smallint out of range",
                 .int4 => "integer out of range",
                 .int8 => "bigint out of range",
+                // int8 -> oid (oid(int8)): oidin's range message.
+                .oid => "OID out of range",
                 else => return err,
             };
             _ = report.begin(err).message("{s}", .{text});
@@ -1683,7 +1693,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
-                    .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else try checkedInteger(value, .oid) },
+                    .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
                     .text => |*value| try parse(.oid, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },

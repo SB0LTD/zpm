@@ -34,6 +34,7 @@ const pgcrypto = @import("ext_pgcrypto.sig");
 const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
+const sequence_data = @import("sequence_data.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -52,6 +53,9 @@ pub const Fn = enum(u8) {
     // Text search ranking and web-search queries (U-30;
     // text_search_rank.sig, text_search.sig webQuery).
     ts_rank, ts_rank_cd, websearch_to_tsquery,
+    // pg_get_sequence_data(regclass) -> record (PostgreSQL 18; pg_dump 18
+    // reads sequence state with it; sequence_data.sig).
+    pg_get_sequence_data,
     _,
 };
 
@@ -81,6 +85,7 @@ const entries = [_]Entry{
     .{ .name = "pg_current_xact_id_if_assigned", .f = .pg_current_xact_id_if_assigned },
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
+    .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -102,6 +107,7 @@ pub fn volatility(f: Fn) u8 {
         .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until => 'v',
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
+        .pg_get_sequence_data => 'v',
         else => 'i',
     };
 }
@@ -676,6 +682,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
                 .ts_rank, .ts_rank_cd => return rankCall(ctx, n, f),
                 .websearch_to_tsquery => return webSearchCall(ctx, n),
+                .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;

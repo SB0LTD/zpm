@@ -36,6 +36,7 @@ const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
+const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
@@ -2455,6 +2456,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .random_normal => &.{ "mean", "stddev" },
                 .uuidv7 => &.{"shift"},
                 .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => &.{ "from_json", "path_elems" },
+                .pg_get_sequence_data => &.{"sequence_oid"},
                 else => &.{},
             };
         }
@@ -2752,8 +2754,39 @@ pub fn Binder(comptime config: types.Config) type {
                     if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
                     return builtinSignature(context, n, args[0..2], &[_]T{ .text, .text }, .tsquery);
                 },
+                .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count]),
                 _ => return error.UndefinedFunction,
             }
+        }
+
+        /// pg_get_sequence_data(sequence_oid regclass) -> record
+        /// (sequence_data.sig). The regclass parameter takes an untyped
+        /// literal, text or varchar (regclassin / text_regclass: the
+        /// relation the name denotes, 42P01 when missing), an OID or an
+        /// integer (int8 through its range-checked cast); name, bpchar and
+        /// other types match no function (42883). The result is an
+        /// anonymous record (last_value int8, is_called boolean).
+        noinline fn typeSequenceData(context: *const Context, n: *ast.Node, args: []u16) Error!void {
+            if (args.len != 1) return error.UndefinedFunction;
+            const argument = args[0];
+            switch (context.node(argument).ty) {
+                .unknown, .text, .varchar => {
+                    var text = argument;
+                    if (context.node(argument).ty == .unknown) try coerce(context, argument, .text) else if (context.node(argument).ty == .varchar) text = try convert(context, argument, .text, -1, .implicit);
+                    context.node(text).next = none;
+                    args[0] = try context.pool.add(.{ .kind = .function, .func = .regclass_in, .b = text, .ty = .oid, .typmod = -1, .reg = .regclass });
+                },
+                .oid, .int2, .int4 => {},
+                .int8 => args[0] = try convert(context, argument, .oid, -1, .implicit),
+                else => return error.UndefinedFunction,
+            }
+            // The call is one level above its (possibly wrapped) argument.
+            const depth = context.node(args[0]).depth + 1;
+            if (depth > config.expr_depth) return error.StatementTooComplex;
+            n.depth = @max(n.depth, depth);
+            finishBuiltin(context, n, args[0..1], .record, true);
+            n.typmod = -1;
+            n.constant = false;
         }
 
         /// Every argument is untyped or implicitly castable to its parameter.
@@ -6731,7 +6764,15 @@ pub fn Binder(comptime config: types.Config) type {
                     while (item != none) : (item = context.node(item).next) {
                         if (!first) report.append(.message, ", ");
                         first = false;
-                        report.append(.message, typeDisplayName(context.node(item).ty));
+                        // Named notation: `name => type` (funcname_signature_string).
+                        const argument = context.node(item);
+                        if (argument.kind == .named_argument and argument.name.len != 0 and argument.a != none) {
+                            report.append(.message, toName(context, argument.name).slice());
+                            report.append(.message, " => ");
+                            report.append(.message, typeDisplayName(context.node(argument.a).ty));
+                            continue;
+                        }
+                        report.append(.message, typeDisplayName(argument.ty));
                     }
                     report.append(.message, ") does not exist");
                     _ = builder.hint("No function matches the given name and argument types. You might need to add explicit type casts.", .{});
@@ -9512,6 +9553,14 @@ pub fn Binder(comptime config: types.Config) type {
                     else => null,
                 };
             }
+            // pg_get_sequence_data's OUT parameters (sequence_data.sig).
+            if (n.kind == .function and n.func == .builtin_volatile and FB.of(n) == .pg_get_sequence_data) {
+                for (0..SD.field_count) |index| {
+                    const hit = if (name) |wanted| types.same(SD.fieldName(index), wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = SD.fieldType(index), .typmod = -1, .name = SD.fieldName(index) };
+                }
+                return null;
+            }
             if (n.typmod > 0) {
                 var fields = rowFields(context, @intCast(n.typmod)) orelse return error.UndefinedObject;
                 var index: usize = 0;
@@ -9611,7 +9660,11 @@ pub fn Binder(comptime config: types.Config) type {
             const field = if (n.name.len == 0)
                 (try recordField(context, scope, n.a, null, @intCast(n.integer))) orelse return error.ColumnNotFound
             else
-                (try recordField(context, scope, n.a, toName(context, n.name).slice(), 0)) orelse return error.ColumnNotFound;
+                (try recordField(context, scope, n.a, toName(context, n.name).slice(), 0)) orelse {
+                    // unknown_attribute: an anonymous record names no type.
+                    if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) return fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{toName(context, n.name).slice()}).raise();
+                    return error.ColumnNotFound;
+                };
             n.integer = @intCast(field.index);
             n.ty = field.ty;
             n.typmod = field.typmod;
@@ -13099,6 +13152,8 @@ pub fn Binder(comptime config: types.Config) type {
                 var from_context = context.*;
                 from_context.table_function = item.function;
                 try typeExpr(&from_context, &inner, item.function);
+                // pg_get_sequence_data: its OUT parameters are the columns.
+                if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
                 ty = context.node(item.function).ty;
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
@@ -13225,6 +13280,40 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// pg_get_sequence_data in FROM (sequence_data.sig): one row whose
+        /// columns are the record's fields, last_value and is_called (the
+        /// table alias names the relation, column aliases rename them); a
+        /// column definition list is 42601, as for any function with OUT
+        /// parameters; ORDINALITY adds a bigint column.
+        noinline fn bindSequenceDataFrom(context: *const Context, id: u16, item: *const Ast.FromItem) Error!u16 {
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                return fail(context, error.Syntax).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
+            const p = &plansOf(context).items[id];
+            p.function = item.function;
+            p.series = .none;
+            p.ordinality = item.ordinality;
+            p.split_record = true;
+            if (SD.field_count + @intFromBool(item.ordinality) > p.names.len) return error.ColumnCapacity;
+            for (0..SD.field_count) |column| {
+                const ty = SD.fieldType(column);
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = -1, .constant = true });
+                p.names[column] = literalName(SD.fieldName(column));
+                p.tys[column] = ty;
+                p.typmods[column] = -1;
+            }
+            p.count = SD.field_count;
+            if (item.ordinality) {
+                const column = p.count;
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
+                p.names[column] = literalName("ordinality");
+                p.tys[column] = .int8;
+                p.typmods[column] = -1;
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
         /// `alias (c1, ...)` (B11): renames the leading columns of a derived
         /// table or function plan in place; a table, view or CTE reference
         /// is wrapped in its own projection plan first. More aliases than
@@ -13243,10 +13332,20 @@ pub fn Binder(comptime config: types.Config) type {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
                 if (context.node(alias).boolean and p.series != .json_set) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
-                if (column == p.count) return error.InvalidColumnReference;
+                if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;
             }
+        }
+
+        /// More column aliases than columns: buildRelationAliases' 42P10
+        /// message, naming the alias.
+        noinline fn tooManyColumnAliases(context: *const Context, item: *const Ast.FromItem, available: usize) Error {
+            var given: usize = 0;
+            var alias = item.column_aliases;
+            while (alias != none) : (alias = context.node(alias).next) given += 1;
+            const name = toName(context, item.alias orelse item.name);
+            return fail(context, error.InvalidColumnReference).message("table \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
         }
 
         /// TABLESAMPLE (B11): only on a table (PostgreSQL 42809 otherwise),

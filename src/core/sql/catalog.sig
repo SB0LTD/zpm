@@ -199,6 +199,10 @@ const BuiltinCallback = struct {
     language: u32 = @import("operator_catalog.sig").internal_language_oid,
     source: ?[]const u8 = null,
     owner_execute_only: bool = false,
+    /// OUT parameter types after `args` (proallargtypes, proargmodes 'o').
+    outs: []const u32 = &.{},
+    /// proargnames: the IN then the OUT parameters' names (empty: none).
+    names: []const []const u8 = &.{},
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -718,6 +722,8 @@ const wave7_callbacks = [_]BuiltinCallback{
     .{ .oid = 3348, .name = "txid_current_if_assigned", .args = &.{}, .result = 20, .volatility = 's', .source = "pg_current_xact_id_if_assigned" },
     .{ .oid = 5059, .name = "pg_current_xact_id", .args = &.{}, .result = 5069, .volatility = 's' },
     .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
+    // PostgreSQL 18 (sequence_data.sig): regclass -> record (OUT int8, OUT bool).
+    .{ .oid = 6427, .name = "pg_get_sequence_data", .args = &.{2205}, .outs = &.{ 20, 16 }, .names = &.{ "sequence_oid", "last_value", "is_called" }, .result = 2249, .volatility = 'v' },
     // Text search ranking (U-30). websearch_to_tsquery(regconfig, text)
     // has no row: there is no regconfig type here (to_tsquery's
     // configuration is an untyped literal).
@@ -1343,6 +1349,12 @@ pub fn Catalog(comptime config: types.Config) type {
         }
 
         pub const relation_rows = rows;
+
+        /// Whether sequence slot `slot`'s relation row is visible to
+        /// `snap` (one hashed row probe; pg_get_sequence_data).
+        pub fn sequenceVisible(self: *const Self, slot: usize, snap: storage.Snapshot) bool {
+            return visibleRow(self.relationConst(.relations), sequenceRow(slot), snap) != null;
+        }
 
         /// Every relation (table or sequence) visible to `snap`, in
         /// catalog row order. Schemas are listed by visibleSchemas.
