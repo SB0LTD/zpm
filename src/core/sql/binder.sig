@@ -574,7 +574,22 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Parameters = struct {
             count: usize = 0,
             types: [config.statement_parameters]ast.Type = undefined,
+            /// Extended-protocol Parse (U-02, wave 7 wire lane): the types
+            /// of $1..$n, `unknown` until the statement's context gives one
+            /// (parse_variable_parameters). When set it replaces `types`
+            /// and `count`.
+            inferred: ?[]ast.Type = null,
         };
+
+        /// An untyped `$n` took a type from its context: its first one is
+        /// the parameter's (a later reference reads it from the list).
+        fn noteParameterType(context: *const Context, n: *const ast.Node) void {
+            const params = context.params orelse return;
+            const list = params.inferred orelse return;
+            if (n.integer < 1 or n.integer > list.len) return;
+            const slot = &list[@intCast(n.integer - 1)];
+            if (slot.* == .unknown) slot.* = n.ty;
+        }
 
         /// Binds the EXECUTE arguments (a `next` list from `head`) with no
         /// FROM scope and coerces each to its parameter type in assignment
@@ -1243,6 +1258,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.ty != .unknown) return;
             if (n.kind == .text_literal) coerceLiteral(context, n, target) catch |err| return literalInputFailure(context, n, target, err);
             n.ty = if (target == .unknown) .text else target;
+            if (n.kind == .param) noteParameterType(context, n);
             // A resolved literal takes its type's collation (implicitly),
             // as a Const of that type does (B11 wave 6).
             if (!n.collate_clause and n.collation_state == .none and n.collation != collation.no_collation) {
@@ -6366,6 +6382,15 @@ pub fn Binder(comptime config: types.Config) type {
                         return;
                     };
                     const params = context.params orelse return error.UndefinedParameter;
+                    // Extended-protocol parameters: a declared type, or
+                    // unknown until the context types it (U-02).
+                    if (params.inferred) |list| {
+                        if (n.integer < 1 or n.integer > list.len) return error.UndefinedParameter;
+                        n.ty = list[@intCast(n.integer - 1)];
+                        n.typmod = -1;
+                        n.constant = false;
+                        return;
+                    }
                     // PREPARE without a declared type for $n (PostgreSQL
                     // infers one from context; not here): 42P18.
                     if (n.integer < 1 or n.integer > params.count) return error.IndeterminateDatatype;

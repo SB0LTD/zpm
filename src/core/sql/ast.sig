@@ -1469,9 +1469,13 @@ pub fn Ast(comptime config: types.Config) type {
             listen: Ident,
             unlisten: struct { name: Ident = .{}, all: bool = false },
             notify: struct { channel: Ident, payload: ?lexer.Quoted = null },
+            /// DISCARD { ALL | TEMP | PLANS | SEQUENCES } (U-12, wave 7 wire lane).
+            discard: DiscardTarget,
         };
     };
 }
+
+pub const DiscardTarget = enum { all, temp, plans, sequences };
 
 pub const CopyDirection = enum { from, to };
 pub const CopyFormat = enum { text, csv, binary };

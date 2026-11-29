@@ -2227,6 +2227,11 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.finish();
                 return .{ .listen = name };
             }
+            if (try self.takeRaw("discard")) {
+                const target: ast.DiscardTarget = if (try self.takeWord("ALL")) .all else if ((try self.takeRaw("temp")) or (try self.takeRaw("temporary"))) .temp else if (try self.takeRaw("plans")) .plans else if (try self.takeRaw("sequences")) .sequences else return error.Syntax;
+                try self.finish();
+                return .{ .discard = target };
+            }
             if (try self.takeRaw("unlisten")) {
                 if (try self.takeSymbol(.star)) {
                     try self.finish();

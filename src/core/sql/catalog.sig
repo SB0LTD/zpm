@@ -75,7 +75,7 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
-pub const server_version = "16.0";
+pub const server_version = "18.7";
 pub const version_text = "PostgreSQL " ++ server_version ++ " on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
     @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
 
@@ -115,7 +115,16 @@ const pg_type_columns = [_]ViewColumn{
     col("typacl", types.arrayType(.aclitem).?), col("typisdefined", .boolean), col("typstorage", .pg_internal_char),
     // A domain's DEFAULT expression (domains lane, B11 wave 6).
     col("typdefault", .text),
+    // I/O and storage columns drivers read (U-06, wave 7 wire lane:
+    // Npgsql joins pg_proc on typreceive to find array types).
+    col("typreceive", .regproc), col("typsend", .regproc), col("typoutput", .regproc),
+    col("typmodin", .regproc),   col("typmodout", .regproc), col("typanalyze", .regproc),
+    col("typalign", .pg_internal_char), col("typbyval", .boolean), col("typndims", .int4),
+    col("typsubscript", .regproc), col("typispreferred", .boolean),
 };
+/// The columns every pg_type row producer writes before typeRow adds the
+/// I/O columns (U-06).
+pub const pg_type_base_columns = 20;
 const pg_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("nspname", .name), col("nspowner", .oid), col("nspacl", types.arrayType(.aclitem).?) };
 pub const pg_namespace_acl_column = pg_namespace_columns.len - 1;
 const pg_enum_columns = [_]ViewColumn{ col("oid", .oid), col("enumtypid", .oid), col("enumsortorder", .float4), col("enumlabel", .name) };
@@ -261,7 +270,366 @@ const overlap_callbacks = blk: {
     break :blk rows;
 };
 
+/// pg_type I/O columns of PostgreSQL 18.7's built-in types (U-06, wave 7
+/// wire lane; Npgsql reads typreceive), sorted by type OID: receive,
+/// send, output, typmodin, typmodout, analyze and subscript function OIDs.
+pub const TypeIo = struct { oid: u32, receive: u32, send: u32, output: u32, modin: u32 = 0, modout: u32 = 0, analyze: u32 = 0, subscript: u32 = 0, alignment: u8, byval: bool = false, preferred: bool = false };
+pub const builtin_type_io = [_]TypeIo{
+    .{ .oid = 16, .receive = 2436, .send = 2437, .output = 1243, .alignment = 'c', .byval = true, .preferred = true }, // bool
+    .{ .oid = 17, .receive = 2412, .send = 2413, .output = 31, .alignment = 'i' }, // bytea
+    .{ .oid = 18, .receive = 2434, .send = 2435, .output = 33, .alignment = 'c', .byval = true }, // char
+    .{ .oid = 19, .receive = 2422, .send = 2423, .output = 35, .subscript = 6180, .alignment = 'c' }, // name
+    .{ .oid = 20, .receive = 2408, .send = 2409, .output = 461, .alignment = 'd', .byval = true }, // int8
+    .{ .oid = 21, .receive = 2404, .send = 2405, .output = 39, .alignment = 's', .byval = true }, // int2
+    .{ .oid = 22, .receive = 2410, .send = 2411, .output = 41, .subscript = 6179, .alignment = 'i' }, // int2vector
+    .{ .oid = 23, .receive = 2406, .send = 2407, .output = 43, .alignment = 'i', .byval = true }, // int4
+    .{ .oid = 24, .receive = 2444, .send = 2445, .output = 45, .alignment = 'i', .byval = true }, // regproc
+    .{ .oid = 25, .receive = 2414, .send = 2415, .output = 47, .alignment = 'i', .preferred = true }, // text
+    .{ .oid = 26, .receive = 2418, .send = 2419, .output = 1799, .alignment = 'i', .byval = true, .preferred = true }, // oid
+    .{ .oid = 27, .receive = 2438, .send = 2439, .output = 49, .alignment = 's' }, // tid
+    .{ .oid = 28, .receive = 2440, .send = 2441, .output = 51, .alignment = 'i', .byval = true }, // xid
+    .{ .oid = 29, .receive = 2442, .send = 2443, .output = 53, .alignment = 'i', .byval = true }, // cid
+    .{ .oid = 30, .receive = 2420, .send = 2421, .output = 55, .subscript = 6179, .alignment = 'i' }, // oidvector
+    .{ .oid = 32, .receive = 88, .send = 90, .output = 87, .alignment = 'd', .byval = true }, // pg_ddl_command
+    .{ .oid = 114, .receive = 323, .send = 324, .output = 322, .alignment = 'i' }, // json
+    .{ .oid = 142, .receive = 2898, .send = 2899, .output = 2894, .alignment = 'i' }, // xml
+    .{ .oid = 143, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _xml
+    .{ .oid = 194, .receive = 197, .send = 198, .output = 196, .alignment = 'i' }, // pg_node_tree
+    .{ .oid = 199, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _json
+    .{ .oid = 210, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_type
+    .{ .oid = 269, .receive = 0, .send = 0, .output = 268, .alignment = 'i', .byval = true }, // table_am_handler
+    .{ .oid = 270, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_attribute
+    .{ .oid = 271, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _xid8
+    .{ .oid = 272, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_proc
+    .{ .oid = 273, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_class
+    .{ .oid = 325, .receive = 0, .send = 0, .output = 327, .alignment = 'i', .byval = true }, // index_am_handler
+    .{ .oid = 600, .receive = 2428, .send = 2429, .output = 118, .subscript = 6180, .alignment = 'd' }, // point
+    .{ .oid = 601, .receive = 2480, .send = 2481, .output = 120, .subscript = 6180, .alignment = 'd' }, // lseg
+    .{ .oid = 602, .receive = 2482, .send = 2483, .output = 122, .alignment = 'd' }, // path
+    .{ .oid = 603, .receive = 2484, .send = 2485, .output = 124, .subscript = 6180, .alignment = 'd' }, // box
+    .{ .oid = 604, .receive = 2486, .send = 2487, .output = 348, .alignment = 'd' }, // polygon
+    .{ .oid = 628, .receive = 2488, .send = 2489, .output = 1491, .subscript = 6180, .alignment = 'd' }, // line
+    .{ .oid = 629, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _line
+    .{ .oid = 650, .receive = 2498, .send = 2499, .output = 1427, .alignment = 'i' }, // cidr
+    .{ .oid = 651, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _cidr
+    .{ .oid = 700, .receive = 2424, .send = 2425, .output = 201, .alignment = 'i', .byval = true }, // float4
+    .{ .oid = 701, .receive = 2426, .send = 2427, .output = 215, .alignment = 'd', .byval = true, .preferred = true }, // float8
+    .{ .oid = 705, .receive = 2416, .send = 2417, .output = 110, .alignment = 'c' }, // unknown
+    .{ .oid = 718, .receive = 2490, .send = 2491, .output = 1451, .alignment = 'd' }, // circle
+    .{ .oid = 719, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _circle
+    .{ .oid = 774, .receive = 3446, .send = 3447, .output = 4111, .alignment = 'i' }, // macaddr8
+    .{ .oid = 775, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _macaddr8
+    .{ .oid = 790, .receive = 2492, .send = 2493, .output = 887, .alignment = 'd', .byval = true }, // money
+    .{ .oid = 791, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _money
+    .{ .oid = 829, .receive = 2494, .send = 2495, .output = 437, .alignment = 'i' }, // macaddr
+    .{ .oid = 869, .receive = 2496, .send = 2497, .output = 911, .alignment = 'i', .preferred = true }, // inet
+    .{ .oid = 1000, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _bool
+    .{ .oid = 1001, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _bytea
+    .{ .oid = 1002, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _char
+    .{ .oid = 1003, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _name
+    .{ .oid = 1005, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _int2
+    .{ .oid = 1006, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _int2vector
+    .{ .oid = 1007, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _int4
+    .{ .oid = 1008, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regproc
+    .{ .oid = 1009, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _text
+    .{ .oid = 1010, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _tid
+    .{ .oid = 1011, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _xid
+    .{ .oid = 1012, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _cid
+    .{ .oid = 1013, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _oidvector
+    .{ .oid = 1014, .receive = 2400, .send = 2401, .output = 751, .modin = 2913, .modout = 2914, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _bpchar
+    .{ .oid = 1015, .receive = 2400, .send = 2401, .output = 751, .modin = 2915, .modout = 2916, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _varchar
+    .{ .oid = 1016, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _int8
+    .{ .oid = 1017, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _point
+    .{ .oid = 1018, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _lseg
+    .{ .oid = 1019, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _path
+    .{ .oid = 1020, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _box
+    .{ .oid = 1021, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _float4
+    .{ .oid = 1022, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _float8
+    .{ .oid = 1027, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _polygon
+    .{ .oid = 1028, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _oid
+    .{ .oid = 1033, .receive = 0, .send = 0, .output = 1032, .alignment = 'd' }, // aclitem
+    .{ .oid = 1034, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _aclitem
+    .{ .oid = 1040, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _macaddr
+    .{ .oid = 1041, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _inet
+    .{ .oid = 1042, .receive = 2430, .send = 2431, .output = 1045, .modin = 2913, .modout = 2914, .alignment = 'i' }, // bpchar
+    .{ .oid = 1043, .receive = 2432, .send = 2433, .output = 1047, .modin = 2915, .modout = 2916, .alignment = 'i' }, // varchar
+    .{ .oid = 1082, .receive = 2468, .send = 2469, .output = 1085, .alignment = 'i', .byval = true }, // date
+    .{ .oid = 1083, .receive = 2470, .send = 2471, .output = 1144, .modin = 2909, .modout = 2910, .alignment = 'd', .byval = true }, // time
+    .{ .oid = 1114, .receive = 2474, .send = 2475, .output = 1313, .modin = 2905, .modout = 2906, .alignment = 'd', .byval = true }, // timestamp
+    .{ .oid = 1115, .receive = 2400, .send = 2401, .output = 751, .modin = 2905, .modout = 2906, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _timestamp
+    .{ .oid = 1182, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _date
+    .{ .oid = 1183, .receive = 2400, .send = 2401, .output = 751, .modin = 2909, .modout = 2910, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _time
+    .{ .oid = 1184, .receive = 2476, .send = 2477, .output = 1151, .modin = 2907, .modout = 2908, .alignment = 'd', .byval = true, .preferred = true }, // timestamptz
+    .{ .oid = 1185, .receive = 2400, .send = 2401, .output = 751, .modin = 2907, .modout = 2908, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _timestamptz
+    .{ .oid = 1186, .receive = 2478, .send = 2479, .output = 1161, .modin = 2903, .modout = 2904, .alignment = 'd', .preferred = true }, // interval
+    .{ .oid = 1187, .receive = 2400, .send = 2401, .output = 751, .modin = 2903, .modout = 2904, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _interval
+    .{ .oid = 1231, .receive = 2400, .send = 2401, .output = 751, .modin = 2917, .modout = 2918, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _numeric
+    .{ .oid = 1263, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _cstring
+    .{ .oid = 1266, .receive = 2472, .send = 2473, .output = 1351, .modin = 2911, .modout = 2912, .alignment = 'd' }, // timetz
+    .{ .oid = 1270, .receive = 2400, .send = 2401, .output = 751, .modin = 2911, .modout = 2912, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _timetz
+    .{ .oid = 1560, .receive = 2456, .send = 2457, .output = 1565, .modin = 2919, .modout = 2920, .alignment = 'i' }, // bit
+    .{ .oid = 1561, .receive = 2400, .send = 2401, .output = 751, .modin = 2919, .modout = 2920, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _bit
+    .{ .oid = 1562, .receive = 2458, .send = 2459, .output = 1580, .modin = 2902, .modout = 2921, .alignment = 'i', .preferred = true }, // varbit
+    .{ .oid = 1563, .receive = 2400, .send = 2401, .output = 751, .modin = 2902, .modout = 2921, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _varbit
+    .{ .oid = 1700, .receive = 2460, .send = 2461, .output = 1702, .modin = 2917, .modout = 2918, .alignment = 'i' }, // numeric
+    .{ .oid = 1790, .receive = 2414, .send = 2415, .output = 47, .alignment = 'i' }, // refcursor
+    .{ .oid = 2201, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _refcursor
+    .{ .oid = 2202, .receive = 2446, .send = 2447, .output = 2213, .alignment = 'i', .byval = true }, // regprocedure
+    .{ .oid = 2203, .receive = 2448, .send = 2449, .output = 2215, .alignment = 'i', .byval = true }, // regoper
+    .{ .oid = 2204, .receive = 2450, .send = 2451, .output = 2217, .alignment = 'i', .byval = true }, // regoperator
+    .{ .oid = 2205, .receive = 2452, .send = 2453, .output = 2219, .alignment = 'i', .byval = true }, // regclass
+    .{ .oid = 2206, .receive = 2454, .send = 2455, .output = 2221, .alignment = 'i', .byval = true }, // regtype
+    .{ .oid = 2207, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regprocedure
+    .{ .oid = 2208, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regoper
+    .{ .oid = 2209, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regoperator
+    .{ .oid = 2210, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regclass
+    .{ .oid = 2211, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regtype
+    .{ .oid = 2249, .receive = 2402, .send = 2403, .output = 2291, .alignment = 'd' }, // record
+    .{ .oid = 2275, .receive = 2500, .send = 2501, .output = 2293, .alignment = 'c' }, // cstring
+    .{ .oid = 2276, .receive = 0, .send = 0, .output = 2295, .alignment = 'i', .byval = true }, // any
+    .{ .oid = 2277, .receive = 2502, .send = 2503, .output = 2297, .alignment = 'd' }, // anyarray
+    .{ .oid = 2278, .receive = 3120, .send = 3121, .output = 2299, .alignment = 'i', .byval = true }, // void
+    .{ .oid = 2279, .receive = 0, .send = 0, .output = 2301, .alignment = 'i', .byval = true }, // trigger
+    .{ .oid = 2280, .receive = 0, .send = 0, .output = 2303, .alignment = 'i', .byval = true }, // language_handler
+    .{ .oid = 2281, .receive = 0, .send = 0, .output = 2305, .alignment = 'd', .byval = true }, // internal
+    .{ .oid = 2283, .receive = 0, .send = 0, .output = 2313, .alignment = 'i', .byval = true }, // anyelement
+    .{ .oid = 2287, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _record
+    .{ .oid = 2776, .receive = 0, .send = 0, .output = 2778, .alignment = 'i', .byval = true }, // anynonarray
+    .{ .oid = 2949, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _txid_snapshot
+    .{ .oid = 2950, .receive = 2961, .send = 2962, .output = 2953, .alignment = 'c' }, // uuid
+    .{ .oid = 2951, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _uuid
+    .{ .oid = 2970, .receive = 2941, .send = 2942, .output = 2940, .alignment = 'd' }, // txid_snapshot
+    .{ .oid = 3115, .receive = 0, .send = 0, .output = 3117, .alignment = 'i', .byval = true }, // fdw_handler
+    .{ .oid = 3220, .receive = 3238, .send = 3239, .output = 3230, .alignment = 'd', .byval = true }, // pg_lsn
+    .{ .oid = 3221, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_lsn
+    .{ .oid = 3310, .receive = 0, .send = 0, .output = 3312, .alignment = 'i', .byval = true }, // tsm_handler
+    .{ .oid = 3361, .receive = 3357, .send = 3358, .output = 3356, .alignment = 'i' }, // pg_ndistinct
+    .{ .oid = 3402, .receive = 3406, .send = 3407, .output = 3405, .alignment = 'i' }, // pg_dependencies
+    .{ .oid = 3500, .receive = 0, .send = 0, .output = 3505, .alignment = 'i', .byval = true }, // anyenum
+    .{ .oid = 3614, .receive = 3639, .send = 3638, .output = 3611, .analyze = 3688, .alignment = 'i' }, // tsvector
+    .{ .oid = 3615, .receive = 3641, .send = 3640, .output = 3613, .alignment = 'i' }, // tsquery
+    .{ .oid = 3642, .receive = 0, .send = 0, .output = 3647, .alignment = 'i' }, // gtsvector
+    .{ .oid = 3643, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _tsvector
+    .{ .oid = 3644, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _gtsvector
+    .{ .oid = 3645, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _tsquery
+    .{ .oid = 3734, .receive = 3738, .send = 3739, .output = 3737, .alignment = 'i', .byval = true }, // regconfig
+    .{ .oid = 3735, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regconfig
+    .{ .oid = 3769, .receive = 3773, .send = 3774, .output = 3772, .alignment = 'i', .byval = true }, // regdictionary
+    .{ .oid = 3770, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regdictionary
+    .{ .oid = 3802, .receive = 3805, .send = 3803, .output = 3804, .subscript = 6098, .alignment = 'i' }, // jsonb
+    .{ .oid = 3807, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _jsonb
+    .{ .oid = 3831, .receive = 0, .send = 0, .output = 3833, .alignment = 'd' }, // anyrange
+    .{ .oid = 3838, .receive = 0, .send = 0, .output = 3595, .alignment = 'i', .byval = true }, // event_trigger
+    .{ .oid = 3904, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'i' }, // int4range
+    .{ .oid = 3905, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _int4range
+    .{ .oid = 3906, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'i' }, // numrange
+    .{ .oid = 3907, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _numrange
+    .{ .oid = 3908, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'd' }, // tsrange
+    .{ .oid = 3909, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _tsrange
+    .{ .oid = 3910, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'd' }, // tstzrange
+    .{ .oid = 3911, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _tstzrange
+    .{ .oid = 3912, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'i' }, // daterange
+    .{ .oid = 3913, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _daterange
+    .{ .oid = 3926, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'd' }, // int8range
+    .{ .oid = 3927, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _int8range
+    .{ .oid = 4072, .receive = 4002, .send = 4004, .output = 4003, .alignment = 'i' }, // jsonpath
+    .{ .oid = 4073, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _jsonpath
+    .{ .oid = 4089, .receive = 4087, .send = 4088, .output = 4085, .alignment = 'i', .byval = true }, // regnamespace
+    .{ .oid = 4090, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regnamespace
+    .{ .oid = 4096, .receive = 4094, .send = 4095, .output = 4092, .alignment = 'i', .byval = true }, // regrole
+    .{ .oid = 4097, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regrole
+    .{ .oid = 4191, .receive = 4196, .send = 4197, .output = 4194, .alignment = 'i', .byval = true }, // regcollation
+    .{ .oid = 4192, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _regcollation
+    .{ .oid = 4451, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'i' }, // int4multirange
+    .{ .oid = 4532, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'i' }, // nummultirange
+    .{ .oid = 4533, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'd' }, // tsmultirange
+    .{ .oid = 4534, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'd' }, // tstzmultirange
+    .{ .oid = 4535, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'i' }, // datemultirange
+    .{ .oid = 4536, .receive = 4233, .send = 4234, .output = 4232, .analyze = 4242, .alignment = 'd' }, // int8multirange
+    .{ .oid = 4537, .receive = 0, .send = 0, .output = 4230, .alignment = 'd' }, // anymultirange
+    .{ .oid = 4538, .receive = 0, .send = 0, .output = 4227, .alignment = 'd' }, // anycompatiblemultirange
+    .{ .oid = 4600, .receive = 4598, .send = 4599, .output = 4597, .alignment = 'i' }, // pg_brin_bloom_summary
+    .{ .oid = 4601, .receive = 4640, .send = 4641, .output = 4639, .alignment = 'i' }, // pg_brin_minmax_multi_summary
+    .{ .oid = 5017, .receive = 5020, .send = 5021, .output = 5019, .alignment = 'i' }, // pg_mcv_list
+    .{ .oid = 5038, .receive = 5057, .send = 5058, .output = 5056, .alignment = 'd' }, // pg_snapshot
+    .{ .oid = 5039, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_snapshot
+    .{ .oid = 5069, .receive = 5082, .send = 5083, .output = 5081, .alignment = 'd', .byval = true }, // xid8
+    .{ .oid = 5077, .receive = 0, .send = 0, .output = 5087, .alignment = 'i', .byval = true }, // anycompatible
+    .{ .oid = 5078, .receive = 5090, .send = 5091, .output = 5089, .alignment = 'd' }, // anycompatiblearray
+    .{ .oid = 5079, .receive = 0, .send = 0, .output = 5093, .alignment = 'i', .byval = true }, // anycompatiblenonarray
+    .{ .oid = 5080, .receive = 0, .send = 0, .output = 5095, .alignment = 'd' }, // anycompatiblerange
+    .{ .oid = 6150, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _int4multirange
+    .{ .oid = 6151, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _nummultirange
+    .{ .oid = 6152, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _tsmultirange
+    .{ .oid = 6153, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _tstzmultirange
+    .{ .oid = 6155, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' }, // _datemultirange
+    .{ .oid = 6157, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _int8multirange
+    .{ .oid = 10000, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_attrdef
+    .{ .oid = 10002, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_constraint
+    .{ .oid = 10004, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_inherits
+    .{ .oid = 10006, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_index
+    .{ .oid = 10008, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_operator
+    .{ .oid = 10010, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_opfamily
+    .{ .oid = 10012, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_opclass
+    .{ .oid = 10014, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_am
+    .{ .oid = 10016, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_amop
+    .{ .oid = 10018, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_amproc
+    .{ .oid = 10020, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_language
+    .{ .oid = 10022, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_largeobject_metadata
+    .{ .oid = 10024, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_largeobject
+    .{ .oid = 10026, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_aggregate
+    .{ .oid = 10028, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statistic
+    .{ .oid = 10030, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statistic_ext
+    .{ .oid = 10032, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statistic_ext_data
+    .{ .oid = 10034, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_rewrite
+    .{ .oid = 10036, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_trigger
+    .{ .oid = 10038, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_event_trigger
+    .{ .oid = 10040, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_description
+    .{ .oid = 10042, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_cast
+    .{ .oid = 10044, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_enum
+    .{ .oid = 10046, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_namespace
+    .{ .oid = 10048, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_conversion
+    .{ .oid = 10050, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_depend
+    .{ .oid = 10052, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_database
+    .{ .oid = 10053, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_db_role_setting
+    .{ .oid = 10055, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_tablespace
+    .{ .oid = 10057, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_authid
+    .{ .oid = 10058, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_auth_members
+    .{ .oid = 10059, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shdepend
+    .{ .oid = 10061, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shdescription
+    .{ .oid = 10063, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ts_config
+    .{ .oid = 10065, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ts_config_map
+    .{ .oid = 10067, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ts_dict
+    .{ .oid = 10069, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ts_parser
+    .{ .oid = 10071, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ts_template
+    .{ .oid = 10073, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_extension
+    .{ .oid = 10075, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_foreign_data_wrapper
+    .{ .oid = 10077, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_foreign_server
+    .{ .oid = 10079, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_user_mapping
+    .{ .oid = 10081, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_foreign_table
+    .{ .oid = 10083, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_policy
+    .{ .oid = 10085, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_replication_origin
+    .{ .oid = 10087, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_default_acl
+    .{ .oid = 10089, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_init_privs
+    .{ .oid = 10091, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_seclabel
+    .{ .oid = 10093, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shseclabel
+    .{ .oid = 10094, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_collation
+    .{ .oid = 10096, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_parameter_acl
+    .{ .oid = 10098, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_partitioned_table
+    .{ .oid = 10100, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_range
+    .{ .oid = 10102, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_transform
+    .{ .oid = 10104, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_sequence
+    .{ .oid = 10106, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_publication
+    .{ .oid = 10108, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_publication_namespace
+    .{ .oid = 10110, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_publication_rel
+    .{ .oid = 10112, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_subscription
+    .{ .oid = 10113, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_subscription_rel
+    .{ .oid = 12001, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_roles
+    .{ .oid = 12006, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shadow
+    .{ .oid = 12011, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_group
+    .{ .oid = 12015, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_user
+    .{ .oid = 12019, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_policies
+    .{ .oid = 12024, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_rules
+    .{ .oid = 12029, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_views
+    .{ .oid = 12034, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_tables
+    .{ .oid = 12039, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_matviews
+    .{ .oid = 12044, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_indexes
+    .{ .oid = 12049, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_sequences
+    .{ .oid = 12054, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stats
+    .{ .oid = 12059, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stats_ext
+    .{ .oid = 12064, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stats_ext_exprs
+    .{ .oid = 12069, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_publication_tables
+    .{ .oid = 12074, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_locks
+    .{ .oid = 12078, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_cursors
+    .{ .oid = 12082, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_available_extensions
+    .{ .oid = 12086, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_available_extension_versions
+    .{ .oid = 12091, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_prepared_xacts
+    .{ .oid = 12096, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_prepared_statements
+    .{ .oid = 12100, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_seclabels
+    .{ .oid = 12105, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_settings
+    .{ .oid = 12111, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_file_settings
+    .{ .oid = 12115, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_hba_file_rules
+    .{ .oid = 12119, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_ident_file_mappings
+    .{ .oid = 12123, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_timezone_abbrevs
+    .{ .oid = 12127, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_timezone_names
+    .{ .oid = 12131, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_config
+    .{ .oid = 12135, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shmem_allocations
+    .{ .oid = 12139, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_shmem_allocations_numa
+    .{ .oid = 12143, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_backend_memory_contexts
+    .{ .oid = 12147, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_all_tables
+    .{ .oid = 12152, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_xact_all_tables
+    .{ .oid = 12157, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_sys_tables
+    .{ .oid = 12162, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_xact_sys_tables
+    .{ .oid = 12166, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_user_tables
+    .{ .oid = 12171, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_xact_user_tables
+    .{ .oid = 12175, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_all_tables
+    .{ .oid = 12180, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_sys_tables
+    .{ .oid = 12184, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_user_tables
+    .{ .oid = 12188, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_all_indexes
+    .{ .oid = 12193, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_sys_indexes
+    .{ .oid = 12197, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_user_indexes
+    .{ .oid = 12201, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_all_indexes
+    .{ .oid = 12206, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_sys_indexes
+    .{ .oid = 12210, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_user_indexes
+    .{ .oid = 12214, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_all_sequences
+    .{ .oid = 12219, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_sys_sequences
+    .{ .oid = 12223, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_statio_user_sequences
+    .{ .oid = 12227, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_activity
+    .{ .oid = 12232, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_replication
+    .{ .oid = 12237, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_slru
+    .{ .oid = 12241, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_wal_receiver
+    .{ .oid = 12245, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_recovery_prefetch
+    .{ .oid = 12249, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_subscription
+    .{ .oid = 12254, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_ssl
+    .{ .oid = 12258, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_gssapi
+    .{ .oid = 12262, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_replication_slots
+    .{ .oid = 12267, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_replication_slots
+    .{ .oid = 12271, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_database
+    .{ .oid = 12276, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_database_conflicts
+    .{ .oid = 12280, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_user_functions
+    .{ .oid = 12285, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_xact_user_functions
+    .{ .oid = 12290, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_archiver
+    .{ .oid = 12294, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_bgwriter
+    .{ .oid = 12298, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_checkpointer
+    .{ .oid = 12302, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_io
+    .{ .oid = 12306, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_wal
+    .{ .oid = 12310, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_analyze
+    .{ .oid = 12315, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_vacuum
+    .{ .oid = 12320, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_cluster
+    .{ .oid = 12325, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_create_index
+    .{ .oid = 12330, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_basebackup
+    .{ .oid = 12334, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_progress_copy
+    .{ .oid = 12339, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_user_mappings
+    .{ .oid = 12344, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_replication_origin_status
+    .{ .oid = 12348, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_stat_subscription_stats
+    .{ .oid = 12352, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_wait_events
+    .{ .oid = 12356, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'd' }, // _pg_aios
+};
+
+/// The built-in type `oid`'s I/O functions (binary search).
+pub fn typeIo(oid: u32) ?TypeIo {
+    var low: usize = 0;
+    var high: usize = builtin_type_io.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const entry = builtin_type_io[middle];
+        if (entry.oid == oid) return entry;
+        if (entry.oid < oid) low = middle + 1 else high = middle;
+    }
+    return null;
+}
+
+/// Function OIDs of the generic I/O of arrays, composites, enums,
+/// domains, ranges and multiranges.
+pub const array_io: TypeIo = .{ .oid = 0, .receive = 2400, .send = 2401, .output = 751, .analyze = 3816, .subscript = 6179, .alignment = 'i' };
+pub const record_io: TypeIo = .{ .oid = 0, .receive = 2402, .send = 2403, .output = 2291, .alignment = 'd' };
+pub const enum_io: TypeIo = .{ .oid = 0, .receive = 3532, .send = 3533, .output = 3507, .alignment = 'i', .byval = true };
+pub const domain_receive: u32 = 2598;
+pub const range_io: TypeIo = .{ .oid = 0, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'i' };
+
 pub const builtin_callbacks = [_]BuiltinCallback{
+    // array_recv: Npgsql tells array types by their typreceive (U-06).
+    .{ .oid = 2400, .name = "array_recv", .args = &.{ 2281, 26, 23 }, .result = 2277, .volatility = 's' },
     text_parser.start, text_parser.next, text_parser.end, text_parser.lex_type,
     simple_template.init, simple_template.lexize,
     int4range_canonical, int8range_canonical, daterange_canonical,

@@ -79,6 +79,8 @@ pub const Session = struct {
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
     extra_float_digits: i8 = 1,
+    /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
+    interval_style: temporal.IntervalStyle = .postgres,
     mysql_keep_zero: bool = false,
     mysql_last_insert_id: u64 = 0,
     control: ?*types.ExecutionControl = null,
@@ -752,7 +754,7 @@ pub fn Io(comptime config: types.Config) type {
                 .date => |value| temporal.formatDate(value, buffer),
                 .timestamp => |value| temporal.formatTimestamp(value, null, buffer),
                 .timestamptz => |value| temporal.formatTimestamp(value, &session.zone, buffer),
-                .interval => |value| temporal.formatInterval(value, buffer),
+                .interval => |value| temporal.formatIntervalStyle(value, session.interval_style, buffer),
                 .jsonb => |*value| blk: {
                     var out: J.Text = .{ .bytes = buffer };
                     try J.render(value.slice(), 0, &out);
