@@ -2637,6 +2637,11 @@ pub fn Database(comptime config: Config) type {
         /// Temporary schemas (pg_temp_N, B11 wave 5, F531): one per session
         /// holding temporary relations (Config.temp_sessions).
         temp_spaces: [config.temp_sessions]TempSpace = @splat(.{}),
+        /// One past the highest temporary-schema slot ever claimed (B12
+        /// wave 7, per-statement cost): slots at and above it hold no
+        /// schema and no claim, so every transaction end scans the claimed
+        /// slots, not Config.temp_sessions.
+        temp_space_end: usize = 0,
         /// Out-of-line values (B12 wave 7, value-heap lane;
         /// docs/SQL_VALUE_HEAP.md): stored values longer than
         /// Config.text_bytes, bound by bindValueMemory, and the row a
@@ -3357,6 +3362,7 @@ pub fn Database(comptime config: Config) type {
             mem_init_module.initInPlace(Sess.State, &self.default_session_state);
             self.session_counter = 0;
             self.cursors.slots = @splat(.{});
+            self.cursors.slot_end = 0;
             self.cursors.used_rows = 0;
             self.cursors.value_used = 0;
             mem_init_module.initInPlace(Sess.Notify, &self.notify);
@@ -3628,8 +3634,8 @@ pub fn Database(comptime config: Config) type {
             // objects" (0A000, F531).
             if (self.touchedTemporary(slot)) return error.UnsupportedStatement;
             if (tx.ssi != null or tx.seq_dirty.any() or tx.deferred_checks or state.listen_action_count != 0) return error.UnsupportedStatement;
-            for (self.notify.pending) |entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return error.UnsupportedStatement;
-            for (self.cursors.slots) |cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return error.UnsupportedStatement;
+            for (self.notify.pending[0..self.notify.pending_end]) |*entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return error.UnsupportedStatement;
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return error.UnsupportedStatement;
             for (tx.lock_list[0..tx.lock_len]) |entry| if (entry.kind == .advisory) return error.UnsupportedStatement;
             try self.deferredViolation(slot);
 
@@ -3877,8 +3883,8 @@ pub fn Database(comptime config: Config) type {
             if (self.ownSession(slot)) |state| {
                 if (state.listen_action_count != 0) return false;
             } else return false;
-            for (self.notify.pending) |entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return false;
-            for (self.cursors.slots) |cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return false;
+            for (self.notify.pending[0..self.notify.pending_end]) |*entry| if (entry.used and entry.slot == slot and entry.epoch == tx.epoch) return false;
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| if (cursor.used and cursor.hold and cursor.slot == slot and cursor.epoch == tx.epoch) return false;
             return true;
         }
 
@@ -21857,7 +21863,7 @@ pub fn Database(comptime config: Config) type {
         /// is_scrollable follows the declaration (NO SCROLL is false).
         fn cursorRows(self: *Self, sink: *X.RowSink) Error!void {
             const state = self.sessionState();
-            for (&self.cursors.slots) |*cursor| {
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
                 if (!cursor.used or cursor.session != state.id) continue;
                 const declared = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
                 try sink.add(&.{ try objectTextCell(cursor.name.slice()), try definitionCell(declared, sink), boolCell(cursor.hold), boolCell(false),
@@ -22645,7 +22651,7 @@ pub fn Database(comptime config: Config) type {
 
         fn tempSpaceOf(self: *const Self, oid: u32) ?usize {
             if (oid < change_log.first_oid) return null;
-            for (&self.temp_spaces, 0..) |*space, index| if (space.oid == oid) return index;
+            for (self.temp_spaces[0..self.temp_space_end], 0..) |*space, index| if (space.oid == oid) return index;
             return null;
         }
 
@@ -22675,7 +22681,7 @@ pub fn Database(comptime config: Config) type {
         /// permanent, rollback undoes the claim (AtEOXact_Namespace).
         fn endTemporaryClaims(self: *Self, slot: u16, committed: bool) void {
             const epoch = self.txs[slot].epoch;
-            for (&self.temp_spaces) |*space| {
+            for (self.temp_spaces[0..self.temp_space_end]) |*space| {
                 if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch) continue;
                 if (committed) space.committed = true else self.undoTemporaryClaim(space, slot);
             }
@@ -22685,7 +22691,7 @@ pub fn Database(comptime config: Config) type {
         /// around it, undoes it too (AtEOSubXact_Namespace).
         fn rollbackTemporaryClaims(self: *Self, slot: u16, min_depth: usize) void {
             const epoch = self.txs[slot].epoch;
-            for (&self.temp_spaces) |*space| {
+            for (self.temp_spaces[0..self.temp_space_end]) |*space| {
                 if (space.committed or space.session == 0 or space.claim_slot != slot or space.claim_epoch != epoch or space.claim_depth < min_depth) continue;
                 self.undoTemporaryClaim(space, slot);
             }
@@ -22723,6 +22729,7 @@ pub fn Database(comptime config: Config) type {
             };
             const index = chosen orelse return error.SessionCapacity;
             const space = &self.temp_spaces[index];
+            self.temp_space_end = @max(self.temp_space_end, index + 1);
             if (space.oid == 0) {
                 if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
                 space.oid = change_log.first_oid + self.oid_counter;
@@ -23143,6 +23150,7 @@ pub fn Database(comptime config: Config) type {
         /// orphaned until a claim cleans them.
         fn copyTempSpaces(self: *Self, source: *const Self) void {
             self.temp_spaces = source.temp_spaces;
+            self.temp_space_end = source.temp_space_end;
             for (&self.temp_spaces) |*space| if (space.session != 0) {
                 space.session = 0;
                 // An uncommitted claim never happened in the copy.
@@ -23235,7 +23243,7 @@ pub fn Database(comptime config: Config) type {
 
         pub fn sessionUsage(self: *const Self) SessionUsage {
             var listeners: usize = 0;
-            for (&self.notify.listeners) |*listener| if (listener.used) {
+            for (self.notify.listeners[0..self.notify.listener_end]) |*listener| if (listener.used) {
                 listeners += 1;
             };
             return .{ .cursors = self.cursors.openCount(), .cursor_rows = self.cursors.used_rows, .listeners = listeners, .pending_notifications = self.notify.pendingCount(), .queued_notifications = self.notify.head - self.notify.tail(), .advisory_locks = self.locks.advisoryUsed(), .serializable_records = self.ssi.used() };
@@ -23773,6 +23781,7 @@ pub fn Database(comptime config: Config) type {
             const statement_offset = values.used - value_base;
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
+            self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = rows, .value_base = value_base, .value_len = values.used - value_base };
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
@@ -24514,7 +24523,7 @@ pub fn Database(comptime config: Config) type {
             // holds pinned portals at a procedure's COMMIT / ROLLBACK;
             // B11 wave 6): the loop releases it.
             const session = self.sessionState().id;
-            for (&self.cursors.slots) |*cursor| {
+            for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
                 if (cursor.used and cursor.pinned and cursor.session == session and cursor.slot == slot and cursor.epoch == self.txs[slot].epoch) cursor.committed = true;
             }
             // Whatever the outcome the slot is inactive now: the statement
@@ -29263,6 +29272,7 @@ pub fn Database(comptime config: Config) type {
             const sequence = self.cursors.next_sequence;
             self.cursors.next_sequence += 1;
             const cursor = &self.cursors.slots[index];
+            self.cursors.occupy(index);
             cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned };
             @memcpy(cursor.name.bytes[0..out.name.len], out.name);
             cursor.name.len = out.name.len;
