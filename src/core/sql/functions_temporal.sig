@@ -299,6 +299,13 @@ fn intervalOf(tm: Itm) Error!temporal.Interval {
 
 /// interval_part_common.
 pub fn intervalPart(field: Field, value: temporal.Interval, numeric: bool) Error!Part {
+    // NonFiniteIntervalPart (PostgreSQL 17; B12 wave 7, RB-32): oscillating
+    // units are NULL, monotonic ones +-Infinity.
+    if (!temporal.finiteInterval(value)) switch (field) {
+        .microsecond, .millisecond, .second, .minute, .week, .month, .quarter => return .none,
+        .hour, .day, .year, .decade, .century, .millennium, .epoch => return .{ .infinity = temporal.intervalNoEnd(value) },
+        else => return error.UnsupportedStatement,
+    };
     const tm = itmOf(value);
     const micro = tm.second * 1000000 + tm.usec;
     return switch (field) {
@@ -341,6 +348,8 @@ pub fn intervalPart(field: Field, value: temporal.Interval, numeric: bool) Error
 /// remainder gives the distance from the preceding boundary on either side
 /// of the origin, so exact boundaries are preserved without a correction.
 pub fn dateBin(stride: temporal.Interval, input: i64, origin: i64) Error!i64 {
+    // "timestamps cannot be binned into infinite intervals" (RB-32).
+    if (!temporal.finiteInterval(stride)) return error.InvalidParameterValue;
     if (!temporal.finiteTimestamp(input)) return input;
     if (!temporal.finiteTimestamp(origin)) return error.DatetimeFieldOverflow;
     if (stride.months != 0) return error.UnsupportedStatement;
@@ -406,6 +415,11 @@ pub fn truncate(field: Field, us: i64, whole_days: *bool) Error!i64 {
 
 /// interval_trunc.
 pub fn truncateInterval(field: Field, value: temporal.Interval) Error!temporal.Interval {
+    // interval_trunc: an infinite interval stays infinite (RB-32).
+    if (!temporal.finiteInterval(value)) switch (field) {
+        .millennium, .century, .decade, .year, .quarter, .month, .day, .hour, .minute, .second, .millisecond, .microsecond => return value,
+        else => {},
+    };
     var tm = itmOf(value);
     switch (field) {
         .millennium, .century, .decade, .year, .quarter, .month, .day, .hour, .minute, .second => {
@@ -448,7 +462,8 @@ fn monthDays(year: i64, month: i64) i64 {
 
 /// timestamp_age on local times: the symbolic year/month/day difference.
 pub fn age(a: i64, b: i64) Error!temporal.Interval {
-    if (!temporal.finiteTimestamp(a) or !temporal.finiteTimestamp(b)) return error.DatetimeFieldOverflow;
+    // timestamp_age with an infinite operand: timestamp_mi's infinity (RB-32).
+    if (!temporal.finiteTimestamp(a) or !temporal.finiteTimestamp(b)) return temporal.timestampDifference(a, b);
     const t1 = Tm.of(a);
     const t2 = Tm.of(b);
     var tm: Itm = .{ .usec = t1.usec - t2.usec, .second = t1.second - t2.second, .minute = t1.minute - t2.minute, .hour = t1.hour - t2.hour, .day = t1.day - t2.day, .month = t1.month - t2.month, .year = t1.year - t2.year };
@@ -494,6 +509,7 @@ fn addMonths(months: i32, extra: i64) Error!i32 {
 
 /// justify_days: 30-day months.
 pub fn justifyDays(value: temporal.Interval) Error!temporal.Interval {
+    if (!temporal.finiteInterval(value)) return value;
     var out = value;
     const whole: i32 = @divTrunc(out.days, 30);
     out.days -= whole * 30;
@@ -510,6 +526,7 @@ pub fn justifyDays(value: temporal.Interval) Error!temporal.Interval {
 
 /// justify_hours: 24-hour days.
 pub fn justifyHours(value: temporal.Interval) Error!temporal.Interval {
+    if (!temporal.finiteInterval(value)) return value;
     var out = value;
     const whole = @divTrunc(out.us, temporal.usecs_per_day);
     out.us -= whole * temporal.usecs_per_day;
@@ -528,6 +545,7 @@ pub fn justifyHours(value: temporal.Interval) Error!temporal.Interval {
 
 /// justify_interval.
 pub fn justifyInterval(value: temporal.Interval) Error!temporal.Interval {
+    if (!temporal.finiteInterval(value)) return value;
     var out = value;
     if ((out.days > 0 and out.us > 0) or (out.days < 0 and out.us < 0)) {
         const whole: i32 = @divTrunc(out.days, 30);

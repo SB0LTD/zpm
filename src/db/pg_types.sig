@@ -25,7 +25,7 @@
 
 const std = @import("std");
 
-pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow };
+pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow, NumericCapacity };
 
 /// IS_VALID_TIMESTAMP: 4714-11-24 BC .. 294276 AD, or +-infinity.
 fn validTimestamp(us: i64) Error!i64 {
@@ -632,17 +632,21 @@ pub fn Types(comptime Result: type) type {
                     const weight = getInt(i16, bytes[2..4]);
                     const sign = getInt(u16, bytes[4..6]);
                     const dscale = getInt(u16, bytes[6..8]);
-                    if (bytes.len != 8 + ndigits * 2 or ndigits > 40) return error.ProtocolViolation;
+                    if (bytes.len != 8 + ndigits * 2) return error.ProtocolViolation;
+                    // numeric_recv's own errors are 22P03; a valid value past
+                    // this server's numeric_digits is 54000, not a protocol
+                    // violation (B12 wave 7, RB-32).
                     switch (sign) {
                         0xc000 => break :blk Cell{ .numeric = .{ .special = .nan } },
                         0xd000 => break :blk Cell{ .numeric = .{ .special = .pinf } },
                         0xf000 => break :blk Cell{ .numeric = .{ .special = .ninf } },
                         0, 0x4000 => {},
-                        else => return error.ProtocolViolation,
+                        else => return error.InvalidBinaryRepresentation,
                     }
+                    if (ndigits > 40) return error.NumericCapacity;
                     var groups: [40]u16 = undefined;
                     for (0..ndigits) |index| groups[index] = getInt(u16, bytes[8 + index * 2 ..][0..2]);
-                    const value = N.fromBase10000(groups[0..ndigits], weight, sign == 0x4000, dscale) catch return error.ProtocolViolation;
+                    const value = N.fromBase10000(groups[0..ndigits], weight, sign == 0x4000, dscale) catch |err| return if (err == error.NumericCapacity) error.NumericCapacity else error.InvalidBinaryRepresentation;
                     break :blk Cell{ .numeric = value };
                 },
                 .jsonb => blk: {

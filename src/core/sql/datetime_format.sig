@@ -62,7 +62,10 @@ fn render(us:i64,pattern:[]const u8,out:*Writer) Error!void {
             }
             if(at<pattern.len) at+=1;continue;
         }
-        if(pattern[at]=='\\' and at+1<pattern.len and (pattern[at+1]=='"' or pattern[at+1]=='\\')) {
+        // parse_format: outside quotes only \" is an escape; a backslash
+        // before anything else (another backslash too) prints as written
+        // (B12 wave 7, RB-32).
+        if(pattern[at]=='\\' and at+1<pattern.len and pattern[at+1]=='"') {
             at+=1;try out.byte(pattern[at]);at+=1;continue;
         }
         var fill=false;

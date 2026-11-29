@@ -39,6 +39,24 @@ pub const Interval = struct {
     us: i64 = 0,
 };
 
+/// PostgreSQL 17's infinite intervals (INTERVAL_NOBEGIN / INTERVAL_NOEND):
+/// every field at its minimum or maximum (B12 wave 7, RB-32). Input of
+/// exactly those fields reads as infinity, as PostgreSQL's does.
+pub const interval_no_begin: Interval = .{ .months = -2147483648, .days = -2147483648, .us = timestamp_no_begin };
+pub const interval_no_end: Interval = .{ .months = 2147483647, .days = 2147483647, .us = timestamp_no_end };
+
+pub fn intervalNoBegin(value: Interval) bool {
+    return value.months == interval_no_begin.months and value.days == interval_no_begin.days and value.us == interval_no_begin.us;
+}
+
+pub fn intervalNoEnd(value: Interval) bool {
+    return value.months == interval_no_end.months and value.days == interval_no_end.days and value.us == interval_no_end.us;
+}
+
+pub fn finiteInterval(value: Interval) bool {
+    return !intervalNoBegin(value) and !intervalNoEnd(value);
+}
+
 /// A session time zone. `offset` is seconds EAST of UTC (fixed zones).
 pub const Zone = struct {
     kind: enum(u8) { utc, fixed, posix, tzif } = .utc,
@@ -719,6 +737,10 @@ fn formatIntervalVerbose(value: Interval, buffer: []u8) []const u8 {
 /// IntervalStyle postgres (EncodeInterval).
 pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
     var out: Out = .{ .bytes = buffer };
+    if (!finiteInterval(value)) {
+        out.text(if (intervalNoBegin(value)) "-infinity" else "infinity");
+        return out.slice();
+    }
     var is_zero = true;
     var is_before = false;
     const year: i64 = @divTrunc(@as(i64, value.months), 12);
@@ -773,12 +795,21 @@ pub fn parseInterval(input: []const u8) Error!Interval {
 /// interval_in(text, typmod): the typmod's range decides a bare number's
 /// unit, then AdjustIntervalForTypmod applies.
 pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
+    // DecodeInterval's special words (a typmod does not apply to them).
+    var start: usize = 0;
+    var end = input.len;
+    while (start < end and (input[start] == ' ' or (input[start] >= 9 and input[start] <= 13))) start += 1;
+    while (end > start and (input[end - 1] == ' ' or (input[end - 1] >= 9 and input[end - 1] <= 13))) end -= 1;
+    const word = input[start..end];
+    if (types.keyword(word, "infinity") or types.keyword(word, "+infinity")) return interval_no_end;
+    if (types.keyword(word, "-infinity")) return interval_no_begin;
     const value = try interval_text.parse(input, typmod);
     return .{ .months = value.months, .days = value.days, .us = value.us };
 }
 
 /// AdjustIntervalForTypmod (INTERVAL fields / precision).
 pub fn adjustInterval(value: Interval, typmod: i32) Error!Interval {
+    if (!finiteInterval(value)) return value;
     var out: interval_text.Value = .{ .months = value.months, .days = value.days, .us = value.us };
     try interval_text.adjust(&out, typmod);
     return .{ .months = out.months, .days = out.days, .us = out.us };
@@ -797,16 +828,40 @@ pub fn compareInterval(a: Interval, b: Interval) i8 {
 }
 
 pub fn negateInterval(value: Interval) Error!Interval {
+    if (intervalNoBegin(value)) return interval_no_end;
+    if (intervalNoEnd(value)) return interval_no_begin;
     if (value.months == -2147483648 or value.days == -2147483648 or value.us == timestamp_no_begin) return error.DatetimeFieldOverflow;
-    return .{ .months = -value.months, .days = -value.days, .us = -value.us };
+    const negated: Interval = .{ .months = -value.months, .days = -value.days, .us = -value.us };
+    if (!finiteInterval(negated)) return error.DatetimeFieldOverflow;
+    return negated;
 }
 
+/// interval_pl: an infinity absorbs a finite interval; opposite
+/// infinities are 22008; a finite sum that lands on a sentinel too.
 pub fn addIntervals(a: Interval, b: Interval) Error!Interval {
+    if (!finiteInterval(a)) {
+        if (!finiteInterval(b) and intervalNoBegin(a) != intervalNoBegin(b)) return error.DatetimeFieldOverflow;
+        return a;
+    }
+    if (!finiteInterval(b)) return b;
     const months = @addWithOverflow(a.months, b.months);
     const days = @addWithOverflow(a.days, b.days);
     const us = @addWithOverflow(a.us, b.us);
     if (months[1] != 0 or days[1] != 0 or us[1] != 0) return error.DatetimeFieldOverflow;
-    return .{ .months = months[0], .days = days[0], .us = us[0] };
+    const sum: Interval = .{ .months = months[0], .days = days[0], .us = us[0] };
+    if (!finiteInterval(sum)) return error.DatetimeFieldOverflow;
+    return sum;
+}
+
+/// timestamp_pl_interval with an infinite interval: the infinite
+/// timestamp of its sign; an opposite infinite timestamp is 22008.
+fn infiniteShift(us: i64, span: Interval) Error!i64 {
+    const end = intervalNoEnd(span);
+    if (!finiteTimestamp(us)) {
+        if ((us == timestamp_no_end) != end) return error.DatetimeFieldOverflow;
+        return us;
+    }
+    return if (end) timestamp_no_end else timestamp_no_begin;
 }
 
 /// Adds months (clamping the day) and days to a local timestamp.
@@ -828,6 +883,7 @@ fn addCalendar(local: i64, months: i32, days: i32) Error!i64 {
 }
 
 pub fn timestampPlus(us: i64, span: Interval) Error!i64 {
+    if (!finiteInterval(span)) return infiniteShift(us, span);
     if (!finiteTimestamp(us)) return us;
     var value = try addCalendar(us, span.months, span.days);
     value = try checkedAdd(value, span.us);
@@ -837,6 +893,7 @@ pub fn timestampPlus(us: i64, span: Interval) Error!i64 {
 
 /// timestamptz + interval: months and days in local time of `zone`.
 pub fn timestamptzPlus(us: i64, span: Interval, zone: *const Zone) Error!i64 {
+    if (!finiteInterval(span)) return infiniteShift(us, span);
     if (!finiteTimestamp(us)) return us;
     var value = us;
     if (span.months != 0 or span.days != 0) {
@@ -850,7 +907,13 @@ pub fn timestamptzPlus(us: i64, span: Interval, zone: *const Zone) Error!i64 {
 
 /// timestamp - timestamp, then justify_hours.
 pub fn timestampDifference(a: i64, b: i64) Error!Interval {
-    if (!finiteTimestamp(a) or !finiteTimestamp(b)) return error.DatetimeFieldOverflow;
+    // timestamp_mi: an infinite operand gives an infinite interval; equal
+    // infinities are 22008.
+    if (!finiteTimestamp(a)) {
+        if (a == b) return error.DatetimeFieldOverflow;
+        return if (a == timestamp_no_end) interval_no_end else interval_no_begin;
+    }
+    if (!finiteTimestamp(b)) return if (b == timestamp_no_end) interval_no_begin else interval_no_end;
     const difference = @subWithOverflow(a, b);
     if (difference[1] != 0) return error.DatetimeFieldOverflow;
     var time = difference[0];

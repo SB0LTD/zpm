@@ -149,6 +149,7 @@ pub const HashLoad = storage.HashLoad;
 pub const large_object_pages = @import("sql/large_object_pages.sig");
 pub const large_object_command = @import("sql/large_object_command.sig");
 const large_object_file = @import("sql/large_object_file.sig");
+pub const stack_guard = @import("sql/stack_guard.sig");
 pub const LargeObjectFiles = large_object_file.Access;
 /// Per-statement session values (TimeZone, zone resolver, clocks).
 pub const Session = value_module.Session;
@@ -156,6 +157,8 @@ pub const bootstrap_role_name = CO.bootstrap_name;
 pub const DatabaseCatalogRow = catalog_module.DatabaseCatalogRow;
 pub const DatabaseCatalogProvider = catalog_module.DatabaseCatalogProvider;
 pub const Zone = temporal_module.Zone;
+/// The system views (catalog.sig), for self-checks over every view.
+pub const CatalogView = catalog_module.View;
 pub const ZoneResolver = temporal_module.Resolver;
 pub const Interval = temporal_module.Interval;
 pub const Numeric = numeric_module.Numeric;
@@ -271,6 +274,15 @@ pub fn Database(comptime config: Config) type {
         config.expr_nodes == 0 or config.expr_depth == 0 or config.transactions == 0)
         @compileError("SQL capacities must be non-zero");
     if (config.tables > 255 or config.columns > 255 or config.name_bytes > 255) @compileError("SQL catalog capacities must fit change records");
+    // Node ids are u16 and 0xffff means none (B12 wave 7, LIM-36).
+    if (config.expr_nodes > ast.none) @compileError("expr_nodes must be at most 65535: expression node ids are 16-bit");
+    // Narrow fields that hold Config-bounded indexes (B12 wave 7, RB-10):
+    // a larger capacity would truncate them silently in ReleaseFast.
+    if (config.schemas > 256 or config.sequences > 256 or config.casts > 256) @compileError("schemas, sequences and casts must be at most 256: write-set entries name their slot in a byte");
+    if (config.table_constraints > 255 or config.table_indexes > 255) @compileError("table_constraints and table_indexes must be at most 255: change records count them in a byte");
+    if (config.routine_args > 64) @compileError("routine_args must be at most 64: cursor arguments are a 64-bit set");
+    if (config.ctes > 256 or config.relations > 253 or config.routine_records > 255) @compileError("ctes, relations and routine_records exceed their byte-sized ids");
+    if (config.subqueries >= 0xffff or config.routine_variables >= 0xffff or config.columns * config.subqueries >= 0xffff) @compileError("subqueries, routine_variables and window definitions must fit 16-bit ids");
 
     const V = types.Values(config);
     const S = storage.Storage(config);
@@ -3907,6 +3919,7 @@ pub fn Database(comptime config: Config) type {
                     tx.pin = snap;
                     return err;
                 }
+                if (routine and err == error.Syntax and !self.messages.describes(err)) self.routineScanFailure(source);
                 self.failureContext(err);
                 self.dropStatement(slot);
                 self.wake_epoch +%= 1;
@@ -5211,6 +5224,10 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| {
                 if (o.kind == .collation and o.target == drop.oid and o.xmax.epoch != 0 and o.xmax_csn == 0 and current.own(o.xmax)) try self.dropObjectsOf(slot, o.oid, current);
             }
+            // The comment deletes above used write slots of their own: the
+            // two pushes below are reserved again before any flag changes
+            // (B12 wave 7, RB-10: a full write set is 53200, not UB).
+            try self.reserveWrites(slot, 2);
             schema.pending_drop = true;
             schema.creator = slot;
             tx.push(.{ .kind = .drop_schema, .table = @intCast(drop.slot) }) catch unreachable;
@@ -13024,7 +13041,9 @@ pub fn Database(comptime config: Config) type {
                             if (value < 0 or value > 0xffff_ffff) return null;
                             const oid: u32 = @intCast(value);
                             for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
-                                if (self.catalog_objects.byOid(kind, oid, snap) orelse self.catalog_objects.byOid(kind, oid - 1, snap)) |index| break :blk index;
+                                // An array type's OID follows its element's (oid 0
+                                // has none: no u32 underflow, RB-10).
+                                if (self.catalog_objects.byOid(kind, oid, snap) orelse if (oid != 0) self.catalog_objects.byOid(kind, oid - 1, snap) else null) |index| break :blk index;
                             }
                             if (types.typeFromOid(oid) == null) return null;
                             break :blk null;
@@ -14519,7 +14538,7 @@ pub fn Database(comptime config: Config) type {
                 .nextval, .identity => {
                     if (seq.spec.cache > 1) {
                         if (session.cachedNext(seq.oid)) |value| return value;
-                        const batch = try Q.nextCached(seq);
+                        const batch = Q.nextCached(seq) catch |err| return self.sequenceFailure(seq, err);
                         if (batch.logged and !temporary) {
                             tx.seq_dirty.add(index);
                             self.seq_carried.add(index);
@@ -14527,7 +14546,7 @@ pub fn Database(comptime config: Config) type {
                         session.recordBatch(seq.oid, batch.value, batch.last, seq.spec.increment, LiveOids{ .db = self });
                         return batch.value;
                     }
-                    const out = try Q.next(seq);
+                    const out = Q.next(seq) catch |err| return self.sequenceFailure(seq, err);
                     if (out.logged and !temporary) {
                         tx.seq_dirty.add(index);
                         self.seq_carried.add(index);
@@ -14554,6 +14573,13 @@ pub fn Database(comptime config: Config) type {
                 },
                 .lastval, .regclass => unreachable,
             }
+        }
+
+        /// nextval_internal's 2200H message (B12 wave 7, RB-33).
+        noinline fn sequenceFailure(self: *Self, seq: *const Q.Seq, err: Error) Error {
+            if (err != error.SequenceLimit) return err;
+            const ascending = seq.spec.increment > 0;
+            return self.raiseWith(err).message("nextval: reached {s} value of sequence \"{s}\" ({d})", .{ if (ascending) "maximum" else "minimum", seq.name.slice(), if (ascending) seq.spec.max else seq.spec.min }).raise();
         }
 
         // ---- system views (design §4.10) ---------------------------------
@@ -17696,6 +17722,11 @@ pub fn Database(comptime config: Config) type {
                 for (copy.indexes[0..copy.index_count]) |*ordered| try S.keysAdmit(copy, ordered);
                 S.finishRelayout(copy);
             } else S.copyRelayout(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
+            // USING and DEFAULT expressions (and domain defaults) ran above
+            // and may have written (lo_create, a function's DML): the pushes
+            // below are reserved again before any state changes (B12 wave 7,
+            // RB-10: a full write set is 53200, not UB).
+            try self.reserveWrites(slot, 3 + source.column_count + copy.column_count);
             copy.live = true;
             copy.pending_create = true;
             source.pending_drop = true;
@@ -18328,7 +18359,7 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[slot];
                 const allocated = tx.mysql_insert_value.?;
                 if (allocated.generated) {
-                    if (tx.mysql_first_generated == 0) tx.mysql_first_generated = @intCast(allocated.value);
+                    if (tx.mysql_first_generated == 0) tx.mysql_first_generated = std.math.cast(u64, allocated.value) orelse return error.NumericValueOutOfRange;
                 } else {
                     try self.mysqlSetCounter(slot, try self.identitySequence(table_index, column), allocated.value);
                     tx.mysql_explicit_insert_id = @bitCast(allocated.value);
@@ -22833,7 +22864,10 @@ pub fn Database(comptime config: Config) type {
         /// binder matches pg_catalog's built-ins before user routines.
         /// The shared search-path resolver (ddl-dml, wave 4): relations,
         /// sequences, types and routines resolve through it.
-        pub const routine_path_capacity = config.search_path_schemas;
+        /// At least every schema that can exist (the user schemas and
+        /// public), so a long search_path is never cut short: listed schemas
+        /// past the capacity were silently not searched (B12 wave 7, LIM-40).
+        pub const routine_path_capacity = @max(config.search_path_schemas, config.schemas + 1);
 
         fn routinePath(self: *const Self, snap: Snapshot, out: *[routine_path_capacity]u32) usize {
             return self.schemaSearchPath(snap, 0, out);
@@ -23173,6 +23207,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn enterRoutine(self: *Self) Error!void {
+            try stack_guard.check();
             if (self.routine_depth >= config.routine_depth) return error.StackDepthExceeded;
             self.routine_depth += 1;
         }
@@ -23440,6 +23475,11 @@ pub fn Database(comptime config: Config) type {
             self.workspace.query.read_stats = .{};
             try self.session.checkpoint();
             var statement_value: R.Statement = undefined;
+            // A routine statement starts with an empty node pool, as
+            // parseTopWithOptions does for every other statement: a statement
+            // that filled the pool and failed must not leave it full for the
+            // next DO, CALL or CREATE FUNCTION (B12 wave 7, LIM-01).
+            self.workspace.nodes.reset();
             try R.parse(source, &self.workspace.nodes, &statement_value);
             const kind: R.Kind = statement_value;
             if (self.txs[slot].read_only and kind != .call and kind != .do_block) return error.ReadOnlyTransaction;
@@ -26787,9 +26827,46 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// scan.l's message for a routine statement (DO, CALL, CREATE
+        /// FUNCTION, ...) whose text does not scan: an unterminated
+        /// dollar-quoted body is 42601 with PostgreSQL's text (B12 wave 7,
+        /// RB-35).
+        noinline fn routineScanFailure(self: *Self, source: []const u8) void {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
+            while (true) {
+                const token = tokens.next() catch break;
+                if (token.kind == .end) return;
+            }
+            if (tokens.failure == .none) return;
+            const pool = &self.workspace.nodes;
+            pool.syntax_start = tokens.token_start;
+            pool.syntax_end = source.len;
+            pool.syntax_kind = switch (tokens.failure) {
+                .unterminated_string => .unterminated_string,
+                .unterminated_identifier => .unterminated_identifier,
+                .unterminated_dollar => .unterminated_dollar,
+                .unterminated_comment => .unterminated_comment,
+                .token => .token,
+                .none => return,
+            };
+            if (pool.syntax_kind == .token) {
+                // The offending bytes up to the next space (noteSyntax).
+                var end = @min(tokens.token_start + 1, source.len);
+                while (end < source.len and !lexer.isSpace(source[end])) end += 1;
+                pool.syntax_end = end;
+            }
+            self.syntaxFailure(source);
+        }
+
         /// The routine context (CONTEXT, W) an error had where it was
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
+            // check_stack_depth's message and HINT (B12 wave 7, RB-01).
+            if (err == error.StackDepthExceeded and !(self.messages.active and self.messages.err == err)) {
+                const depth = stack_guard.depthKib();
+                const builder = self.raiseWith(err).message("stack depth limit exceeded", .{});
+                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
+            }
             if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
                 self.messages.put(.schema, self.namespaceName(self.messages.namespace));
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
@@ -28014,6 +28091,7 @@ pub fn Database(comptime config: Config) type {
         /// statement the free middle (floors and tops). Returns the cell
         /// where the state was saved.
         fn nestedEnter(self: *Self, slot: u16) Error!usize {
+            try stack_guard.check();
             if (self.nested_depth >= config.nested_statements) return error.StackDepthExceeded;
             try self.session.checkpoint();
             var measure: nested_module.Stream = .{ .mode = .measure };
@@ -28719,6 +28797,7 @@ pub fn Database(comptime config: Config) type {
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;
+                self.workspace.nodes.reset();
                 try R.parse(source, &self.workspace.nodes, &routine);
                 result.clear(0);
                 result.command = R.command(kind);

@@ -129,6 +129,12 @@ pub fn varianceNumeric(comptime digits: usize, kind: Variance, count: i64, sum: 
 pub fn intervalDivide(span: temporal.Interval, factor: f64) Error!temporal.Interval {
     if (factor == 0) return error.DivisionByZero;
     if (factor != factor) return error.DatetimeFieldOverflow;
+    // interval_div with infinities (PostgreSQL 17; B12 wave 7, RB-32).
+    if (!temporal.finiteInterval(span)) {
+        if (isInf(factor)) return error.DatetimeFieldOverflow;
+        return if (factor < 0) try temporal.negateInterval(span) else span;
+    }
+    if (isInf(factor)) return .{};
     const month_double = @as(f64, @floatFromInt(span.months)) / factor;
     if (month_double != month_double or month_double < -2147483648.0 or month_double >= 2147483648.0) return error.DatetimeFieldOverflow;
     const months: i32 = @intFromFloat(@trunc(month_double));
@@ -156,7 +162,17 @@ pub fn intervalDivide(span: temporal.Interval, factor: f64) Error!temporal.Inter
 /// interval_mul(span, factor) for a finite span (interval * double
 /// precision). Infinite intervals are not representable (22008).
 pub fn intervalMultiply(span: temporal.Interval, factor: f64) Error!temporal.Interval {
-    if (factor != factor or isInf(factor)) return error.DatetimeFieldOverflow;
+    if (factor != factor) return error.DatetimeFieldOverflow;
+    // interval_mul with infinities (PostgreSQL 17; B12 wave 7, RB-32).
+    if (!temporal.finiteInterval(span)) {
+        if (factor == 0) return error.DatetimeFieldOverflow;
+        return if (factor < 0) try temporal.negateInterval(span) else span;
+    }
+    if (isInf(factor)) {
+        const sign = intervalSign(span);
+        if (sign == 0) return error.DatetimeFieldOverflow;
+        return if ((factor < 0) != (sign < 0)) temporal.interval_no_begin else temporal.interval_no_end;
+    }
     const month_double = @as(f64, @floatFromInt(span.months)) * factor;
     if (month_double != month_double or month_double < -2147483648.0 or month_double >= 2147483648.0) return error.DatetimeFieldOverflow;
     const months: i32 = @intFromFloat(@trunc(month_double));
@@ -179,6 +195,12 @@ pub fn intervalMultiply(span: temporal.Interval, factor: f64) Error!temporal.Int
     const time_double = float_text.rint(@as(f64, @floatFromInt(span.us)) * factor + sec_remainder * 1000000.0);
     if (time_double != time_double or time_double < -9223372036854775808.0 or time_double >= 9223372036854775808.0) return error.DatetimeFieldOverflow;
     return .{ .months = months, .days = @intCast(days), .us = @intFromFloat(time_double) };
+}
+
+/// interval_sign: the sign of the interval's span.
+fn intervalSign(span: temporal.Interval) i8 {
+    const total = temporal.intervalSpan(span);
+    return if (total < 0) -1 else if (total > 0) 1 else 0;
 }
 
 /// TSROUND: round to 1e-6 (TS_PREC_INV 1000000.0).

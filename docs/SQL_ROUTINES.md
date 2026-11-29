@@ -91,6 +91,20 @@ parser and the PL/pgSQL interpreter); the Database executes them in
   `Config.routine_depth`; deeper is 54001. Inside an expression or a
   trigger, a routine's SQL statements run as nested statements (wave 4,
   docs/SQL_NESTED_STATEMENTS.md).
+- **Stack depth (B12 wave 7, `sql/stack_guard.sig`).** Whatever the Config
+  limits allow, PostgreSQL's check_stack_depth guards the native stack of
+  every thread that runs statements: expression evaluation, routine
+  calls, nested statements, subqueries, the parser and binder, record_in,
+  JSON input and regular expression compilation compare their frame with
+  the thread's stack floor and fail with 54001 `stack depth limit
+  exceeded` and PostgreSQL's HINT (`max_stack_depth` reports the thread's
+  usable depth). Each thread finds its bounds on its first check
+  (Windows: GetCurrentThreadStackLimits; Linux main thread: the stack top
+  and RLIMIT_STACK; other Linux threads: /proc/self/maps), so RAMSQL's
+  main thread, reactors and workers need no hook; `stack_guard.
+  setThreadStack` sets them for a stack of the embedder's own. The floor
+  keeps a margin of 256 KiB (96 KiB in Debug, inside the 4 MiB gate's
+  headroom) for the frames between two checks.
 
 ## Catalogs
 

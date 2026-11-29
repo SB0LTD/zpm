@@ -10,6 +10,7 @@ const expr = @import("expr.sig");
 const binder = @import("binder.sig");
 const value_module = @import("value.sig");
 const sort_module = @import("sort.sig");
+const stack_guard = @import("stack_guard.sig");
 const catalog = @import("catalog.sig");
 const aggregate_stats = @import("aggregates_stat.sig");
 const numeric_module = @import("numeric.sig");
@@ -249,7 +250,9 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn add(self: *RowSink, cells: []const V.Cell) Error!void {
                 try self.query.session.checkpoint();
-                std_assert(cells.len == self.width);
+                // An emitter whose row disagrees with its view's width would
+                // write into the next workspace row (B12 wave 7, RB-20).
+                if (cells.len != self.width) return error.InternalError;
                 if (self.projection) |projection| {
                     if (self.list.count >= projection.wanted) return;
                     projection.context.tuple[0] = cells.ptr;
@@ -317,7 +320,8 @@ pub fn Exec(comptime config: types.Config) type {
                 try self.session.checkpoint();
                 const at = try self.refs(1);
                 if (list.count == 0) list.start = at;
-                std_assert(list.start + list.count == at);
+                // A list grows contiguously (RB-10: an error, not UB).
+                if (list.start + list.count != at) return error.InternalError;
                 self.work.refs[at] = handle;
                 list.count += 1;
             }
@@ -421,6 +425,8 @@ pub fn Exec(comptime config: types.Config) type {
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
+                        // "step size cannot be infinite" (22023, RB-32).
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
@@ -729,6 +735,8 @@ pub fn Exec(comptime config: types.Config) type {
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
+                        // "step size cannot be infinite" (22023, RB-32).
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
@@ -1123,7 +1131,7 @@ pub fn Exec(comptime config: types.Config) type {
                 try self.session.checkpoint();
                 const at = try self.refs(out.width);
                 if (out.count == 0) out.start = at;
-                std_assert(out.start + out.count * out.width == at);
+                if (out.start + out.count * out.width != at) return error.InternalError;
                 for (0..previous.width) |position| {
                     self.work.refs[at + position] = if (index) |i| self.work.refs[previous.start + i * previous.width + position] else absent;
                 }
@@ -4529,7 +4537,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var tuple_rows: TupleRows = undefined;
                 const at = self.mark();
                 defer self.release(at);
-                var members: [28]u16 = undefined;
+                // Up to 24 values (a hypothetical-set aggregate's direct
+                // arguments) and 24 keys (the binder's bounds; RB-31).
+                var members: [48]u16 = undefined;
                 var layout: ast.AggregateInput = .{};
                 if (self.inputNode(agg.arg)) {
                     const input = &self.pool.nodes[agg.arg];
@@ -6335,6 +6345,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
+                try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
                 const n = &self.pool.nodes[id];
                 const plan_id: u16 = @intCast(n.integer);
@@ -6398,10 +6409,6 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
         };
-
-        fn std_assert(ok: bool) void {
-            if (!ok) unreachable;
-        }
 
         /// `(a, b) IN (SELECT x, y ...)` over the subquery's rows `list`
         /// (B11 wave 5): a row matches when every field is equal; a row
@@ -7435,32 +7442,62 @@ pub fn Exec(comptime config: types.Config) type {
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
             if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[0..rows]);
-            if (!plain) {
-                // Validation pass: projections may fail; the result is untouched.
-                for (indices[0..rows]) |version| {
+            if (comptime observing) {
+                // Targets run once per output row, as they would publish.
+                if (!plain) for (indices[0..rows]) |version| {
                     ctx.row = S.borrowVersionRow(table, version, &row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
-                }
-            }
-            if (comptime observing) {
+                };
                 if (query.limit < 0xffffffffffffffff) observation.operation = .limit;
                 observation.rows = rows;
                 return;
             }
-            // Validation accounted for every expression and may fail/cancel.
-            // Publishing the validated result must remain infallible.
-            var publishing = session.*;
-            publishing.control = null;
-            ctx.session = &publishing;
+            // Each target is evaluated exactly once (B12 wave 7, RB-03):
+            // volatile calls (set_config, lo_create, advisory locks) run once
+            // per row. The rows are staged in the free workspace first, so a
+            // failing or cancelled projection leaves the result untouched;
+            // without room for them they are written in place and a failure
+            // publishes no rows.
+            const width = query.count;
+            if (plain) {
+                writeHeader(query, result);
+                for (0..rows) |row_index| {
+                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
+                }
+                result.row_count = rows;
+                return;
+            }
+            if (work.cell_high >= work.cell_low and rows * width <= work.cell_high - work.cell_low) {
+                // Reserved while the targets run (a nested statement takes
+                // the free workspace above it).
+                const base = work.cell_low;
+                const free = work.cells[base..][0 .. rows * width];
+                work.cell_low = base + rows * width;
+                defer work.cell_low = base;
+                for (0..rows) |row_index| {
+                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    ctx.row = cells;
+                    for (query.targets[0..width], 0..) |id, column| {
+                        const n = &pool.nodes[id];
+                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                    }
+                }
+                writeHeader(query, result);
+                for (0..rows) |row_index| @memcpy(result.rows[row_index].cells[0..width], free[row_index * width ..][0..width]);
+                result.row_count = rows;
+                return;
+            }
             writeHeader(query, result);
-            result.row_count = rows;
+            errdefer result.row_count = 0;
             for (0..rows) |row_index| {
                 const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
                 ctx.row = cells;
-                for (query.targets[0..query.count], 0..) |id, column| {
+                for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
-                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else E.eval(&ctx, id) catch unreachable;
+                    result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
+                result.row_count = row_index + 1;
             }
         }
 

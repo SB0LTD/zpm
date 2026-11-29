@@ -556,8 +556,10 @@ pub fn Session(comptime DB: type) type {
                             try writer.number((try utf16Length(value.slice())) * 2, 2);
                             try writer.unicode(value.slice());
                         },
-                        // textify() rendered every other type as text.
-                        else => unreachable,
+                        // textify() rendered every other type as text; a cell
+                        // that disagrees with its column is an engine bug,
+                        // not UB (B12 wave 7, RB-10).
+                        else => return error.UnsupportedValue,
                     };
                 }
             }

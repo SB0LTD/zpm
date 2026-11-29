@@ -19,6 +19,7 @@ const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
 const storage = @import("storage.sig");
+const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const value = @import("value.sig");
@@ -928,6 +929,8 @@ pub fn Binder(comptime config: types.Config) type {
             tie_key_count: usize = 0,
         };
 
+        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed };
+
         pub const CteDef = struct {
             name: V.Name = .{},
             plan: u16 = none,
@@ -936,6 +939,13 @@ pub fn Binder(comptime config: types.Config) type {
             recursive: bool = false,
             referenced: bool = false,
             references:usize=0,
+            /// checkWellFormedRecursion (B12 wave 7, RB-26): which part of
+            /// its own WITH RECURSIVE body is binding (a self-reference there
+            /// is 42P19), the sublink depth the recursive term starts at and
+            /// its self-references so far.
+            binding: RecursionPart = .none,
+            sublink_base: u16 = 0,
+            term_references: u16 = 0,
             // SEARCH / CYCLE (B11): columns appended after the `user_columns`
             // output columns of the recursive UNION plan (Exec.searchCycleCte).
             search: bool = false,
@@ -995,11 +1005,15 @@ pub fn Binder(comptime config: types.Config) type {
             /// Data-modifying WITH entries in statement order (B11).
             dml: [config.ctes]DmlBound = undefined,
             dml_len: usize = 0,
+            /// Sublinks (scalar, EXISTS, IN, ARRAY subqueries) being bound
+            /// around the current block (checkWellFormedRecursion).
+            sublink_depth: u16 = 0,
 
             pub fn reset(self: *Plans) void {
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
+                self.sublink_depth = 0;
             }
 
             fn add(self: *Plans) Error!u16 {
@@ -2659,6 +2673,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// Wraps the `next`-linked members from n.b in an aggregate_input
         /// node with `layout`; it becomes n.b.
         fn linkAggregateInput(context: *const Context, n: *ast.Node, layout: ast.AggregateInput) Error!void {
+            // The layout's fields hold at most 31 values and 24 keys.
+            if (layout.values > 31 or layout.keys > 24) return error.StatementTooComplex;
             const input = try context.pool.add(.{ .kind = .function, .func = .aggregate_input, .b = n.b, .ty = .text, .name = n.name, .integer = layout.encode() });
             var item = n.b;
             while (item != none) : (item = context.node(item).next) try context.pool.raise(input, item);
@@ -3484,8 +3500,10 @@ pub fn Binder(comptime config: types.Config) type {
                         .current_time => .timetz,
                         else => .timestamptz,
                     };
-                    // Volatile clocks are still row-independent.
-                    n.constant = true;
+                    // The transaction and statement clocks are row-independent;
+                    // clock_timestamp() reads the clock at every call, as
+                    // PostgreSQL's volatile one does (B12 wave 7, RB-34).
+                    n.constant = n.func != .clock_timestamp;
                 },
                 .jsonb_typeof, .jsonb_array_length => {
                     if (count != 1) return error.UndefinedFunction;
@@ -3579,11 +3597,18 @@ pub fn Binder(comptime config: types.Config) type {
                         const ty = context.node(argument).ty;
                         if (ty == .unknown) try coerce(context, argument, .int4) else if (!value.integral(ty) and ty != .oid) return error.UndefinedFunction;
                     }
+                    // format_type(oid, integer): no implicit bigint -> integer,
+                    // so the typmod always fits int4 (B12 wave 7, RB-10).
+                    if (context.node(second).ty == .int8) return error.UndefinedFunction;
                     n.ty = .text;
                     n.constant = isConstant(context, first) and isConstant(context, second);
                 },
                 .pg_get_expr => {
                     if (count != 2 and count != 3) return error.UndefinedFunction;
+                    // A quoted literal is pg_node_tree input, which
+                    // PostgreSQL refuses (0A000; B12 wave 7, RB-33).
+                    if (context.node(n.b).kind == .text_literal and context.node(n.b).ty == .unknown)
+                        return fail(context, error.UnsupportedStatement).message("cannot accept a value of type pg_node_tree", .{}).raise();
                     if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                     if (context.node(n.b).ty != .text) return error.UndefinedFunction;
                     n.ty = .text;
@@ -6072,6 +6097,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            try stack_guard.check();
             typeExprKind(context, scope, id) catch |err| return unresolvedCall(context, id, err);
             try deriveCollation(context, id);
         }
@@ -9363,6 +9389,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (select.order[0..select.order_count]) |*key| {
                 var id = key.expr;
                 const n = context.node(id);
+                try integerConstant(context, n, "ORDER BY");
                 // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
                 if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
                 if (n.kind == .int_literal) {
@@ -10288,7 +10315,10 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = context.plans orelse return error.UnsupportedStatement;
             if (n.kind == .in_subquery and context.node(n.a).kind == .row_constructor) return typeRowInSubquery(context, scope, n);
             if (n.kind == .in_subquery) try typeExpr(context, scope, n.a);
-            const plan_id = try bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            plans.sublink_depth += 1;
+            const bound = bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            plans.sublink_depth -= 1;
+            const plan_id = try bound;
             n.integer = plan_id;
             const plan = &plans.items[plan_id];
             if (n.kind != .exists_subquery and plan.count != 1) return error.Syntax;
@@ -10372,6 +10402,29 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = toName(context, name);
             if ((variables.transition_old.len != 0 and types.same(wanted.slice(), variables.transition_old.slice())) or
                 (variables.transition_new.len != 0 and types.same(wanted.slice(), variables.transition_new.slice()))) return error.UnsupportedStatement;
+        }
+
+        /// checkWellFormedRecursionWalker: a WITH RECURSIVE query refers to
+        /// itself once, in its recursive term, outside sublinks and outside
+        /// the nullable side of an outer join (42P19).
+        fn recursiveReference(context: *const Context, q: *const Ast.Select, index: usize, cte: u8) Error!void {
+            const plans = plansOf(context);
+            const def = &plans.ctes[cte];
+            const name = def.name.slice();
+            switch (def.binding) {
+                .none => return,
+                .non_recursive => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
+                .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
+                .recursive => {},
+            }
+            if (plans.sublink_depth > def.sublink_base) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
+            def.term_references += 1;
+            if (def.term_references > 1) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
+            // The nullable side of an outer join: this item LEFT / FULL
+            // joined, or a later item RIGHT / FULL joined to it.
+            var nullable = q.items[index].join == .left or q.items[index].join == .full;
+            for (q.items[index + 1 .. q.item_count]) |*later| nullable = nullable or later.join == .right or later.join == .full;
+            if (nullable) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
         }
 
         fn lookupCte(context: *const Context, env: ?*const CteEnv, ident: ast.Ident) ?u8 {
@@ -10597,7 +10650,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
                 if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
                 const plan_id = try plans.add();
-                const left = try bindPlan(context, body.left, parent, local, true);
+                // The non-recursive term sees the query only to reject a
+                // reference to it (42P19).
+                var self_env = local.*;
+                self_env.ids[self_env.count] = id;
+                self_env.count += 1;
+                plans.ctes[id].binding = .non_recursive;
+                const left = try bindPlan(context, body.left, parent, &self_env, true);
+                plans.ctes[id].binding = .none;
                 try resolveUnknown(context, left);
                 const l = &plans.items[left];
                 const p = &plans.items[plan_id];
@@ -10632,7 +10692,14 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     def.extras_pending = def.extra_count != 0;
                 }
+                plans.ctes[id].binding = .recursive;
+                plans.ctes[id].sublink_base = plans.sublink_depth;
+                plans.ctes[id].term_references = 0;
                 const right = try bindPlan(context, body.right, parent, &with_self, true);
+                plans.ctes[id].binding = .none;
+                // parseCheckAggregates: no aggregate in the recursive term.
+                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0)
+                    return fail(context, error.InvalidRecursion).message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
                 plans.ctes[id].extras_pending = false;
                 const r = &plans.items[right];
                 if (r.count != p.count) return error.Syntax;
@@ -10653,7 +10720,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             } else {
                 if (cte.search.present or cte.cycle.present) return error.Syntax;
-                const plan_id = try bindPlan(context, cte.query, parent, local, false);
+                // A WITH RECURSIVE query that is not `a UNION [ALL] b` must
+                // not refer to itself (42P19, checkWellFormedRecursion).
+                const malformed = q.recursive and body.set_op != .@"union";
+                var self_env = local.*;
+                if (malformed) {
+                    self_env.ids[self_env.count] = id;
+                    self_env.count += 1;
+                    plans.ctes[id].binding = .malformed;
+                }
+                const plan_id = try bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false);
+                plans.ctes[id].binding = .none;
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
             }
@@ -10888,8 +10965,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// (42804). Constants fold now (negative: 2201W / 2201X, NULL: no
         /// limit / zero offset); the rest is evaluated at execution.
         fn bindCounts(context: *const Context, scope: *Scope, q: *const Ast.Select, p: *Plan) Error!void {
-            for ([_]u16{ q.offset_expr, q.limit_expr }, 0..) |id, position| {
-                if (id == none) continue;
+            for ([_]u16{ q.offset_expr, q.limit_expr }, 0..) |raw, position| {
+                if (raw == none) continue;
+                var id = raw;
                 const is_limit = position == 1;
                 var inner = scope.*;
                 inner.aggregates = false;
@@ -10902,7 +10980,12 @@ pub fn Binder(comptime config: types.Config) type {
                 const ty = context.node(id).ty;
                 if (ty == .unknown) {
                     try coerce(context, id, .int8);
-                } else if (!value.integral(ty)) return error.TypeMismatch;
+                } else if (!value.integral(ty)) {
+                    // coerce_to_specific_type: an assignment cast to bigint
+                    // (LIMIT 1.5 is LIMIT 2; B12 wave 7, RB-33).
+                    if (!value.castable(ty, .int8, .assignment)) return error.TypeMismatch;
+                    id = try convert(context, id, .int8, -1, .assignment);
+                }
                 if (try foldableScalar(context, id)) {
                     const cell = try generatedValue(context, id);
                     // ExecLimit: row count cannot be null in FETCH ... WITH TIES.
@@ -10918,6 +11001,21 @@ pub fn Binder(comptime config: types.Config) type {
                 if (p.window_count != 0) return error.UnsupportedStatement;
                 if (is_limit) p.limit_expr = id else p.offset_expr = id;
             }
+        }
+
+        /// checkNameSpaceConflicts (parse_relation.c, B12 wave 7, RB-35): two
+        /// FROM items of one query level with the same name are 42712, unless
+        /// both are unaliased relations of different schemas.
+        fn nameConflict(scope: *const Scope, rel: *const Relation, index: usize) bool {
+            if (rel.name.len == 0) return false;
+            for (scope.rels[0..index]) |*other| {
+                if (!std.mem.eql(u8, other.name.slice(), rel.name.slice())) continue;
+                const relations = !rel.aliased and !other.aliased and rel.namespace != 0 and other.namespace != 0 and
+                    (rel.table != null or rel.view != null or rel.plan != none) and (other.table != null or other.view != null or other.plan != none);
+                if (relations and rel.namespace != other.namespace) continue;
+                return true;
+            }
+            return false;
         }
 
         fn correlatedSublink(context: *const Context, id: u16) bool {
@@ -11106,8 +11204,9 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ORDER BY / DISTINCT ON item: a position, an output column name,
         /// or an input expression.
-        fn orderRef(context: *const Context, scope: *const Scope, p: *const Plan, id: u16) Error!OrderRef {
+        fn orderRef(context: *const Context, scope: *const Scope, p: *const Plan, id: u16, clause: []const u8) Error!OrderRef {
             const n = context.node(id);
+            try integerConstant(context, n, clause);
             // `ORDER BY 1 COLLATE x` sorts by an integer expression (42804).
             if (n.kind == .int_literal and n.collate_clause) return error.TypeMismatch;
             if (n.kind == .int_literal) {
@@ -11202,8 +11301,21 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// GROUP BY item: a target position, an input expression, or (when
         /// no input column has the name) an output alias.
+        /// findTargetlistEntrySQL92: a constant item must be an integer
+        /// position; any other constant (a decimal, a number past bigint, a
+        /// string, NULL, a boolean) is 42601 (B12 wave 7, RB-35).
+        fn integerConstant(context: *const Context, n: *const ast.Node, clause: []const u8) Error!void {
+            if (n.collate_clause) return;
+            switch (n.kind) {
+                .decimal_literal, .text_literal, .null_literal, .bool_literal => {},
+                else => return,
+            }
+            return fail(context, error.Syntax).message("non-integer constant in {s}", .{clause}).raise();
+        }
+
         fn groupKey(context: *const Context, scope: *const Scope, q: *const Ast.Select, id: u16) Error!u16 {
             const n = context.node(id);
+            try integerConstant(context, n, "GROUP BY");
             var key = id;
             if (n.kind == .int_literal) {
                 if (n.integer < 1 or n.integer > q.count) return error.InvalidColumnReference;
@@ -11290,8 +11402,13 @@ pub fn Binder(comptime config: types.Config) type {
             // The grouped value keeps its collation (B11 wave 6).
             const derived = n.collation;
             const state = n.collation_state;
+            // reg* output and domain type names survive grouping too (B12
+            // wave 7, RB-08).
+            const reg = n.reg;
+            const nominal = n.nominal;
+            const nominal_array = n.nominal_array;
             n.* = .{ .kind = .column, .relation = group_relation, .column = @intCast(column), .ty = ty, .typmod = typmod, .next = next, .name = name,
-                .collation = derived, .collation_state = if (state == .conflict) .none else state };
+                .collation = derived, .collation_state = if (state == .conflict) .none else state, .reg = reg, .nominal = nominal, .nominal_array = nominal_array };
             if (state == .conflict) n.collation = collation.no_collation;
         }
 
@@ -12569,6 +12686,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (plans.items[child].correlated) plans.items[id].correlated = true;
                 } else if (lookupCte(context, env, item.name)) |cte| {
+                    try recursiveReference(context, q, index, cte);
                     rel.cte = cte;
                     rel.plan = plans.ctes[cte].plan;
                     rel.name = plans.ctes[cte].name;
@@ -12618,6 +12736,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
+                if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
                 scope.rels[index] = rel;
                 scope.rel_count = index + 1;
                 plans.items[id].sources[index] = source;
@@ -12699,9 +12818,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             scope.windows=true;
             var order_refs: [config.columns]OrderRef = undefined;
-            for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr);
+            for (q.order[0..q.order_count], 0..) |*key, index| order_refs[index] = try orderRef(context, &scope, p, key.expr, "ORDER BY");
             var on_refs: [config.columns]OrderRef = undefined;
-            for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id);
+            for (q.distinct_on[0..q.distinct_on_count], 0..) |expr_id, index| on_refs[index] = try orderRef(context, &scope, p, expr_id, "DISTINCT ON");
             // Preserve diagnostics before lowering, separately for each output.
             // Child plans are validated later, after output demand is known.
             if(!context.describe_only) {
