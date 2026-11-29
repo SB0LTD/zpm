@@ -2241,6 +2241,13 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
 
+            /// The base table a retained PK plan for `source` reads (a lazy
+            /// transaction block records it as an ACCESS SHARE lock).
+            pub fn cachedPrimaryKeyTable(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?usize {
+                const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                return plan.select.table;
+            }
+
             fn cachedKeyPlan(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const PrimaryKeyPlan {
                 if (db.detachedReadsBlocked()) return null;
                 const cached = self.findCachedKey(db, source, snapshot, parameter) orelse return null;

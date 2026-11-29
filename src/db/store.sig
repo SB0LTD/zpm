@@ -3134,7 +3134,10 @@ pub fn Store(comptime Raw: type) type {
                 const data_type = self.detachedKeyType(oid) orelse return false;
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
-                return context.runCachedPrimaryKey(raw, source, .{ .csn = raw.csn }, data_type, &argument, result);
+                const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
+                if (!try context.runCachedPrimaryKey(raw, source, snapshot, data_type, &argument, result)) return false;
+                self.noteCachedKeyRead(context, source, snapshot, data_type);
+                return true;
             }
 
             pub fn viewCachedDetachedPrimaryKey(self: *Connection, source: []const u8, oid: u32, key: ?i64, output: []u8) !?DetachedKeyView {
@@ -3143,11 +3146,25 @@ pub fn Store(comptime Raw: type) type {
                 const data_type = self.detachedKeyType(oid) orelse return null;
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
-                return context.cachedPrimaryKeyView(raw, source, .{ .csn = raw.csn }, data_type, &argument, output);
+                const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
+                const view = try context.cachedPrimaryKeyView(raw, source, snapshot, data_type, &argument, output) orelse return null;
+                self.noteCachedKeyRead(context, source, snapshot, data_type);
+                return view;
             }
 
+            /// A lazy block's fused PK read: ACCESS SHARE on its table once
+            /// the block materializes, and pg_stat_activity's statement.
+            fn noteCachedKeyRead(self: *Connection, context: *const Raw.ReadContext, source: []const u8, snapshot: Raw.Snapshot, data_type: @TypeOf(@as(Result, undefined).column_types[0])) void {
+                if (comptime !lazy_blocks) return;
+                if (!self.lazy_block) return;
+                if (context.cachedPrimaryKeyTable(&self.store.database, source, snapshot, data_type)) |table| self.lazyTable(table);
+                self.noteLazyActivity(source);
+            }
+
+            /// Autocommit or a lazy transaction block (its reads take the
+            /// block's snapshot: detachedReadCsn).
             fn detachedKeyType(self: *const Connection, oid: u32) ?@TypeOf(@as(Result, undefined).column_types[0]) {
-                if (self.id == 0 or !self.running_statement or self.failed or self.in_transaction or self.tx != null or
+                if (self.id == 0 or !self.running_statement or self.failed or (self.in_transaction and !self.lazy_block) or self.tx != null or
                     !self.autocommit or self.pending.active or self.dialect != .postgres or !self.detachedIdentity()) return null;
                 return switch (oid) {
                     20 => .integer,
