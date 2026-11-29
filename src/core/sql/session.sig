@@ -538,9 +538,18 @@ pub fn Sessions(comptime config: types.Config) type {
             value_used: usize = 0,
             /// The next PL/pgSQL open's sequence number (B11 wave 6).
             next_sequence: u64 = 1,
+            /// One past the highest open slot (B12 wave 7, per-statement
+            /// cost): every used slot lies below it, so the per-transaction
+            /// and per-statement scans cover open cursors, not the pool.
+            slot_end: usize = 0,
+
+            /// Slot `index` (from free()) now holds an open cursor.
+            pub fn occupy(self: *Cursors, index: usize) void {
+                self.slot_end = @max(self.slot_end, index + 1);
+            }
 
             pub fn find(self: *const Cursors, session: u64, name: []const u8) ?usize {
-                for (&self.slots, 0..) |*cursor, index| {
+                for (self.slots[0..self.slot_end], 0..) |*cursor, index| {
                     if (cursor.used and cursor.session == session and types.same(cursor.name.slice(), name)) return index;
                 }
                 return null;
@@ -560,6 +569,7 @@ pub fn Sessions(comptime config: types.Config) type {
                 const value_base = cursor.value_base;
                 const value_len = cursor.value_len;
                 cursor.* = .{};
+                while (self.slot_end != 0 and !self.slots[self.slot_end - 1].used) self.slot_end -= 1;
                 if (count == 0) return;
                 var at = base;
                 while (at + count < self.used_rows) : (at += 1) {
@@ -572,7 +582,7 @@ pub fn Sessions(comptime config: types.Config) type {
                     std.mem.copyForwards(u8, self.value_backing[value_base .. value_base + tail.len], tail);
                     self.value_used -= value_len;
                 }
-                for (&self.slots) |*other| if (other.used and other.base > base) {
+                for (self.slots[0..self.slot_end]) |*other| if (other.used and other.base > base) {
                     other.base -= count;
                     if (other.value_len == 0 or value_len == 0) continue;
                     for (self.rows[other.base..][0..other.count]) |*row| {
@@ -588,13 +598,18 @@ pub fn Sessions(comptime config: types.Config) type {
             }
 
             pub fn closeSession(self: *Cursors, session: u64) void {
-                for (0..config.cursors) |index| if (self.slots[index].used and self.slots[index].session == session) self.close(index);
+                // close() may lower slot_end past freed trailing slots.
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
+                    if (self.slots[index].used and self.slots[index].session == session) self.close(index);
+                }
             }
 
             /// Transaction end: non-held cursors close; on abort so does
             /// every cursor declared in it.
             pub fn endTransaction(self: *Cursors, slot: u16, epoch: u32, committed: bool) void {
-                for (0..config.cursors) |index| {
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
                     const cursor = &self.slots[index];
                     if (!cursor.used or cursor.committed or cursor.slot != slot or cursor.epoch != epoch) continue;
                     if (committed and cursor.hold) cursor.committed = true else self.close(index);
@@ -604,7 +619,8 @@ pub fn Sessions(comptime config: types.Config) type {
             /// ROLLBACK TO / a failed scope: cursors this transaction
             /// declared at savepoint depth >= `min_depth` are dropped.
             pub fn rollbackTo(self: *Cursors, slot: u16, epoch: u32, min_depth: usize) void {
-                for (0..config.cursors) |index| {
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
                     const cursor = &self.slots[index];
                     if (cursor.used and !cursor.committed and cursor.slot == slot and cursor.epoch == epoch and cursor.depth >= min_depth) self.close(index);
                 }
@@ -638,7 +654,7 @@ pub fn Sessions(comptime config: types.Config) type {
 
             pub fn openCount(self: *const Cursors) usize {
                 var count: usize = 0;
-                for (&self.slots) |*cursor| if (cursor.used) {
+                for (self.slots[0..self.slot_end]) |*cursor| if (cursor.used) {
                     count += 1;
                 };
                 return count;
@@ -739,11 +755,21 @@ pub fn Sessions(comptime config: types.Config) type {
             head: u64 = 0,
             pending: [config.notify_pending]PendingNote = @splat(.{}),
             pending_seq: u64 = 0,
+            /// One past the highest used pending entry (B12 wave 7,
+            /// per-statement cost): every commit and failed statement scans
+            /// the pending NOTIFYs, which are almost always none, so scans
+            /// stop here instead of at Config.notify_pending.
+            pending_end: usize = 0,
+            /// One past the highest listener slot taken (B12 wave 7): a
+            /// listener holds every channel name it listens on, so the
+            /// listener lookup each commit makes scans the slots taken,
+            /// not Config.listeners of them.
+            listener_end: usize = 0,
             listeners: [config.listeners]Listener = @splat(.{}),
 
             pub fn tail(self: *const Notify) u64 {
                 var out = self.head;
-                for (&self.listeners) |*listener| if (listener.used) {
+                for (self.listeners[0..self.listener_end]) |*listener| if (listener.used) {
                     out = @min(out, listener.position);
                 };
                 return out;
@@ -751,7 +777,7 @@ pub fn Sessions(comptime config: types.Config) type {
 
             pub fn pendingCount(self: *const Notify) usize {
                 var count: usize = 0;
-                for (&self.pending) |*entry| if (entry.used) {
+                for (self.pending[0..self.pending_end]) |*entry| if (entry.used) {
                     count += 1;
                 };
                 return count;
@@ -764,13 +790,14 @@ pub fn Sessions(comptime config: types.Config) type {
                 // PostgreSQL: the payload must be shorter than 8000 bytes.
                 if (payload.len >= 8000) return error.InvalidParameterValue;
                 if (payload.len > config.notify_payload_bytes) return error.SessionCapacity;
-                for (&self.pending) |*entry| {
+                for (self.pending[0..self.pending_end]) |*entry| {
                     if (entry.used and entry.slot == slot and entry.epoch == epoch and types.same(entry.note.channel.slice(), channel) and types.same(entry.note.payloadSlice(), payload)) return;
                 }
                 const used = self.pendingCount();
                 const unread = self.head - self.tail();
                 if (unread + used + 1 > config.notify_queue) return error.SessionCapacity;
-                for (&self.pending) |*entry| if (!entry.used) {
+                for (&self.pending, 0..) |*entry, index| if (!entry.used) {
+                    self.pending_end = @max(self.pending_end, index + 1);
                     self.pending_seq += 1;
                     entry.* = .{ .used = true, .slot = slot, .epoch = epoch, .depth = depth, .cid = cid, .seq = self.pending_seq };
                     @memcpy(entry.note.channel.bytes[0..channel.len], channel);
@@ -786,9 +813,10 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Commit: appends the transaction's entries in NOTIFY order
             /// (space was reserved when each was queued).
             pub fn publish(self: *Notify, slot: u16, epoch: u32) void {
+                defer self.trimPending();
                 while (true) {
                     var best: ?usize = null;
-                    for (&self.pending, 0..) |*entry, index| {
+                    for (self.pending[0..self.pending_end], 0..) |*entry, index| {
                         if (!entry.used or entry.slot != slot or entry.epoch != epoch) continue;
                         if (best == null or entry.seq < self.pending[best.?].seq) best = index;
                     }
@@ -805,7 +833,8 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Abort (all), a rolled-back savepoint (depth > `depth`) or a
             /// failed statement (command id `cid`).
             pub fn discard(self: *Notify, slot: u16, epoch: u32, min_depth: usize, cid: ?u32) void {
-                for (&self.pending) |*entry| {
+                defer self.trimPending();
+                for (self.pending[0..self.pending_end]) |*entry| {
                     if (!entry.used or entry.slot != slot or entry.epoch != epoch) continue;
                     if (cid) |statement| {
                         if (entry.cid == statement) entry.used = false;
@@ -813,8 +842,13 @@ pub fn Sessions(comptime config: types.Config) type {
                 }
             }
 
+            /// Lowers pending_end past freed trailing entries.
+            fn trimPending(self: *Notify) void {
+                while (self.pending_end != 0 and !self.pending[self.pending_end - 1].used) self.pending_end -= 1;
+            }
+
             pub fn findListener(self: *const Notify, session: u64) ?usize {
-                for (&self.listeners, 0..) |*listener, index| if (listener.used and listener.session == session) return index;
+                for (self.listeners[0..self.listener_end], 0..) |*listener, index| if (listener.used and listener.session == session) return index;
                 return null;
             }
 
@@ -828,6 +862,7 @@ pub fn Sessions(comptime config: types.Config) type {
                             const index = existing orelse blk: {
                                 for (&self.listeners, 0..) |*listener, candidate| if (!listener.used) {
                                     listener.* = .{ .used = true, .session = state.id, .position = self.head };
+                                    self.listener_end = @max(self.listener_end, candidate + 1);
                                     break :blk candidate;
                                 };
                                 continue; // capacity was checked when LISTEN ran

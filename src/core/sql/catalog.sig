@@ -1136,12 +1136,22 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };
+    comptime {
+        for (catalog_views) |view| {
+            const tag = @tagName(view);
+            if (tag.len < 3 or tag[0] != 'p' or tag[1] != 'g' or tag[2] != '_') @compileError("findView's prefix check needs every pg_catalog view named pg_*");
+        }
+    }
+    // Every relation name of every statement comes here first; a name
+    // without the pg_ prefix all these views share skips the scan of
+    // their names (B12 wave 7, per-statement cost).
+    const pg_named = name.len >= 3 and name[0] == 'p' and name[1] == 'g' and name[2] == '_';
     const qualified = schema orelse {
-        for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
+        if (pg_named) for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
         return null;
     };
     if (types.same(qualified, "pg_catalog")) {
-        for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
+        if (pg_named) for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
     } else if (types.same(qualified, "information_schema")) {
         return information_schema.find(name);
     }
