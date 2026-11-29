@@ -202,11 +202,21 @@ operators, at two table sizes).
 | `FROM big JOIN small ON big.pk = f(small)` and `FROM small JOIN big ...` (an inner or comma join on the first table's primary key) | the join driven from the smaller table | `reverseProbe` / `reverseStart`: when every join of the block is an inner or comma join and no ON or WHERE conjunct can fail, both directions judge the same pairs. The executor drives from the second item when its table has at most an eighth of the first table's row slots and at most one of its rows per 64 of those slots passes the WHERE conjuncts over it alone; each such row probes the first table's primary key, and the pairs are returned in the written join's order (the first table's rows in heap order, a stable sort by row slot). Otherwise the join runs as written. |
 | WHERE conjuncts over the items before a LATERAL item | judged before the item runs | See LATERAL above. |
 
-Not canonicalized (kernel-side requests): an IN list of constants over a
-non-key column still runs the row-at-a-time scan (`grp IN (1, 3, 5)` is
-about 100x a single equality; the typed scan predicate compiler reads
-comparisons only), and an uncorrelated `x IN (subquery)` in WHERE keeps
-the general pass of the outer block.
+Not canonicalized, each because the typed scans would have to read a new
+predicate shape (requests for the scan lane):
+
+- An IN list of constants over a non-key column runs the row-at-a-time
+  scan (`grp IN (1, 3, 5)` costs about 100x one equality): the typed scan
+  predicate compiler reads comparisons with an integer literal only. The
+  same holds for an OR of equalities, which is now the same IN list.
+- An uncorrelated `x IN (subquery)` in WHERE keeps the general pass of the
+  outer block (its cost is that of the join form, not of a typed scan).
+- A join whose driving item is one row by its key and whose next item has
+  no index on the join column (`FROM d JOIN t ON t.k = d.id WHERE d.id =
+  7`) reads `t` row by row; the typed filter scan of `t.k = 7` would need
+  the driving row's value as its literal.
+- A correlation that is not an equality of two columns runs once per
+  distinct key (the key memo), which is still keys times inner rows.
 
 ## Limits
 
