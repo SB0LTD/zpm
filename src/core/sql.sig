@@ -353,6 +353,13 @@ pub fn Database(comptime config: Config) type {
         pub const RowRef = S.RowRef;
         pub const StorageStats = S.Stats;
         pub const StorageBacking = S.Backing;
+        /// Narrow committed scan projection (docs/SQL_NARROW_SCAN.md).
+        pub const ScanCodec = S.ScanCodec;
+        pub const ScanColumn = S.ScanColumn;
+        pub const scanColumn = S.scanColumn;
+        pub const scanValue = S.scanValue;
+        pub const TextCodes = S.TextCodes;
+        pub const textCodes = S.textCodes;
         pub const LargeObjectRequest = large_object_command.Request;
         pub const LargeObjectResponse = large_object_command.Response;
         pub const StorageRowSlot = S.RowSlot;

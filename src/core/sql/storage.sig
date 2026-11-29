@@ -782,6 +782,8 @@ pub fn Storage(comptime config: types.Config) type {
             scan_nonnull: []u64 = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
+            /// Narrow encoding of each column's region of scan_values (ScanCodec).
+            scan_codec: [config.columns]ScanCodec = @splat(.{}),
             rows: if (config.external_storage) []RowSlot else [config.rows_per_table]RowSlot = if (config.external_storage) &.{} else @splat(.{}),
             versions: if (config.external_storage) []Version else [versions_capacity]Version = if (config.external_storage) &.{} else @splat(.{}),
             version_rows: if (split_versions) []VersionRow else void = if (split_versions) &.{} else {},
@@ -2521,6 +2523,7 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn rebuildCommitted(table: *Table, csn: u64) void {
             initSummary(table, csn);
             table.scan_high = 0;
+            resetCodecs(table);
             for (0..table.row_high) |slot| {
                 if (table.rows[slot].newest == 0) continue;
                 if (visible(table, slot)) |version| {
@@ -2636,6 +2639,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.version_used = 0;
             table.version_free = 0;
             table.scan_high = 0;
+            resetCodecs(table);
             table.column_order = @splat(.{});
             table.primary_directory = .{};
             table.summary = .{};
@@ -2682,8 +2686,14 @@ pub fn Storage(comptime config: types.Config) type {
             destination.version_free = source.version_free;
             const copy_projection = hasCompactScan(destination) and hasCompactScan(source);
             destination.scan_high = 0;
+            resetCodecs(destination);
             if (copy_projection) {
                 destination.scan_high = source.scan_high;
+                // The i64 element copy below covers each narrow column's bytes.
+                destination.scan_codec = source.scan_codec;
+                for (&destination.scan_codec) |*codec| if (codec.dict == .active) {
+                    codec.dict = .failed;
+                };
                 @memcpy(destination.scan_live[0..source.scan_high], source.scan_live[0..source.scan_high]);
                 @memcpy(destination.scan_nonnull[0..source.scan_high], source.scan_nonnull[0..source.scan_high]);
                 for (0..config.columns) |column| @memcpy(destination.scan_values[column * destination.rows.len..][0..source.scan_high], source.scan_values[column * source.rows.len..][0..source.scan_high]);
@@ -2727,6 +2737,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// The copy has no active writers. Build the optional projection from
         /// committed versions, initializing holes and trailing deleted slots.
         fn rebuildScanFromVersions(table: *Table) void {
+            resetCodecs(table);
             scanEnsure(table, table.row_high);
             for (0..table.row_high) |slot| {
                 if (visible(table, slot)) |version| scanPublish(table, version, true);
@@ -2741,8 +2752,367 @@ pub fn Storage(comptime config: types.Config) type {
             }
             @memset(table.scan_live[table.scan_high..high], 0);
             @memset(table.scan_nonnull[table.scan_high..high], 0);
-            for (0..config.columns) |column| @memset(table.scan_values[column * table.rows.len + table.scan_high..column * table.rows.len + high], 0);
+            for (0..config.columns) |column| {
+                const width = slotWidth(table, column);
+                @memset(columnBytes(table, column)[table.scan_high * width .. high * width], 0);
+            }
             table.scan_high = high;
+        }
+
+        /// Narrow committed projection (docs/SQL_NARROW_SCAN.md).
+        ///
+        /// Column c owns the bytes of its i64 region of scan_values,
+        /// [c * rows.len * 8, (c + 1) * rows.len * 8). Slot s stores its value
+        /// v as the unsigned offset v - base in `width` bytes at byte
+        /// s * width (width 1, 2 or 4), or v itself as a raw i64 (width 8,
+        /// base 0). NULL and non-integral cells store offset 0; readers test
+        /// scan_nonnull exactly as before. The narrow form never needs more
+        /// than the region, so the capacity ledger is unchanged.
+        ///
+        /// Only publication (scanPublish, rebuilds, compaction and copies)
+        /// changes an encoding, and it rewrites the whole column before it
+        /// returns. Readers may use the projection only while no publication
+        /// runs (the read-context contract), so a reader sees one encoding.
+        pub const ScanCodec = struct {
+            /// Bytes per slot: 1, 2, 4, or 8 for raw i64.
+            width: u8 = 1,
+            /// Value of offset 0; 0 when the width is 8.
+            base: i64 = 0,
+            /// [low, high] holds every value published since the last rebuild
+            /// (deleted and replaced values included; never narrowed).
+            known: bool = false,
+            low: i64 = 0,
+            high: i64 = 0,
+            /// Whole-column re-encodings since the last rebuild.
+            reencodes: u32 = 0,
+            /// TEXT/VARCHAR columns: dictionary codes in the region instead.
+            dict: DictState = .none,
+            /// Distinct strings and string bytes held by the dictionary.
+            dict_count: u32 = 0,
+            dict_used: u32 = 0,
+        };
+
+        /// A text column's dictionary: `active` while every published value
+        /// has a code; `failed` (until the next rebuild) once one did not fit.
+        pub const DictState = enum(u8) { none, active, failed };
+
+        /// One dictionary string: bytes [offset, offset + len) of the string area.
+        pub const DictEntry = extern struct { offset: u32, len: u32 };
+
+        /// A dictionary column's region (rows.len * 8 bytes): u16 codes per
+        /// slot, an open-addressing table of u16 entry numbers (+1, 0 empty),
+        /// the entries, then the string bytes. Up to rows.len / 8 distinct
+        /// values (and 32767); tables under 64 rows keep no dictionary.
+        pub const DictLayout = struct {
+            capacity: usize,
+            slots: usize,
+            slots_at: usize,
+            entries_at: usize,
+            bytes_at: usize,
+            bytes_len: usize,
+
+            pub fn of(rows: usize) ?DictLayout {
+                if (rows < 64) return null;
+                const capacity: usize = @min(rows / 8, 32767);
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const slots_at = rows * 2;
+                const entries_at = (slots_at + slots * 2 + 7) & ~@as(usize, 7);
+                const bytes_at = entries_at + capacity * @sizeOf(DictEntry);
+                const region = rows * @sizeOf(i64);
+                if (bytes_at >= region) return null;
+                const bytes_len = region - bytes_at;
+                return .{ .capacity = capacity, .slots = slots, .slots_at = slots_at, .entries_at = entries_at,
+                    .bytes_at = bytes_at, .bytes_len = bytes_len };
+            }
+        };
+
+        /// A read-only view of an active text dictionary.
+        pub const TextCodes = struct {
+            codes: [*]const u16,
+            entries: [*]const DictEntry,
+            bytes: [*]const u8,
+            count: usize,
+
+            pub inline fn text(view: TextCodes, code: usize) []const u8 {
+                const entry = view.entries[code];
+                return view.bytes[entry.offset..][0..entry.len];
+            }
+        };
+
+        /// The dictionary codes of a TEXT/VARCHAR column, when every
+        /// published value of it has one.
+        pub fn textCodes(table: *const Table, column: usize) ?TextCodes {
+            const codec = table.scan_codec[column];
+            if (codec.dict != .active) return null;
+            const layout = DictLayout.of(table.rows.len) orelse return null;
+            const region = @as([*]const u8, @ptrCast(table.scan_values.ptr)) + column * table.rows.len * @sizeOf(i64);
+            return .{ .codes = @ptrCast(@alignCast(region)), .entries = @ptrCast(@alignCast(region + layout.entries_at)),
+                .bytes = region + layout.bytes_at, .count = codec.dict_count };
+        }
+
+        fn dictColumn(table: *const Table, column: usize) bool {
+            return switch (table.columns[column].data_type) {
+                .text, .varchar => table.scan_codec[column].dict != .failed,
+                else => false,
+            };
+        }
+
+        fn dictHash(bytes: []const u8) usize {
+            var hash: u64 = 0xcbf29ce484222325;
+            for (bytes) |byte| hash = (hash ^ byte) *% 0x100000001b3;
+            return @truncate(hash ^ (hash >> 29));
+        }
+
+        /// Publication of a text value into a dictionary column.
+        fn scanStoreText(table: *Table, column: usize, slot: usize, value: *const V.Text) void {
+            const codec = &table.scan_codec[column];
+            const layout = DictLayout.of(table.rows.len) orelse {
+                codec.dict = .failed;
+                return;
+            };
+            const region = columnBytes(table, column);
+            const codes: [*]u16 = @ptrCast(@alignCast(region));
+            if (codec.dict == .none) {
+                // Earlier slots of this column published only NULLs.
+                @memset(codes[0..table.scan_high], 0);
+                @memset(@as([*]u16, @ptrCast(@alignCast(region + layout.slots_at)))[0..layout.slots], 0);
+                codec.dict = .active;
+                codec.dict_count = 0;
+                codec.dict_used = 0;
+            }
+            if (value.indirect()) {
+                codec.dict = .failed;
+                return;
+            }
+            const bytes = value.slice();
+            const slots: [*]u16 = @ptrCast(@alignCast(region + layout.slots_at));
+            const entries: [*]DictEntry = @ptrCast(@alignCast(region + layout.entries_at));
+            const strings = region + layout.bytes_at;
+            var at = dictHash(bytes) & (layout.slots - 1);
+            const code: u16 = while (true) : (at = (at + 1) & (layout.slots - 1)) {
+                const entry = slots[at];
+                if (entry == 0) {
+                    if (codec.dict_count == layout.capacity or bytes.len > layout.bytes_len - codec.dict_used) {
+                        codec.dict = .failed;
+                        return;
+                    }
+                    const added: u16 = @intCast(codec.dict_count);
+                    entries[added] = .{ .offset = codec.dict_used, .len = @intCast(bytes.len) };
+                    @memcpy(strings[codec.dict_used..][0..bytes.len], bytes);
+                    codec.dict_used += @intCast(bytes.len);
+                    codec.dict_count += 1;
+                    slots[at] = added + 1;
+                    break added;
+                }
+                const known = entries[entry - 1];
+                if (known.len == bytes.len and mem.eql(u8, strings[known.offset..][0..known.len], bytes)) break entry - 1;
+            };
+            codes[slot] = code;
+        }
+
+        /// Publication of a NULL or unprojected cell.
+        fn scanStoreNull(table: *Table, column: usize, slot: usize) void {
+            if (table.scan_codec[column].dict == .active) {
+                @as([*]u16, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = 0;
+            } else storeOffset(columnBytes(table, column), table.scan_codec[column].width, slot, 0);
+        }
+
+        /// Bytes per slot of a column's stored element.
+        inline fn slotWidth(table: *const Table, column: usize) usize {
+            return if (table.scan_codec[column].dict == .active) 2 else table.scan_codec[column].width;
+        }
+
+        /// Largest offset a width can hold.
+        pub inline fn widthCap(width: u8) u64 {
+            return if (width >= 8) ~@as(u64, 0) else (@as(u64, 1) << @intCast(8 * @as(u32, width))) - 1;
+        }
+
+        /// A read-only view of one narrow column.
+        pub const ScanColumn = struct {
+            bytes: [*]const u8,
+            width: u8,
+            base: i64,
+
+            pub inline fn wide16(column: ScanColumn) [*]const u16 {
+                return @ptrCast(@alignCast(column.bytes));
+            }
+            pub inline fn wide32(column: ScanColumn) [*]const u32 {
+                return @ptrCast(@alignCast(column.bytes));
+            }
+            pub inline fn raw(column: ScanColumn) [*]const i64 {
+                return @ptrCast(@alignCast(column.bytes));
+            }
+            /// The stored offset of `slot` (the raw bits when the width is 8).
+            pub inline fn offset(column: ScanColumn, slot: usize) u64 {
+                return switch (column.width) {
+                    1 => column.bytes[slot],
+                    2 => column.wide16()[slot],
+                    4 => column.wide32()[slot],
+                    else => @bitCast(column.raw()[slot]),
+                };
+            }
+            pub inline fn get(column: ScanColumn, slot: usize) i64 {
+                return switch (column.width) {
+                    1 => column.base +% @as(i64, column.bytes[slot]),
+                    2 => column.base +% @as(i64, column.wide16()[slot]),
+                    4 => column.base +% @as(i64, column.wide32()[slot]),
+                    else => column.raw()[slot],
+                };
+            }
+            /// The values of slots [start, start + out.len).
+            pub fn decode(column: ScanColumn, start: usize, out: []i64) void {
+                const base = column.base;
+                switch (column.width) {
+                    1 => for (column.bytes[start..][0..out.len], out) |stored, *value| {
+                        value.* = base +% @as(i64, stored);
+                    },
+                    2 => for (column.wide16()[start..][0..out.len], out) |stored, *value| {
+                        value.* = base +% @as(i64, stored);
+                    },
+                    4 => for (column.wide32()[start..][0..out.len], out) |stored, *value| {
+                        value.* = base +% @as(i64, stored);
+                    },
+                    else => @memcpy(out, column.raw()[start..][0..out.len]),
+                }
+            }
+            /// The values of slots [start, start + buffer.len): the column
+            /// itself when it is raw, otherwise decoded into `buffer`.
+            pub fn block(column: ScanColumn, start: usize, buffer: []i64) []const i64 {
+                if (column.width >= 8) return column.raw()[start..][0..buffer.len];
+                column.decode(start, buffer);
+                return buffer;
+            }
+            /// (value - low) mod 2^64 for slots [start, start + out.len), as
+            /// u32: the caller proved every value is in [low, low + 2^32).
+            pub fn indexes(column: ScanColumn, start: usize, low: i64, out: []u32) void {
+                const shift: u64 = @as(u64, @bitCast(column.base)) -% @as(u64, @bitCast(low));
+                switch (column.width) {
+                    1 => for (column.bytes[start..][0..out.len], out) |stored, *index| {
+                        index.* = @truncate(@as(u64, stored) +% shift);
+                    },
+                    2 => for (column.wide16()[start..][0..out.len], out) |stored, *index| {
+                        index.* = @truncate(@as(u64, stored) +% shift);
+                    },
+                    4 => for (column.wide32()[start..][0..out.len], out) |stored, *index| {
+                        index.* = @truncate(@as(u64, stored) +% shift);
+                    },
+                    else => for (column.raw()[start..][0..out.len], out) |stored, *index| {
+                        index.* = @truncate(@as(u64, @bitCast(stored)) -% @as(u64, @bitCast(low)));
+                    },
+                }
+            }
+        };
+
+        pub inline fn scanColumn(table: *const Table, column: usize) ScanColumn {
+            const codec = table.scan_codec[column];
+            return .{ .bytes = @as([*]const u8, @ptrCast(table.scan_values.ptr)) + column * table.rows.len * @sizeOf(i64),
+                .width = codec.width, .base = codec.base };
+        }
+
+        /// The committed projection's value of `column` at `slot`.
+        pub inline fn scanValue(table: *const Table, column: usize, slot: usize) i64 {
+            return scanColumn(table, column).get(slot);
+        }
+
+        fn columnBytes(table: *Table, column: usize) [*]u8 {
+            return @as([*]u8, @ptrCast(table.scan_values.ptr)) + column * table.rows.len * @sizeOf(i64);
+        }
+
+        inline fn storeOffset(bytes: [*]u8, width: u8, slot: usize, offset: u64) void {
+            switch (width) {
+                1 => bytes[slot] = @intCast(offset),
+                2 => @as([*]u16, @ptrCast(@alignCast(bytes)))[slot] = @intCast(offset),
+                4 => @as([*]u32, @ptrCast(@alignCast(bytes)))[slot] = @intCast(offset),
+                else => @as([*]u64, @ptrCast(@alignCast(bytes)))[slot] = offset,
+            }
+        }
+
+        inline fn codecFits(codec: ScanCodec, value: i64) bool {
+            if (codec.width >= 8) return true;
+            const delta = @as(i128, value) - codec.base;
+            return delta >= 0 and delta <= widthCap(codec.width);
+        }
+
+        inline fn codecOffset(codec: ScanCodec, value: i64) u64 {
+            return if (codec.width >= 8) @bitCast(value) else @intCast(@as(i128, value) - codec.base);
+        }
+
+        /// The projection is rebuilt from nothing: every column restarts at
+        /// one byte with an empty hull.
+        fn resetCodecs(table: *Table) void {
+            table.scan_codec = @splat(.{});
+        }
+
+        /// Copy one slot's encoded value to another slot of the same column.
+        fn moveScanSlot(table: *Table, from: usize, to: usize) void {
+            for (0..config.columns) |column| {
+                if (table.scan_codec[column].dict == .active) {
+                    const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
+                    codes[to] = codes[from];
+                    continue;
+                }
+                const view = scanColumn(table, column);
+                storeOffset(columnBytes(table, column), view.width, to, view.offset(from));
+            }
+        }
+
+        fn clearScanSlot(table: *Table, slot: usize) void {
+            for (0..config.columns) |column| scanStoreNull(table, column, slot);
+        }
+
+        /// Publication: record `value` for `slot` of `column`, re-encoding the
+        /// column first when the value is outside its current range.
+        fn scanStore(table: *Table, column: usize, slot: usize, value: i64) void {
+            const codec = &table.scan_codec[column];
+            if (!codec.known) {
+                codec.* = .{ .width = codec.width, .base = codec.base, .known = true, .low = value, .high = value, .reencodes = codec.reencodes };
+            } else {
+                codec.low = @min(codec.low, value);
+                codec.high = @max(codec.high, value);
+            }
+            if (!codecFits(codec.*, value)) reencode(table, column);
+            storeOffset(columnBytes(table, column), codec.width, slot, codecOffset(codec.*, value));
+        }
+
+        /// Rewrites slots [0, scan_high) of `column` for its grown hull: the
+        /// narrowest width (never narrower than now) holding the hull, with
+        /// equal room left on both sides. Amortized cost: the width grows at
+        /// most three times; at a fixed width a re-encoding happens only when
+        /// the hull outgrew one side's room, and the new room is half of the
+        /// old one (room' = (cap - span') / 2 with span' >= span + room), so
+        /// a column is rewritten at most 3 + 8 + 16 + 32 times per rebuild.
+        fn reencode(table: *Table, column: usize) void {
+            const codec = &table.scan_codec[column];
+            const old = codec.*;
+            const span: u64 = @intCast(@as(i128, old.high) - old.low);
+            var width: u8 = 8;
+            for ([_]u8{ 1, 2, 4 }) |candidate| {
+                if (candidate >= old.width and span <= widthCap(candidate)) {
+                    width = candidate;
+                    break;
+                }
+            }
+            var base: i64 = 0;
+            if (width < 8) {
+                const room = @divTrunc(@as(i128, widthCap(width)) - @as(i128, span), 2);
+                base = @intCast(@max(@as(i128, -0x8000000000000000), @as(i128, old.low) - room));
+            }
+            const next: ScanCodec = .{ .width = width, .base = base, .known = true, .low = old.low, .high = old.high, .reencodes = old.reencodes + 1 };
+            const view: ScanColumn = .{ .bytes = columnBytes(table, column), .width = old.width, .base = old.base };
+            const bytes = columnBytes(table, column);
+            const count = table.scan_high;
+            // A wider element at slot s covers old elements at slots >= s, so
+            // widen from the top; an equal width rewrites in place.
+            var index: usize = count;
+            while (index > 0) {
+                index -= 1;
+                const value = view.get(index);
+                // Holes, NULLs and other cells outside the hull store 0.
+                const stored: u64 = if (codecFits(next, value)) codecOffset(next, value) else 0;
+                storeOffset(bytes, width, index, stored);
+            }
+            codec.* = next;
         }
 
         fn presenceAt(table:*const Table,column:usize,block:usize) usize {
@@ -2771,7 +3141,7 @@ pub fn Storage(comptime config: types.Config) type {
                     for(0..table.column_count) |column| {
                         const ty=table.columns[column].data_type;
                         if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.oid and ty!=.date) continue;
-                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) presenceAdd(table,slot,column,table.scan_values[column*table.rows.len+slot]);
+                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) presenceAdd(table,slot,column,scanValue(table,column,slot));
                     }
                 }
             }
@@ -2790,10 +3160,13 @@ pub fn Storage(comptime config: types.Config) type {
                 var mask: u64 = 0;
                 for (versionValues(table, version, &row_scratch), 0..) |*cell, column| {
                     if (cell.* != .null_value) mask |= @as(u64, 1) << @intCast(column);
-                    table.scan_values[column * table.rows.len + slot] = switch(cell.*) {
-                        .integer=>cell.integer,.date=>cell.date,else=>0,
-                    };
-                    if(comptime presence_enabled) if(live and (cell.*==.integer or cell.*==.date)) presenceAdd(table,slot,column,table.scan_values[column*table.rows.len+slot]);
+                    switch (cell.*) {
+                        .integer => scanStore(table, column, slot, cell.integer),
+                        .date => scanStore(table, column, slot, cell.date),
+                        .text => |*text| if (dictColumn(table, column)) scanStoreText(table, column, slot, text) else scanStoreNull(table, column, slot),
+                        else => scanStoreNull(table, column, slot),
+                    }
+                    if(comptime presence_enabled) if(live and (cell.*==.integer or cell.*==.date)) presenceAdd(table,slot,column,scanValue(table,column,slot));
                 }
                 table.scan_nonnull[slot] = mask;
             }
@@ -3534,7 +3907,7 @@ pub fn Storage(comptime config: types.Config) type {
                     if (read == write and read >= table.scan_high) {
                         table.scan_live[write] = 0;
                         table.scan_nonnull[write] = 0;
-                        for (0..config.columns) |column| table.scan_values[column * table.rows.len + write] = 0;
+                        clearScanSlot(table, write);
                     }
                 }
                 if (read != write) {
@@ -3543,12 +3916,12 @@ pub fn Storage(comptime config: types.Config) type {
                         if (read < table.scan_high) {
                             table.scan_live[write] = table.scan_live[read];
                             table.scan_nonnull[write] = table.scan_nonnull[read];
-                            for (0..config.columns) |column| table.scan_values[column * table.rows.len + write] = table.scan_values[column * table.rows.len + read];
+                            moveScanSlot(table, read, write);
                         } else {
                             // An unpublished appended row has no committed data.
                             table.scan_live[write] = 0;
                             table.scan_nonnull[write] = 0;
-                            for (0..config.columns) |column| table.scan_values[column * table.rows.len + write] = 0;
+                            clearScanSlot(table, write);
                         }
                     }
                     table.rows[write] = table.rows[read];

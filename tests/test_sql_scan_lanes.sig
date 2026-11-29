@@ -108,7 +108,8 @@ fn compare(source: []const u8, expect: Expect) !void {
             std.debug.print("lane runner {d} differs ({d} vs {d} rows): {s}\n", .{ which, results[1].row_count, results[0].row_count, source });
             return err;
         };
-        lane_maps += db.workspace.query.stream_stats.lane_maps;
+        // Dimension maps run on lanes or, from committed projections, in one pass.
+        lane_maps += db.workspace.query.stream_stats.lane_maps + db.workspace.query.stream_stats.projected_maps;
         if (expect == .lanes and laneScans() == 0) std.debug.print("no lane scan with runner {d}: {s}\n", .{ which, source });
         switch (expect) {
             .lanes => try check(laneScans() >= 1),

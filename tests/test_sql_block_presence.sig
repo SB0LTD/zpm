@@ -41,7 +41,7 @@ fn noFalseNegatives() !void {
             const ty=table.columns[column].data_type;
             if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.date and ty!=.oid) continue;
             if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))==0) continue;
-            const v=table.scan_values[column*table.rows.len+slot];const residue:u8=@truncate(@as(u64,@bitCast(v)));
+            const v=Fast.scanValue(table,column,slot);const residue:u8=@truncate(@as(u64,@bitCast(v)));
             try check(table.scan_presence[(column*blocks+slot/64)*4+residue/64]&(@as(u64,1)<<@as(u6,@truncate(residue)))!=0);
         }
     }

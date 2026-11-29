@@ -65,7 +65,7 @@ fn cacheHash() u64 {
     const t=&db.tables[0];var h:u64=1;
     for(0..t.scan_high) |slot| {
         h=h*%1099511628211 ^ t.scan_live[slot];h=h*%1099511628211 ^ t.scan_nonnull[slot];
-        for(0..4) |column| h=h*%1099511628211 ^ @as(u64,@bitCast(t.scan_values[column*t.rows.len+slot]));
+        for(0..4) |column| h=h*%1099511628211 ^ @as(u64,@bitCast(DB.scanValue(t,column,slot)));
     }
     return h;
 }
