@@ -62,6 +62,22 @@ fn upper(byte: u8) u8 {
     return if (byte >= 'a' and byte <= 'z') byte - 32 else byte;
 }
 
+/// In-place initialisation for Raw test doubles without the engine's
+/// mem_init (sql.mem_init): plain assignment, image included.
+const assign_init = struct {
+    pub fn initInPlace(comptime T: type, ptr: *T) void {
+        ptr.* = .{};
+    }
+
+    pub fn initInPlaceWith(comptime T: type, ptr: *T, values: anytype) void {
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            if (attrs.@"comptime") continue;
+            @field(ptr.*, name) = if (@hasField(@TypeOf(values), name)) @field(values, name) else comptime attrs.defaultValue(Field).?;
+        }
+    }
+};
+
 fn lowerByte(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + 32 else byte;
 }
@@ -716,6 +732,17 @@ pub fn Store(comptime Raw: type) type {
             lookup: *const fn (?*anyopaque, []const u8, *Zone, *[64]u8) anyerror!usize,
         };
 
+        /// In-place default initialisation (B12 wave 7): the engine's
+        /// sql.mem_init, for this store, its connections and the protocol
+        /// sessions over them.
+        pub const mem_init = if (@hasDecl(Raw, "mem_init")) Raw.mem_init else assign_init;
+
+        /// `self.* = .{}` without embedding the store's default image (the
+        /// database's: megabytes, nearly all zero bytes; mem_init.sig).
+        pub fn initInPlace(self: *Self) void {
+            mem_init.initInPlace(Self, self);
+        }
+
         database: Raw = .{},
         /// Optional typed cache bound to this database after recovery. Install
         /// before dispatching readers and keep it alive until they have joined.
@@ -1097,6 +1124,15 @@ pub fn Store(comptime Raw: type) type {
                 statement_us: ?i64,
                 implicit: bool = false,
             };
+
+            pub const mem_init = Self.mem_init;
+
+            /// `self.* = .{ .store = store, .id = id }` without embedding the
+            /// connection's default image (its engine session, notices and
+            /// settings; mem_init.sig).
+            pub fn initInPlace(self: *Connection, store: *Self, id: u64) void {
+                Self.mem_init.initInPlaceWith(Connection, self, .{ .store = store, .id = id });
+            }
 
             store: *Self,
             id: u64,

@@ -172,6 +172,12 @@ pub fn Session(comptime DB: type) type {
         closed: bool = false,
         result: DB.Result = .{},
 
+        /// `self.* = .{}` without embedding the session's default image
+        /// (DB.mem_init, the engine's sql.mem_init; doubles assign `.{}`).
+        pub fn initInPlace(self: *Self) void {
+            if (comptime @hasDecl(DB, "mem_init")) DB.mem_init.initInPlace(Self, self) else self.* = .{};
+        }
+
         /// A conservative bound for the complete largest possible response.
         /// Provision before processing requests so successful mutations cannot
         /// subsequently fail while encoding their response.

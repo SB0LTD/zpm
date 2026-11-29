@@ -157,6 +157,10 @@ pub const large_object_command = @import("sql/large_object_command.sig");
 pub const value_heap = @import("sql/value_heap.sig");
 const large_object_file = @import("sql/large_object_file.sig");
 pub const stack_guard = @import("sql/stack_guard.sig");
+/// In-place default initialisation without the default image (B12 wave 7):
+/// mem_init.initInPlace(T, ptr) gives `ptr.* = .{}`'s value.
+pub const mem_init = mem_init_module;
+const mem_init_module = @import("mem_init.sig");
 pub const LargeObjectFiles = large_object_file.Access;
 /// Per-statement session values (TimeZone, zone resolver, clocks).
 pub const Session = value_module.Session;
@@ -534,6 +538,11 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 self.has_nominal_types = false;
+            }
+
+            /// `self.* = .{}` without embedding the default image (mem_init.sig).
+            pub fn initInPlace(self: *Result) void {
+                mem_init_module.initInPlace(Result, self);
             }
 
             /// Only active ranges are observable; avoid clearing unused row capacity.
@@ -1690,6 +1699,11 @@ pub fn Database(comptime config: Config) type {
                 return limit;
             }
 
+            /// `self.* = .{}` without embedding the context's default image
+            /// (megabytes, nearly all zero; mem_init.sig).
+            pub fn initInPlace(self:*Context) void {
+                mem_init_module.initInPlace(Context,self);
+            }
             pub fn backingBytes(rows:usize) Error!usize {
                 return Context.backingBytesFor(rows,try Self.queryReferenceCount(rows));
             }
@@ -2320,6 +2334,17 @@ pub fn Database(comptime config: Config) type {
         };
         /// Query workspace capacity: rows (each up to 2 x columns cells).
         pub const work_rows = X.work_rows;
+
+        /// In-place default initialisation (B12 wave 7), also for callers
+        /// that hold only this type (db_store and the protocol sessions).
+        pub const mem_init = mem_init_module;
+
+        /// `self.* = .{}` without the default image: the database's default
+        /// value is megabytes, nearly all zero bytes, and `.{}` embeds and
+        /// copies all of it (mem_init.sig).
+        pub fn initInPlace(self: *Self) void {
+            mem_init_module.initInPlace(Self, self);
+        }
 
         tables: [config.tables]S.Table = @splat(.{}),
         /// ALTER TABLE column mapping of the table slot it filled (indexed by
@@ -3307,28 +3332,30 @@ pub fn Database(comptime config: Config) type {
             self.session = .{};
             self.session.max_value_bytes = max_value_bytes;
             self.session_state = null;
-            self.default_session_state = .{};
+            // Big engine state is reset in place (B12 wave 7): `.{}` would
+            // embed and copy each default image (mem_init.sig).
+            mem_init_module.initInPlace(Sess.State, &self.default_session_state);
             self.session_counter = 0;
             self.cursors.slots = @splat(.{});
             self.cursors.used_rows = 0;
             self.cursors.value_used = 0;
-            self.notify = .{};
-            self.ssi = .{};
+            mem_init_module.initInPlace(Sess.Notify, &self.notify);
+            mem_init_module.initInPlace(SSI, &self.ssi);
             self.active_params = null;
             self.settings_provider = null;
             if (comptime config.external_storage) {
                 const refs = self.workspace.query.refs;
                 const cells = if (comptime config.external_workspace) self.workspace.query.cells else {};
-                self.workspace = .{};
+                mem_init_module.initInPlace(Workspace, &self.workspace);
                 self.workspace.query.refs = refs;
                 self.workspace.query.ref_high = refs.len;
                 if (comptime config.external_workspace) {
                     self.workspace.query.cells = cells;
                     self.workspace.query.cell_high = cells.len;
                 }
-            } else self.workspace = .{};
+            } else mem_init_module.initInPlace(Workspace, &self.workspace);
             self.workspace.query.value_region = value_region;
-            self.locks = .{};
+            mem_init_module.initInPlace(L, &self.locks);
             for (&self.txs) |*tx| tx.active = false;
             for (&self.tables, &source.tables) |*destination, *table| {
                 destination.live = table.live;
@@ -22529,7 +22556,7 @@ pub fn Database(comptime config: Config) type {
             self.releaseTemporarySchema(state);
             self.wake_epoch +%= 1;
             const id = state.id;
-            state.* = .{};
+            mem_init_module.initInPlace(Sess.State, state);
             state.id = id;
         }
 

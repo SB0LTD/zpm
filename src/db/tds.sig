@@ -292,6 +292,12 @@ pub fn Session(comptime DB: type) type {
         rpc_parameters: [max_parameters]Parameter = undefined,
         result: DB.Result = .{},
 
+        /// `self.* = .{}` without embedding the session's default image
+        /// (DB.mem_init, the engine's sql.mem_init; doubles assign `.{}`).
+        pub fn initInPlace(self: *Self) void {
+            if (comptime @hasDecl(DB, "mem_init")) DB.mem_init.initInPlace(Self, self) else self.* = .{};
+        }
+
         pub fn responseCapacity() usize {
             // Includes UTF-16 expansion plus every packet/metadata header. The
             // minimum negotiated packet size is 512, so headers add < 1.6%.

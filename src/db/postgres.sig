@@ -821,6 +821,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         message_offset: usize = 0,
         message_limit: usize = std.math.maxInt(usize),
 
+        /// `self.* = .{}` without embedding the session's default image (its
+        /// inline statement and portal storage and result: about a megabyte,
+        /// nearly all zero bytes; sql.mem_init).
+        pub fn initInPlace(self: *Self) void {
+            sql.mem_init.initInPlace(Self, self);
+        }
+
         /// Copy a verifier and a fresh CSPRNG nonce before any startup bytes.
         /// Every accepted connection needs its own unpredictable nonce; the
         /// protocol layer intentionally owns no RNG or transport configuration.
