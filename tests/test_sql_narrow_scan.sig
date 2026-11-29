@@ -474,6 +474,9 @@ fn checkScanBytes() !void {
     if (db.workspace.query.stream_stats.scan_bytes != rows * (w(Sales.product) + w(Sales.customer) + w(Sales.amount)))
         std.debug.print("distinct scan bytes {d}, rows {d}, rows seen {d}\n", .{ db.workspace.query.stream_stats.scan_bytes, rows, db.workspace.query.stream_stats.rows });
     try check(db.workspace.query.stream_stats.scan_bytes == rows * (w(Sales.product) + w(Sales.customer) + w(Sales.amount)));
+    // Dense facts fold DISTINCT into per-lane arrays by record ordinal.
+    const dense_facts = sales.summary.rows == @as(i64, @intCast(sales.scan_high));
+    try check(db.workspace.query.stream_stats.compact_folds == @intFromBool(dense_facts));
     try exec("WITH ct AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*), SUM(ct.sales), MAX(ct.total) FROM ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.total > 60000 GROUP BY cu.segment ORDER BY cu.segment");
     try check(db.workspace.query.stream_stats.scan_bytes == rows * (w(Sales.customer) + w(Sales.amount)));
     try exec("SELECT r.name AS region, to_char(s.sale_date, 'YYYY-MM') AS month, COUNT(*), SUM(s.quantity), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id GROUP BY r.name, to_char(s.sale_date, 'YYYY-MM') ORDER BY region, month");

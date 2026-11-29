@@ -154,6 +154,8 @@ pub fn Exec(comptime config: types.Config) type {
             scan_bytes: usize = 0,
             /// ORDER BY ... LIMIT k finished through a k-row heap.
             top_rows: usize = 0,
+            /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
+            compact_folds: usize = 0,
         };
         pub const ReadStats = struct {
             projected_filter_scans: usize = 0,
@@ -3493,6 +3495,15 @@ pub fn Exec(comptime config: types.Config) type {
             /// Shifts a lane's view of contiguous dimension records: lane 0
             /// writes the records themselves, helper lane i a private copy of
             /// the record region at `shadow_from + (i-1) * region_cells`.
+            /// The unsigned type of a narrow scan width (1, 2 or 4 bytes).
+            fn WidthType(comptime width: comptime_int) type {
+                return switch (width) {
+                    1 => u8,
+                    2 => u16,
+                    4 => u32,
+                    else => @compileError("narrow widths are 1, 2 or 4 bytes"),
+                };
+            }
             fn recordDelta(region_from: usize, region_cells: usize, shadow_from: usize, index: usize) usize {
                 return if (index == 0) 0 else shadow_from + (index - 1) * region_cells - region_from;
             }
@@ -3523,8 +3534,149 @@ pub fn Exec(comptime config: types.Config) type {
                 /// No channel input can be NULL.
                 all_present: bool = false,
                 stats: [max_scan_lanes]RecordLaneStats = @splat(.{}),
+                /// Compact fold (dense, one DISTINCT channel inside its domain,
+                /// at most two SUMs): each lane adds into dense arrays indexed
+                /// by record ordinal -- rows, i128 totals, then the DISTINCT
+                /// bitmaps -- flushed into the records after the scan, like the
+                /// oracle loop. 0 cells per lane: off.
+                compact_cells: usize = 0,
+                compact_from: usize = 0,
+                compact_records: usize = 0,
+                compact_words: usize = 0,
+                compact_channel: usize = 0,
+                compact_sums: [2]usize = undefined,
+                compact_sum_count: usize = 0,
+                /// Join index -> record ordinal, or `absent`.
+                ordinals: [*]const u32 = undefined,
                 fn delta(scan: *const DistinctScan, index: usize) usize {
                     return recordDelta(scan.region_from, scan.region_cells, scan.shadow_from, index);
+                }
+                fn compactBase(scan: *const DistinctScan, index: usize) [*]u8 {
+                    return @ptrCast(&scan.cells[scan.compact_from + index * scan.compact_cells]);
+                }
+                fn compactTotalsAt(records: usize) usize {
+                    return (records * @sizeOf(i64) + 15) / 16 * 16;
+                }
+                fn compactSeenAt(records: usize) usize {
+                    return compactTotalsAt(records) + 2 * records * @sizeOf(i128);
+                }
+                fn compactBytes(records: usize, words: usize) usize {
+                    return compactSeenAt(records) + records * words * @sizeOf(u64);
+                }
+                fn compactRange(scan: *DistinctScan, index: usize, start: usize, end: usize, comptime n: usize) bool {
+                    const block_rows = 1024;
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]i64 = @ptrCast(@alignCast(base));
+                    var totals: [n][*]i128 = undefined;
+                    inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                    const seen: [*]u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const ordinals = scan.ordinals;
+                    const domain = scan.domains[scan.compact_channel];
+                    const members = scan.columns[scan.compact_channel];
+                    var keys: [block_rows]u32 = undefined;
+                    var positions: [block_rows]u32 = undefined;
+                    var values: [n][block_rows]i64 = undefined;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count: usize = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
+                        members.indexes(block, domain.base, positions[0..count]);
+                        lane_stats.bytes += count * (@as(usize, scan.key.width) + members.width);
+                        var columns: [n][]const i64 = undefined;
+                        inline for (0..n) |k| {
+                            const column = scan.columns[scan.compact_sums[k]];
+                            columns[k] = column.block(block, values[k][0..count]);
+                            lane_stats.bytes += count * column.width;
+                        }
+                        var kept: usize = 0;
+                        for (keys[0..count], positions[0..count], 0..) |key, position, row_index| {
+                            const ordinal: usize = ordinals[key];
+                            if (ordinal == absent) continue;
+                            rows[ordinal] += 1;
+                            seen[ordinal * words + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            inline for (0..n) |k| totals[k][ordinal] += columns[k][row_index];
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        lane_stats.distinct += kept;
+                    }
+                    return true;
+                }
+                /// compactRange with the key and DISTINCT columns read in place
+                /// at their stored widths (no decoded index blocks).
+                fn compactTyped(scan: *DistinctScan, index: usize, start: usize, end: usize, comptime K: type, comptime M: type, comptime n: usize) bool {
+                    const block_rows = 1024;
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]i64 = @ptrCast(@alignCast(base));
+                    var totals: [n][*]i128 = undefined;
+                    inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                    const seen: [*]u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const ordinals = scan.ordinals;
+                    const domain = scan.domains[scan.compact_channel];
+                    const members = scan.columns[scan.compact_channel];
+                    const keys: [*]const K = @ptrCast(@alignCast(scan.key.bytes));
+                    const key_shift: u32 = @truncate(@as(u64, @bitCast(scan.key.base)) -% scan.low);
+                    const positions: [*]const M = @ptrCast(@alignCast(members.bytes));
+                    const member_shift: u32 = @truncate(@as(u64, @bitCast(members.base)) -% @as(u64, @bitCast(domain.base)));
+                    var values: [n][block_rows]i64 = undefined;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count: usize = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        lane_stats.bytes += count * (@sizeOf(K) + @sizeOf(M));
+                        var columns: [n][]const i64 = undefined;
+                        inline for (0..n) |k| {
+                            const column = scan.columns[scan.compact_sums[k]];
+                            columns[k] = column.block(block, values[k][0..count]);
+                            lane_stats.bytes += count * column.width;
+                        }
+                        var kept: usize = 0;
+                        for (keys[block..][0..count], positions[block..][0..count], 0..) |key, member, row_index| {
+                            const ordinal: usize = ordinals[@as(u32, key) +% key_shift];
+                            if (ordinal == absent) continue;
+                            const position: u32 = @as(u32, member) +% member_shift;
+                            rows[ordinal] += 1;
+                            seen[ordinal * words + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            inline for (0..n) |k| totals[k][ordinal] += columns[k][row_index];
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        lane_stats.distinct += kept;
+                    }
+                    return true;
+                }
+                /// Adds one lane's compact arrays into the records.
+                fn compactFlush(scan: *const DistinctScan, index: usize, record_cells: usize) void {
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]const i64 = @ptrCast(@alignCast(base));
+                    const seen: [*]const u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const domain = scan.domains[scan.compact_channel];
+                    const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                    for (0..records) |ordinal| {
+                        const count = rows[ordinal];
+                        if (count == 0) continue;
+                        const record = scan.region_from + ordinal * record_cells;
+                        const state = cell_bytes + (record + scan.state_offset) * @sizeOf(V.Cell);
+                        factorRows(state).* += count;
+                        for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, k| {
+                            const lane_totals: [*]const i128 = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                            const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + factor_header + channel * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total")));
+                            total.* += lane_totals[ordinal];
+                        }
+                        const into: [*]u64 = @ptrCast(@alignCast(cell_bytes + (record + scan.seen_offset) * @sizeOf(V.Cell)));
+                        for (into[domain.offset..][0..words], seen[ordinal * words ..][0..words]) |*word, add| word.* |= add;
+                    }
                 }
                 /// Every slot live and every input present: resolve records
                 /// for a block first, then fold one channel at a time.
@@ -3716,10 +3868,31 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 fn begin(scan: *DistinctScan, index: usize) void {
+                    if (scan.compact_cells != 0) {
+                        @memset(scan.compactBase(index)[0 .. scan.compact_cells * @sizeOf(V.Cell)], 0);
+                        return;
+                    }
                     const bytes: [*]u8 = @ptrCast(&scan.cells[scan.region_from + scan.delta(index)]);
                     @memset(bytes[0 .. scan.region_cells * @sizeOf(V.Cell)], 0);
                 }
                 fn range(scan: *DistinctScan, index: usize, _: usize, start: usize, end: usize) bool {
+                    if (scan.compact_cells != 0) {
+                        switch (scan.key.width) {
+                            inline 1, 2, 4 => |key_width| switch (scan.columns[scan.compact_channel].width) {
+                                inline 1, 2, 4 => |member_width| switch (scan.compact_sum_count) {
+                                    inline 0, 1, 2 => |n| return scan.compactTyped(index, start, end, WidthType(key_width), WidthType(member_width), n),
+                                    else => {},
+                                },
+                                else => {},
+                            },
+                            else => {},
+                        }
+                    }
+                    if (scan.compact_cells != 0) return switch (scan.compact_sum_count) {
+                        0 => scan.compactRange(index, start, end, 0),
+                        1 => scan.compactRange(index, start, end, 1),
+                        else => scan.compactRange(index, start, end, 2),
+                    };
                     if (scan.denseMode()) return scan.denseRange(index, start, end);
                     const table = scan.table;
                     const shift = scan.delta(index);
@@ -4675,7 +4848,34 @@ pub fn Exec(comptime config: types.Config) type {
                     fn begin(scan: *@This(), index: usize) void {
                         for (scan.lane(index)[0..scan.span]) |*bucket| bucket.* = .{};
                     }
-                    fn range(scan: *@This(), index: usize, _: usize, start: usize, end: usize) bool {
+                    fn range(scan: *@This(), index: usize, chunk: usize, start: usize, end: usize) bool {
+                        return switch (scan.keys.width) {
+                            inline 1, 2, 4 => |width| scan.typedRange(index, start, end, WidthType(width)),
+                            else => scan.decodedRange(index, chunk, start, end),
+                        };
+                    }
+                    /// The key column read in place at its stored width.
+                    fn typedRange(scan: *@This(), index: usize, start: usize, end: usize, comptime K: type) bool {
+                        const lane_buckets = scan.lane(index);
+                        const keys: [*]const K = @ptrCast(@alignCast(scan.keys.bytes));
+                        const shift: u32 = @truncate(@as(u64, @bitCast(scan.keys.base)) -% scan.low);
+                        var values: [measure_count][1024]i64 = undefined;
+                        var block = start;
+                        while (block < end) : (block += 1024) {
+                            const count = @min(@as(usize, 1024), end - block);
+                            var sums: [measure_count][]const i64 = undefined;
+                            inline for (0..measure_count) |measure| sums[measure] = scan.sums[measure].block(block, values[measure][0..count]);
+                            scan.bytes[index] += @as(usize, count) * @sizeOf(K);
+                            inline for (0..measure_count) |measure| scan.bytes[index] += @as(usize, count) * scan.sums[measure].width;
+                            for (keys[block..][0..count], 0..) |stored, position| {
+                                const bucket = &lane_buckets[@as(u32, stored) +% shift];
+                                bucket.rows += 1;
+                                inline for (0..measure_count) |measure| bucket.totals[measure] += sums[measure][position];
+                            }
+                        }
+                        return true;
+                    }
+                    fn decodedRange(scan: *@This(), index: usize, _: usize, start: usize, end: usize) bool {
                         const lane_buckets = scan.lane(index);
                         var keys: [1024]u32 = undefined;
                         var values: [measure_count][1024]i64 = undefined;
@@ -5340,6 +5540,57 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{.mapping=mapping,.dictionary=dictionary,.groups=group_ids,.first_record=first_record};
             }
 
+            /// Admits the compact DISTINCT fold: a dense scan with one DISTINCT
+            /// channel inside its domain and at most two SUMs, records laid out
+            /// contiguously, and per-lane arrays that fit half of the remaining
+            /// cell scratch. Returns the helper lanes, or null for the record
+            /// path. Builds the join-index -> record-ordinal map.
+            fn compactDistinct(self: *Query, scan: anytype, mapping_at: usize, span: usize, records_to: usize, record_cells: usize) Error!?usize {
+                if (!scan.denseMode() or record_cells == 0) return null;
+                var channel: ?usize = null;
+                var sum_count: usize = 0;
+                for (scan.transitions, 0..) |item, index| {
+                    if (scan.distinct[index]) {
+                        if (channel != null or !scan.inside[index]) return null;
+                        channel = index;
+                    } else if (item.kind == .sum_integer or item.kind == .sum_wide) {
+                        if (sum_count == 2) return null;
+                        scan.compact_sums[sum_count] = index;
+                        sum_count += 1;
+                    }
+                }
+                const distinct_channel = channel orelse return null;
+                const region = records_to - scan.region_from;
+                if (region == 0 or region % record_cells != 0) return null;
+                const records = region / record_cells;
+                const words = scan.domains[distinct_channel].words;
+                const bytes = @TypeOf(scan.*).compactBytes(records, words);
+                const lane_cells = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (self.work.ref_high - self.work.ref_low < span) return null;
+                if (self.work.cell_high - self.work.cell_low < 2 * lane_cells) return null;
+                const ordinals_at = try self.refs(span);
+                const ordinals = self.work.refs[ordinals_at..][0..span];
+                for (self.work.refs[mapping_at..][0..span], ordinals) |record, *ordinal| {
+                    if (record == absent) {
+                        ordinal.* = absent;
+                        continue;
+                    }
+                    if (record < scan.region_from or (record - scan.region_from) % record_cells != 0) return null;
+                    ordinal.* = @intCast((record - scan.region_from) / record_cells);
+                }
+                const helpers = self.laneHelpersFor(scan.table.scan_high, lane_cells * @sizeOf(V.Cell));
+                scan.compact_from = try self.cells(lane_cells * (1 + helpers));
+                scan.compact_cells = lane_cells;
+                scan.compact_records = records;
+                scan.compact_words = words;
+                scan.compact_channel = distinct_channel;
+                scan.compact_sum_count = sum_count;
+                scan.ordinals = ordinals.ptr;
+                // Lane 0 starts here; helpers clear their own arrays in begin.
+                scan.begin(0);
+                return helpers;
+            }
+
             /// Exact distinct membership belongs to final dimension labels, not
             /// individual foreign keys: counts cannot be added across key-local
             /// distinct sets. Reuse the existing admitted bitmap domains.
@@ -5398,9 +5649,15 @@ pub fn Exec(comptime config: types.Config) type {
                 distinct_scan.all_present = for (distinct_scan.bits[0..p.agg_count]) |bit| {
                     if (bit != 0) break false;
                 } else true;
-                const helpers = self.laneHelpersFor(table.scan_high, distinct_scan.region_cells * @sizeOf(V.Cell));
-                if (helpers != 0) distinct_scan.shadow_from = try self.cells(distinct_scan.region_cells * helpers);
+                var helpers: usize = 0;
+                if (try self.compactDistinct(&distinct_scan, map.mapping, span, records_to, record_cells)) |lane_helpers| {
+                    helpers = lane_helpers;
+                } else {
+                    helpers = self.laneHelpersFor(table.scan_high, distinct_scan.region_cells * @sizeOf(V.Cell));
+                    if (helpers != 0) distinct_scan.shadow_from = try self.cells(distinct_scan.region_cells * helpers);
+                }
                 const lanes = try self.runLanes(DistinctScan, &distinct_scan, table.scan_high, helpers);
+                if (distinct_scan.compact_cells != 0) self.work.stream_stats.compact_folds += 1;
                 var distinct_updates: usize = 0;
                 for (0..lanes) |index| {
                     const lane_stats = distinct_scan.stats[index];
@@ -5408,6 +5665,10 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats.dimension_group_rows += lane_stats.grouped;
                     self.work.stream_stats.scan_bytes += lane_stats.bytes;
                     distinct_updates += lane_stats.distinct;
+                    if (distinct_scan.compact_cells != 0) {
+                        distinct_scan.compactFlush(index, record_cells);
+                        continue;
+                    }
                     if (index == 0) continue;
                     const delta = distinct_scan.delta(index);
                     for (self.work.refs[map.dictionary..][0..map.groups]) |record| {
@@ -5611,6 +5872,57 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         return true;
                     }
+                    /// fusedRange with the join and fact columns read in place at
+                    /// their stored widths (no decoded index blocks).
+                    fn fusedTyped(scan: *Scan, index: usize, start: usize, end: usize, comptime J: type, comptime F: type,
+                        comptime n: usize, sums: [n]usize) bool {
+                        const block_rows = 1024;
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        const shift = scan.delta(index) + 1;
+                        const joins: [*]const J = @ptrCast(@alignCast(scan.join.bytes));
+                        const join_shift: u32 = @truncate(@as(u64, @bitCast(scan.join.base)) -% scan.join_low);
+                        const facts: [*]const F = @ptrCast(@alignCast(scan.fact.bytes));
+                        const fact_shift: u32 = @truncate(@as(u64, @bitCast(scan.fact.base)) -% scan.fact_low);
+                        const mapping = scan.mapping;
+                        const days = scan.days;
+                        const stride = scan.stride;
+                        var values: [n][block_rows]i64 = undefined;
+                        var at: [n]usize = undefined;
+                        inline for (0..n) |k| at[k] = factorHeader(Aggregate) + sums[k] * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total");
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count: usize = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            lane_stats.bytes += count * (@sizeOf(J) + @sizeOf(F));
+                            var columns: [n][]const i64 = undefined;
+                            inline for (0..n) |k| {
+                                columns[k] = scan.columns[sums[k]].block(block, values[k][0..count]);
+                                lane_stats.bytes += count * scan.columns[sums[k]].width;
+                            }
+                            var kept: usize = 0;
+                            for (joins[block..][0..count], facts[block..][0..count], 0..) |join_stored, fact_stored, position| {
+                                const record = mapping[@as(u32, join_stored) +% join_shift];
+                                if (record == absent) continue;
+                                const fact_offset: u32 = @as(u32, fact_stored) +% fact_shift;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = days[fact_offset];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_offset;
+                                const state = cell_bytes + (@as(usize, record) + shift) * @sizeOf(V.Cell) + value * stride;
+                                factorRows(state).* += 1;
+                                inline for (0..n) |k| {
+                                    const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at[k]));
+                                    total.* += columns[k][position];
+                                }
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                        }
+                        return true;
+                    }
                     fn denseRange(scan: *Scan, index: usize, start: usize, end: usize) bool {
                         var sums: [2]usize = undefined;
                         var sum_count: usize = 0;
@@ -5623,6 +5935,18 @@ pub fn Exec(comptime config: types.Config) type {
                             sums[sum_count] = channel;
                             sum_count += 1;
                         }
+                        // Join and fact keys of 1 or 2 bytes: read in place.
+                        if (sum_count <= 2) switch (scan.join.width) {
+                            inline 1, 2 => |join_width| switch (scan.fact.width) {
+                                inline 1, 2 => |fact_width| switch (sum_count) {
+                                    0 => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 0, .{}),
+                                    1 => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 1, .{sums[0]}),
+                                    else => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 2, .{ sums[0], sums[1] }),
+                                },
+                                else => {},
+                            },
+                            else => {},
+                        };
                         switch (sum_count) {
                             0 => return scan.fusedRange(index, start, end, 0, .{}),
                             1 => return scan.fusedRange(index, start, end, 1, .{sums[0]}),
