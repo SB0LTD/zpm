@@ -504,6 +504,157 @@ fn oracles() !void {
     try oracleTopN(false);
 }
 
+fn listed(items: []const i64, value: i64) bool {
+    for (items) |item| if (item == value) return true;
+    return false;
+}
+
+/// The projected filter's rows (physical order) against a loop: grp in (or
+/// not in) `items` and val above `floor`.
+fn checkListedRows(items: []const i64, negated: bool, floor: i64) !void {
+    const t = table(8);
+    const grp = Db.scanColumn(t, 1);
+    const val = Db.scanColumn(t, 2);
+    try check(db.workspace.query.read_stats.projected_filter_slots == 1);
+    var row: usize = 0;
+    for (0..t.scan_high) |slot| {
+        if (!live(t, slot) or listed(items, grp.get(slot)) == negated or val.get(slot) <= floor) continue;
+        const cells = result.rows[row].cells;
+        try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot) and integerOf(&cells[1]) == val.get(slot));
+        row += 1;
+    }
+    try check(result.row_count == row and row > 0);
+}
+
+fn countWhere(source: []const u8, expected: i64) !void {
+    try exec(source);
+    try check(db.workspace.query.stream_stats.compact_plans == 1);
+    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == expected);
+}
+
+/// Per-region rows and revenue of the facts whose discount is in (or not in)
+/// `items`, against the fact fold.
+fn regionsWhere(source: []const u8, items: []const i64, negated: bool) !void {
+    var region_of: [201]i64 = undefined;
+    storeRegions(&region_of);
+    var rows: [6]i64 = @splat(0);
+    var revenue: [6]i128 = @splat(0);
+    const sales = table(0);
+    const store = Db.scanColumn(sales, Sales.store);
+    const discount = Db.scanColumn(sales, Sales.discount);
+    const amount = Db.scanColumn(sales, Sales.amount);
+    for (0..sales.scan_high) |slot| {
+        if (!live(sales, slot) or listed(items, discount.get(slot)) == negated) continue;
+        const region: usize = @intCast(region_of[@intCast(store.get(slot))]);
+        rows[region] += 1;
+        revenue[region] += amount.get(slot);
+    }
+    try exec(source);
+    try check(db.workspace.query.stream_stats.factor_plans + db.workspace.query.stream_stats.dimension_group_plans == 1);
+    const order = [_]usize{ 5, 3, 1, 2, 4 }; // Central, East, North, South, West
+    var row: usize = 0;
+    for (order) |region| {
+        if (rows[region] == 0) continue;
+        const cells = result.rows[row].cells;
+        try check(std.mem.eql(u8, textOf(&cells[0]).?, regions[region - 1]));
+        try check(integerOf(&cells[1]) == rows[region] and integerOf(&cells[2]) == revenue[region]);
+        row += 1;
+    }
+    try check(result.row_count == row and row > 0);
+}
+
+/// Customers whose sale count is in (or not in) `items`, per segment, against
+/// the nested consumer.
+fn customersWhere(source: []const u8, items: []const i64, negated: bool) !void {
+    var rows: [customer_count + 1]i64 = @splat(0);
+    var totals: [customer_count + 1]i128 = @splat(0);
+    const sales = table(0);
+    const customer = Db.scanColumn(sales, Sales.customer);
+    const amount = Db.scanColumn(sales, Sales.amount);
+    for (0..sales.scan_high) |slot| {
+        if (!live(sales, slot)) continue;
+        const key: usize = @intCast(customer.get(slot));
+        rows[key] += 1;
+        totals[key] += amount.get(slot);
+    }
+    var customers: [5]i64 = @splat(0);
+    var sales_count: [5]i64 = @splat(0);
+    var revenue: [5]i128 = @splat(0);
+    for (1..customer_count + 1) |key| {
+        if (rows[key] == 0 or listed(items, rows[key]) == negated) continue;
+        const segment = segmentOf(@intCast(key)) orelse 4;
+        customers[segment] += 1;
+        sales_count[segment] += rows[key];
+        revenue[segment] += totals[key];
+    }
+    try exec(source);
+    try check(db.workspace.query.stream_stats.nested_factor_plans == 1);
+    var row: usize = 0;
+    for (0..5) |segment| {
+        if (customers[segment] == 0) continue;
+        const cells = result.rows[row].cells;
+        if (segment < 4) try check(std.mem.eql(u8, textOf(&cells[0]).?, segments[segment])) else try check(textOf(&cells[0]) == null);
+        try check(integerOf(&cells[1]) == customers[segment] and integerOf(&cells[2]) == sales_count[segment] and integerOf(&cells[3]) == revenue[segment]);
+        row += 1;
+    }
+    try check(result.row_count == row and row > 0);
+}
+
+/// Integer IN / NOT IN lists (an OR of equality masks, an AND of inequality
+/// masks, NULL keeps no row) and prepared integer parameters run in the typed
+/// scans: compact count, projected filter, fact fold and nested consumer.
+fn inListCases() !void {
+    const t = table(8);
+    const grp = Db.scanColumn(t, 1);
+    const val = Db.scanColumn(t, 2);
+    var in_count: i64 = 0;
+    var out_count: i64 = 0;
+    var above: i64 = 0;
+    for (0..t.scan_high) |slot| {
+        if (!live(t, slot)) continue;
+        if (listed(&.{ 1, 3, 5 }, grp.get(slot))) in_count += 1;
+        if (!listed(&.{ 0, 2, 4 }, grp.get(slot))) out_count += 1;
+        if (val.get(slot) > 990000) above += 1;
+    }
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (1, 3, 5)", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (5, 3, 1, 3, 12, -4)", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp NOT IN (0, 2, 4)", out_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (77)", 0);
+
+    try exec("SELECT id, val FROM t_filter WHERE grp IN (1, 3, 5) AND val > 900000");
+    try checkListedRows(&.{ 1, 3, 5 }, false, 900000);
+    try exec("SELECT id, val FROM t_filter WHERE grp NOT IN (0, 2, 4, 6, 8) AND val > 900000");
+    try checkListedRows(&.{ 0, 2, 4, 6, 8 }, true, 900000);
+
+    // Prepared integer parameters bind like literals; NULL keeps evaluation.
+    try exec("PREPARE listed_above(int) AS SELECT id, val FROM t_filter WHERE grp IN (1, 3, 5) AND val > $1");
+    try exec("EXECUTE listed_above(900000)");
+    try checkListedRows(&.{ 1, 3, 5 }, false, 900000);
+    try exec("DEALLOCATE listed_above");
+    try exec("PREPARE count_above(int) AS SELECT COUNT(*) FROM t_filter WHERE $1 < val");
+    try exec("EXECUTE count_above(990000)");
+    try check(db.workspace.query.stream_stats.compact_plans == 1);
+    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == above);
+    try exec("EXECUTE count_above(NULL)");
+    try check(result.row_count == 1 and integerOf(&result.rows[0].cells[0]) == 0);
+    try exec("DEALLOCATE count_above");
+
+    try regionsWhere("SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id WHERE s.discount_pct IN (0, 10) GROUP BY r.name ORDER BY r.name", &.{ 0, 10 }, false);
+    try regionsWhere("SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id WHERE s.discount_pct NOT IN (0, 10) GROUP BY r.name ORDER BY r.name", &.{ 0, 10 }, true);
+    try customersWhere("WITH ct AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*), SUM(ct.sales), SUM(ct.total) FROM ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.sales IN (2, 3, 5) GROUP BY cu.segment ORDER BY cu.segment", &.{ 2, 3, 5 }, false);
+    try customersWhere("WITH ct AS (SELECT customer_id, COUNT(*) AS sales, SUM(amount_cents) AS total FROM sales GROUP BY customer_id) SELECT cu.segment, COUNT(*), SUM(ct.sales), SUM(ct.total) FROM ct JOIN customers cu ON cu.id = ct.customer_id WHERE ct.sales NOT IN (2, 3, 5) GROUP BY cu.segment ORDER BY cu.segment", &.{ 2, 3, 5 }, true);
+
+    // A nullable column: NULL is neither in nor out of the list.
+    var nulls_in: i64 = 0;
+    var nulls_out: i64 = 0;
+    for (1..3001) |i| {
+        if (i % 7 == 0) continue;
+        if (i % 5 == 1 or i % 5 == 2) nulls_in += 1 else nulls_out += 1;
+    }
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g IN (1, 2)", nulls_in);
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g NOT IN (1, 2)", nulls_out);
+}
+
 /// ORDER BY val [DESC] LIMIT 10 against a loop over the live slots (ties by
 /// slot order): the projected top-K reads val in place, 4 bytes per slot.
 fn oracleTopN(descending: bool) !void {
@@ -577,14 +728,18 @@ pub fn main(init: std.process.Init) !void {
         const high = @min(low + 9999, filter_rows);
         try exec(try std.fmt.bufPrint(&text, "INSERT INTO t_filter SELECT i, i % 10, (i * 7919) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, high }));
     }
+    try exec("CREATE TABLE in_nulls(id INT PRIMARY KEY, g INT)");
+    try exec("INSERT INTO in_nulls SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 5 END FROM generate_series(1, 3000) i");
     try checkCodecs();
     try checkDictionaries();
     try checkScanBytes();
     try oracles();
+    try inListCases();
     // Holes in the fact directory: the oracles skip non-live slots too.
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try oracles();
+    try inListCases();
     try checkReencode();
     std.debug.print("{{\"suite\":\"sql-narrow-scan\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

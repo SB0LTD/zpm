@@ -2692,7 +2692,54 @@ pub fn Exec(comptime config: types.Config) type {
             /// `presence`: consult the block presence filter first (equality
             /// only). Scans turn it off for a predicate whose filter rarely
             /// rejects a block: the check then only costs its own reads.
-            const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true };
+            /// A list predicate (`list_count != 0`): `column IN (items)` with
+            /// op .eq, `column NOT IN (items)` with op .ne; the items are int
+            /// literals linked by `next` from `list_head` in `pool`, and a NULL
+            /// column value keeps no row either way. `value` is the first item.
+            const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true,
+                list_head: u16 = 0, list_count: u8 = 0, pool: ?*const Ast.Pool = null };
+            /// Longer IN lists keep expression evaluation (the binder's index list capacity).
+            const max_list_items = 16;
+
+            /// An integer list predicate's items contain `value`.
+            fn listHas(pool: *const Ast.Pool, head: u16, count: u8, value: i128) bool {
+                var item = head;
+                for (0..count) |_| {
+                    const node = &pool.nodes[item];
+                    if (node.integer == value) return true;
+                    item = node.next;
+                }
+                return false;
+            }
+
+            /// An integer operand known for this execution: an int literal, or a
+            /// prepared-statement parameter whose bound value is an integer.
+            /// Anything else (NULL, other types, casts) keeps evaluation.
+            fn integerOperand(node: *const ast.Node, session: ?*const value_module.Session) ?i64 {
+                if (node.kind == .int_literal) return node.integer;
+                if (node.kind != .param) return null;
+                const active = session orelse return null;
+                const raw = active.params orelse return null;
+                if (node.integer < 1 or node.integer > config.statement_parameters) return null;
+                const values: *const [config.statement_parameters]V.Cell = @ptrCast(@alignCast(raw));
+                const cell = values[@intCast(node.integer - 1)];
+                return if (cell == .integer) cell.integer else null;
+            }
+
+            /// Items of an integer IN list over a level-0 integral column of
+            /// the scanned relation, or null when the list does not qualify.
+            fn integerList(pool: *const Ast.Pool, node: *const ast.Node) ?u8 {
+                const column = &pool.nodes[node.a];
+                if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
+                var count: usize = 0;
+                var item = node.b;
+                while (item != none) : (item = pool.nodes[item].next) {
+                    if (pool.nodes[item].kind != .int_literal) return null;
+                    count += 1;
+                    if (count > max_list_items) return null;
+                }
+                return if (count == 0) null else @intCast(count);
+            }
 
             /// Presence rejections per predicate over the first blocks of a scan.
             const PresenceProbe = struct {
@@ -2708,23 +2755,36 @@ pub fn Exec(comptime config: types.Config) type {
                     if (probe.checked[index] == window and probe.rejected[index] * 8 < window) predicates[index].presence = false;
                 }
             };
-            fn compactPredicates(pool: *const Ast.Pool, id: u16, table: *const S.Table, out: []CompactPredicate, used: *usize) bool {
+            fn compactPredicates(pool: *const Ast.Pool, id: u16, table: *const S.Table, out: []CompactPredicate, used: *usize, session: ?*const value_module.Session) bool {
                 if (id == none) return true;
                 const node = &pool.nodes[id];
-                if (node.kind == .and_op) return compactPredicates(pool, node.a, table, out, used) and compactPredicates(pool, node.b, table, out, used);
-                if (node.kind != .binary or used.* == out.len) return false;
+                if (node.kind == .and_op) return compactPredicates(pool, node.a, table, out, used, session) and compactPredicates(pool, node.b, table, out, used, session);
+                if (used.* == out.len) return false;
+                if (node.kind == .in_list) {
+                    // x IN (k1, ...) and x NOT IN (k1, ...) over int literals: an
+                    // OR of equality masks, or an AND of inequality masks.
+                    const count = integerList(pool, node) orelse return false;
+                    const column = &pool.nodes[node.a];
+                    out[used.*] = .{ .column = column.column, .op = if (node.negated) .ne else .eq, .value = pool.nodes[node.b].integer,
+                        .nonnull = table.summary.columns[column.column].nonnull == table.summary.rows,
+                        .list_head = node.b, .list_count = count, .pool = pool };
+                    used.* += 1;
+                    return true;
+                }
+                if (node.kind != .binary) return false;
                 switch (node.op) { .eq, .ne, .lt, .le, .gt, .ge => {}, else => return false }
                 var a = &pool.nodes[node.a];
                 var b = &pool.nodes[node.b];
                 var op = node.op;
-                if (b.kind == .column and a.kind == .int_literal) {
+                if (b.kind == .column and (a.kind == .int_literal or a.kind == .param)) {
                     const temp = a; a = b; b = temp;
                     op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
                 }
                 // Computed, volatile, nullable literal and correlated inputs
                 // retain expression evaluation and its normal error behavior.
-                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty) or b.kind != .int_literal) return false;
-                out[used.*] = .{ .column = a.column, .op = op, .value = b.integer,
+                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
+                const literal = integerOperand(b, session) orelse return false;
+                out[used.*] = .{ .column = a.column, .op = op, .value = literal,
                     .nonnull = table.summary.columns[a.column].nonnull == table.summary.rows };
                 used.* += 1;
                 return true;
@@ -2734,7 +2794,9 @@ pub fn Exec(comptime config: types.Config) type {
                 for (predicates) |predicate| {
                     if (!predicate.nonnull and table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(predicate.column)) == 0) return false;
                     const value = S.scanValue(table, predicate.column, slot);
-                    const keep_row = switch (predicate.op) {
+                    const keep_row = if (predicate.list_count != 0)
+                        listHas(predicate.pool.?, predicate.list_head, predicate.list_count, value) == (predicate.op == .eq)
+                    else switch (predicate.op) {
                         .eq => value == predicate.value, .ne => value != predicate.value,
                         .lt => value < predicate.value, .le => value <= predicate.value,
                         .gt => value > predicate.value, .ge => value >= predicate.value,
@@ -2849,6 +2911,51 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
+            /// The rows of a 64-slot block that pass `predicate`.
+            fn predicateMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats: ?*StreamStats) u64 {
+                if (predicate.list_count != 0) return listMask(table, start, count, predicate, stats);
+                return switch (predicate.op) {
+                    .eq => comparisonMask(.eq, table, start, count, predicate, stats),
+                    .ne => comparisonMask(.ne, table, start, count, predicate, stats),
+                    .lt => comparisonMask(.lt, table, start, count, predicate, stats),
+                    .le => comparisonMask(.le, table, start, count, predicate, stats),
+                    .gt => comparisonMask(.gt, table, start, count, predicate, stats),
+                    .ge => comparisonMask(.ge, table, start, count, predicate, stats),
+                    else => unreachable,
+                };
+            }
+
+            /// IN: the OR of each item's equality mask; NOT IN: the AND of each
+            /// item's inequality mask. Every item mask already excludes NULL
+            /// column values. An IN list consults the block presence filter
+            /// once for all its items.
+            fn listMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats: ?*StreamStats) u64 {
+                const pool = predicate.pool.?;
+                const in_list = predicate.op == .eq;
+                if (comptime S.presence_enabled) if (in_list and predicate.presence) {
+                    var item = predicate.list_head;
+                    const may_contain = for (0..predicate.list_count) |_| {
+                        if (S.blockMayContain(table, predicate.column, start, count, pool.nodes[item].integer)) break true;
+                        item = pool.nodes[item].next;
+                    } else false;
+                    if (!may_contain) {
+                        if (stats) |value| value.presence_rejected_blocks += 1;
+                        return 0;
+                    }
+                };
+                var single = predicate;
+                single.list_count = 0;
+                single.presence = false;
+                var mask: u64 = if (in_list) 0 else ~@as(u64, 0);
+                var item = predicate.list_head;
+                for (0..predicate.list_count) |_| {
+                    single.value = pool.nodes[item].integer;
+                    if (in_list) mask |= comparisonMask(.eq, table, start, count, single, null) else mask &= comparisonMask(.ne, table, start, count, single, null);
+                    item = pool.nodes[item].next;
+                }
+                return mask;
+            }
+
             fn sparseComparisonMask(table: *const S.Table, start: usize, selected_mask: u64, predicate: CompactPredicate) u64 {
                 const single = [_]CompactPredicate{predicate};
                 var remaining = selected_mask;
@@ -2870,15 +2977,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return sparseComparisonMask(table, start, selected_mask, predicate);
                 }
                 const stats = &self.work.stream_stats;
-                return selected_mask & switch (predicate.op) {
-                    .eq => comparisonMask(.eq, table, start, count, predicate, stats),
-                    .ne => comparisonMask(.ne, table, start, count, predicate, stats),
-                    .lt => comparisonMask(.lt, table, start, count, predicate, stats),
-                    .le => comparisonMask(.le, table, start, count, predicate, stats),
-                    .gt => comparisonMask(.gt, table, start, count, predicate, stats),
-                    .ge => comparisonMask(.ge, table, start, count, predicate, stats),
-                    else => unreachable,
-                };
+                return selected_mask & predicateMask(table, start, count, predicate, stats);
             }
 
             const CompactFold = struct {
@@ -2939,7 +3038,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const domain: DenseDomain = if (p.key_count == 0) .{ .column = 0, .base = 0, .span = 0 } else self.denseDomain(p, table, 4097) orelse return null;
                 var predicates: [config.predicates]CompactPredicate = undefined;
                 var predicate_count: usize = 0;
-                if (!compactPredicates(self.pool, p.where, table, &predicates, &predicate_count)) return null;
+                if (!compactPredicates(self.pool, p.where, table, &predicates, &predicate_count, self.session)) return null;
                 const size = domain.span + 1;
                 var present: [4097]bool = undefined;
                 var counts: [4][4097]i64 = undefined;
@@ -2969,12 +3068,7 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoints(count);
                     var mask=liveMask(table,start,count,dense);
                     visited+=@popCount(mask);
-                    for (predicates[0..predicate_count]) |predicate| mask &= switch(predicate.op) {
-                        .eq=>comparisonMask(.eq,table,start,count,predicate,&self.work.stream_stats),.ne=>comparisonMask(.ne,table,start,count,predicate,&self.work.stream_stats),
-                        .lt=>comparisonMask(.lt,table,start,count,predicate,&self.work.stream_stats),.le=>comparisonMask(.le,table,start,count,predicate,&self.work.stream_stats),
-                        .gt=>comparisonMask(.gt,table,start,count,predicate,&self.work.stream_stats),.ge=>comparisonMask(.ge,table,start,count,predicate,&self.work.stream_stats),
-                        else=>unreachable,
-                    };
+                    for (predicates[0..predicate_count]) |predicate| mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats);
                     if (fused and p.key_count!=0 and key_nonnull) {
                         var key_block:[64]i64=undefined;var value_block:[64]i64=undefined;
                         const keys=S.scanColumn(table,domain.column).block(start,key_block[0..count]);
@@ -3065,6 +3159,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
             fn prefixCanReject(table:*const S.Table,predicate:CompactPredicate) bool {
+                if(predicate.list_count!=0) return true;
                 const bounds=table.integer_bounds[predicate.column];
                 if(!bounds.known) return true;
                 // Bounds include pending/aborted inserts too. Proving that
@@ -3165,7 +3260,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const node=&self.pool.nodes[id];
                 if(node.kind==.and_op) return self.collectCascade(node.a,first,table,cursor) and self.collectCascade(node.b,first,table,cursor);
                 var predicates:[2]CompactPredicate=undefined;var used:usize=0;
-                if(!compactPredicates(self.pool,id,table,&predicates,&used)) {
+                if(!compactPredicates(self.pool,id,table,&predicates,&used,self.session)) {
                     used=0;if(!self.datePredicates(id,table,&predicates,&used)) return false;
                 }
                 if(used>cursor.cascade.len-cursor.cascade_count) return false;
@@ -3191,7 +3286,7 @@ pub fn Exec(comptime config: types.Config) type {
                         var first=p.where;
                         while(self.pool.nodes[first].kind==.and_op) first=self.pool.nodes[first].a;
                         var predicate:[1]CompactPredicate=undefined;var used:usize=0;
-                        if(self.prefixJoinsSafe(p) and compactPredicates(self.pool,first,table,&predicate,&used) and used==1 and predicate[0].nonnull and prefixCanReject(table,predicate[0])) {
+                        if(self.prefixJoinsSafe(p) and compactPredicates(self.pool,first,table,&predicate,&used,self.session) and used==1 and predicate[0].nonnull and prefixCanReject(table,predicate[0])) {
                             cursor.prefix=predicate[0];
                             _=self.collectCascade(p.where,first,table,cursor);
                         }
@@ -3245,15 +3340,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const visible=@popCount(mask);
                             self.work.stream_stats.rows+=visible;
                             try self.session.checkpoints(visible);
-                            mask &= switch(predicate.op) {
-                                .eq=>comparisonMask(.eq,table,start,count,predicate,&self.work.stream_stats),
-                                .ne=>comparisonMask(.ne,table,start,count,predicate,&self.work.stream_stats),
-                                .lt=>comparisonMask(.lt,table,start,count,predicate,&self.work.stream_stats),
-                                .le=>comparisonMask(.le,table,start,count,predicate,&self.work.stream_stats),
-                                .gt=>comparisonMask(.gt,table,start,count,predicate,&self.work.stream_stats),
-                                .ge=>comparisonMask(.ge,table,start,count,predicate,&self.work.stream_stats),
-                                else=>unreachable,
-                            };
+                            mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats);
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
@@ -3330,7 +3417,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op) return self.factorPredicates(node.a,table,out,used) and self.factorPredicates(node.b,table,out,used);
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
-                if(!compactPredicates(self.pool,id,table,&leaf,&count)) {
+                if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
                 }
                 if(count>out.len-used.*) return false;
@@ -3419,15 +3506,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return sparseComparisonMask(table, start, selected_mask, predicate);
                 }
                 var counters: StreamStats = .{};
-                const matched = selected_mask & switch (predicate.op) {
-                    .eq => comparisonMask(.eq, table, start, count, predicate, &counters),
-                    .ne => comparisonMask(.ne, table, start, count, predicate, null),
-                    .lt => comparisonMask(.lt, table, start, count, predicate, null),
-                    .le => comparisonMask(.le, table, start, count, predicate, null),
-                    .gt => comparisonMask(.gt, table, start, count, predicate, null),
-                    .ge => comparisonMask(.ge, table, start, count, predicate, null),
-                    else => unreachable,
-                };
+                const matched = selected_mask & predicateMask(table, start, count, predicate, &counters);
                 lane_stats.rejected += counters.presence_rejected_blocks;
                 return matched;
             }
@@ -4113,7 +4192,13 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             const NestedInput=enum {none,key,rows,total};
-            const NestedPredicate=struct {input:NestedInput,op:ast.Op,value:i64};
+            /// `list_count != 0`: input IN (items) with op .eq, NOT IN with .ne.
+            const NestedPredicate=struct {input:NestedInput,op:ast.Op,value:i64,list_head:u16=0,list_count:u8=0,pool:?*const Ast.Pool=null};
+            fn nestedPasses(predicate:NestedPredicate,input:i128) bool {
+                if(predicate.list_count!=0) return listHas(predicate.pool.?,predicate.list_head,predicate.list_count,input)==(predicate.op==.eq);
+                return switch(predicate.op){.eq=>input==predicate.value,.ne=>input!=predicate.value,.lt=>input<predicate.value,
+                    .le=>input<=predicate.value,.gt=>input>predicate.value,.ge=>input>=predicate.value,else=>unreachable};
+            }
             const NestedAggregate=struct {total:i128 align(@alignOf(V.Cell))=0,extreme:i128 align(@alignOf(V.Cell))=0,count:i64=0};
             fn nestedStates(bytes:[*]u8,count:usize) []NestedAggregate {
                 const pointer:[*]NestedAggregate=@ptrCast(@alignCast(bytes+factor_header));return pointer[0..count];
@@ -4133,7 +4218,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for(0..config.expr_depth) |_| {
                     const node=self.pool.nodes[id];
                     if(node.kind==.cast and node.ty==.numeric and node.typmod<0) {id=node.a;continue;}
-                    return if(node.kind==.int_literal) node.integer else null;
+                    return integerOperand(&node,self.session);
                 }
                 return null;
             }
@@ -4141,7 +4226,20 @@ pub fn Exec(comptime config: types.Config) type {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op) return self.nestedPredicates(node.a,outputs,out,used) and self.nestedPredicates(node.b,outputs,out,used);
-                if(node.kind!=.binary or used.*==out.len) return false;
+                if(used.*==out.len) return false;
+                if(node.kind==.in_list) {
+                    const input=self.nestedInput(node.a,outputs);if(input==.none) return false;
+                    var count:usize=0;var item=node.b;
+                    while(item!=none):(item=self.pool.nodes[item].next) {
+                        if(self.pool.nodes[item].kind!=.int_literal) return false;
+                        count+=1;if(count>max_list_items) return false;
+                    }
+                    if(count==0) return false;
+                    out[used.*]=.{.input=input,.op=if(node.negated) .ne else .eq,.value=self.pool.nodes[node.b].integer,
+                        .list_head=node.b,.list_count=@intCast(count),.pool=self.pool};
+                    used.*+=1;return true;
+                }
+                if(node.kind!=.binary) return false;
                 var op=node.op;switch(op){.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return false}
                 var input=self.nestedInput(node.a,outputs);var literal=self.nestedLiteral(node.b);
                 if(input==.none or literal==null) {
@@ -4205,10 +4303,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (value.rows == 0) continue;
                         self.work.stream_stats.nested_factor_keys += 1;
                         for (predicates) |predicate| {
-                            const input = nestedValue(predicate.input, key_value, value);
-                            const passes = switch (predicate.op) { .eq => input == predicate.value, .ne => input != predicate.value, .lt => input < predicate.value,
-                                .le => input <= predicate.value, .gt => input > predicate.value, .ge => input >= predicate.value, else => unreachable };
-                            if (!passes) continue :slots_loop;
+                            if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :slots_loop;
                         }
                         var group_at: u32 = absent;
                         const cached = code_groups != 0 and dimension.scan_nonnull[slot] & (@as(u64, 1) << @intCast(key_columns[0])) != 0;
@@ -4317,13 +4412,7 @@ pub fn Exec(comptime config: types.Config) type {
                         scan.kept[index] += 1;
                         const key_value: i64 = @intCast(@as(i128, scan.low) + key_index);
                         for (scan.predicates) |predicate| {
-                            const input = nestedValue(predicate.input, key_value, value);
-                            const passes = switch (predicate.op) {
-                                .eq => input == predicate.value, .ne => input != predicate.value, .lt => input < predicate.value,
-                                .le => input <= predicate.value, .gt => input > predicate.value, .ge => input >= predicate.value,
-                                else => unreachable,
-                            };
-                            if (!passes) continue :keys;
+                            if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :keys;
                         }
                         producer_cells[scan.probe_column] = .{ .integer = key_value };
                         ctx.row = null;
@@ -4626,9 +4715,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(value.rows==0) continue;try self.session.checkpoint();self.work.stream_stats.nested_factor_keys+=1;
                     const key_value:i64=@intCast(@as(i128,bounds.low)+index);var keep_key=true;
                     for(predicates[0..predicate_count]) |predicate| {
-                        const input=nestedValue(predicate.input,key_value,value);
-                        const passes=switch(predicate.op){.eq=>input==predicate.value,.ne=>input!=predicate.value,.lt=>input<predicate.value,.le=>input<=predicate.value,.gt=>input>predicate.value,.ge=>input>=predicate.value,else=>unreachable};
-                        if(!passes) {keep_key=false;break;}
+                        if(!nestedPasses(predicate,nestedValue(predicate.input,key_value,value))) {keep_key=false;break;}
                     }
                     if(!keep_key) continue;
                     producer_cells[probe.column]=.{.integer=key_value};ctx.row=null;ctx.tuple[0]=&producer_cells;
@@ -9392,13 +9479,13 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         fn projectedFilterInputs(pool: *const Ast.Pool, table: *const S.Table, query: *const B.Select,
-            snap: storage.Snapshot, committed_only: bool, predicates: []Query.CompactPredicate) ?usize {
+            snap: storage.Snapshot, committed_only: bool, predicates: []Query.CompactPredicate, session: ?*const value_module.Session) ?usize {
             if (comptime !S.compact_enabled) return null;
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or table.summary.csn > snap.csn or
                 table.scan_high != table.row_high or query.where == none or query.order_count != 0 or
                 query.limit != 0xffffffffffffffff) return null;
             var count: usize = 0;
-            if (!Query.compactPredicates(pool, query.where, table, predicates, &count) or count == 0) return null;
+            if (!Query.compactPredicates(pool, query.where, table, predicates, &count, session) or count == 0) return null;
             for (predicates[0..count]) |predicate| if (!predicate.nonnull) return null;
             return count;
         }
@@ -9410,7 +9497,9 @@ pub fn Exec(comptime config: types.Config) type {
             if (query.key != none or query.lock.strength != .none or query.has_nominal_types or
                 query.count == 0 or query.count > projected_cache_columns or table.row_high < min_scan_rows) return false;
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
-            _ = projectedFilterInputs(pool, table, query, snapshot, true, &predicates) orelse return false;
+            const used = projectedFilterInputs(pool, table, query, snapshot, true, &predicates, null) orelse return false;
+            // The read cache keeps its admitted shapes: single comparisons only.
+            for (predicates[0..used]) |predicate| if (predicate.list_count != 0) return false;
             for (query.targets[0..query.count]) |id| {
                 const node = &pool.nodes[id];
                 if (node.kind != .column or node.level != 0 or node.relation != 0 or
@@ -9461,15 +9550,7 @@ pub fn Exec(comptime config: types.Config) type {
                         lane_stats.charged += selected;
                         lane_stats.bytes += @as(usize, if (selected <= 8) selected else count) * S.scanColumn(table, predicate.column).width;
                         var counters: StreamStats = .{};
-                        mask = if (selected <= 8) Query.sparseComparisonMask(table, block, mask, predicate) else mask & switch (predicate.op) {
-                            .eq => Query.comparisonMask(.eq, table, block, count, predicate, &counters),
-                            .ne => Query.comparisonMask(.ne, table, block, count, predicate, null),
-                            .lt => Query.comparisonMask(.lt, table, block, count, predicate, null),
-                            .le => Query.comparisonMask(.le, table, block, count, predicate, null),
-                            .gt => Query.comparisonMask(.gt, table, block, count, predicate, null),
-                            .ge => Query.comparisonMask(.ge, table, block, count, predicate, null),
-                            else => unreachable,
-                        };
+                        mask = if (selected <= 8) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &counters);
                         lane_stats.rejected += counters.presence_rejected_blocks;
                         if (selected > 8) probe.note(predicates, position, counters.presence_rejected_blocks != 0);
                         if (mask == 0) break;
@@ -9558,7 +9639,7 @@ pub fn Exec(comptime config: types.Config) type {
         noinline fn projectedFilterScan(ctx:*E.Context,table:*const S.Table,query:*const B.Select,snap:storage.Snapshot,
             indices:[]u32,committed_only:bool,synchronize_scan:bool,stats:*ReadStats,lanes:?LaneHook,scratch:[]u32,slots:bool) Error!?usize {
             var predicates:[config.predicates]Query.CompactPredicate=undefined;
-            const used = projectedFilterInputs(ctx.pool, table, query, snap, committed_only, &predicates) orelse return null;
+            const used = projectedFilterInputs(ctx.pool, table, query, snap, committed_only, &predicates, ctx.session) orelse return null;
             stats.projected_filter_scans+=1;
             if (slots) stats.projected_filter_slots += 1;
             if (lanes) |hook| if (try laneFilterScan(ctx, table, predicates[0..used], snap, indices, scratch, hook, synchronize_scan, stats, slots)) |count| return count;
@@ -9580,15 +9661,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var counters: StreamStats = .{};
                     try ctx.session.checkpoints(selected);
                     stats.scan_bytes += @as(usize, if (selected <= 8) selected else count) * S.scanColumn(table, predicate.column).width;
-                    mask = if (selected <= 8) Query.sparseComparisonMask(table, start, mask, predicate) else mask & switch(predicate.op) {
-                        .eq=>Query.comparisonMask(.eq,table,start,count,predicate,&counters),
-                        .ne=>Query.comparisonMask(.ne,table,start,count,predicate,null),
-                        .lt=>Query.comparisonMask(.lt,table,start,count,predicate,null),
-                        .le=>Query.comparisonMask(.le,table,start,count,predicate,null),
-                        .gt=>Query.comparisonMask(.gt,table,start,count,predicate,null),
-                        .ge=>Query.comparisonMask(.ge,table,start,count,predicate,null),
-                        else=>unreachable,
-                    };
+                    mask = if (selected <= 8) Query.sparseComparisonMask(table, start, mask, predicate) else mask & Query.predicateMask(table, start, count, predicate, &counters);
                     if (selected > 8) probe.note(predicates[0..used], position, counters.presence_rejected_blocks != 0);
                     if(mask==0) break;
                 }
