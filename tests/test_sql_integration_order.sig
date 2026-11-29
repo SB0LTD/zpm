@@ -203,7 +203,8 @@ pub fn main(init: std.process.Init) !void {
     }
     // Dense table: the stored-order branch and its lanes are required.
     try all(true);
-    try check(lane_runs >= 30);
+    // 5 filters x 2 orders x the lane runners (the real pool needs native threads).
+    try check(lane_runs == 10 * (2 + @as(usize, @intFromBool(pool.count != 0))));
     // Holes in the directory: rows and order still equal the serial run.
     try exec("DELETE FROM t WHERE id % 211 = 5");
     try all(false);
