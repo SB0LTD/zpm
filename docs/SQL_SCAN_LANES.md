@@ -58,10 +58,15 @@ candidate.
 ## The lane pool
 
 `src/platform/lane_pool.sig` provides a fixed set of helper threads with
-caller-owned control blocks. `run` grants only idle helpers and only while the
-caller's count of running statements plus busy helpers leaves CPUs of its
-budget free, so a saturated server runs every scan on its own thread. Jobs
-live on the requester's stack until every lane has returned.
+caller-owned control blocks. `run` grants only idle helpers, only to a
+statement running alone (the caller's count of running statements is 1), only
+when none of the last `contention_window` (32) requests saw another statement
+running, and only while statements plus busy helpers leave CPUs of the budget
+free. With several clients every scan therefore runs on its own statement's
+thread: there the CPUs are already busy, and helpers would only add dispatch
+and merge work (measured on hosted runners: 8 clients lost 2-5% with grants
+allowed below half of the budget). Jobs live on the requester's stack until
+every lane has returned.
 
 ## Validation
 

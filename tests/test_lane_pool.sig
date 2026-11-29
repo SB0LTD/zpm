@@ -66,18 +66,24 @@ pub fn main(init: std.process.Init) !void {
     // A smaller request is honored exactly.
     var two: Sum = .{};
     try check(pool.run(2, &Sum.task, &two) == (if (workers.available) @as(usize, 3) else 1));
-    // Busy statements consume the CPU budget: 8 or 5 running (more than half
-    // of 8) leave none; 4 running leave the other 4.
+    // Concurrent statements get no helpers (8, 5 or 2 running), and a lone
+    // statement waits out the contention window before helpers return.
     running.store(8, .release);
     var busy: Sum = .{};
     try check(pool.run(7, &Sum.task, &busy) == 1 and busy.total.load(.acquire) == busy.expected());
     running.store(5, .release);
     var half: Sum = .{};
     try check(pool.run(7, &Sum.task, &half) == 1 and half.total.load(.acquire) == half.expected());
-    running.store(4, .release);
-    var some: Sum = .{};
-    try check(pool.run(7, &Sum.task, &some) == (if (workers.available) @as(usize, 5) else 1));
+    running.store(2, .release);
+    var pair: Sum = .{};
+    try check(pool.run(7, &Sum.task, &pair) == 1 and pair.total.load(.acquire) == pair.expected());
     running.store(1, .release);
+    for (0..lanes_module.contention_window) |_| {
+        var waiting: Sum = .{};
+        try check(pool.run(7, &Sum.task, &waiting) == 1 and waiting.total.load(.acquire) == waiting.expected());
+    }
+    var lone: Sum = .{};
+    try check(pool.run(7, &Sum.task, &lone) == (if (workers.available) @as(usize, 8) else 1));
     // Concurrent requesters share the helpers; no lane is lost or duplicated.
     if (workers.available) {
         var threads: [4]workers.Thread = @splat(.{});

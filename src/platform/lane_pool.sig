@@ -3,12 +3,15 @@
 //! caller-owned address, and every job lives on the requesting thread's stack
 //! until all of its lanes have returned.
 //!
-//! A statement asks for helpers; the pool grants only idle helpers and only
-//! while at most half of the CPU budget is occupied by `running` (the caller's
-//! count of statements executing now, including the requester) plus helpers
-//! already working; grants then fill the rest of `cpu_budget`. A busy server
-//! therefore runs every scan on the statement's own thread, and a lone
-//! statement can use the idle CPUs.
+//! A statement asks for helpers; the pool grants only idle helpers, only to a
+//! statement running alone (`running`, the caller's count of statements
+//! executing now including the requester, is 1), only when no request in the
+//! last `contention_window` saw another statement running, and only while at
+//! most half of the CPU budget is occupied by statements plus helpers already
+//! working; grants then fill the rest of `cpu_budget`. A server with several
+//! clients therefore runs every scan on the statement's own thread (helpers
+//! there only add dispatch and merge work to a CPU-bound load), and a lone
+//! client's statements use the idle CPUs.
 const std = @import("std");
 const threads = @import("worker_thread");
 
@@ -17,6 +20,8 @@ pub const available = threads.available;
 pub const Task = *const fn (arg: *anyopaque, lane: usize, lanes: usize) void;
 /// Pause iterations a helper keeps polling after a job (tens of microseconds).
 const linger_spins: usize = 2000;
+/// Lane requests refused after one saw concurrent statements.
+pub const contention_window: u32 = 32;
 
 pub fn LanePool(comptime capacity: usize) type {
     if (capacity > 64) @compileError("lane pools track idle helpers in one 64-bit word");
@@ -46,6 +51,8 @@ pub fn LanePool(comptime capacity: usize) type {
         running: ?*const std.atomic.Value(u32) = null,
         idle: std.atomic.Value(u64) = .init(0),
         busy: std.atomic.Value(u32) = .init(0),
+        /// Requests still refused since the last one that saw concurrency.
+        contention: std.atomic.Value(u32) = .init(0),
         stopping: std.atomic.Value(u32) = .init(0),
         /// Jobs that received helpers, and helper lanes granted in total.
         jobs: std.atomic.Value(u64) = .init(0),
@@ -115,6 +122,15 @@ pub fn LanePool(comptime capacity: usize) type {
         fn claim(self: *Pool, wanted: usize) u64 {
             if (wanted == 0 or self.count == 0) return 0;
             const running: u32 = if (self.running) |counter| @max(counter.load(.monotonic), 1) else 1;
+            if (running > 1) {
+                self.contention.store(contention_window, .monotonic);
+                return 0;
+            }
+            const recent = self.contention.load(.monotonic);
+            if (recent != 0) {
+                _ = self.contention.cmpxchgWeak(recent, recent - 1, .monotonic, .monotonic);
+                return 0;
+            }
             const working = self.busy.load(.monotonic);
             const occupied = @as(usize, running) + working;
             // Statements arrive in bursts: a server already using half of its
