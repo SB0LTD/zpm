@@ -133,7 +133,13 @@
 //!   OID u32 | 31 PostgreSQL internal "char" byte | 32 regproc OID u32
 //!   | 57 record {type OID u32 (2249 for an anonymous record), field count
 //!   u8, per field: built-in type OID u32, typmod i32, value (never a
-//!   record)} (B11 wave 5, composite lane).
+//!   record)} (B11 wave 5, composite lane)
+//!   | 51 out-of-line value (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
+//!   inner tag u8 (3 text, 11 jsonb, 12 bpchar, 14 bytea, 27 xml), len u32
+//!   (more than the writer's Config.text_bytes) + bytes. A value of at most
+//!   text_bytes keeps its own tag, so older records stay byte-identical;
+//!   replay copies tag-51 values into the value heap (ChangeRecordConflict
+//!   without one or when it is full). Tags 52-55 stay reserved.
 //!    21 create_scoped_identity_sequence: op 7 plus cache i64 and schema OID u32.
 //!    22 create_scoped_sequence: op 21's layout with no owning table.
 //!    70 object_create / 71 object_drop: catalog objects (roles, grants,
@@ -168,6 +174,8 @@ const routine_catalog = @import("routine_catalog.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const LargePages = @import("large_object_pages.sig");
 const text_search = @import("text_search.sig");
+const value_heap = @import("value_heap.sig");
+const value_store = @import("value_store.sig");
 const Error = types.Error;
 
 fn std_zero(bytes: []const u8) bool {
@@ -407,7 +415,28 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (again.buffer[0..again.used], bytes) |left, right| if (left != right) return error.UnreplayableValue;
         }
 
+        /// Value tag 51 (value-heap lane): inner tag, u32 length, bytes.
+        fn encodeOutOfLine(writer: *Writer, inner: u8, bytes: []const u8) Error!void {
+            if (bytes.len > 0xffff_ffff) return error.TransactionLogCapacity;
+            try writer.int(u8, 51);
+            try writer.int(u8, inner);
+            try writer.int(u32, @intCast(bytes.len));
+            try writer.bytes(bytes);
+        }
+
         fn encodeValueRaw(writer: *Writer, cell: *const V.Cell) Error!void {
+            if (V.outOfLine(cell)) |bytes| {
+                const inner: u8 = switch (cell.*) {
+                    .text => 3,
+                    .jsonb => 11,
+                    .bpchar => 12,
+                    .bytea => 14,
+                    .xml => 27,
+                    // Never stored: a value the heap does not hold is not logged.
+                    else => return error.TextCapacity,
+                };
+                return encodeOutOfLine(writer, inner, bytes);
+            }
             switch (cell.*) {
                 .null_value => try writer.int(u8, 0),
                 .integer => |value| {
@@ -1158,6 +1187,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             /// Catalog objects (catalog-security lane, catalog_objects.sig).
             object_overlay: O.Overlay = .{},
             large_pages: PageOverlay = .{},
+            /// Value-heap units the record's out-of-line values need.
+            value_units: usize = 0,
         };
 
         /// What object ops (routine_catalog.validateOp) may ask the overlay.
@@ -1615,6 +1646,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (value > 1) return error.InvalidChangeRecord;
                     break :blk .{ .boolean = value == 1 };
                 },
+                51 => try decodeOutOfLine(reader),
                 3, 11, 12, 14 => blk: {
                     const len = try reader.int(u32);
                     if (len > config.text_bytes) return error.ChangeRecordConflict;
@@ -1745,6 +1777,73 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 else => return error.InvalidChangeRecord,
             };
             return .{ .cell = cell, .offset = offset };
+        }
+
+        /// Value tag 51 (value-heap lane): the value stays in the record
+        /// (the cell points at it) until replay copies it into the heap. A
+        /// writer with a smaller Config.text_bytes may log a value this
+        /// build keeps inline: it is copied into the cell.
+        fn decodeOutOfLine(reader: *Reader) Error!V.Cell {
+            const inner = try reader.int(u8);
+            const len: usize = try reader.int(u32);
+            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27) return error.InvalidChangeRecord;
+            const bytes = try reader.take(len);
+            if (len > config.max_value_bytes) return error.ChangeRecordConflict;
+            if (len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.ChangeRecordConflict;
+            const text = V.Text.fromValueBytes(bytes);
+            return switch (inner) {
+                3 => .{ .text = text },
+                11 => blk: {
+                    if (!jsonb.validBinary(bytes, config.json_depth, config.numeric_digits)) return error.InvalidChangeRecord;
+                    break :blk .{ .jsonb = text };
+                },
+                12 => .{ .bpchar = text },
+                14 => .{ .bytea = text },
+                else => .{ .xml = text },
+            };
+        }
+
+        /// Heap units the out-of-line values of `cells` need (value-heap lane).
+        fn outOfLineUnits(cells: []const V.Cell) Error!usize {
+            var total: usize = 0;
+            for (cells) |*cell| if (V.outOfLine(cell)) |bytes| {
+                const units = value_heap.unitsFor(bytes.len) orelse return error.ChangeRecordConflict;
+                total = @addWithOverflow(total, units)[0];
+            };
+            return total;
+        }
+
+        /// The row a replayed version stores: its out-of-line values (in
+        /// the record) copied into the heap reservation validation made.
+        fn ownedReplayRow(db: anytype, row: *const V.Row) Error!*const [config.columns]V.Cell {
+            var any = false;
+            for (&row.cells) |*cell| if (V.outOfLine(cell) != null) {
+                any = true;
+            };
+            if (!any) return &row.cells;
+            db.value_row.cells = row.cells;
+            for (&db.value_row.cells) |*cell| cell.* = try ownedReplayCell(db, cell.*);
+            return &db.value_row.cells;
+        }
+
+        fn ownedReplayCell(db: anytype, cell: V.Cell) Error!V.Cell {
+            const bytes = V.outOfLine(&cell) orelse return cell;
+            if (db.value_heap.owns(bytes)) return cell;
+            const out = db.value_heap.takeReserved(bytes.len) orelse return error.ChangeRecordConflict;
+            @memcpy(out, bytes);
+            return V.relocated(&cell, out);
+        }
+
+        /// Reserves heap room for every out-of-line value a validated record
+        /// writes (collecting once), so applying it cannot run out.
+        fn reserveValues(db: anytype, units: usize) Error!void {
+            if (units == 0) return;
+            const heap = &db.value_heap;
+            if (!heap.enabled()) return error.ChangeRecordConflict;
+            heap.advance();
+            if (heap.reserve(units)) return;
+            value_store.Store(config).collect(db);
+            if (!heap.reserve(units)) return error.ChangeRecordConflict;
         }
 
         /// Value tag 21: a scalar element type, at most six dimensions and
@@ -2367,7 +2466,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         }
 
         /// Decodes `count` values for the table into row, checking types.
-        fn decodeRow(reader: *Reader, table: *const VTable, row: *V.Row, key_offset: *u32) Error!void {
+        fn decodeRow(reader: *Reader, table: *const VTable, row: *V.Row, key_offset: *u32, value_units: *usize) Error!void {
             const count = try reader.int(u8);
             if (count != table.column_count) return error.ChangeRecordConflict;
             for (0..count) |index| {
@@ -2376,9 +2475,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 // Stored values are already typed; integers must fit int4 columns.
                 // A jsonpath that is not its own canonical text is corrupt
                 // bytes (InvalidChangeRecord); other mismatches conflict.
-                V.validate(&table.columns[index], &row.cells[index]) catch |err| return if (err == error.InvalidTextRepresentation) error.InvalidChangeRecord else error.ChangeRecordConflict;
+                // Out-of-line values (tag 51) go to the value heap.
+                V.validateValue(&table.columns[index], &row.cells[index]) catch |err| return if (err == error.InvalidTextRepresentation) error.InvalidChangeRecord else error.ChangeRecordConflict;
                 if (table.primary == index) key_offset.* = value.offset;
             }
+            value_units.* = @addWithOverflow(value_units.*, try outOfLineUnits(row.cells[0..count]))[0];
         }
 
         fn rowExists(db: anytype, scratch: *Scratch, table: u8, rowid: u64) bool {
@@ -2460,7 +2561,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const existing = findRow(scratch, index, rowid);
                 if (existing) |position| if (scratch.rows[position].rewritten) return error.InvalidChangeRecord;
                 var key_offset: u32 = 0;
-                try decodeRow(reader, vt, row, &key_offset);
+                try decodeRow(reader, vt, row, &key_offset, &scratch.value_units);
                 // Each ordered index entry fits this database's index_key_bytes.
                 for (extras.indexes[0..extras.index_count]) |*entry| if (!S.entryFits(entry, row.cells[0..vt.column_count])) return error.ChangeRecordConflict;
                 if (vt.primary) |column| {
@@ -2533,6 +2634,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             // An unbound external overlay validates nothing (capacity lane).
             if (comptime external_overlay) if (scratch.rows.len == 0) return error.WorkspaceCapacity;
             scratch.epoch +%= 1;
+            scratch.value_units = 0;
             if (scratch.epoch == 0) {
                 @memset(scratch.rows[0..], .{});
                 @memset(scratch.keys[0..], .{});
@@ -2813,7 +2915,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (rowid == 0 or rowid == 0xffffffffffffffff or rowExists(db, scratch, index, rowid)) return error.ChangeRecordConflict;
                         if (findRow(scratch, index, rowid) != null) return error.ChangeRecordConflict;
                         var key_offset: u32 = 0;
-                        try decodeRow(&reader, vt, &row, &key_offset);
+                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units);
                         if (vt.live_rows >= db.tables[index].rows.len) return error.ChangeRecordConflict;
                         if (vt.primary) |column| {
                             if (try keyTaken(db, scratch, record, index, &row.cells[column], 0)) return error.ChangeRecordConflict;
@@ -2830,7 +2932,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const rowid = try reader.int(u64);
                         if (!rowExists(db, scratch, index, rowid)) return error.ChangeRecordConflict;
                         var key_offset: u32 = 0;
-                        try decodeRow(&reader, vt, &row, &key_offset);
+                        try decodeRow(&reader, vt, &row, &key_offset, &scratch.value_units);
                         if (vt.primary) |column| {
                             if (try keyTaken(db, scratch, record, index, &row.cells[column], rowid)) return error.ChangeRecordConflict;
                             if (findRow(scratch, index, rowid)) |position| {
@@ -3149,7 +3251,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         fn writeVersion(db: anytype, table: *S.Table, slot: u32, older: u32, row: *const V.Row, csn: u64) Error!u32 {
             try S.ensureVersions(table, 1, csn);
             try S.admitVersion(table, &row.cells);
-            const version = S.createVersion(table, .{ .row = slot, .xmin = .{ .epoch = db.epoch }, .cid = db.cid, .csn = csn, .older = older }, &row.cells);
+            const cells = try ownedReplayRow(db, row);
+            const version = S.createVersion(table, .{ .row = slot, .xmin = .{ .epoch = db.epoch }, .cid = db.cid, .csn = csn, .older = older }, cells);
             S.indexKey(table, version);
             if (older == 0) {
                 S.summarize(table, version, true, csn);
@@ -3210,6 +3313,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try validate(db, record, scratch, image);
             // A replayed csn past the last one would wrap (RB-10).
             if (comptime @TypeOf(image) != BaseImageRecord) if (db.csn == 0xffff_ffff_ffff_ffff) return error.InvalidChangeRecord;
+            try reserveValues(db, scratch.value_units);
+            defer db.value_heap.release();
             // Validated: the remaining errors are unreachable invariants.
             const csn = if (comptime @TypeOf(image) == BaseImageRecord) image.csn else db.csn + 1;
             if (scratch.large_pages.active) db.large_pages.?.replayStart(db.csn);
@@ -3289,7 +3394,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                                 for (0..columns) |position| row.cells[position] = (try decodeValue(&reader)).cell;
                                 const slot = S.findRow(table, rowid) orelse return error.ChangeRecordConflict;
                                 const version = S.visible(table, slot) orelse return error.ChangeRecordConflict;
-                                for (0..columns) |position| S.setVersionCell(table, version, position, row.cells[position]);
+                                for (0..columns) |position| S.setVersionCell(table, version, position, try ownedReplayCell(db, row.cells[position]));
                             }
                             S.finishRelayout(table);
                         } else S.redefine(table, definition.name, definition.columns[0..definition.count], definition.constraints[0..definition.constraint_count], &definition.extras, sources[0..definition.count], fills[0..definition.count]);

@@ -1355,6 +1355,13 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         inline fn coerceLiteral(context: *const Context, n: *ast.Node, target: ast.Type) Error!void {
+            // A literal longer than a cell (value-heap lane) is decoded and
+            // checked when it is evaluated; integers, booleans and dates
+            // reject it now as before.
+            if (E.longLiteral(n.text)) switch (target) {
+                .int2, .int4, .int8, .boolean, .date => {},
+                else => return,
+            };
             {
                 const text = E.literalText(context.source, n.text);
                 switch (target) {
@@ -2139,6 +2146,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .path, .path_text => {
                     // The right operand is a text[] literal only.
                     if (right_node.ty != .unknown or right_node.kind != .text_literal) return error.UndefinedFunction;
+                    if (E.longLiteral(right_node.text)) return error.TextCapacity;
                     const text = E.literalText(context.source, right_node.text);
                     var items: [32][]const u8 = undefined;
                     _ = try Io.Documents.parsePath(text.slice(), &items);
@@ -5934,6 +5942,9 @@ pub fn Binder(comptime config: types.Config) type {
             const n=context.node(id);
             if(n.planned_null) return false;
             if(n.kind==.catalog_tableoid) return false;
+            // A literal longer than a cell evaluates into statement scratch
+            // at execution, never at bind time (value-heap lane).
+            if(n.kind==.text_literal and E.longLiteral(n.text)) return false;
             if(n.kind==.column) return (try constantColumn(context,n));
             if(n.kind==.case_expr) {
                 if(n.a!=none and !(try foldableScalar(context,n.a))) return false;
@@ -6879,7 +6890,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try coerce(context, n.a, target);
                     } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
                     // Typmods are validated at bind time (eval applies them).
-                    if (n.typmod >= 0 and context.node(n.a).kind == .text_literal) {
+                    if (n.typmod >= 0 and context.node(n.a).kind == .text_literal and !E.longLiteral(context.node(n.a).text)) {
                         const text = E.literalText(context.source, context.node(n.a).text);
                         _ = try Io.parseCast(target, n.typmod, text.slice(), context.session);
                     }
@@ -8397,6 +8408,7 @@ pub fn Binder(comptime config: types.Config) type {
         noinline fn checkRecordLiteral(context: *const Context, id: u16, oid: u32) Error!void {
             var buffer: [config.columns * (1 + config.name_bytes + 8)]u8 = undefined;
             const layout = (try rowLayout(context, oid, &buffer)) orelse return error.UndefinedObject;
+            if (E.longLiteral(context.node(id).text)) return error.TextCapacity;
             const text = E.literalText(context.source, context.node(id).text);
             _ = try Io.parseRecord(text.slice(), oid, layout, context.session);
         }
@@ -11416,6 +11428,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .null_literal => return true,
                 .param => return x.integer == y.integer,
                 .text_literal => {
+                    // Long literals (value-heap lane) match only themselves.
+                    if (E.longLiteral(x.text) or E.longLiteral(y.text)) return x.text.start == y.text.start and x.text.end == y.text.end;
                     const left = E.literalText(context.source, x.text);
                     const right = E.literalText(context.source, y.text);
                     return types.same(left.slice(), right.slice());

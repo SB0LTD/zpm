@@ -352,6 +352,12 @@ pub const Config = struct {
     /// infers (B12 wave 7 wire lane; the protocol's own maximum). One
     /// byte each in the Database; more is ProgramLimitExceeded (54000).
     protocol_parameters: usize = 65535,
+    /// Out-of-line values (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
+    /// the largest single text, json, jsonb or bytea value a caller may
+    /// allow through Database.bindValueMemory (PostgreSQL's 1 GB). Text
+    /// longer than text_bytes lives out of line; without bound value memory
+    /// it stays TextCapacity (54000) as before.
+    max_value_bytes: usize = 1 << 30,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -726,6 +732,9 @@ pub const Error = error{
     /// SQLSTATE 42P19: an ill-formed WITH RECURSIVE query (parse_cte.c's
     /// checkWellFormedRecursion; B12 wave 7, RB-26).
     InvalidRecursion,
+    /// SQLSTATE 53200: the value heap holds no room for an out-of-line value
+    /// after collection (B12 wave 7, value-heap lane).
+    ValueHeapCapacity,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -1686,6 +1695,36 @@ pub fn Values(comptime config: Config) type {
             };
         }
 
+        /// The bytes of any out-of-line (indirect) text-like value: the
+        /// value heap, statement scratch or a result's value bytes hold them.
+        pub fn outOfLine(value: *const Cell) ?[]const u8 {
+            switch (value.*) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    if (payload.indirect()) return payload.slice();
+                },
+            }
+            return null;
+        }
+
+        /// `value` with its payload bytes at `bytes` (same kind and length).
+        pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
+            var out = value.*;
+            switch (out) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    payload.* = Text.fromValueBytes(bytes);
+                },
+            }
+            return out;
+        }
+
+        /// Kinds a table stores out of line (value tag 51 carries them).
+        pub fn storableOutOfLine(value: *const Cell) bool {
+            return switch (value.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                else => false,
+            };
+        }
+
         pub fn largeCell(value: *const Cell, bytes: []const u8) Cell {
             const text = Text.fromValueBytes(bytes);
             return switch (value.*) {
@@ -2065,8 +2104,15 @@ pub fn Values(comptime config: Config) type {
 
         /// Stored-value checks: NOT NULL, exact type tag and integer ranges.
         pub fn validate(column: *const Column, value: *const Cell) Error!void {
-            // User-table values and WAL own all their bytes inline.
+            // Values outside the value heap's ownership own their bytes inline.
             if (largeBytes(value) != null) return error.TextCapacity;
+            return validateValue(column, value);
+        }
+
+        /// validate() for a value that may be out of line (a table row the
+        /// Database moves into its value heap before storing it).
+        pub fn validateValue(column: *const Column, value: *const Cell) Error!void {
+            if (outOfLine(value) != null and !storableOutOfLine(value)) return error.TextCapacity;
             if (value.* == .null_value) {
                 if (column.not_null) return error.NotNullViolation;
                 return;

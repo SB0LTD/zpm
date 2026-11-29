@@ -94,10 +94,11 @@ pub fn workspace(stream: *Stream, ws: anytype) void {
 pub fn valueFloor(work: anytype) usize {
     const values = &work.values;
     if (values.bytes.len == 0) return work.floor_values;
-    const base = @intFromPtr(&work.value_backing);
+    const backing = work.valueBacking();
+    const base = @intFromPtr(backing.ptr);
     const at = @intFromPtr(values.bytes.ptr);
-    if (at < base or at > base + work.value_backing.len) return work.floor_values;
-    return @min(at - base + values.used, work.value_backing.len);
+    if (at < base or at > base + backing.len) return work.floor_values;
+    return @min(at - base + values.used, backing.len);
 }
 
 /// Cells needed to hold `bytes`.

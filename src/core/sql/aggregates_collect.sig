@@ -29,6 +29,7 @@ pub fn Collect(comptime config: types.Config) type {
     const V = types.Values(config);
     const A = V.Arrays;
     const JB = json_build.JsonBuild(config);
+    const Io = value_module.Io(config);
     return struct {
         pub const Session = value_module.Session;
 
@@ -101,6 +102,14 @@ pub fn Collect(comptime config: types.Config) type {
         /// dropped. Text or bytea.
         pub fn stringAgg(rows: Rows, binary: bool, session: *const Session) Error!V.Cell {
             if (rows.handles.len == 0) return .null_value;
+            // A result longer than a cell is out of line (value-heap lane).
+            var total: usize = 0;
+            for (0..rows.handles.len) |index| {
+                const delimiter = rows.at(index, 1);
+                if (index != 0 and delimiter.* != .null_value) total +|= bytesOf(delimiter).len;
+                total +|= bytesOf(rows.at(index, 0)).len;
+            }
+            if (total > config.text_bytes) return stringAggOutOfLine(rows, binary, total, session);
             var text: V.Text = .{};
             for (0..rows.handles.len) |index| {
                 try poll(session);
@@ -109,6 +118,30 @@ pub fn Collect(comptime config: types.Config) type {
                 if (index != 0 and delimiter.* != .null_value) try appendBytes(&text, bytesOf(delimiter));
                 try appendBytes(&text, bytesOf(piece));
             }
+            return if (binary) .{ .bytea = text } else .{ .text = text };
+        }
+
+        noinline fn stringAggOutOfLine(rows: Rows, binary: bool, total: usize, session: *const Session) Error!V.Cell {
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = Io.spillRegion(session) orelse return error.TextCapacity;
+            if (total > Io.outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            const available = region.available();
+            if (total > available.len) return error.WorkspaceCapacity;
+            var used: usize = 0;
+            for (0..rows.handles.len) |index| {
+                try poll(session);
+                const piece = bytesOf(rows.at(index, 0));
+                const delimiter = rows.at(index, 1);
+                if (index != 0 and delimiter.* != .null_value) {
+                    const bytes = bytesOf(delimiter);
+                    @memcpy(available[used..][0..bytes.len], bytes);
+                    used += bytes.len;
+                }
+                @memcpy(available[used..][0..piece.len], piece);
+                used += piece.len;
+            }
+            region.used += used;
+            const text = V.Text.fromValueBytes(available[0..used]);
             return if (binary) .{ .bytea = text } else .{ .text = text };
         }
 
@@ -133,6 +166,33 @@ pub fn Collect(comptime config: types.Config) type {
             if (rows.handles.len == 0) return .null_value;
             var buffer: [JB.buffer_bytes]u8 = undefined;
             var out: json_build.Out = .{ .bytes = &buffer };
+            jsonAggInto(&out, rows, arg_ty, jsonb, session) catch |err| {
+                if (err != error.TextCapacity or Io.spillRegion(session) == null) return err;
+                return jsonAggOutOfLine(rows, arg_ty, jsonb, session);
+            };
+            return jsonResult(&out, jsonb, session);
+        }
+
+        /// A JSON aggregate's result: inline, else out of line in the
+        /// statement value region (value-heap lane).
+        fn jsonResult(out: *const json_build.Out, jsonb: bool, session: *const Session) Error!V.Cell {
+            if (Io.spillRegion(session) == null) return if (jsonb) JB.jsonbOf(out, session) else JB.jsonOf(out);
+            if (jsonb) return Io.jsonbCellIn(out.slice(), session);
+            return .{ .text = try Io.textIn(out.slice(), session) };
+        }
+
+        /// The JSON text built in the statement value region (kept there),
+        /// then the result (jsonb parses after it).
+        noinline fn jsonAggOutOfLine(rows: Rows, arg_ty: Type, jsonb: bool, session: *const Session) Error!V.Cell {
+            const region = Io.spillRegion(session) orelse return error.TextCapacity;
+            var out: json_build.Out = .{ .bytes = region.available() };
+            jsonAggInto(&out, rows, arg_ty, jsonb, session) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (out.len > Io.outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            region.used += out.len;
+            return jsonResult(&out, jsonb, session);
+        }
+
+        fn jsonAggInto(out: *json_build.Out, rows: Rows, arg_ty: Type, jsonb: bool, session: *const Session) Error!void {
             try out.byte('[');
             const structured = json_build.category(arg_ty) == .array;
             for (0..rows.handles.len) |index| {
@@ -142,10 +202,9 @@ pub fn Collect(comptime config: types.Config) type {
                     try out.append(", ");
                     if (!jsonb and structured and cell.* != .null_value) try out.append("\n ");
                 }
-                try JB.append(&out, cell, arg_ty, false, jsonb, session);
+                try JB.append(out, cell, arg_ty, false, jsonb, session);
             }
             try out.byte(']');
-            return if (jsonb) JB.jsonbOf(&out, session) else JB.jsonOf(&out);
         }
 
         /// json_object_agg `{ "k" : v, ... }` / jsonb_object_agg (keys
