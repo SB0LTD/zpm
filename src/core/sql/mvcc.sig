@@ -351,6 +351,8 @@ pub fn Mvcc(comptime config: types.Config) type {
             }
             if (tx.lock_len > lock_start) db.wake_epoch +%= 1;
             tx.lock_len = lock_start;
+            // Detached reads' ACCESS SHARE locks end with the transaction.
+            if (lock_start == 0) db.locks.clearShadowShare(slot);
         }
 
         /// Stamps every write with `csn` (the caller advances db.csn).

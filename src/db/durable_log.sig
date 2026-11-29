@@ -1,7 +1,11 @@
 //! Portable append-only committed transaction framing (Layer 0).
 //! Never serializes native structs. Integers are little endian, version is 1,
-//! and CRC-32 protects header and payload independently. Recovery only discards
-//! a physically incomplete final record; a complete corrupt record fails closed.
+//! and CRC-32 protects header and payload independently. Recovery discards a
+//! torn final record, as PostgreSQL ends WAL replay at its first invalid
+//! record: a physically incomplete one, or a full-length one whose header or
+//! payload checksum fails (a garbled or zero-filled tail) when no complete,
+//! checksum-valid later frame follows it. A corrupt record followed by a valid
+//! later frame fails closed (mid-log corruption), and recovery never repairs it.
 //! Backends provide length/readAt/appendAll/truncate/sync. append's success means
 //! the commit trailer AND its preceding bytes have reached backend stable storage.
 //! Any append error poisons a writer: do not acknowledge or continue until recovery.
@@ -11,7 +15,9 @@ pub const trailer_size: usize = 16;
 pub const overhead: usize = header_size + trailer_size;
 const magic = "RAMSQLW1";
 const commit_magic = "CMIT";
-pub const Recovery = struct { sequence: u64 = 0, valid_bytes: u64 = 0, truncated_tail: bool = false };
+/// `corrupt_tail`: the discarded tail held a complete-length record (or bytes)
+/// whose checksum failed, not just a short write. Owners should report it.
+pub const Recovery = struct { sequence: u64 = 0, valid_bytes: u64 = 0, truncated_tail: bool = false, corrupt_tail: bool = false };
 pub const Frame = struct {
     offset: u64,
     sequence: u64,
@@ -36,19 +42,33 @@ fn equal(a: []const u8, b: []const u8) bool {
     for (a, b) |x, y| if (x != y) return false;
     return true;
 }
-const crc_table = block: {
-    @setEvalBranchQuota(20000);
-    var table: [256]u32 = undefined;
+/// CRC-32 (IEEE, reflected 0xEDB88320), slicing-by-8. Values are identical
+/// to the original byte-at-a-time table, so every existing log stays valid.
+const crc_tables = block: {
+    @setEvalBranchQuota(200000);
+    var tables: [8][256]u32 = undefined;
     for (0..256) |i| {
         var value: u32 = @intCast(i);
         for (0..8) |_| value = (value >> 1) ^ (if (value & 1 != 0) @as(u32, 0xedb88320) else 0);
-        table[i] = value;
+        tables[0][i] = value;
     }
-    break :block table;
+    for (0..256) |i| {
+        for (1..8) |t| tables[t][i] = (tables[t - 1][i] >> 8) ^ tables[0][@as(u8, @truncate(tables[t - 1][i]))];
+    }
+    break :block tables;
 };
 pub fn checksum(bytes: []const u8) u32 {
     var crc: u32 = 0xffffffff;
-    for (bytes) |byte| crc = crc_table[@as(u8, @truncate(crc)) ^ byte] ^ (crc >> 8);
+    var rest = bytes;
+    while (rest.len >= 8) : (rest = rest[8..]) {
+        const low = crc ^ get(u32, rest[0..4]);
+        const high = get(u32, rest[4..8]);
+        crc = crc_tables[7][@as(u8, @truncate(low))] ^ crc_tables[6][@as(u8, @truncate(low >> 8))] ^
+            crc_tables[5][@as(u8, @truncate(low >> 16))] ^ crc_tables[4][@as(u8, @truncate(low >> 24))] ^
+            crc_tables[3][@as(u8, @truncate(high))] ^ crc_tables[2][@as(u8, @truncate(high >> 8))] ^
+            crc_tables[1][@as(u8, @truncate(high >> 16))] ^ crc_tables[0][@as(u8, @truncate(high >> 24))];
+    }
+    for (rest) |byte| crc = crc_tables[0][@as(u8, @truncate(crc)) ^ byte] ^ (crc >> 8);
     return ~crc;
 }
 
@@ -75,11 +95,20 @@ fn encodeTrailer(trailer: *[trailer_size]u8, sequence: u64, payload: []const u8)
 /// Product-owned payload semantics are versioned independently from framing.
 /// A nonzero kind must be checked during recovery before replaying any SQL.
 pub fn appendKind(file: anytype, sequence: u64, payload: []const u8, kind: u16) !void {
+    try appendKindUnsynced(file, sequence, payload, kind);
+    try file.sync();
+}
+
+/// Group commit: writes one complete frame without the stable flush. The
+/// record is NOT durable until the owner's later `sync` returns; the owner
+/// must not acknowledge or publish it before then, and must poison the
+/// writer (as appendKind does) when that sync fails. Validation is the same
+/// as appendKind's, and an I/O error leaves the same unknown prefix.
+pub fn appendKindUnsynced(file: anytype, sequence: u64, payload: []const u8, kind: u16) !void {
     if (kind == 0) return error.UnsupportedLogVersion;
     if (sequence == 0) return error.InvalidSequence;
     if (payload.len == 0 or payload.len > 0xffffffff) return error.InvalidPayloadLength;
     try appendFrame(file, sequence, payload, kind);
-    try file.sync();
 }
 
 fn appendFrame(file: anytype, sequence: u64, payload: []const u8, kind: u16) !void {
@@ -313,11 +342,31 @@ fn recoverImpl(
     while (result.valid_bytes < length) {
         const remaining = length - result.valid_bytes;
         if (remaining < header_size) break;
-        const frame = try readHeader(file, result.valid_bytes, accepted_mask);
+        const frame = readHeader(file, result.valid_bytes, accepted_mask) catch |err| switch (err) {
+            // A garbled or zero-filled final header is a torn tail; any later
+            // complete frame makes it mid-log corruption, which fails closed.
+            error.CorruptLogHeader => {
+                if (comptime mode == .strict_frame) return err;
+                if (try laterFrame(file, result.valid_bytes + 1, length, result.sequence, accepted_mask, scratch)) return err;
+                result.corrupt_tail = true;
+                break;
+            },
+            else => return err,
+        };
         if (frame.payload_len > scratch.len) return error.LogPayloadCapacity;
         if (result.sequence == 0xffffffffffffffff or frame.sequence != result.sequence + 1) return error.InvalidSequence;
         if (frame.byteCount() > remaining) break;
-        const payload = try readPayload(file, frame, scratch);
+        const payload = readPayload(file, frame, scratch) catch |err| switch (err) {
+            // A full-length final record whose payload or trailer is garbled
+            // was never acknowledged durably intact: discard it as torn.
+            error.CorruptLogRecord => {
+                if (comptime mode == .strict_frame) return err;
+                if (try laterFrame(file, frame.offset + header_size, length, result.sequence, accepted_mask, scratch)) return err;
+                result.corrupt_tail = true;
+                break;
+            },
+            else => return err,
+        };
         switch (mode) {
             .sequence => try replay(context, frame.sequence, payload),
             .kind => try replay(context, frame.kind, frame.sequence, payload),
@@ -334,4 +383,47 @@ fn recoverImpl(
         result.truncated_tail = true;
     }
     return result;
+}
+
+/// True when a complete, checksum-valid frame (header, payload and trailer,
+/// sequence after `sequence`, accepted kind) starts at or after `from`: the
+/// damaged record before it is then mid-log corruption, never a torn tail.
+/// Bounded: one linear pass over the tail with a fixed stack window; the
+/// payload check reuses the recovery scratch (free at this point). A
+/// candidate whose payload exceeds scratch counts as a later frame (fail
+/// closed). Never modifies the file.
+fn laterFrame(file: anytype, from: u64, length: u64, sequence: u64, accepted_mask: u32, scratch: []u8) !bool {
+    if (from >= length or length - from < overhead) return false;
+    var window: [4096 + header_size]u8 = undefined;
+    var at = from;
+    while (at < length and length - at >= overhead) {
+        const want: usize = @intCast(@min(@as(u64, window.len), length - at));
+        try readExact(file, at, window[0..want]);
+        // Candidate starts inside this window; the last header_size - 1
+        // bytes are re-read as the next window's prefix.
+        const starts = want - @min(want, header_size - 1);
+        var index: usize = 0;
+        while (index < starts) : (index += 1) {
+            if (window[index] != magic[0] or index + header_size > want) continue;
+            if (!equal(window[index..][0..8], magic)) continue;
+            var header: [header_size]u8 = window[index..][0..header_size].*;
+            const expected_crc = get(u32, header[24..28]);
+            @memset(header[24..28], 0);
+            if (checksum(&header) != expected_crc or get(u16, header[8..10]) != 1 or get(u32, header[28..32]) != 0) continue;
+            const kind = get(u16, header[10..12]);
+            if (kind == 0 or kind > 31 or (@as(u32, 1) << @intCast(kind)) & accepted_mask == 0) continue;
+            const candidate: Frame = .{ .offset = at + index, .sequence = get(u64, header[16..24]), .kind = kind, .payload_len = get(u32, header[12..16]) };
+            if (candidate.payload_len == 0 or candidate.sequence <= sequence) continue;
+            if (candidate.byteCount() > length - candidate.offset) continue;
+            if (candidate.payload_len > scratch.len) return true;
+            _ = readPayload(file, candidate, scratch) catch |err| switch (err) {
+                error.CorruptLogRecord => continue,
+                else => return err,
+            };
+            return true;
+        }
+        if (want < window.len) break;
+        at += starts;
+    }
+    return false;
 }

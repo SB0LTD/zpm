@@ -137,6 +137,13 @@ fn tagsAfterNotices(bytes: []const u8, wanted: []const u8) !void {
     }
     try check(position == wanted.len);
 }
+/// `state` of the first ErrorResponse after the leading authentication frames.
+fn stateAfterAuth(bytes: []const u8, wanted: []const u8) !void {
+    var at: usize = 0;
+    while (at + 5 <= bytes.len and bytes[at] == 'R') at += 1 + std.mem.readInt(u32, bytes[at + 1 ..][0..4], .big);
+    try check(at < bytes.len);
+    return state(bytes[at..], wanted);
+}
 fn state(bytes: []const u8, wanted: []const u8) !void {
     var f: Frames = .{ .bytes = bytes };
     const first = (try f.next()) orelse return error.MissingError;
@@ -1109,11 +1116,16 @@ const RoutedDB = struct {
         var params = request.parameters();
         while (try params.next()) |param| {
             if (equal(param.key, "application_name") and equal(param.value, "registry")) self.expected_option = true;
+            if (equal(param.key, "application_name") and equal(param.value, "refused")) return error.InvalidSettingValue;
         }
     }
 };
 
 fn routedStartup(database: ?[]const u8, duplicate: bool) Packet {
+    return routedStartupNamed(database, duplicate, "registry");
+}
+
+fn routedStartupNamed(database: ?[]const u8, duplicate: bool, application: []const u8) Packet {
     var packet = Packet.init(0);
     packet.len = 4;
     packet.number32(196608);
@@ -1128,7 +1140,7 @@ fn routedStartup(database: ?[]const u8, duplicate: bool) Packet {
         }
     }
     packet.string("application_name");
-    packet.string("registry");
+    packet.string(application);
     packet.byte(0);
     put32(packet.bytes[0..4], @intCast(packet.len));
     return packet;
@@ -1186,6 +1198,25 @@ fn routedStartupContracts() !void {
     const accepted = try trusted.handle(&db, startup_packet.bytes[0..startup_packet.len], &output);
     try check(!accepted.close and db.calls == 1 and db.method == .trusted and db.default_database and db.expected_option);
     try tags(output[0..accepted.written], "RSSSSSSSKZ");
+
+    // A refused startup setting follows AuthenticationOk (after SASLFinal
+    // under SCRAM), as PostgreSQL applies startup options in InitPostgres.
+    var refused_db: RoutedDB = .{};
+    var refused_trusted: RoutedSession = .{};
+    const refused_packet = routedStartupNamed(null, false, "refused");
+    const refused = try refused_trusted.handle(&refused_db, refused_packet.bytes[0..refused_packet.len], &output);
+    try check(refused.close);
+    try tags(output[0..refused.written], "RE");
+    try stateAfterAuth(output[0..refused.written], "22023");
+    var refused_scram: RoutedSession = .{};
+    try refused_scram.configureAuthentication(&verifier, scram_nonce);
+    const refused_scram_packet = routedStartupNamed("beta", false, "refused");
+    _ = try refused_scram.handle(&refused_db, refused_scram_packet.bytes[0..refused_scram_packet.len], &output);
+    try authFirst(&refused_scram, &refused_db);
+    const refused_final = try refused_scram.handle(&refused_db, proof.slice(), &output);
+    try check(refused_final.close);
+    try tags(output[0..refused_final.written], "RRE");
+    try stateAfterAuth(output[0..refused_final.written], "22023");
 
     var invalid_startup: RoutedSession = .{};
     const duplicate = routedStartup("beta", true);

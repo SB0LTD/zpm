@@ -506,21 +506,29 @@ fn lockUpgradeFullList() !void {
 /// A resumed UPDATE must not vacuum versions needed by its remaining scan.
 /// The correct bounded outcome is 53200 and statement rollback, not success
 /// with a skipped row. A larger arena is covered by existing EPQ contracts.
+/// The holder's superseded versions of row 2 are visible to no snapshot, so
+/// commit reclaims them (B12 wave 7, snapshot intervals); the pressure comes
+/// from the versions the waiter's parked snapshot still sees: every row's
+/// original plus the holder's committed versions of rows 2 and 3 leave fewer
+/// free slots than the 16 versions the resumed UPDATE writes.
 fn resumedReclamationPressure() !void {
     db = .{};
     try autocommit("CREATE TABLE pressure (id INTEGER PRIMARY KEY, v BIGINT)");
-    try autocommit("INSERT INTO pressure VALUES (1,0),(2,0),(3,0)");
+    try autocommit("INSERT INTO pressure VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0)");
     const holder = try db.begin();
     const waiter = try db.begin();
-    _ = try run(holder, "UPDATE pressure SET v = 10 WHERE id > 1");
+    _ = try run(holder, "UPDATE pressure SET v = 10 WHERE id > 1 AND id < 4");
     try parks(waiter, "UPDATE pressure SET v = v + 1");
-    // Keep every old version behind the waiter's parked snapshot.
+    // Fill the store with the holder's versions of row 2.
     while (db.tables[0].version_used < db.tables[0].versions.len) {
         _ = try run(holder, "UPDATE pressure SET v = v + 1 WHERE id = 2");
     }
     const expected = try value(holder, "SELECT v FROM pressure WHERE id = 2");
     commit(holder);
-    try check(db.tables[0].version_used == db.tables[0].versions.len);
+    // Vacuum keeps what the parked snapshot sees and frees the rest.
+    _ = db.vacuum();
+    try check(db.tables[0].version_used < db.tables[0].versions.len);
+    try check(db.tables[0].versions.len - db.tables[0].version_used < 16);
     if (resumeRun(waiter, "UPDATE pressure SET v = v + 1")) |out| {
         std.debug.print("unsafe resume succeeded: affected={d}; remaining snapshot rows were reclaimed\n", .{out.affected_rows});
         return error.ReclaimedRunningSnapshot;
@@ -531,6 +539,7 @@ fn resumedReclamationPressure() !void {
     try check(try fresh("SELECT v FROM pressure WHERE id = 1") == 0);
     try check(try fresh("SELECT v FROM pressure WHERE id = 2") == expected);
     try check(try fresh("SELECT v FROM pressure WHERE id = 3") == 10);
+    try check(try fresh("SELECT v FROM pressure WHERE id = 16") == 0);
     _ = db.vacuum();
     try empty();
 }
