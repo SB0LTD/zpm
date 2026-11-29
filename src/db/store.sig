@@ -2216,7 +2216,7 @@ pub fn Store(comptime Raw: type) type {
             pub fn describe(self: *Connection, source: []const u8, result: *Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
-                    if(self.failed or self.in_transaction or self.tx!=null or !self.autocommit or self.pending.active) return error.InvalidParameterValue;
+                    if(self.failed or !self.detachedTransactionState() or self.pending.active) return error.InvalidParameterValue;
                     if(context.preparation_error) |err| switch(err) {
                         error.QueryCanceled,error.QueryWorkLimit=>return err,
                         else=>{},

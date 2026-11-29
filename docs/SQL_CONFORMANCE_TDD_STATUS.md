@@ -1,5 +1,17 @@
 # SQL conformance TDD checkpoint
 
+Candidate follow-up, 29 November 2026: hosted dbMeter run 46257946653 passes
+all original correctness, including six complete fetch-all results through 1M
+on three engines, but only 7/16 full advantage cases. Product CI exposes
+detached Describe's obsolete autocommit-only guard and missing detached protocol
+idle bookkeeping. The candidate aligns Describe with the admitted read-only
+READ COMMITTED block state; own writes and older snapshots remain excluded.
+New contracts cover those boundaries. ZPM also exposes explicit fail-closed
+WAL corruption policies: RamSQL must refuse checksum-damaged complete frames
+while repairing physically incomplete final appends. Existing corrupt-tail
+repair remains separate. Follow-up tests and stock PG16/18 CI remain required;
+these changes are not shipped qualifications.
+
 ## Bounded fetch-all result candidate — 29 November 2026
 
 This candidate integrates merged main `fc47291b` with direct-projection result

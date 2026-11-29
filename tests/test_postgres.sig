@@ -2146,6 +2146,37 @@ fn detachedCandidates() !void {
     try check(session.detachedCandidate(bad.slice())==null);
 }
 
+fn detachedTransactionDescriptions() !void {
+    var store: Store = .{};
+    var db: Store.Connection = .{ .store = &store, .id = 1 };
+    var session: StoreSession = .{};
+    var context: Raw.ReadContext = .{};
+    var result: Raw.Result = .{};
+    _ = try storeStartup(&session, &db, "");
+    _ = try storeQuery(&session, &db, "CREATE TABLE described (id INT PRIMARY KEY)");
+    _ = try storeQuery(&session, &db, "INSERT INTO described VALUES (1)");
+    _ = try storeQuery(&session, &db, "BEGIN");
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = &context;
+    try db.describe("SELECT id FROM described", &result);
+    try check(result.column_count == 1 and result.row_count == 0);
+    db.read_context = null;
+    _ = try storeQuery(&session, &db, "UPDATE described SET id=2");
+    try check(!db.detachedReadEligible());
+    db.read_context = &context;
+    if (db.describe("SELECT id FROM described", &result)) |_| return error.DetachedOwnWritesDescribed else |err| try check(err == error.InvalidParameterValue);
+    db.read_context = null;
+    _ = try storeQuery(&session, &db, "ROLLBACK");
+    _ = try storeQuery(&session, &db, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    try check(!db.detachedReadEligible());
+    db.read_context = &context;
+    if (db.describe("SELECT id FROM described", &result)) |_| return error.DetachedOldSnapshotDescribed else |err| try check(err == error.InvalidParameterValue);
+    db.read_context = null;
+    _ = try storeQuery(&session, &db, "ROLLBACK");
+    db.disconnect();
+}
+
 fn initializedProtocolPrefixes() !void {
     var db:DB=.{};var session:Session=.{};try startup(&session,&db);
     @memset(session.heapBytes(),0xa5);
@@ -2295,6 +2326,7 @@ pub fn main(init: std.process.Init) !void {
     try startupFraming();
     try initializedProtocolPrefixes();
     try detachedCandidates();
+    try detachedTransactionDescriptions();
     try detachedPrimaryKeys();
     try oversizedFrames();
     try roleAuthenticationContracts();

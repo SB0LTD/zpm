@@ -5,6 +5,48 @@ fn check(ok: bool) !void {
     assertions += 1;
     if (!ok) return error.DurableLogContractFailed;
 }
+fn testFailClosedRecovery() !void {
+    var original: Mock = .{};
+    try log.append(&original, 1, "acknowledged first");
+    const first = original.len;
+    try log.append(&original, 2, "acknowledged last");
+    var scratch: [128]u8 = undefined;
+    for (0..original.len) |at| {
+        for (0..8) |bit| {
+            var file = original;
+            file.bytes[at] ^= @as(u8, 1) << @intCast(bit);
+            const before = file;
+            var replay: Replay = .{};
+            if (log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed)) |_| return error.AcknowledgedCorruptionDiscarded else |_| {}
+            try check(file.len == before.len and file.stable == before.stable and file.sync_calls == before.sync_calls);
+            try check(std.mem.eql(u8, &file.bytes, &before.bytes));
+        }
+    }
+    for (0..original.len + 1) |cut| {
+        var file = original;
+        file.len = cut;
+        var replay: Replay = .{};
+        const recovered = try log.recoverKindPolicy(&file, &scratch, &replay, Replay.apply, 1, .fail_closed);
+        const expected: usize = if (cut == original.len) 2 else if (cut >= first) 1 else 0;
+        try check(recovered.sequence == expected and replay.count == expected and !recovered.corrupt_tail);
+        try check(file.len == (if (expected == 2) original.len else if (expected == 1) first else 0));
+    }
+    const Frames = struct {
+        count: usize = 0,
+        finished: bool = false,
+        fn apply(self: *@This(), frame: log.Frame, payload: []u8) !void {
+            try check(frame.sequence == self.count + 1 and payload.len != 0);
+            self.count += 1;
+        }
+        fn finish(self: *@This()) !void { self.finished = true; }
+    };
+    var file = original;
+    file.bytes[file.len - 1] ^= 1;
+    var frames: Frames = .{};
+    if (log.recoverFramesWithFinishPolicy(&file, &scratch, &frames, Frames.apply, Frames.finish, 2, .fail_closed)) |_| return error.FinalChecksumIgnored else |err| try check(err == error.CorruptLogRecord);
+    try check(!frames.finished and frames.count == 1 and file.len == original.len);
+}
+
 const Mock = struct {
     bytes: [8192]u8 = @splat(0),
     len: usize = 0,
@@ -403,6 +445,21 @@ fn testCheckpointSuffix() !void {
         try check(garbled.truncated_tail and garbled.corrupt_tail and garbled.sequence == 3 and garbled.valid_bytes == end_of_first);
         try check(replay.verified and replay.finished and replay.replayed == 1 and file.len == end_of_first);
 
+        // The fail-closed owner refuses the same checksum damage, including
+        // after a verified checkpoint, without finalization or source mutation.
+        file = original;
+        file.bytes[end_of_first + log.header_size] ^= 1;
+        const damaged = file;
+        replay = .{};
+        if (log.recoverAfterFramePolicy(&file, &scratch, marker, &replay, CheckpointReplay.verify, CheckpointReplay.apply, CheckpointReplay.finish, checkpoint_suffix_kinds, .fail_closed)) |_| return error.CheckpointCorruptionDiscarded else |err| try check(err == error.CorruptLogRecord);
+        try check(replay.verified and !replay.finished and replay.replayed == 1);
+        try check(file.len == damaged.len and std.mem.eql(u8, &file.bytes, &damaged.bytes));
+        file = original;
+        file.len -= 1;
+        replay = .{};
+        const incomplete = try log.recoverAfterFramePolicy(&file, &scratch, marker, &replay, CheckpointReplay.verify, CheckpointReplay.apply, CheckpointReplay.finish, checkpoint_suffix_kinds, .fail_closed);
+        try check(incomplete.truncated_tail and !incomplete.corrupt_tail and file.len == end_of_first and replay.finished);
+
         // The same damage before a valid later record is mid-log corruption.
         file = original;
         file.bytes[end_of_marker + log.header_size] ^= 1;
@@ -460,6 +517,7 @@ pub fn main(init: std.process.Init) !void {
     try testClone();
     try testAppendBatch();
     try testCheckpointSuffix();
+    try testFailClosedRecovery();
     // Exact staging boundary and streaming fallback retain identical framing,
     // CRCs, replay payloads and stable-storage acknowledgement.
     var staged_payload: [4096]u8 = @splat('a');
