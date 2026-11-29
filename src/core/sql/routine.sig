@@ -178,7 +178,27 @@ pub fn Routines(comptime config: types.Config) type {
             variadic: bool = false,
         };
 
-        pub const AlterOwner = struct { routine: DropRoutine = .{}, owner: catalog_objects.Grantee = .{} };
+        pub const AlterOwner = struct {
+            routine: DropRoutine = .{},
+            owner: catalog_objects.Grantee = .{},
+            /// The other ALTER FUNCTION / PROCEDURE forms (B12 wave 7,
+            /// ddl-compat): RENAME TO, SET SCHEMA, or an action list
+            /// (volatility, strictness, SECURITY, SET / RESET, and the
+            /// planner hints LEAKPROOF, PARALLEL, COST, ROWS kept as no-ops).
+            action: enum { owner, rename, set_schema, attributes } = .owner,
+            new_name: Name = .{},
+            /// 0 when unchanged, else 'i', 's' or 'v'.
+            volatility: u8 = 0,
+            strict: ?bool = null,
+            security_definer: ?bool = null,
+            /// SET name = value entries (`name=value`, NUL-terminated, a
+            /// value of `\x00`-free DEFAULT text removes it), RESET names
+            /// (`name=` with an empty value) and RESET ALL.
+            reset_all: bool = false,
+            settings: [RC.arg_bytes]u8 = @splat(0),
+            settings_len: usize = 0,
+            setting_count: usize = 0,
+        };
 
         pub const ExecuteTarget = struct {
             routine: DropRoutine = .{},
@@ -891,7 +911,7 @@ pub fn Routines(comptime config: types.Config) type {
         /// `SET name { TO | = } value [, ...]` or `SET name FROM CURRENT`:
         /// kept as `name=value`, the value's source text (a custom
         /// `prefix.name` too, B11 wave 5).
-        fn settingClause(cursor: *Cursor, out: *CreateRoutine) Error!void {
+        fn settingClause(cursor: *Cursor, out: anytype) Error!void {
             var name = try cursor.anyIdentifier();
             if (try cursor.takeSymbol(.dot)) {
                 const field = try cursor.anyIdentifier();
@@ -952,10 +972,98 @@ pub fn Routines(comptime config: types.Config) type {
             if (!out.routine.procedure) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
-            if (!try cursor.take("owner")) return error.UnsupportedStatement;
-            try cursor.expect("to");
-            out.owner = try executeRole(cursor);
+            if (try cursor.take("owner")) {
+                try cursor.expect("to");
+                out.owner = try executeRole(cursor);
+                return finish(cursor);
+            }
+            if (try cursor.take("rename")) {
+                try cursor.expect("to");
+                out.action = .rename;
+                out.new_name = try cursor.anyIdentifier();
+                return finish(cursor);
+            }
+            if (cursor.is("set") and wordAt(cursor, "schema")) {
+                try cursor.advance();
+                try cursor.advance();
+                out.action = .set_schema;
+                out.new_name = try cursor.anyIdentifier();
+                return finish(cursor);
+            }
+            if (cursor.is("depends") or cursor.is("no")) return error.UnsupportedStatement;
+            // The action list (PostgreSQL alterfunc_opt_list), then RESTRICT.
+            out.action = .attributes;
+            var any = false;
+            while (true) {
+                if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
+                    out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
+                    try cursor.advance();
+                } else if (try cursor.take("strict")) {
+                    out.strict = true;
+                } else if (try cursor.take("called")) {
+                    try cursor.expect("on");
+                    try cursor.expect("null");
+                    try cursor.expect("input");
+                    out.strict = false;
+                } else if (try cursor.take("returns")) {
+                    try cursor.expect("null");
+                    try cursor.expect("on");
+                    try cursor.expect("null");
+                    try cursor.expect("input");
+                    out.strict = true;
+                } else if (cursor.is("not") or cursor.is("leakproof")) {
+                    _ = try cursor.take("not");
+                    try cursor.expect("leakproof");
+                } else if (cursor.is("external") or cursor.is("security")) {
+                    if (try cursor.take("external")) try cursor.expect("security") else try cursor.expect("security");
+                    const definer = try cursor.take("definer");
+                    if (!definer) try cursor.expect("invoker");
+                    out.security_definer = definer;
+                } else if (try cursor.take("parallel")) {
+                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                } else if (cursor.is("cost") or cursor.is("rows")) {
+                    try cursor.advance();
+                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
+                    try cursor.advance();
+                } else if (try cursor.take("set")) {
+                    try settingClause(cursor, out);
+                } else if (try cursor.take("reset")) {
+                    if (try cursor.take("all")) {
+                        out.reset_all = true;
+                    } else {
+                        var name = try cursor.anyIdentifier();
+                        if (try cursor.takeSymbol(.dot)) {
+                            const field = try cursor.anyIdentifier();
+                            if (name.len + 1 + field.len > config.name_bytes) return error.NameCapacity;
+                            name.bytes[name.len] = '.';
+                            @memcpy(name.bytes[name.len + 1 ..][0..field.len], field.slice());
+                            name.len += 1 + field.len;
+                        }
+                        try appendSetting(out, name.slice(), "");
+                    }
+                } else break;
+                any = true;
+            }
+            if (!any) return error.Syntax;
+            _ = try cursor.take("restrict");
             try finish(cursor);
+        }
+
+        fn wordAt(cursor: *Cursor, word: []const u8) bool {
+            const next = cursor.peek() catch return false;
+            return next.kind == .word and types.keyword(next.raw(cursor.source), word);
+        }
+
+        /// One `name=value` setting entry (an empty value: RESET name).
+        fn appendSetting(out: anytype, name: []const u8, value: []const u8) Error!void {
+            const length = name.len + 1 + value.len + 1;
+            if (out.settings_len + length > out.settings.len or out.setting_count == 255) return error.TextCapacity;
+            @memcpy(out.settings[out.settings_len..][0..name.len], name);
+            out.settings[out.settings_len + name.len] = '=';
+            @memcpy(out.settings[out.settings_len + name.len + 1 ..][0..value.len], value);
+            out.settings[out.settings_len + length - 1] = 0;
+            out.settings_len += length;
+            out.setting_count += 1;
         }
 
         fn routineSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
@@ -1700,6 +1808,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "out_of_memory", .state = "53200", .err = error.WriteSetCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.LockCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.VersionCapacity },
+            .{ .name = "out_of_memory", .state = "53200", .err = error.ValueHeapCapacity },
             .{ .name = "feature_not_supported", .state = "0A000", .err = error.UnsupportedStatement },
             .{ .name = "data_exception", .state = "22000", .err = error.DataException },
             .{ .name = "error_in_assignment", .state = "22005", .err = error.ErrorInAssignment },

@@ -72,6 +72,9 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     triggered_update_columns, triggers, udt_privileges, usage_privileges, user_defined_types, user_mapping_options,
     user_mappings, view_column_usage, view_routine_usage, view_table_usage, views,
     _pg_foreign_data_wrappers, _pg_foreign_servers, _pg_foreign_table_columns, _pg_foreign_tables, _pg_user_mappings,
+    // Monitoring (B12 wave 7, ddl-compat; activity.sig).
+    pg_stat_activity, pg_locks, pg_stat_all_tables, pg_stat_user_tables, pg_statio_all_tables, pg_statio_user_tables,
+    pg_stat_database, pg_stat_all_indexes, pg_stat_user_indexes, pg_statio_all_indexes, pg_statio_user_indexes,
     // B11 wave 7 (functions lane): the extensions CREATE EXTENSION offers.
     pg_available_extensions };
 
@@ -981,6 +984,51 @@ const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .na
 const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
+// Monitoring views (B12 wave 7, ddl-compat): PostgreSQL 18.7's columns.
+const pg_stat_activity_columns = [_]ViewColumn{
+    col("datid", .oid), col("datname", .name), col("pid", .int4), col("leader_pid", .int4), col("usesysid", .oid), col("usename", .name),
+    col("application_name", .text), col("client_addr", .inet), col("client_hostname", .text), col("client_port", .int4),
+    col("backend_start", .timestamptz), col("xact_start", .timestamptz), col("query_start", .timestamptz), col("state_change", .timestamptz),
+    col("wait_event_type", .text), col("wait_event", .text), col("state", .text), col("backend_xid", .xid), col("backend_xmin", .xid),
+    col("query_id", .int8), col("query", .text), col("backend_type", .text),
+};
+const pg_locks_columns = [_]ViewColumn{
+    col("locktype", .text), col("database", .oid), col("relation", .oid), col("page", .int4), col("tuple", .int2), col("virtualxid", .text),
+    col("transactionid", .xid), col("classid", .oid), col("objid", .oid), col("objsubid", .int2), col("virtualtransaction", .text), col("pid", .int4),
+    col("mode", .text), col("granted", .boolean), col("fastpath", .boolean), col("waitstart", .timestamptz),
+};
+const pg_stat_tables_columns = [_]ViewColumn{
+    col("relid", .oid), col("schemaname", .name), col("relname", .name), col("seq_scan", .int8), col("last_seq_scan", .timestamptz),
+    col("seq_tup_read", .int8), col("idx_scan", .int8), col("last_idx_scan", .timestamptz), col("idx_tup_fetch", .int8), col("n_tup_ins", .int8),
+    col("n_tup_upd", .int8), col("n_tup_del", .int8), col("n_tup_hot_upd", .int8), col("n_tup_newpage_upd", .int8), col("n_live_tup", .int8),
+    col("n_dead_tup", .int8), col("n_mod_since_analyze", .int8), col("n_ins_since_vacuum", .int8), col("last_vacuum", .timestamptz),
+    col("last_autovacuum", .timestamptz), col("last_analyze", .timestamptz), col("last_autoanalyze", .timestamptz), col("vacuum_count", .int8),
+    col("autovacuum_count", .int8), col("analyze_count", .int8), col("autoanalyze_count", .int8), col("total_vacuum_time", .float8),
+    col("total_autovacuum_time", .float8), col("total_analyze_time", .float8), col("total_autoanalyze_time", .float8),
+};
+const pg_statio_tables_columns = [_]ViewColumn{
+    col("relid", .oid), col("schemaname", .name), col("relname", .name), col("heap_blks_read", .int8), col("heap_blks_hit", .int8),
+    col("idx_blks_read", .int8), col("idx_blks_hit", .int8), col("toast_blks_read", .int8), col("toast_blks_hit", .int8),
+    col("tidx_blks_read", .int8), col("tidx_blks_hit", .int8),
+};
+const pg_stat_database_columns = [_]ViewColumn{
+    col("datid", .oid), col("datname", .name), col("numbackends", .int4), col("xact_commit", .int8), col("xact_rollback", .int8),
+    col("blks_read", .int8), col("blks_hit", .int8), col("tup_returned", .int8), col("tup_fetched", .int8), col("tup_inserted", .int8),
+    col("tup_updated", .int8), col("tup_deleted", .int8), col("conflicts", .int8), col("temp_files", .int8), col("temp_bytes", .int8),
+    col("deadlocks", .int8), col("checksum_failures", .int8), col("checksum_last_failure", .timestamptz), col("blk_read_time", .float8),
+    col("blk_write_time", .float8), col("session_time", .float8), col("active_time", .float8), col("idle_in_transaction_time", .float8),
+    col("sessions", .int8), col("sessions_abandoned", .int8), col("sessions_fatal", .int8), col("sessions_killed", .int8),
+    col("parallel_workers_to_launch", .int8), col("parallel_workers_launched", .int8), col("stats_reset", .timestamptz),
+};
+const pg_stat_indexes_columns = [_]ViewColumn{
+    col("relid", .oid), col("indexrelid", .oid), col("schemaname", .name), col("relname", .name), col("indexrelname", .name),
+    col("idx_scan", .int8), col("last_idx_scan", .timestamptz), col("idx_tup_read", .int8), col("idx_tup_fetch", .int8),
+};
+const pg_statio_indexes_columns = [_]ViewColumn{
+    col("relid", .oid), col("indexrelid", .oid), col("schemaname", .name), col("relname", .name), col("indexrelname", .name),
+    col("idx_blks_read", .int8), col("idx_blks_hit", .int8),
+};
+
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
 
 const pg_settings_columns = [_]ViewColumn{
@@ -1059,6 +1107,13 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_publication_namespace => &pg_publication_namespace_columns,
         .pg_extension => &pg_extension_columns,
         .pg_tables => &pg_tables_columns,
+        .pg_stat_activity => &pg_stat_activity_columns,
+        .pg_locks => &pg_locks_columns,
+        .pg_stat_all_tables, .pg_stat_user_tables => &pg_stat_tables_columns,
+        .pg_statio_all_tables, .pg_statio_user_tables => &pg_statio_tables_columns,
+        .pg_stat_database => &pg_stat_database_columns,
+        .pg_stat_all_indexes, .pg_stat_user_indexes => &pg_stat_indexes_columns,
+        .pg_statio_all_indexes, .pg_statio_user_indexes => &pg_statio_indexes_columns,
         .pg_available_extensions => &pg_available_extensions_columns,
         else => information_schema.columnsOf(view),
     };
@@ -1071,7 +1126,10 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
-        .pg_cursors, .pg_available_extensions };
+        .pg_cursors,
+        .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
+        .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
+        .pg_available_extensions };
     const qualified = schema orelse {
         for (catalog_views) |view| if (types.same(@tagName(view), name)) return view;
         return null;

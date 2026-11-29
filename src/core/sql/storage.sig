@@ -25,6 +25,7 @@
 //! capacity, dead versions are reclaimed and live slots are compacted; moved
 //! slots get a fresh generation, so a stale RowRef never resolves.
 const types = @import("types.sig");
+const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const mem = @import("std").mem;
@@ -2970,6 +2971,34 @@ pub fn Storage(comptime config: types.Config) type {
                 return scratch;
             };
             return &rowAtVersion(table, version)[column];
+        }
+
+        /// Marks the out-of-line values of every version slot in use
+        /// (value-heap lane, B12 wave 7): committed, pending and dead
+        /// versions alike until reclamation frees them. Integral banks
+        /// hold no out-of-line value.
+        pub fn markValues(table: *const Table, heap: *value_heap.Heap) void {
+            if (!heap.holdsValues()) return;
+            // Cells the table keeps beside its versions: per-column order
+            // proofs and GROUP BY synopsis keys.
+            for (&table.column_order) |*proof| if (V.outOfLine(&proof.last)) |bytes| heap.mark(bytes);
+            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+                for (rollup.groups[0..rollup.used]) |*group| if (V.outOfLine(&group.key)) |bytes| heap.mark(bytes);
+            };
+            if (comptime integral_enabled) if (integralBank(table)) return;
+            for (0..table.version_high) |index| {
+                if (table.versions[index].rowLink() == 0) continue;
+                for (rowAtVersion(table, index)) |*cell| if (V.outOfLine(cell)) |bytes| heap.mark(bytes);
+            }
+        }
+
+        /// Moves the out-of-line values a table keeps beside its versions
+        /// (order proofs, synopsis keys) with `move` (copyFromInto).
+        pub fn moveKeptValues(table: *Table, context: anytype, comptime move: fn (@TypeOf(context), *V.Cell) types.Error!void) types.Error!void {
+            for (&table.column_order) |*proof| try move(context, &proof.last);
+            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+                for (rollup.groups[0..rollup.used]) |*group| try move(context, &group.key);
+            };
         }
 
         /// Logical values in storage column order, excluding dense padding.

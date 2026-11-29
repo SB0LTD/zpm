@@ -1012,6 +1012,16 @@ pub fn Eval(comptime config: types.Config) type {
                     const reply = try hook.call(hook.ptr, .backend_pid, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
                 },
+                .pg_cancel_backend, .pg_terminate_backend => {
+                    if (args[0] == .null_value or (count == 2 and args[1] == .null_value)) return .null_value;
+                    // PostgreSQL: "timeout" must not be negative (22003).
+                    if (count == 2 and args[1].integer < 0) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("\"timeout\" must not be negative", .{});
+                        return error.NumericValueOutOfRange;
+                    }
+                    const reply = try hook.call(hook.ptr, if (n.func == .pg_cancel_backend) .cancel_backend else .terminate_backend, "", "", args[0].integer, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
                 .pg_my_temp_schema => {
                     const reply = try hook.call(hook.ptr, .my_temp_schema, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
@@ -1076,9 +1086,33 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         pub fn literalText(source: []const u8, quoted: lexer.Quoted) V.Text {
+            // A literal longer than a cell (value-heap lane) is a view of
+            // its statement text: its value when it is raw, else its raw
+            // bytes, which only diagnostics read (literalValue decodes it).
+            if (quoted.len > config.text_bytes) return V.Text.fromValueBytes(source[quoted.start..quoted.end]);
             var text: V.Text = .{ .len = quoted.len };
             lexer.decodeQuoted(source, quoted, &text.bytes);
             return text;
+        }
+
+        /// Whether a literal is longer than a cell (value-heap lane).
+        pub fn longLiteral(quoted: lexer.Quoted) bool {
+            return quoted.len > config.text_bytes;
+        }
+
+        /// A literal's value. One longer than a cell is out of line: raw
+        /// bytes (no doubled quote, escape or continuation) point into the
+        /// statement text, others are decoded into the statement value
+        /// region (value-heap lane).
+        pub fn literalValue(ctx: *const Context, quoted: lexer.Quoted) Error!V.Text {
+            if (quoted.len <= config.text_bytes) return literalText(ctx.source, quoted);
+            if (quoted.end - quoted.start == quoted.len) return V.Text.fromValueBytes(ctx.source[quoted.start..quoted.end]);
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            if (available.len < quoted.len) return error.WorkspaceCapacity;
+            lexer.decodeQuoted(ctx.source, quoted, available[0..quoted.len]);
+            region.used += quoted.len;
+            return V.Text.fromValueBytes(available[0..quoted.len]);
         }
 
         pub fn appendCell(text: *V.Text, cell: *const V.Cell, verbose: bool, session: *const Session) Error!void {
@@ -1538,18 +1572,36 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .timestamptz = us };
         }
 
-        fn jsonResult(bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
+        fn jsonResult(ctx: *const Context, bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
             const position = at orelse return .null_value;
             if (as_text) {
                 var text: V.Text = .{};
                 var out: J.Text = .{ .bytes = &text.bytes };
-                if (!try J.renderText(bytes, position, &out)) return .null_value;
-                text.len = out.len;
-                return .{ .text = text };
+                if (J.renderText(bytes, position, &out)) |present| {
+                    if (!present) return .null_value;
+                    text.len = out.len;
+                    return .{ .text = text };
+                } else |err| if (err != error.TextCapacity) return err;
+                return jsonTextOutOfLine(ctx, bytes, position);
             }
+            // A sub-document longer than a cell is out of line (value-heap lane).
+            const size = @import("jsonb.sig").sizeAt(bytes, position);
+            if (size > config.text_bytes) return .{ .jsonb = try Io.textIn(bytes[position..][0..size], ctx.session) };
             var text: V.Text = .{};
             text.len = J.copyValue(bytes, position, &text.bytes).len;
             return .{ .jsonb = text };
+        }
+
+        /// ->> / #>> text longer than a cell (value-heap lane).
+        noinline fn jsonTextOutOfLine(ctx: *const Context, bytes: []const u8, position: usize) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            var out: J.Text = .{ .bytes = region.available() };
+            const present = J.renderText(bytes, position, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (!present) return .null_value;
+            if (out.len > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (out.len <= config.text_bytes) return textCell(out.bytes[0..out.len]);
+            region.used += out.len;
+            return .{ .text = V.Text.fromValueBytes(out.bytes[0..out.len]) };
         }
 
         // Keep the wide operator and function temporaries out of scalar reads.
@@ -1615,14 +1667,16 @@ pub fn Eval(comptime config: types.Config) type {
                         return .{ .jsonb = value };
                     }
                     if (n.ty == .bytea) {
+                        if (left.bytea.len + right.bytea.len > config.text_bytes) return concatOutOfLine(ctx, &left, &right, true);
                         var bytes: V.Text = .{};
                         bytes.len = try bytea_module.concat(left.bytea.slice(), right.bytea.slice(), &bytes.bytes);
                         return .{ .bytea = bytes };
                     }
+                    if (V.outOfLine(&left) != null or V.outOfLine(&right) != null) return concatOutOfLine(ctx, &left, &right, false);
                     var text: V.Text = .{};
                     // anytextcat/textanycat cast booleans to 'true'/'false' (measured on PG18).
-                    try appendCell(&text, &left, true, ctx.session);
-                    try appendCell(&text, &right, true, ctx.session);
+                    appendCell(&text, &left, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
+                    appendCell(&text, &right, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
                     return .{ .text = text };
                 },
                 .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
@@ -1649,7 +1703,7 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     const bytes = left.jsonb.slice();
                     const at = if (right == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
-                    return jsonResult(bytes, at, n.op == .arrow_text);
+                    return jsonResult(ctx, bytes, at, n.op == .arrow_text);
                 },
                 .path, .path_text => {
                     const left = try eval(ctx, n.a);
@@ -1664,7 +1718,7 @@ pub fn Eval(comptime config: types.Config) type {
                         return .{ .text = value };
                     }
                     const bytes = left.jsonb.slice();
-                    return jsonResult(bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
+                    return jsonResult(ctx, bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
                 },
                 else => unreachable,
             }
@@ -1700,6 +1754,42 @@ pub fn Eval(comptime config: types.Config) type {
                 return .{ .text = V.Text.fromValueBytes(available[0..used]) };
             }) orelse return first;
             return textCell(buffer[0..length]);
+        }
+
+        /// `||` whose result outgrows a cell (value-heap lane): the text
+        /// outputs (or bytea bytes) of both operands, out of line in the
+        /// statement value region.
+        noinline fn concatOutOfLine(ctx: *const Context, left: *const V.Cell, right: *const V.Cell, bytes: bool) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            var used: usize = 0;
+            // Operand bytes live below the region's used mark: never in `available`.
+            for ([_]*const V.Cell{ left, right }) |cell| {
+                if (bytes) {
+                    const part = cell.bytea.slice();
+                    if (part.len > available.len - used) return error.WorkspaceCapacity;
+                    @memcpy(available[used..][0..part.len], part);
+                    used += part.len;
+                } else {
+                    const part = Io.format(cell, true, ctx.session, available[used..]) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                    used += part.len;
+                }
+            }
+            if (used > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (used <= config.text_bytes) {
+                var text: V.Text = .{ .len = used };
+                @memcpy(text.bytes[0..used], available[0..used]);
+                return if (bytes) .{ .bytea = text } else .{ .text = text };
+            }
+            region.used += used;
+            const text = V.Text.fromValueBytes(available[0..used]);
+            return if (bytes) .{ .bytea = text } else .{ .text = text };
+        }
+
+        /// The longest out-of-line value a statement may build.
+        fn outOfLineLimit(session: *const Session) usize {
+            if (session.max_value_bytes == 0) return config.max_value_bytes;
+            return @min(config.max_value_bytes, session.max_value_bytes);
         }
 
         /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
@@ -2064,7 +2154,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .boolean = holds != (n.integer & 8 != 0) };
                 },
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => return range_eval.RangeEval(config, @This()).call(ctx, n),
-                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema => return sessionFunction(ctx, n),
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend => return sessionFunction(ctx, n),
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => return sessionFunction(ctx, n),
                 .xmlparse, .xmlserialize, .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => {
                     const argument = try eval(ctx, n.b);
@@ -2233,7 +2323,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .null_literal, .bool_literal, .int_literal => unreachable,
                 .text_literal => {
                     if(n.ty==.date and n.date_bound) return .{.date=@intCast(n.integer)};
-                    const text = literalText(ctx.source, n.text);
+                    const text = try literalValue(ctx, n.text);
                     return switch (n.ty) {
                         .unknown, .text => .{ .text = text },
                         else => Io.parse(n.ty, n.typmod, text.slice(), ctx.session) catch |err| return literalInputFailure(ctx, err, n.ty, &text),

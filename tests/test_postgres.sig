@@ -2049,7 +2049,8 @@ fn vacuumContracts() !void {
     try state(try storeQuery(&session, &connection, "VACUUM upkeep.fact"), "25001");
     try commandTag(try storeQuery(&session, &connection, "ROLLBACK"), "ROLLBACK");
     try state(try storeQuery(&session, &connection, "VACUUM upkeep.missing"), "42P01");
-    try state(try storeQuery(&session, &connection, "VACUUM (FULL) upkeep.fact"), "0A000");
+    // VACUUM's option list (B12 wave 7, ddl-compat).
+    try commandTag(try storeQuery(&session, &connection, "VACUUM (FULL) upkeep.fact"), "VACUUM");
 
     try commandTag(try storeQuery(&session, &connection, "INSERT INTO upkeep.fact VALUES(2,100),(3,NULL)"), "INSERT 0 2");
     try commandTag(try storeQuery(&session, &connection, "DELETE FROM upkeep.fact WHERE id=3"), "DELETE 1");

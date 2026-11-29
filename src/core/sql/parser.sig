@@ -41,7 +41,13 @@ const Symbol = lexer.Symbol;
 const none = ast.none;
 
 pub const Mode = enum { standard, legacy_alpha };
-pub const Options = struct { mode: Mode = .standard, dialect: types.Dialect = .postgres };
+pub const Options = struct {
+    mode: Mode = .standard,
+    dialect: types.Dialect = .postgres,
+    /// Longest string literal (value-heap lane): 0 keeps Config.text_bytes.
+    /// A longer bound admits literals that evaluate out of line.
+    literal_limit: usize = 0,
+};
 
 pub fn Parser(comptime config: types.Config) type {
     const Ast = ast.Ast(config);
@@ -61,6 +67,9 @@ pub fn Parser(comptime config: types.Config) type {
         /// Last consumed dialect-only token in source order.
         last_native_syntax: ?usize = null,
         recursion: usize = 0,
+        /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
+        /// holding the WITH list the top-level query parsed, for topQuery.
+        with_dml: u16 = none,
         /// Inside a data-modifying WITH entry: the statement ends at `)`.
         nested: usize = 0,
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
@@ -239,7 +248,16 @@ pub fn Parser(comptime config: types.Config) type {
             return null;
         }
 
-        pub const Explain = struct { analyze: bool = false };
+        /// EXPLAIN options (B12 wave 7, ddl-compat adds the text format,
+        /// the unparenthesized form and PostgreSQL's other options).
+        pub const Explain = struct {
+            analyze: bool = false,
+            json: bool = false,
+            costs: bool = true,
+            verbose: bool = false,
+            /// SUMMARY: Planning / Execution Time lines (default: ANALYZE).
+            summary: ?bool = null,
+        };
         pub const Parsed = struct { command: Ast.Statement, explain: ?Explain = null };
 
         /// EXPLAIN uses the normal statement parser and original source spans.
@@ -261,16 +279,17 @@ pub fn Parser(comptime config: types.Config) type {
             const pool = self.pool;
             if (options.mode != .standard or !try self.takeRaw("explain")) return .{ .command = try self.statement() };
             const explain = try self.explainOptions();
-            if (!self.isWord("SELECT")) return error.UnsupportedStatement;
+            if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             const command = try self.statement();
             const root = switch (command) {
                 .select, .query => |index| index,
                 else => return error.UnsupportedStatement,
             };
+            // FORMAT JSON describes one simple plan node.
             const selected = &pool.queries[root];
-            if (pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
+            if (explain.json and (pool.query_len != 1 or selected.item_count > 1 or selected.cte_count != 0 or selected.set_op != .none or
                 selected.distinct or selected.distinct_on_count != 0 or selected.group_count != 0 or
-                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none)
+                selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none))
                 return error.UnsupportedStatement;
             return .{ .command = command, .explain = explain };
         }
@@ -279,35 +298,61 @@ pub fn Parser(comptime config: types.Config) type {
             pool.reset();
             if (options.mode == .legacy_alpha) try alpha.Recognizer(config).check(source);
             const dialect: types.Dialect = if (options.mode == .legacy_alpha) .postgres else options.dialect;
-            self.* = .{ .tokens = .{ .source = source, .text_limit = config.text_bytes, .dialect = dialect },
+            self.* = .{ .tokens = .{ .source = source, .text_limit = @max(config.text_bytes, options.literal_limit), .dialect = dialect },
                 .pool = pool, .source = source, .mode = options.mode };
             try self.advance();
         }
 
+        /// `EXPLAIN [ANALYZE] [VERBOSE]` or `EXPLAIN (option [value], ...)`.
+        /// FORMAT TEXT (the default) and JSON; COSTS, VERBOSE, SUMMARY
+        /// apply; BUFFERS, SETTINGS, WAL, TIMING, MEMORY, SERIALIZE and
+        /// GENERIC_PLAN are accepted (no extra lines). YAML and XML are 0A000.
         fn explainOptions(self: *Self) Error!Explain {
-            if (!try self.takeSymbol(.lparen)) return error.UnsupportedStatement;
             var options: Explain = .{};
+            if (!try self.takeSymbol(.lparen)) {
+                if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) options.analyze = true;
+                if (try self.takeRaw("verbose")) options.verbose = true;
+                return options;
+            }
             var have_format = false;
             var have_analyze = false;
             while (true) {
                 if (try self.takeRaw("format")) {
                     if (have_format or self.current.kind != .word) return error.Syntax;
-                    if (!try self.takeRaw("json")) return error.UnsupportedStatement;
+                    if (try self.takeRaw("json")) options.json = true else if (!try self.takeRaw("text")) return error.UnsupportedStatement;
                     have_format = true;
-                } else if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) {
-                    if (have_analyze) return error.Syntax;
-                    have_analyze = true;
-                    options.analyze = true;
+                } else if (self.current.kind == .word) {
+                    const word = self.current.raw(self.source);
+                    const analyze = types.keyword(word, "analyze") or types.keyword(word, "analyse");
+                    if (analyze and have_analyze) return error.Syntax;
+                    try self.advance();
+                    var on = true;
                     if (try self.takeRaw("false") or try self.takeRaw("off") or try self.takeExplainDigit("0")) {
-                        options.analyze = false;
+                        on = false;
                     } else if (!try self.takeRaw("true") and !try self.takeRaw("on")) {
                         _ = try self.takeExplainDigit("1");
                     }
-                } else if (self.current.kind == .word) return error.UnsupportedStatement else return error.Syntax;
+                    if (analyze) {
+                        have_analyze = true;
+                        options.analyze = on;
+                    } else if (types.keyword(word, "costs")) {
+                        options.costs = on;
+                    } else if (types.keyword(word, "verbose")) {
+                        options.verbose = on;
+                    } else if (types.keyword(word, "summary")) {
+                        options.summary = on;
+                    } else {
+                        const known = [_][]const u8{ "buffers", "settings", "wal", "timing", "memory", "serialize", "generic_plan" };
+                        var found = false;
+                        for (known) |name| found = found or types.keyword(word, name);
+                        if (!found) return error.Syntax;
+                        // SERIALIZE takes NONE / TEXT / BINARY.
+                        if (types.keyword(word, "serialize")) _ = (try self.takeRaw("none")) or (try self.takeRaw("text")) or (try self.takeRaw("binary"));
+                    }
+                } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
-            if (!have_format) return error.UnsupportedStatement;
             return options;
         }
 
@@ -768,11 +813,14 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.rawWord("refresh")) {
                 try self.advance();
                 if (!try self.takeRaw("materialized") or !try self.takeRaw("view")) return error.Syntax;
-                if (try self.takeRaw("concurrently")) return error.UnsupportedStatement;
+                const concurrently = try self.takeRaw("concurrently");
                 const name = try self.qualifiedName();
                 const with_data = try self.withData();
                 try self.finish();
-                return .{ .refresh_view = .{ .name = name, .with_data = with_data } };
+                // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
+                // be used together" (42601).
+                if (concurrently and !with_data) return error.Syntax;
+                return .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
             }
             if (self.mode == .standard and self.rawWord("merge")) {
                 try self.advance();
@@ -1915,14 +1963,143 @@ pub fn Parser(comptime config: types.Config) type {
             return chain;
         }
 
-        fn controlStatement(self: *Self) Error!ast.Control {
-            if (self.mode == .standard and (self.rawWord("vacuum") or self.rawWord("analyze") or self.rawWord("analyse"))) {
-                const vacuum = self.rawWord("vacuum");
+        /// `( option [value], ... )` of VACUUM / ANALYZE / REINDEX / CLUSTER
+        /// (PostgreSQL's utility_option_list): known options set flags; the
+        /// first unknown one is recorded for the engine's 42601.
+        fn maintenanceOptions(self: *Self, out: *ast.Maintenance) Error!void {
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (self.current.kind != .word) return error.Syntax;
+                const start = self.tokenStart();
+                const word = self.current.raw(self.source);
                 try self.advance();
-                if (self.current.kind == .end or self.isSymbol(.lparen)) return error.UnsupportedStatement;
-                const target = try self.qualifiedName();
-                self.finish() catch return error.UnsupportedStatement;
-                return .{ .maintenance = .{ .operation = if (vacuum) .vacuum else .analyze, .schema = target.schema, .name = target.name } };
+                var on = true;
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                    if (self.isWord("FALSE") or self.rawWord("off") or (self.current.kind == .integer and self.current.integer == 0)) on = false;
+                    try self.advance();
+                }
+                const vacuum = out.operation == .vacuum;
+                const known = if (types.keyword(word, "verbose")) blk: {
+                    out.verbose = on;
+                    break :blk true;
+                } else if (types.keyword(word, "full") and vacuum) blk: {
+                    out.full = on;
+                    break :blk true;
+                } else if ((types.keyword(word, "analyze") or types.keyword(word, "analyse")) and vacuum) blk: {
+                    out.analyze = on;
+                    break :blk true;
+                } else if (types.keyword(word, "concurrently") and out.operation == .reindex) blk: {
+                    out.concurrently = on;
+                    break :blk true;
+                } else if (vacuum) blk: {
+                    const words = [_][]const u8{ "freeze", "disable_page_skipping", "skip_locked", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "buffer_usage_limit" };
+                    var found = false;
+                    for (words) |option| found = found or types.keyword(word, option);
+                    break :blk found;
+                } else if (out.operation == .analyze) types.keyword(word, "skip_locked") or types.keyword(word, "buffer_usage_limit") else if (out.operation == .reindex) types.keyword(word, "tablespace") else false;
+                if (!known and out.bad_option == null) out.bad_option = .{ .start = @intCast(start), .len = @intCast(word.len) };
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// `[ONLY] name [*] [(column, ...)]`, comma-separated, to the end.
+        fn maintenanceTargets(self: *Self, out: *ast.Maintenance, columns: bool) Error!void {
+            if (self.current.kind == .end or self.isSymbol(.semicolon)) return;
+            while (true) {
+                if (out.target_count == ast.maintenance_targets) return error.StatementTooComplex;
+                var target: ast.MaintenanceTarget = .{ .only = try self.takeWord("ONLY") };
+                const ref = try self.qualifiedName();
+                target.schema = ref.schema;
+                target.name = ref.name;
+                _ = try self.takeSymbol(.star);
+                if (columns and self.isSymbol(.lparen)) {
+                    try self.advance();
+                    target.column_start = out.column_count;
+                    while (true) {
+                        if (out.column_count == ast.maintenance_columns) return error.StatementTooComplex;
+                        out.columns[out.column_count] = try self.identifier();
+                        out.column_count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
+                    try self.expectSymbol(.rparen);
+                    target.column_count = out.column_count - target.column_start;
+                }
+                out.targets[out.target_count] = target;
+                out.target_count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+        }
+
+        /// VACUUM [(options)] [FULL] [FREEZE] [VERBOSE] [ANALYZE] [targets]
+        /// and ANALYZE [(options)] [VERBOSE] [targets] (B12 wave 7).
+        fn vacuumStatement(self: *Self) Error!ast.Maintenance {
+            const vacuum = self.rawWord("vacuum");
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = if (vacuum) .vacuum else .analyze };
+            if (self.isSymbol(.lparen)) {
+                try self.maintenanceOptions(&out);
+            } else if (vacuum) {
+                if (try self.takeRaw("full")) out.full = true;
+                _ = try self.takeRaw("freeze");
+                if (try self.takeRaw("verbose")) out.verbose = true;
+                if (try self.takeRaw("analyze") or try self.takeRaw("analyse")) out.analyze = true;
+            } else if (try self.takeRaw("verbose")) out.verbose = true;
+            try self.maintenanceTargets(&out, true);
+            if (vacuum and !out.analyze and out.column_count != 0) out.columns_without_analyze = true;
+            try self.finish();
+            return out;
+        }
+
+        /// REINDEX [(options)] {INDEX | TABLE | SCHEMA} [CONCURRENTLY] name
+        /// and REINDEX [(options)] {DATABASE | SYSTEM} [CONCURRENTLY] [name].
+        fn reindexStatement(self: *Self) Error!ast.Maintenance {
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = .reindex };
+            if (self.isSymbol(.lparen)) try self.maintenanceOptions(&out);
+            if (try self.takeRaw("index")) out.reindex = .index else if (try self.takeWord("TABLE")) out.reindex = .table else if (try self.takeRaw("schema")) out.reindex = .schema else if (try self.takeRaw("database")) out.reindex = .database else if (try self.takeRaw("system")) out.reindex = .system else return error.Syntax;
+            if (try self.takeRaw("concurrently")) out.concurrently = true;
+            switch (out.reindex) {
+                .database, .system => if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
+                    out.database = try self.identifier();
+                },
+                .schema => {
+                    out.targets[0] = .{ .name = try self.identifier() };
+                    out.target_count = 1;
+                },
+                else => {
+                    const ref = try self.qualifiedName();
+                    out.targets[0] = .{ .schema = ref.schema, .name = ref.name };
+                    out.target_count = 1;
+                },
+            }
+            try self.finish();
+            return out;
+        }
+
+        /// CLUSTER [(options)] [VERBOSE] [table [USING index]].
+        fn clusterStatement(self: *Self) Error!ast.Maintenance {
+            try self.advance();
+            var out: ast.Maintenance = .{ .operation = .cluster };
+            if (self.isSymbol(.lparen)) try self.maintenanceOptions(&out) else if (try self.takeRaw("verbose")) out.verbose = true;
+            if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
+                const ref = try self.qualifiedName();
+                out.targets[0] = .{ .schema = ref.schema, .name = ref.name };
+                out.target_count = 1;
+                if (try self.takeWord("USING")) out.using = try self.identifier();
+            }
+            try self.finish();
+            return out;
+        }
+
+        fn controlStatement(self: *Self) Error!ast.Control {
+            if (self.mode == .standard and (self.rawWord("vacuum") or self.rawWord("analyze") or self.rawWord("analyse"))) return .{ .maintenance = try self.vacuumStatement() };
+            if (self.mode == .standard and self.rawWord("reindex")) return .{ .maintenance = try self.reindexStatement() };
+            if (self.mode == .standard and self.rawWord("cluster")) return .{ .maintenance = try self.clusterStatement() };
+            if (self.mode == .standard and self.rawWord("checkpoint")) {
+                try self.advance();
+                try self.finish();
+                return .{ .maintenance = .{ .operation = .checkpoint } };
             }
             // Trailing text after plain transaction control stays an
             // unsupported statement (0A000), as before the pipeline split.
@@ -3626,11 +3803,52 @@ pub fn Parser(comptime config: types.Config) type {
         /// query engine (`.query`).
         fn topQuery(self: *Self) Error!Ast.Statement {
             const top = try self.query();
+            if (self.with_dml != none) {
+                const with = self.with_dml;
+                self.with_dml = none;
+                return self.withStatement(with);
+            }
             try self.finish();
             const block = &self.pool.queries[top];
             if (!self.pool.complex and block.set_op == .none) return .{ .select = top };
-            if (block.lock.strength != .none) return error.UnsupportedStatement;
             return .{ .query = top };
+        }
+
+        /// The data-modifying statement after a top-level WITH list (B12
+        /// wave 7): its CTEs are visible to the statement's FROM / USING
+        /// items and subqueries; an INSERT ... SELECT's query takes them.
+        fn withStatement(self: *Self, with: u16) Error!Ast.Statement {
+            if (try self.takeWord("INSERT")) {
+                var out = try self.insert();
+                const block = &self.pool.queries[with];
+                for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
+                if (out.query != none) {
+                    const target = &self.pool.queries[out.query];
+                    if (target.cte_count + block.cte_count > config.ctes) return error.StatementTooComplex;
+                    // The statement's WITH list comes first: the query's own
+                    // entries may read it.
+                    var index = target.cte_count;
+                    while (index != 0) {
+                        index -= 1;
+                        target.ctes[index + block.cte_count] = target.ctes[index];
+                    }
+                    for (block.ctes[0..block.cte_count], 0..) |cte, position| target.ctes[position] = cte;
+                    target.cte_count += block.cte_count;
+                    target.recursive = target.recursive or block.recursive;
+                } else out.with = with;
+                return .{ .insert = out };
+            }
+            if (try self.takeWord("UPDATE")) {
+                var out = try self.update();
+                out.with = with;
+                return .{ .update = out };
+            }
+            if (try self.takeWord("DELETE")) {
+                var out = try self.delete();
+                out.with = with;
+                return .{ .delete = out };
+            }
+            return error.Syntax;
         }
 
         /// [WITH [RECURSIVE] name [(columns)] AS (query), ...] set-expression
@@ -3694,6 +3912,17 @@ pub fn Parser(comptime config: types.Config) type {
                     cte_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
+                // WITH ... INSERT / UPDATE / DELETE at the top level (B12
+                // wave 7): topQuery parses the statement.
+                if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
+                    const with = try self.pool.newQuery();
+                    const block = &self.pool.queries[with];
+                    block.ctes = ctes;
+                    block.cte_count = cte_count;
+                    block.recursive = recursive;
+                    self.with_dml = with;
+                    return with;
+                }
             }
             const top = try self.setExpression();
             const block = &self.pool.queries[top];
@@ -3728,15 +3957,34 @@ pub fn Parser(comptime config: types.Config) type {
             const inner_limit = self.mode == .standard and !has_core_limit and block.limit_present;
             const inner_offset = self.mode == .standard and block.offset_present;
             if ((inner_limit and (self.isWord("LIMIT") or self.isWord("FETCH"))) or (inner_offset and self.isWord("OFFSET"))) return error.Syntax;
+            try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
+            // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
+            if (block.with_ties and block.order_count == 0) return error.Syntax;
+            if (self.mode == .standard and self.isWord("FOR")) {
+                // Every locking clause (B12 wave 7, ddl-compat):
+                // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
+                // LIMIT / OFFSET / FETCH may follow them (PostgreSQL's
+                // for_locking_clause opt_select_limit).
+                if (block.set_op != .none) return error.Syntax;
+                while (try self.takeWord("FOR")) try self.lockingClause(block);
+                if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
+                if (block.with_ties and block.order_count == 0) return error.Syntax;
+            }
+            return top;
+        }
+
+        /// LIMIT / OFFSET / FETCH of a query block (either order, each once).
+        fn limitClauses(self: *Self, block: *Ast.Select, limited: *bool, offset_seen: *bool, has_core_limit: bool) Error!void {
             while (true) {
-                if (!limited and try self.takeWord("LIMIT")) {
-                    limited = true;block.limit_present=true;
+                if (!limited.* and try self.takeWord("LIMIT")) {
+                    limited.* = true;
+                    block.limit_present = true;
                     if (self.tokens.dialect == .mysql and self.current.kind == .integer and (try self.peek()).symbol == .comma) {
-                        if (offset_seen) return error.Syntax;
+                        if (offset_seen.*) return error.Syntax;
                         if (self.current.integer > 0x7fff_ffff_ffff_ffff) return error.IntegerOverflow;
                         block.offset = self.current.integer;
                         block.offset_present = true;
-                        offset_seen = true;
+                        offset_seen.* = true;
                         self.pool.complex = true;
                         try self.advance();
                         self.last_native_syntax = self.current.start;
@@ -3747,14 +3995,16 @@ pub fn Parser(comptime config: types.Config) type {
                     } else if (!(try self.takeWord("ALL")) and !(self.mode != .standard and try self.takeWord("NULL"))) {
                         try self.countClause(&block.limit, &block.negative_limit, &block.limit_expr);
                     }
-                } else if (!offset_seen and self.mode == .standard and try self.takeWord("OFFSET")) {
+                } else if (!offset_seen.* and self.mode == .standard and try self.takeWord("OFFSET")) {
                     if (has_core_limit) return error.Syntax;
-                    offset_seen = true;block.offset_present=true;
+                    offset_seen.* = true;
+                    block.offset_present = true;
                     self.pool.complex = true;
                     try self.countClause(&block.offset, &block.negative_offset, &block.offset_expr);
                     _ = (try self.takeWord("ROW")) or (try self.takeWord("ROWS"));
-                } else if (!limited and self.mode == .standard and try self.takeWord("FETCH")) {
-                    limited = true;block.limit_present=true;
+                } else if (!limited.* and self.mode == .standard and try self.takeWord("FETCH")) {
+                    limited.* = true;
+                    block.limit_present = true;
                     if (!(try self.takeWord("FIRST"))) try self.expectWord("NEXT");
                     block.limit = 1;
                     if (self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.lparen) or self.current.kind == .decimal or
@@ -3767,39 +4017,70 @@ pub fn Parser(comptime config: types.Config) type {
                     } else try self.expectWord("ONLY");
                 } else break;
             }
-            // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
-            if (block.with_ties and block.order_count == 0) return error.Syntax;
-            if (self.mode == .standard and try self.takeWord("FOR")) {
-                if (block.set_op != .none or block.item_count == 0) return error.Syntax;
-                if (try self.takeWord("UPDATE")) block.lock.strength = .update else if (try self.takeWord("NO")) {
-                    if (!try self.takeRaw("key")) return error.Syntax;
-                    try self.expectWord("UPDATE");
-                    block.lock.strength = .no_key_update;
-                } else if (try self.takeRaw("key")) {
-                    try self.expectWord("SHARE");
-                    block.lock.strength = .key_share;
-                } else {
-                    try self.expectWord("SHARE");
-                    block.lock.strength = .share;
-                }
-                if (try self.takeRaw("of")) while (true) {
-                    const name = (try self.qualifiedName()).name;
-                    if (!block.lock.of_set) {
-                        block.lock.of = name;
-                        block.lock.of_set = true;
-                    } else if (!block.lock.of_other_set and !self.sameIdent(block.lock.of, name)) {
-                        block.lock.of_other = name;
-                        block.lock.of_other_set = true;
-                    }
-                    if (!try self.takeSymbol(.comma)) break;
-                };
-                if (try self.takeWord("NOWAIT")) block.lock.wait = .nowait else if (try self.takeWord("SKIP")) {
-                    try self.expectWord("LOCKED");
-                    block.lock.wait = .skip_locked;
-                }
-                if (!limited and try self.takeWord("LIMIT")) try self.countValue(&block.limit, &block.negative_limit);
+        }
+
+        /// One locking clause after FOR (B12 wave 7, ddl-compat). The first
+        /// clause also fills the single-table fields the simple SELECT path
+        /// reads; a second clause or a third OF name sends the block to the
+        /// general query engine, which locks per FROM item.
+        fn lockingClause(self: *Self, block: *Ast.Select) Error!void {
+            var strength: ast.LockStrength = undefined;
+            if (try self.takeWord("UPDATE")) strength = .update else if (try self.takeWord("NO")) {
+                if (!try self.takeRaw("key")) return error.Syntax;
+                try self.expectWord("UPDATE");
+                strength = .no_key_update;
+            } else if (try self.takeRaw("key")) {
+                try self.expectWord("SHARE");
+                strength = .key_share;
+            } else {
+                try self.expectWord("SHARE");
+                strength = .share;
             }
-            return top;
+            const lock = &block.lock;
+            const first = lock.clauses == 0;
+            if (lock.clauses != 0xff) lock.clauses += 1;
+            if (!first) self.pool.complex = true;
+            lock.strength = if (first) strength else ast.strongerLock(lock.strength, strength);
+            const names_from = lock.name_count;
+            var named = false;
+            if (try self.takeRaw("of")) while (true) {
+                const ref = try self.qualifiedName();
+                // PostgreSQL: "FOR UPDATE must specify unqualified relation
+                // names" (42601).
+                if (ref.schema != null) return error.Syntax;
+                const name = ref.name;
+                named = true;
+                if (lock.name_count == ast.lock_names) return error.StatementTooComplex;
+                lock.names[lock.name_count] = name;
+                lock.name_strength[lock.name_count] = strength;
+                lock.name_wait[lock.name_count] = .block;
+                lock.name_count += 1;
+                if (first) {
+                    if (!lock.of_set) {
+                        lock.of = name;
+                        lock.of_set = true;
+                    } else if (!lock.of_other_set and !self.sameIdent(lock.of, name)) {
+                        lock.of_other = name;
+                        lock.of_other_set = true;
+                    } else if (!self.sameIdent(lock.of, name) and !self.sameIdent(lock.of_other, name)) {
+                        self.pool.complex = true;
+                    }
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            };
+            var wait: ast.LockWait = .block;
+            if (try self.takeWord("NOWAIT")) wait = .nowait else if (try self.takeWord("SKIP")) {
+                try self.expectWord("LOCKED");
+                wait = .skip_locked;
+            }
+            if (first) lock.wait = wait;
+            for (lock.name_wait[names_from..lock.name_count]) |*entry| entry.* = wait;
+            if (!named) {
+                lock.all_strength = ast.strongerLock(lock.all_strength, strength);
+                lock.all_wait = ast.strongerWait(lock.all_wait, wait);
+            }
+            // A query without FROM locks nothing (PostgreSQL accepts it).
+            if (block.item_count == 0) self.pool.complex = true;
         }
 
         /// [SEARCH {DEPTH|BREADTH} FIRST BY c, ... SET seq]
@@ -4570,7 +4851,34 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);
             try self.expectSymbol(.eq);
             const row = try self.takeWord("ROW");
-            if (self.isSymbol(.lparen) and ((try self.peek()).isWord("SELECT") or (try self.peek()).isWord("WITH"))) return error.UnsupportedStatement;
+            if (!row and self.isSymbol(.lparen) and ((try self.peek()).isWord("SELECT") or (try self.peek()).isWord("WITH"))) {
+                // `(a, b) = (SELECT x, y ...)` (B12 wave 7): one field of the
+                // sub-SELECT's row per column (the subquery is parsed once
+                // per column; an uncorrelated one runs once per statement).
+                const saved_tokens = self.tokens;
+                const saved_current = self.current;
+                const saved_peeked = self.peeked;
+                const saved_after = self.after_peek;
+                const saved_has = self.has_peek;
+                for (columns[0..width], 0..) |column, index| {
+                    if (index != 0) {
+                        self.tokens = saved_tokens;
+                        self.current = saved_current;
+                        self.peeked = saved_peeked;
+                        self.after_peek = saved_after;
+                        self.has_peek = saved_has;
+                    }
+                    try self.expectSymbol(.lparen);
+                    const query_index = try self.query();
+                    try self.expectSymbol(.rparen);
+                    self.pool.complex = true;
+                    if (count.* == config.columns) return error.DuplicateColumn;
+                    const node = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .boolean = true, .column = @intCast(index), .relation = @intCast(width) });
+                    items[count.*] = .{ .column = column, .value = node };
+                    count.* += 1;
+                }
+                return;
+            }
             // `(a) = (v)` is a parenthesized scalar, not a row: 42601.
             if (!row and width == 1) return error.Syntax;
             try self.expectSymbol(.lparen);

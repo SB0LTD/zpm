@@ -577,9 +577,9 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (other.value_len == 0 or value_len == 0) continue;
                     for (self.rows[other.base..][0..other.count]) |*row| {
                         for (row.cells[0..other.column_count]) |*cell| {
-                            if (V.largeBytes(cell)) |bytes| {
+                            if (V.outOfLine(cell)) |bytes| {
                                 const offset = @intFromPtr(bytes.ptr) - @intFromPtr(self.value_backing[0..].ptr);
-                                cell.* = V.largeCell(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
+                                cell.* = V.relocated(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
                             }
                         }
                     }

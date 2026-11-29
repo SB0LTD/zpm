@@ -87,6 +87,9 @@ pub const Session = struct {
     control: ?*types.ExecutionControl = null,
     /// Caller-backed bytes for catalog values and their text casts.
     value_bytes: ?*types.ValueBytes = null,
+    /// The longest out-of-line value a statement may build (value-heap
+    /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
+    max_value_bytes: usize = 0,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
@@ -281,6 +284,8 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // The session's temporary schema OID and whether `x` is another
     // session's temporary schema (B11 wave 5, F531).
     my_temp_schema, other_temp_schema,
+    // pg_cancel_backend / pg_terminate_backend of pid `x` (B12 wave 7).
+    cancel_backend, terminate_backend,
     // B11 wave 7 (functions lane): the running transaction's id
     // (txid_current, pg_current_xact_id; flags 1: only when already
     // assigned, else null_value).
@@ -787,7 +792,7 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, value.slice()),
                 .uuid => |*value| uuid.format(value, buffer),
-                .bytea => |*value| bytea.format(value.slice(), buffer),
+                .bytea => |*value| if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
                 .time => |value| time_of_day.format(value, buffer),
                 .timetz => |value| time_of_day.formatTz(value, buffer),
                 .bits => |*value| value.format(buffer),
@@ -1094,6 +1099,9 @@ pub fn Io(comptime config: types.Config) type {
             if (cell.* == .null_value) return .null_value;
             if (cell.* == .text) return cell.*;
             if (comptime config.text_bytes >= @sizeOf(usize)) {
+                // Out-of-line jsonb and bytea render out of line too (value-heap lane).
+                if ((cell.* == .jsonb or cell.* == .bytea) and V.outOfLine(cell) != null and spillRegion(session) != null)
+                    return .{ .text = try renderIn(cell, verbose, session) };
                 if (V.largeBytes(cell) != null or (aclArray(cell) and session.value_bytes != null)) {
                     const arena = session.value_bytes orelse return error.TextCapacity;
                     const rendered = try format(cell, verbose, session, arena.available());
@@ -1133,6 +1141,87 @@ pub fn Io(comptime config: types.Config) type {
             var text: V.Text = .{};
             try appendBytes(&text, buffer.bytes[0..buffer.len]);
             return .{ .jsonb = text };
+        }
+
+        /// jsonb_in with the statement value region (value-heap lane): a
+        /// canonical document longer than a cell is out of line there.
+        pub fn jsonbCellIn(source: []const u8, session: *const Session) Error!V.Cell {
+            if (jsonbCellControlled(source, session.control)) |cell| return cell else |err| {
+                if (err != error.TextCapacity) return err;
+            }
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const available = region.available();
+            const used = J.parseWide(source, available, session.control) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (used > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            if (used <= config.text_bytes) {
+                var text: V.Text = .{};
+                try appendBytes(&text, available[0..used]);
+                return .{ .jsonb = text };
+            }
+            region.used += used;
+            return .{ .jsonb = V.Text.fromValueBytes(available[0..used]) };
+        }
+
+        /// The statement value region when values may go out of line (value
+        /// memory is bound, value-heap lane); null keeps the inline-only
+        /// behaviour (TextCapacity beyond a cell).
+        pub fn spillRegion(session: *const Session) ?*types.ValueBytes {
+            if (session.max_value_bytes == 0) return null;
+            return session.value_bytes;
+        }
+
+        /// The longest out-of-line value a statement may build.
+        pub fn outOfLineLimit(session: *const Session) usize {
+            if (session.max_value_bytes == 0) return config.max_value_bytes;
+            return @min(config.max_value_bytes, session.max_value_bytes);
+        }
+
+        /// `bytes` as a cell's Text: inline, else copied out of line into the
+        /// statement value region (value-heap lane), else TextCapacity.
+        pub fn textIn(bytes: []const u8, session: *const Session) Error!V.Text {
+            var text: V.Text = .{};
+            if (bytes.len <= config.text_bytes) {
+                try appendBytes(&text, bytes);
+                return text;
+            }
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            if (bytes.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            // A value the region already holds is not copied again.
+            const base = @intFromPtr(region.bytes.ptr);
+            const at = @intFromPtr(bytes.ptr);
+            if (region.bytes.len != 0 and at >= base and at - base + bytes.len <= region.used) return V.Text.fromValueBytes(bytes);
+            return V.Text.fromValueBytes(try region.copy(bytes));
+        }
+
+        /// bytea_in with the statement value region (value-heap lane).
+        fn byteaIn(input: []const u8, session: *const Session) Error!V.Cell {
+            var bytes: V.Text = .{};
+            if (bytea.parse(input, &bytes.bytes)) |len| {
+                bytes.len = len;
+                return .{ .bytea = bytes };
+            } else |err| if (err != error.TextCapacity) return err;
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const available = region.available();
+            const len = bytea.parse(input, available) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            region.used += len;
+            return .{ .bytea = V.Text.fromValueBytes(available[0..len]) };
+        }
+
+        /// A cell's text output out of line in the statement value region
+        /// (value-heap lane: jsonb, bytea and text longer than a cell).
+        fn renderIn(cell: *const V.Cell, verbose: bool, session: *const Session) Error!V.Text {
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const rendered = format(cell, verbose, session, region.available()) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (rendered.len <= config.text_bytes) return V.Text.fromValueBytes(rendered);
+            if (rendered.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            region.used += rendered.len;
+            return V.Text.fromValueBytes(rendered);
         }
 
         /// Input function of `ty` (typmod applied).
@@ -1180,7 +1269,7 @@ pub fn Io(comptime config: types.Config) type {
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
                     if (ty == .json) try J.validateJsonControlled(input, session.control);
-                    break :blk try textCell(input);
+                    break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
                 .numeric => .{ .numeric = try N.parse(input) },
@@ -1191,17 +1280,15 @@ pub fn Io(comptime config: types.Config) type {
                 .timestamp => .{ .timestamp = try temporal.parseTimestamp(input, .timestamp, &session.zone, session.resolver) },
                 .timestamptz => .{ .timestamptz = try temporal.parseTimestamp(input, .timestamptz, &session.zone, session.resolver) },
                 .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
-                .jsonb => try jsonbCellControlled(input, session.control),
+                .jsonb => try jsonbCellIn(input, session),
                 .varchar, .bpchar => {
                     try character.validateText(input);
-                    return characterCell(input, ty, typmod, .implicit);
+                    // An out-of-line input owns its bytes first (value-heap lane).
+                    const owned = if (input.len > config.text_bytes) (try textIn(input, session)).slice() else input;
+                    return characterCell(owned, ty, typmod, .implicit);
                 },
                 .uuid => .{ .uuid = try uuid.parse(input) },
-                .bytea => blk: {
-                    var bytes: V.Text = .{};
-                    bytes.len = try bytea.parse(input, &bytes.bytes);
-                    break :blk .{ .bytea = bytes };
-                },
+                .bytea => try byteaIn(input, session),
                 .time, .timetz => try parseTime(ty, input, session),
                 .bit, .varbit => .{ .bits = try V.BitString.parse(input) },
                 .money => .{ .money = try money.parse(input) },
@@ -1336,6 +1423,11 @@ pub fn Io(comptime config: types.Config) type {
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
         fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode) Error!V.Cell {
             const shape = if (ty == .bpchar) try character.bpchar(bytes, typmod, mode) else try character.varchar(bytes, typmod, mode);
+            // An out-of-line value that fits as it is stays out of line (value-heap lane).
+            if (bytes.len > config.text_bytes and shape.pad == 0 and shape.keep == bytes.len) {
+                const text = V.Text.fromValueBytes(bytes);
+                return if (ty == .bpchar) .{ .bpchar = text } else .{ .text = text };
+            }
             if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) return error.TextCapacity;
             var text: V.Text = .{ .len = shape.keep + shape.pad };
             @memcpy(text.bytes[0..shape.keep], bytes[0..shape.keep]);
@@ -1645,13 +1737,14 @@ pub fn Io(comptime config: types.Config) type {
                         break :blk cell;
                     },
                     .jsonb => blk: {
+                        if (V.outOfLine(&cell) != null) break :blk V.Cell{ .text = try renderIn(&cell, true, session) };
                         var buffer: [format_bytes]u8 = undefined;
                         break :blk try textCell(try format(&cell, true, session, &buffer));
                     },
                     else => return error.CannotCoerce,
                 },
                 .jsonb => switch (cell) {
-                    .text => |*value| try jsonbCellControlled(value.slice(), session.control),
+                    .text => |*value| try jsonbCellIn(value.slice(), session),
                     .jsonb => cell,
                     else => return error.CannotCoerce,
                 },
