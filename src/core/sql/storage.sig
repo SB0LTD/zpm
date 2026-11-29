@@ -112,6 +112,20 @@ pub fn Storage(comptime config: types.Config) type {
     const V = types.Values(config);
     const KeyPrograms = index_key.Keys(config);
     return struct {
+        /// Point-read step counters (config.path_stats; per thread).
+        pub const PathStats = struct {
+            /// lookupVersionAt calls, those answered by the ordered-key
+            /// directory, open-addressing probes of the key hash and
+            /// version stamps visited while resolving visibility.
+            lookups: u64 = 0,
+            directory_hits: u64 = 0,
+            hash_probes: u64 = 0,
+            versions_visited: u64 = 0,
+        };
+        pub threadlocal var path_stats: if (config.path_stats) PathStats else void = if (config.path_stats) .{} else {};
+        inline fn countPath(comptime field: []const u8) void {
+            if (comptime config.path_stats) @field(path_stats, field) += 1;
+        }
         pub const versions_capacity: usize = if (config.versions_per_table == 0) config.rows_per_table * 2 else config.versions_per_table;
         pub const row_index_capacity: usize = pow2(config.rows_per_table * 2);
         pub const key_index_capacity: usize = pow2(versions_capacity * 2);
@@ -2821,6 +2835,7 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn visibleAt(table: *const Table, slot: usize, snap: Snapshot) ?u32 {
             var ref = table.rows[slot].newest;
             while (ref != 0) {
+                countPath("versions_visited");
                 const version = &table.versions[ref - 1];
                 if (created(version, snap)) {
                     if (deleted(version, snap)) return null;
@@ -3300,11 +3315,28 @@ pub fn Storage(comptime config: types.Config) type {
             return if (waiting) |slot| .{ .wait = slot } else .free;
         }
 
+        /// Cache hints for a version's stamp and the cells of `columns`.
+        /// A point read loads these lines next; requesting them together
+        /// overlaps their misses instead of taking them one after another.
+        pub inline fn prefetchVersion(table: *const Table, version: usize, columns: []const u16) void {
+            if (version >= table.versions.len) return;
+            @prefetch(&table.versions[version], .{});
+            if (comptime integral_enabled) if (integralBank(table)) return;
+            const row = rowAtVersion(table, version);
+            for (columns) |column| @prefetch(&row[column], .{});
+        }
+
+        inline fn prefetchNewest(table: *const Table, slot: usize, column: usize) void {
+            const newest = table.rows[slot].newest;
+            if (newest != 0) prefetchVersion(table, newest - 1, &.{@intCast(column)});
+        }
+
         /// Visible version whose primary key equals value. Returning the hit
         /// avoids walking its MVCC chain twice in read execution.
         pub fn lookupVersionAt(table: *const Table, value: *const V.Cell, snap: Snapshot) ?u32 {
             const column = table.primary_column orelse return null;
             if (value.* == .null_value) return null;
+            countPath("lookups");
             // Ordered integral keys often share an offset with directory slots.
             // This is only a candidate: validate the canonical visible version
             // and its exact key before accepting it. Holes, compaction, key
@@ -3312,17 +3344,25 @@ pub fn Storage(comptime config: types.Config) type {
             if (value.* == .integer and table.primary_directory.state == .candidate) {
                 const offset = @as(i128, value.integer) - table.primary_directory.base;
                 if (offset >= 0 and offset < table.row_high) {
+                    // The newest version's stamp and key cell are the next
+                    // two dependent loads: request both lines at once.
+                    prefetchNewest(table, @intCast(offset), column);
                     if (visibleAt(table, @intCast(offset), snap)) |candidate| {
                         var scratch: V.Cell = undefined;
                         const key = borrowVersionCell(table, candidate, column, &scratch);
-                        if (key.* == .integer and key.integer == value.integer) return candidate;
+                        if (key.* == .integer and key.integer == value.integer) {
+                            countPath("directory_hits");
+                            return candidate;
+                        }
                     }
                 }
             }
             var position = V.hash(value) & (table.key_index.len - 1);
             while (true) {
                 const entry = table.key_index[position];
+                countPath("hash_probes");
                 if (entry == 0) return null;
+                prefetchVersion(table, entry - 1, &.{@intCast(column)});
                 if (versionCellEquals(table, entry - 1, column, value)) {
                     const slot = table.versions[entry - 1].rowSlot();
                     if (visibleAt(table, slot, snap) == entry - 1) return entry - 1;

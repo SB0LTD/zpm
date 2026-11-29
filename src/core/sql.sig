@@ -321,6 +321,11 @@ pub fn Database(comptime config: Config) type {
 
     return struct {
         const Self = @This();
+        /// Point-read step counters of this thread (config.path_stats only).
+        pub const PathStats = S.PathStats;
+        pub fn pathStats() *PathStats {
+            return &S.path_stats;
+        }
         pub const integer_type: DataType = B.integer_type;
         pub const Name = V.Name;
         pub const DatabaseCommand = P.DatabaseCommand;
@@ -2060,6 +2065,8 @@ pub fn Database(comptime config: Config) type {
                 if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
                 try self.session.checkpoint();
                 const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snapshot);
+                // The caller encodes these cells next: overlap their misses.
+                if (version) |hit| S.prefetchVersion(table, hit, plan.projection[0..plan.select.count]);
                 self.workspace.query.read_stats = .{};
                 self.last_result_reused = false;
                 self.primary_key_cache_hits +%= 1;

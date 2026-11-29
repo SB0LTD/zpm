@@ -808,6 +808,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// use. External-result builds bind wide values with the rows.
         wide_values: if (inline_wide_values) [DB.Result.inline_value_bytes]u8 else void = if (inline_wide_values) undefined else {},
         active_portal: ?usize = null,
+        /// Every live portal has an index below this bound (Bind raises it;
+        /// closeIdlePortals drops them all and resets it). Starts at the
+        /// maximum, so the first close also scans slots kept from before.
+        portal_high: usize = std.math.maxInt(usize),
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
@@ -1022,7 +1026,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             // A detached read cannot open an implicit extended transaction.
             self.closeIdlePortals(db);
-            try self.ready(db, &w);
+            try self.readyAfterDetachedRead(db, &w);
             return .{ .consumed = exchange.consumed, .written = w.at };
         }
 
@@ -1531,6 +1535,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // settings, before ReadyForQuery.
             try writeNotifications(db, w);
             if (@hasDecl(DB, "takeParameterChanges")) try reportParameters(db, w, db.takeParameterChanges());
+            const p = try w.begin('Z');
+            try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
+            w.end(p);
+            self.waiting_for_command = true;
+        }
+        /// ReadyForQuery after a fused detached key read. The exchange
+        /// started idle, right after a ReadyForQuery that reported every
+        /// changed setting, and a detached read runs no SET or role change:
+        /// the reported parameters cannot have changed, so they are not
+        /// formatted and compared again.
+        fn readyAfterDetachedRead(self: *Self, db: *DB, w: *Writer) !void {
+            try writeNotifications(db, w);
             const p = try w.begin('Z');
             try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
             w.end(p);
@@ -2111,7 +2127,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn closeIdlePortals(self: *Self, db: *DB) void {
             if (!@hasDecl(DB, "transactionStatus") or db.transactionStatus() == 'I') {
-                for (self.portalSlots()) |*p| self.dropPortal(p);
+                const slots = self.portalSlots();
+                // Only slots below portal_high can be live: an idle
+                // exchange (no Bind since the last close) touches none.
+                for (slots[0..@min(self.portal_high, slots.len)]) |*p| self.dropPortal(p);
+                self.portal_high = 0;
                 self.active_portal = null;
             }
         }
@@ -2885,6 +2905,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             next.block = self.heapCommit(rendered, .portal_sql, self.portalIndex(slot));
             next.live = true;
             slot.* = next;
+            self.portal_high = @max(self.portal_high, self.portalIndex(slot) + 1);
             try w.empty('2');
         }
 
