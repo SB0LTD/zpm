@@ -33,6 +33,7 @@ const array_module = @import("array.sig");
 const pgcrypto = @import("ext_pgcrypto.sig");
 const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
+const text_search_rank = @import("text_search_rank.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -48,6 +49,9 @@ pub const Fn = enum(u8) {
     digest, hmac, gen_random_bytes, crypt, gen_salt,
     uuid_nil, uuid_ns_dns, uuid_ns_url, uuid_ns_oid, uuid_ns_x500, uuid_generate_v1, uuid_generate_v1mc, uuid_generate_v3, uuid_generate_v4, uuid_generate_v5,
     similarity, show_trgm, show_limit, set_limit, similarity_op, similarity_dist,
+    // Text search ranking and web-search queries (U-30;
+    // text_search_rank.sig, text_search.sig webQuery).
+    ts_rank, ts_rank_cd, websearch_to_tsquery,
     _,
 };
 
@@ -75,6 +79,8 @@ const entries = [_]Entry{
     .{ .name = "txid_current_if_assigned", .f = .txid_current_if_assigned },
     .{ .name = "pg_current_xact_id", .f = .pg_current_xact_id },
     .{ .name = "pg_current_xact_id_if_assigned", .f = .pg_current_xact_id_if_assigned },
+    .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
+    .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -668,6 +674,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
+                .ts_rank, .ts_rank_cd => return rankCall(ctx, n, f),
+                .websearch_to_tsquery => return webSearchCall(ctx, n),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;
@@ -1328,6 +1336,70 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .similarity_dist => .{ .float4 = 1.0 - result },
                 else => .{ .boolean = @as(f64, result) >= trigramThreshold(ctx) },
             };
+        }
+
+        /// getWeights: a one-dimensional float4[] of at least four
+        /// weights {D, C, B, A}, no NULLs; a negative weight takes the
+        /// default, one above 1 is out of range.
+        fn rankWeights(ctx: *const E.Context, cell: *const V.Cell, weights: *[4]f32) Error!void {
+            const bytes = cell.array.slice();
+            const layout = V.Arrays.shape(bytes);
+            if (layout.ndim != 1) return describe(ctx, error.ArraySubscriptError, "array of weight must be one-dimensional", .{});
+            if (layout.count() < 4) return describe(ctx, error.ArraySubscriptError, "array of weight is too short", .{});
+            if (layout.has_nulls) return describe(ctx, error.NullValueNotAllowed, "array of weight must not contain nulls", .{});
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = .null_value;
+            for (weights, text_search_rank.default_weights) |*weight, default| {
+                if (!reader.next(&element)) return error.ArraySubscriptError;
+                const given: f32 = switch (element) {
+                    .float4 => |value| value,
+                    .float8 => |value| @floatCast(value),
+                    .null_value => return describe(ctx, error.NullValueNotAllowed, "array of weight must not contain nulls", .{}),
+                    else => return error.TypeMismatch,
+                };
+                weight.* = if (given >= 0) given else default;
+                if (weight.* > 1.0) return describe(ctx, error.InvalidParameterValue, "weight out of range", .{});
+            }
+        }
+
+        /// ts_rank / ts_rank_cd ([weights,] vector, query [, normalization]).
+        noinline fn rankCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const R = text_search_rank.Rank(TS);
+            var cells: [4]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const weighted = cells[0] == .array;
+            var weights = text_search_rank.default_weights;
+            if (weighted) try rankWeights(ctx, &cells[0], &weights);
+            const first: usize = if (weighted) 1 else 0;
+            if (evaluated.count < first + 2) return error.UndefinedFunction;
+            const method: i64 = if (evaluated.count > first + 2) cells[first + 2].integer else 0;
+            var vector: TS.Vector = undefined;
+            try TS.readVector(cells[first].tsvector.slice(), &vector);
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[first + 1].tsquery.slice(), &query, .as_is);
+            const result = if (f == .ts_rank) try R.rank(&weights, &vector, &query, method) else try R.rankCd(&weights, &vector, &query, method, ctx.session.control);
+            return .{ .float4 = result };
+        }
+
+        /// websearch_to_tsquery([config,] text): one argument uses
+        /// default_text_search_config.
+        noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const default_config = evaluated.count == 1;
+            const ts_config: TS.Configuration = if (default_config)
+                (if (ctx.session.text_search_config == 0) .simple else .english)
+            else
+                try TS.configByName(cells[0].text.slice());
+            var out: TS.Out = .{};
+            try TS.webQuery(cells[if (default_config) 0 else 1].text.slice(), ts_config, &out);
+            var text: V.Text = .{ .len = out.len };
+            @memcpy(text.bytes[0..out.len], out.slice());
+            return .{ .tsquery = text };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

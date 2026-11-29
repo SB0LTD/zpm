@@ -715,6 +715,18 @@ const wave7_callbacks = [_]BuiltinCallback{
     .{ .oid = 3348, .name = "txid_current_if_assigned", .args = &.{}, .result = 20, .volatility = 's', .source = "pg_current_xact_id_if_assigned" },
     .{ .oid = 5059, .name = "pg_current_xact_id", .args = &.{}, .result = 5069, .volatility = 's' },
     .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
+    // Text search ranking (U-30). websearch_to_tsquery(regconfig, text)
+    // has no row: there is no regconfig type here (to_tsquery's
+    // configuration is an untyped literal).
+    .{ .oid = 3703, .name = "ts_rank", .args = &.{ 1021, 3614, 3615, 23 }, .result = 700, .source = "ts_rank_wttf" },
+    .{ .oid = 3704, .name = "ts_rank", .args = &.{ 1021, 3614, 3615 }, .result = 700, .source = "ts_rank_wtt" },
+    .{ .oid = 3705, .name = "ts_rank", .args = &.{ 3614, 3615, 23 }, .result = 700, .source = "ts_rank_ttf" },
+    .{ .oid = 3706, .name = "ts_rank", .args = &.{ 3614, 3615 }, .result = 700, .source = "ts_rank_tt" },
+    .{ .oid = 3707, .name = "ts_rank_cd", .args = &.{ 1021, 3614, 3615, 23 }, .result = 700, .source = "ts_rankcd_wttf" },
+    .{ .oid = 3708, .name = "ts_rank_cd", .args = &.{ 1021, 3614, 3615 }, .result = 700, .source = "ts_rankcd_wtt" },
+    .{ .oid = 3709, .name = "ts_rank_cd", .args = &.{ 3614, 3615, 23 }, .result = 700, .source = "ts_rankcd_ttf" },
+    .{ .oid = 3710, .name = "ts_rank_cd", .args = &.{ 3614, 3615 }, .result = 700, .source = "ts_rankcd_tt" },
+    .{ .oid = 5009, .name = "websearch_to_tsquery", .args = &.{25}, .result = 3615, .volatility = 's' },
 };
 
 const RangeEntry = struct { oid: u32, subtype: u32, multirange: u32, opclass: u32, canonical: u32 };

@@ -1995,6 +1995,133 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
             try writeQuery(&query, out);
         }
 
+        // ---- websearch_to_tsquery (B11 wave 7, functions lane) ----------
+
+        /// tsquery.c ISOPERATOR: skipped where an operand or an operator
+        /// is expected, and ends a word.
+        fn webDelimiter(c: u8) bool {
+            return c == '!' or c == '&' or c == '|' or c == '(' or c == ')' or c == '<';
+        }
+
+        fn webAlnum(c: u8) bool {
+            return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c >= 0x80;
+        }
+
+        /// parse_or_operator: `or` not part of a word, with an operand after.
+        fn webOr(text: []const u8, at: usize) bool {
+            if (at + 2 > text.len or !std.ascii.eqlIgnoreCase(text[at .. at + 2], "or")) return false;
+            var next = at + 2;
+            if (next >= text.len) return false;
+            if (text[next] == '-' or text[next] == '_' or webAlnum(text[next])) return false;
+            while (true) {
+                next += 1;
+                if (next >= text.len) return false;
+                if (!space(text[next])) return true;
+            }
+        }
+
+        /// websearch_to_tsquery: unquoted words (phrase-joined lexemes of
+        /// one word), "quoted phrases", `or` and `-` (NOT); adjacent
+        /// operands are AND-ed. Other operator characters are ignored.
+        pub fn webQuery(text: []const u8, config: Config, out: *Out) Error!void {
+            var query: Query = .{ .config = config };
+            var operands: [max_nodes]u16 = undefined;
+            var operand_count: usize = 0;
+            var operators: [max_nodes]Kind = undefined;
+            var operator_count: usize = 0;
+            const Reduce = struct {
+                fn one(q: *Query, ops: []Kind, op_count: *usize, vals: []u16, val_count: *usize) Error!void {
+                    const kind = ops[op_count.* - 1];
+                    op_count.* -= 1;
+                    if (kind == .not) {
+                        if (val_count.* < 1) return error.Syntax;
+                        vals[val_count.* - 1] = try q.node(.{ .kind = .not, .right = vals[val_count.* - 1] });
+                        return;
+                    }
+                    if (val_count.* < 2) return error.Syntax;
+                    const right = vals[val_count.* - 1];
+                    const left = vals[val_count.* - 2];
+                    val_count.* -= 1;
+                    vals[val_count.* - 1] = try q.node(.{ .kind = kind, .left = left, .right = right });
+                }
+            };
+            var expect_operand = true;
+            var at: usize = 0;
+            while (true) {
+                while (at < text.len and space(text[at])) at += 1;
+                if (at >= text.len) break;
+                const c = text[at];
+                if (expect_operand) {
+                    if (c == '-') {
+                        at += 1;
+                        if (operator_count == operators.len) return error.TextCapacity;
+                        operators[operator_count] = .not;
+                        operator_count += 1;
+                        continue;
+                    }
+                    if (webDelimiter(c)) {
+                        at += 1;
+                        continue;
+                    }
+                    var word: []const u8 = undefined;
+                    if (c == '"') {
+                        at += 1;
+                        const start = at;
+                        while (at < text.len and text[at] != '"') at += 1;
+                        word = text[start..at];
+                        if (at < text.len) at += 1;
+                    } else {
+                        // gettoken_tsvector: the first byte always belongs
+                        // to the word; a later ':' ends it.
+                        const start = at;
+                        at += 1;
+                        while (at < text.len and !space(text[at]) and !webDelimiter(text[at]) and text[at] != '"' and text[at] != ':') at += 1;
+                        word = text[start..at];
+                    }
+                    if (operand_count == operands.len) return error.TextCapacity;
+                    operands[operand_count] = try pushOperand(&query, word, 0, false, .phrase);
+                    operand_count += 1;
+                    // NOTs bind to the operand just read.
+                    while (operator_count != 0 and operators[operator_count - 1] == .not) try Reduce.one(&query, &operators, &operator_count, &operands, &operand_count);
+                    expect_operand = false;
+                    continue;
+                }
+                var kind: Kind = .@"and";
+                if (webOr(text, at)) {
+                    at += 2;
+                    kind = .@"or";
+                } else if (webDelimiter(c)) {
+                    at += 1;
+                    continue;
+                }
+                while (operator_count != 0 and priority(operators[operator_count - 1]) >= priority(kind)) try Reduce.one(&query, &operators, &operator_count, &operands, &operand_count);
+                if (operator_count == operators.len) return error.TextCapacity;
+                operators[operator_count] = kind;
+                operator_count += 1;
+                expect_operand = true;
+            }
+            // A dangling operator gets a placeholder operand (pushStop).
+            if (expect_operand and operator_count != 0) {
+                operands[operand_count] = try query.node(.{ .kind = .void });
+                operand_count += 1;
+                while (operator_count != 0 and operators[operator_count - 1] == .not) try Reduce.one(&query, &operators, &operator_count, &operands, &operand_count);
+            }
+            while (operator_count != 0) try Reduce.one(&query, &operators, &operator_count, &operands, &operand_count);
+            if (operand_count == 1) {
+                var adjust: Adjust = .{};
+                query.root = try cleanup(&query, operands[0], &adjust, 0);
+            }
+            try writeQuery(&query, out);
+        }
+
+        /// TS_execute of `query` over a caller-built vector (ts_rank_cd's
+        /// cover search): true unless the result is no.
+        pub fn executeOn(vector: *const Vector, query: *const Query, control: ?*types.ExecutionControl) Error!bool {
+            const root = query.root orelse return false;
+            var matcher: Matcher = .{ .vector = vector, .query = query, .control = control };
+            return try matcher.execute(root, 0) != .no;
+        }
+
         // ---- @@ -----------------------------------------------------------
 
         const Ternary = enum { no, yes, maybe };

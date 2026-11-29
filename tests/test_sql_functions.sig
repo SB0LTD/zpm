@@ -556,6 +556,92 @@ fn extensionsSection() void {
     report("extensions",before);
 }
 
+// ---- U-30: ts_rank, ts_rank_cd, websearch_to_tsquery ---------------------
+
+fn ftsRanking() void {
+    const before=begin("fts-ranking");
+    const doc="to_tsvector('english','the fat rats ate the fat cats')";
+    value("SELECT ts_rank("++doc++", to_tsquery('english','fat & rat'))",700,"0.18681316");
+    value("SELECT ts_rank("++doc++", to_tsquery('english','fat | rat'))",700,"0.0683918");
+    value("SELECT ts_rank(to_tsvector('english','a fat cat'), to_tsquery('english','fat'))",700,"0.06079271");
+    row("SELECT ts_rank(to_tsvector('english','a fat cat'), to_tsquery('english','fat'), 1), ts_rank(to_tsvector('english','a fat cat'), to_tsquery('english','fat'), 2), ts_rank(to_tsvector('english','a fat cat'), to_tsquery('english','fat'), 32), ts_rank(to_tsvector('english','a fat cat'), to_tsquery('english','fat'), 8|16)",
+        &.{"0.03835593","0.030396355","0.057308756","0.019177966"});
+    value("SELECT ts_rank('{0.1,0.2,0.4,1.0}', 'fat:1A cat:2A'::tsvector, 'fat & cat'::tsquery)",700,"0.9910322");
+    row("SELECT ts_rank('a:1A b:2 c', 'a & b'), ts_rank('a b c', 'a & b'), ts_rank('a:1,3 b:2', 'a:* | b'), ts_rank('a:1 b:2', 'a <-> b'), ts_rank('a:1 b:2', '!a'), ts_rank('', 'a'), ts_rank('a:1', '')",
+        &.{"0.3133919","1e-16","0.0683918","0.09910322","0.06079271","0","0"});
+    value("SELECT ts_rank_cd("++doc++", to_tsquery('english','fat & rat'))",700,"0.13333334");
+    value("SELECT ts_rank_cd("++doc++", to_tsquery('english','fat | rat'))",700,"0.3");
+    row("SELECT ts_rank_cd(to_tsvector('english','a fat cat sat on a fat mat'), to_tsquery('english','fat & (cat | mat)'), 4), ts_rank_cd(to_tsvector('english','a fat cat sat on a fat mat'), to_tsquery('english','fat & (cat | mat)'), 1|2)",
+        &.{"0.060000002","0.025114978"});
+    row("SELECT ts_rank_cd('a:1 b:2 c:3'::tsvector, 'a <-> b'), ts_rank_cd('a:1 b:3'::tsvector, 'a <-> b'), ts_rank_cd('a b'::tsvector, 'a & b'), ts_rank_cd('{1,1,1,1}'::float4[], 'a:1A b:2B', 'a & b'), ts_rank_cd('a:1,5 b:2,9'::tsvector, 'a & !b')",
+        &.{"0.1","0","0","1","0.1"});
+    row("SELECT ts_rank_cd('a:1,4 b:2,6 c:3'::tsvector, 'a & b', 32), ts_rank_cd('a:1,4 b:2,6 c:3'::tsvector, 'a & b', 8), ts_rank_cd('a:1,4 b:2,6 c:3'::tsvector, 'a & b', 16), ts_rank_cd('a:1,4 b:2,6 c:3'::tsvector, 'a & b', 4)",
+        &.{"0.16666667","0.06666667","0.1","0.07777778"});
+    row("SELECT ts_rank_cd('ab:1 ac:3 b:2'::tsvector, 'a:* & b'), ts_rank_cd('a:1A,3 b:2'::tsvector, 'a:A & b'), ts_rank_cd('a:1 b:2'::tsvector, 'c'), ts_rank_cd('a:1'::tsvector, '')",
+        &.{"0.2","0.18181819","0","0"});
+    // Weights: {D, C, B, A}; negative takes the default.
+    rejects("SELECT ts_rank('{0.1,0.2}'::float4[], 'a', 'a')",error.ArraySubscriptError,"array of weight is too short");
+    rejects("SELECT ts_rank('{0.1,0.2,0.4,1.5}'::float4[], 'a', 'a')",error.InvalidParameterValue,"weight out of range");
+    rejects("SELECT ts_rank('{0.1,0.2,0.4,NULL}'::float4[], 'a', 'a')",error.NullValueNotAllowed,"array of weight must not contain nulls");
+    rejects("SELECT ts_rank_cd('{{0.1,0.2},{0.4,1.0}}'::float4[], 'a', 'a')",error.ArraySubscriptError,"array of weight must be one-dimensional");
+    row("SELECT ts_rank('{-1,0.2,0.4,1.0}'::float4[], 'a:1', 'a'), ts_rank('{0,0,0,0}'::float4[], 'a:1', 'a'), ts_rank_cd('{0,0,0,0}'::float4[], 'a:1', 'a')",
+        &.{"0.06079271","0","0"});
+    row("SELECT ts_rank('{0.1,0.2,0.4,1.0,7}'::float4[], 'a:1A', 'a'), ts_rank(array[0.5,0.5,0.5,0.5], 'a:1', 'a'::tsquery, 1)",
+        &.{"0.6079271","0.30396354"});
+    // Signatures: three untyped arguments fit two forms (42725).
+    rejects("SELECT ts_rank('{0.1,0.2,0.4,1.0}', 'a', 'a')",error.AmbiguousFunction,null);
+    rejects("SELECT ts_rank_cd('{1,1,1,1}', 'a:1A b:2B', 'a & b')",error.AmbiguousFunction,null);
+    rejects("SELECT ts_rank('a:1'::tsvector, 'a', 1::int8)",error.UndefinedFunction,null);
+    row("SELECT ts_rank(NULL, 'a'), ts_rank('a'::tsvector, 'a', NULL)",&.{null,null});
+    row("SELECT ts_rank('a', 'a', 1), pg_typeof(ts_rank('a', 'a'))",&.{"0.06079271","real"});
+    // websearch_to_tsquery.
+    value("SELECT websearch_to_tsquery('english', 'The fat rats')",3615,"'fat' & 'rat'");
+    value("SELECT websearch_to_tsquery('english', '\"supernovae stars\" -crab')",3615,"'supernova' <-> 'star' & !'crab'");
+    value("SELECT websearch_to_tsquery('english', '\"sad cat\" or \"fat rat\"')",3615,"'sad' <-> 'cat' | 'fat' <-> 'rat'");
+    value("SELECT websearch_to_tsquery('english', 'signal -\"segmentation fault\"')",3615,"'signal' & !( 'segment' <-> 'fault' )");
+    value("SELECT websearch_to_tsquery('english', '\"\"\" )( dummy \\ query <->')",3615,"'dummi' <-> 'queri'");
+    row("SELECT websearch_to_tsquery('simple', 'a or b c'), websearch_to_tsquery('simple', 'a OR b or c -d'), websearch_to_tsquery('simple', 'or a or'), websearch_to_tsquery('simple', 'a or or b')",
+        &.{"'a' | 'b' & 'c'","'a' | 'b' | 'c' & !'d'","'or' & 'a' & 'or'","'a' | 'or' & 'b'"});
+    row("SELECT websearch_to_tsquery('simple', '-a'), websearch_to_tsquery('simple', '- a'), websearch_to_tsquery('simple', 'a -'), websearch_to_tsquery('simple', 'a--b'), websearch_to_tsquery('simple', 'a-b')",
+        &.{"!'a'","!'a'","'a'","'a' <-> 'b'","'a-b' <-> 'a' <-> 'b'"});
+    value("SELECT websearch_to_tsquery('simple', 'a:b c&d e|f (g) h!i')",3615,"'a' & 'b' & 'c' & 'd' & 'e' & 'f' & 'g' & 'h' & 'i'");
+    row("SELECT websearch_to_tsquery('simple', '\"a b'), websearch_to_tsquery('simple', '\"\" a'), websearch_to_tsquery('simple', 'a \"b c\" or d'), websearch_to_tsquery('english', 'the or a'), websearch_to_tsquery('english', 'cat or the')",
+        &.{"'a' <-> 'b'","'a'","'a' & 'b' <-> 'c' | 'd'","","'cat'"});
+    row("SELECT websearch_to_tsquery('simple', 'orange or'), websearch_to_tsquery('simple', 'a o r b'), websearch_to_tsquery('simple', ''), websearch_to_tsquery('simple', '  '), websearch_to_tsquery('simple', '-\"a b\" c'), websearch_to_tsquery('simple', 'a \"or\" b')",
+        &.{"'orange' & 'or'","'a' & 'o' & 'r' & 'b'","","","!( 'a' <-> 'b' ) & 'c'","'a' & 'or' & 'b'"});
+    row("SELECT websearch_to_tsquery('simple', 'foo.bar@example.com 1.5 x'), websearch_to_tsquery('english', 'cats'), websearch_to_tsquery('english', 'fat-cat \"rats ate\" -\"the cats\"')",
+        &.{"'foo.bar@example.com' & '1.5' & 'x'","'cat'","'fat-cat' <-> 'fat' <-> 'cat' & 'rat' <-> 'ate' & !'cat'"});
+    row("SELECT websearch_to_tsquery('simple', '\"a  the b\"'), websearch_to_tsquery('english', '\"a the b\"'), websearch_to_tsquery('english', '\"cat the rat\"')",
+        &.{"'a' <-> 'the' <-> 'b'","'b'","'cat' <2> 'rat'"});
+    row("SELECT websearch_to_tsquery('simple', 'a or -b'), websearch_to_tsquery('simple', '-a or b'), websearch_to_tsquery('simple', 'a or (b)'), websearch_to_tsquery('simple', 'a or\"b\"')",
+        &.{"'a' | !'b'","!'a' | 'b'","'a' | 'b'","'a' | 'b'"});
+    row("SELECT websearch_to_tsquery(NULL), websearch_to_tsquery('english', NULL)",&.{null,null});
+    rejects("SELECT websearch_to_tsquery('nope', 'a')",error.UndefinedObject,null);
+    _=run("SET default_text_search_config = 'pg_catalog.simple'");
+    value("SELECT websearch_to_tsquery('Cats AND dogs')",3615,"'cats' & 'and' & 'dogs'");
+    _=run("SET default_text_search_config = 'pg_catalog.english'");
+    value("SELECT websearch_to_tsquery('Cats AND dogs')",3615,"'cat' & 'dog'");
+    // Ranking with web-search queries.
+    const sentence="to_tsvector('english', 'The quick brown fox jumps over the lazy dog. The dog sleeps; the fox runs.')";
+    value("SELECT ts_rank_cd("++sentence++", websearch_to_tsquery('english', 'fox dog'))",700,"0.053333335");
+    value("SELECT ts_rank("++sentence++", websearch_to_tsquery('english', '\"lazy dog\" or fox'), 1)",700,"0.020501873");
+    value("SELECT ts_rank('a:1 b:2'::tsvector, 'a & b'::tsquery) = ts_rank('{0.1,0.2,0.4,1.0}', 'a:1 b:2'::tsvector, 'a & b'::tsquery)",16,"t");
+    // pg_proc rows and volatility (5007, the regconfig form, has no row:
+    // there is no regconfig type).
+    rows("SELECT oid, pronargs, prorettype, provolatile, prosrc FROM pg_proc WHERE proname IN ('ts_rank', 'ts_rank_cd', 'websearch_to_tsquery') AND oid <> 5007 ORDER BY oid",
+        &.{"3703|4|700|i|ts_rank_wttf","3704|3|700|i|ts_rank_wtt","3705|3|700|i|ts_rank_ttf","3706|2|700|i|ts_rank_tt",
+           "3707|4|700|i|ts_rankcd_wttf","3708|3|700|i|ts_rankcd_wtt","3709|3|700|i|ts_rankcd_ttf","3710|2|700|i|ts_rankcd_tt",
+           "5009|1|3615|s|websearch_to_tsquery"});
+    // A ranked search over a table.
+    setup(&.{
+        "CREATE TABLE docs (id int PRIMARY KEY, body text)",
+        "INSERT INTO docs VALUES (1, 'a fat cat sat on a mat'), (2, 'the fat rats ate the fat cats'), (3, 'a lean dog'), (4, 'cats and rats and more fat cats')",
+    });
+    rows("SELECT id, ts_rank_cd(to_tsvector('english', body), q) AS rank FROM docs, websearch_to_tsquery('english', 'fat cats') q WHERE to_tsvector('english', body) @@ q ORDER BY rank DESC, id",
+        &.{"4|0.120000005","1|0.1","2|0.1"});
+    report("fts-ranking",before);
+}
+
 pub fn main(init:std.process.Init) !void {
     hashes();
     formats();
@@ -566,6 +652,7 @@ pub fn main(init:std.process.Init) !void {
     uniquePartial();
     indexKinds();
     extensionsSection();
+    ftsRanking();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});
     try std.Io.File.stdout().writeStreamingAll(init.io,line);

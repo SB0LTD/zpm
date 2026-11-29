@@ -2670,8 +2670,48 @@ pub fn Binder(comptime config: types.Config) type {
                 .show_trgm => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
                 .show_limit => return builtinSignature(context, n, args[0..count], &[_]T{}, .float4),
                 .set_limit => return builtinSignature(context, n, args[0..count], &[_]T{.float4}, .float4),
+                // ts_rank[_cd]([float4[],] tsvector, tsquery [, int4]):
+                // three untyped arguments fit both three-argument forms.
+                .ts_rank, .ts_rank_cd => {
+                    if (count < 2 or count > 4) return error.UndefinedFunction;
+                    const weights = types.arrayType(.float4).?;
+                    const weighted_params = [_]T{ weights, .tsvector, .tsquery, .int4 };
+                    const plain_params = [_]T{ .tsvector, .tsquery, .int4 };
+                    var weighted = count == 4;
+                    if (count == 3) {
+                        const plain_fits = builtinFits(context, args[0..3], &plain_params);
+                        const weighted_fits = builtinFits(context, args[0..3], weighted_params[0..3]);
+                        if (plain_fits and weighted_fits) return error.AmbiguousFunction;
+                        weighted = weighted_fits;
+                    }
+                    const signature: []const T = if (weighted) weighted_params[0..count] else plain_params[0..count];
+                    return builtinSignature(context, n, args[0..count], signature, .float4);
+                },
+                // websearch_to_tsquery([regconfig,] text): the configuration
+                // is an untyped literal, as to_tsquery's; the one-argument
+                // form reads default_text_search_config (STABLE).
+                .websearch_to_tsquery => {
+                    if (count == 1) {
+                        n.func = .builtin_stable;
+                        return builtinSignature(context, n, args[0..1], &[_]T{.text}, .tsquery);
+                    }
+                    if (count != 2) return error.UndefinedFunction;
+                    const config_node = context.node(args[0]);
+                    if (config_node.ty != .unknown) return error.UndefinedFunction;
+                    if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+                    return builtinSignature(context, n, args[0..2], &[_]T{ .text, .text }, .tsquery);
+                },
                 _ => return error.UndefinedFunction,
             }
+        }
+
+        /// Every argument is untyped or implicitly castable to its parameter.
+        fn builtinFits(context: *const Context, args: []const u16, params: []const ast.Type) bool {
+            for (params, args) |target, arg| {
+                const ty = context.node(arg).ty;
+                if (ty != .unknown and !value.castable(ty, target, .implicit)) return false;
+            }
+            return true;
         }
 
         /// A defaulted parameter's value: 0 (int4, or float8 for
