@@ -99,8 +99,10 @@ fn arena() !void {
     try db.execute("DELETE FROM t WHERE id = 1", &result);
     try db.execute("INSERT INTO t VALUES (0, 7)", &result);
     if (db.execute("INSERT INTO t VALUES (11, 7)", &result)) |_| return error.RowCapacityIgnored else |err| try check(err == error.RowCapacity);
-    // Updates keep row identity, so scans stay in rowid order.
-    try ids(&db, &result, &.{ 10, 2, 3, 0 });
+    // Updates keep row identity; a full directory reuses the freed slot
+    // (B12 wave 7, PERF-12), as PostgreSQL reuses free space, so the new
+    // row is scanned in that slot's place.
+    try ids(&db, &result, &.{ 10, 0, 2, 3 });
     stats = db.storageStats("t").?;
     try check(stats.versions == 4 and stats.next_rowid == 6);
 }
@@ -144,8 +146,17 @@ fn staleReferences() !void {
     try check(db.resolveRowRef("t", third).? == 3);
     try db.execute("DELETE FROM t WHERE id = 1", &result);
     try check(db.resolveRowRef("t", first) == null and db.rowRef("t", 1) == null);
-    // Compaction moves rowid 3 to a new slot generation: the old ref is stale.
+    // A full directory reuses the freed slot (B12 wave 7, PERF-12): rowid 3
+    // keeps its slot and reference; the reused slot's new generation keeps
+    // the reference to rowid 1 stale.
     try db.execute("INSERT INTO t VALUES (5, 'e')", &result);
+    try check(db.resolveRowRef("t", third).? == 3 and db.resolveRowRef("t", first) == null);
+    const reused = db.rowRef("t", 5).?;
+    try check(reused.slot == first.slot and reused.generation != first.generation);
+    // With half the directory free, compaction moves rowid 3 to a new slot
+    // generation: the old ref is stale.
+    try db.execute("DELETE FROM t WHERE id = 2 OR id = 4", &result);
+    try db.execute("INSERT INTO t VALUES (6, 'f')", &result);
     try check(db.resolveRowRef("t", third) == null);
     const moved = db.rowRef("t", 3).?;
     try check(moved.slot != third.slot and db.resolveRowRef("t", moved).? == 3);
