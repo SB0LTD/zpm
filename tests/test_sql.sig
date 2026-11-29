@@ -253,9 +253,12 @@ fn capacityAndReuse() !void {
     const before = result;
     try rejects(&db, &result, "INSERT INTO items VALUES (5, 'five')", error.RowCapacity);
     try rejects(&db, &result, "UPDATE items SET name = '12345678901234567890123456789012345678901234567890123456789012345'", error.TextCapacity);
-    try rejects(&db, &result, "SELECT * FROM items WHERE id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0", error.PredicateCapacity);
     try execute(&db, &result, "SELECT * FROM items ORDER BY id");
     try check(equalResult(&before, &result));
+    // More leaf predicates than Config.predicates use general evaluation
+    // (B12 wave 7, LIM-07); they no longer raise PredicateCapacity.
+    try execute(&db, &result, "SELECT * FROM items WHERE id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0 AND id > 0");
+    try check(result.row_count == 4);
     try execute(&db, &result, "DELETE FROM items WHERE id = 2");
     try execute(&db, &result, "INSERT INTO items VALUES (5, 'five')");
     try execute(&db, &result, "SELECT id FROM items ORDER BY id");
@@ -330,7 +333,10 @@ fn parserAndSortEdges() !void {
     try check(result.row_count == 4);
     try check(result.rows[0].cells[0].integer == 2 and result.rows[1].cells[0].integer == 4);
     try check(result.rows[2].cells[0].integer == 1 and result.rows[3].cells[0].integer == 3);
-    try execute(&db, &result, "SELECT id FROM edges ORDER BY rank DESC LIMIT 18446744073709551615");
+    // The largest bigint count; past it is 22003, as PostgreSQL's
+    // "bigint out of range" (B12 wave 7: 2^64 - 1 aliased LIMIT ALL).
+    try rejects(&db, &result, "SELECT id FROM edges LIMIT 18446744073709551615", error.IntegerOverflow);
+    try execute(&db, &result, "SELECT id FROM edges ORDER BY rank DESC LIMIT 9223372036854775807");
     try check(result.row_count == 4);
     try check(result.rows[0].cells[0].integer == 1 and result.rows[1].cells[0].integer == 3);
     try check(result.rows[2].cells[0].integer == 4 and result.rows[3].cells[0].integer == 2);

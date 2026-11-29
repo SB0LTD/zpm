@@ -2453,6 +2453,8 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.checkExecutionTimeout() catch |err| {
                     self.terminal(implicit);
+                    // statement_timeout's text, not a user's cancel (RB-33).
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
                     return err;
                 };
                 // DISCARD ALL resets this connection's settings too (RESET
@@ -2800,7 +2802,9 @@ pub fn Store(comptime Raw: type) type {
                         if (self.in_transaction) if (self.tx) |slot| self.db().failScope(slot);
                     }
                 }
-                if (source.len == 0 or source.len > max_statement_bytes) return error.Syntax;
+                if (source.len == 0) return error.Syntax;
+                // A program limit, not a syntax error (54000; B12 wave 7, LIM-35).
+                if (source.len > max_statement_bytes) return self.described(error.ProgramLimitExceeded, "statement is too long: {d} bytes, maximum is {d}", .{ source.len, max_statement_bytes });
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
                     if(!self.detachedIdentity() or self.failed or !self.detachedTransactionState() or self.pending.active or self.settings.transaction_timeout_ms != 0 or
                         context.database==null or context.database.?!=&self.store.database or !same(source,context.source)) return error.InvalidParameterValue;

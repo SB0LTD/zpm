@@ -34,6 +34,7 @@ const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -896,6 +897,7 @@ pub fn Io(comptime config: types.Config) type {
         /// unquoted into it and parsed from there with the rest of it, so
         /// the recursion (at most record_depth levels) keeps no buffer.
         fn parseRecordIn(input: []const u8, oid: u32, layout: []const u8, session: *const Session, scratch: []u8, level: usize) Error!V.Cell {
+            try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
@@ -1424,6 +1426,12 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
+        noinline fn infiniteTimeFailure(session: *const Session, subtract: bool) Error {
+            const report = session.report orelse return error.DatetimeFieldOverflow;
+            _ = report.begin(error.DatetimeFieldOverflow).message("{s}", .{if (subtract) "cannot subtract infinite interval from time" else "cannot add infinite interval to time"});
+            return error.DatetimeFieldOverflow;
+        }
+
         /// int84 / int42 ...: `smallint out of range` and its kin for the
         /// client (messages lane; off the cast's own frame).
         noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
@@ -1684,7 +1692,8 @@ pub fn Io(comptime config: types.Config) type {
                     // timestamp_time / timestamptz_time: infinity is NULL.
                     .timestamp => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(value) } else @as(V.Cell, .null_value),
                     .timestamptz => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(temporal.toLocal(&session.zone, value)) } else @as(V.Cell, .null_value),
-                    .interval => |value| V.Cell{ .time = time_of_day.fromInterval(value) },
+                    // interval_time: "cannot convert infinite interval to time".
+                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else return error.DatetimeFieldOverflow,
                     .text => |*value| try parse(.time, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -1821,7 +1830,7 @@ pub fn Io(comptime config: types.Config) type {
         /// + - * / % over same-typed numeric operands (the binder casts
         /// both sides to the operator's type) and the datetime operators.
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
-            if (try timeArithmetic(op, left, right)) |cell| return cell;
+            if (try timeArithmetic(op, left, right, session)) |cell| return cell;
             if (try moneyArithmetic(op, left, right)) |cell| return cell;
             if (try lsnArithmetic(op, left, right)) |cell| return cell;
             if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
@@ -1899,7 +1908,12 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// time - time, time +- interval, time + date and the TIMETZ forms.
-        fn timeArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
+        fn timeArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, session: *const Session) Error!?V.Cell {
+            // time_pl_interval / time_mi_interval: no infinite interval
+            // (B12 wave 7, RB-32).
+            const span: ?temporal.Interval = if (right.* == .interval) right.interval else if (left.* == .interval) left.interval else null;
+            if (span) |value| if (!temporal.finiteInterval(value) and (left.* == .time or left.* == .timetz or right.* == .time or right.* == .timetz))
+                return infiniteTimeFailure(session, op == .sub);
             switch (left.*) {
                 .time => |a| switch (right.*) {
                     .time => |b| if (op == .sub) return .{ .interval = .{ .us = a - b } },
@@ -2036,13 +2050,20 @@ pub fn Io(comptime config: types.Config) type {
 
         fn atZoneResolved(cell: *const V.Cell, zone: *const temporal.Zone, session: *const Session) Error!V.Cell {
             return switch (cell.*) {
-                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(zone, value) else value },
-                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(zone, value) else value },
+                // timestamptz_zone / timestamp_zone: a finite result must be
+                // a valid timestamp (22008, B12 wave 7, RB-02).
+                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) try validShift(temporal.toLocal(zone, value)) else value },
+                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try validShift(try temporal.toUtc(zone, value)) else value },
                 // timetz_zone: the zone's offset now (transaction start).
                 .time => |value| timetzAt(.{ .us = value, .zone = try sessionZoneWest(&session.zone, session, value) }, try zoneWestNow(zone, session)),
                 .timetz => |value| timetzAt(value, try zoneWestNow(zone, session)),
                 else => error.UndefinedFunction,
             };
+        }
+
+        fn validShift(us: i64) Error!i64 {
+            if (!temporal.validTimestamp(us)) return error.DatetimeFieldOverflow;
+            return us;
         }
 
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
@@ -2083,8 +2104,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// timetz moved to the zone `west` seconds west of UTC.
         fn timetzAt(value: time_of_day.TimeTz, west: i64) Error!V.Cell {
-            // The displacement is shown as at most two hour digits.
-            if (west <= -100 * 3600 or west >= 100 * 3600) return error.DatetimeFieldOverflow;
+            // timetz_zone / timetz_izone keep any displacement (the output
+            // widens past two hour digits); it must fit the int zone field
+            // (B12 wave 7, RB-02: change-record replay accepts it too).
+            if (west < -2147483648 or west > 2147483647) return error.DatetimeFieldOverflow;
             var us = value.us + (@as(i64, value.zone) - west) * temporal.usecs_per_second;
             us = @mod(us, temporal.usecs_per_day);
             return .{ .timetz = .{ .us = us, .zone = @intCast(west) } };

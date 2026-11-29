@@ -155,9 +155,11 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
         R.NUMERIC => if (typmod >= 4) {
             const packed_value = typmod - 4;
             try out.add("numeric(");
-            try out.number(packed_value >> 16);
+            try out.number((packed_value >> 16) & 0xffff);
             try out.byte(',');
-            try out.number(packed_value & 0xffff);
+            // The scale is an 11-bit signed field (PostgreSQL 15+ negative
+            // scales; B12 wave 7, RB-25).
+            try out.number(((packed_value & 0x7ff) ^ 1024) - 1024);
             return out.byte(')');
         },
         R.VARCHAR, R.BPCHAR => if (typmod >= 4) {
@@ -368,7 +370,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
                 if (item.query != none) {
                     const sub = &self.pool.queries[item.query];
-                    rte.kind = if (sub.values != none and sub.set_op == .none and sub.count == 0) .values else .query;
+                    // A VALUES block (the parser sets `count` to its width but
+                    // no targets; B12 wave 7, RB-09).
+                    rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
                     rte.query = item.query;
                     if (item.alias == null) return error.UnsupportedStatement;
                 } else {
@@ -986,7 +990,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.query(cte.query, &scope);
             }
             if (block.set_op != .none) return self.setOperation(index, &scope);
-            if (block.values != none and block.count == 0) return self.valuesBlock(index, &scope);
+            if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
                 if (item.query != none) try self.query(item.query, parent);
             }
@@ -1650,12 +1654,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (block.offset_present) {
                 try printer.keyword(" OFFSET ", -indent_std, indent_std, 0);
-                try printer.out.number(@intCast(block.offset));
+                try countText(&printer, block.offset);
             }
             if (block.limit_present) {
                 try printer.keyword(" LIMIT ", -indent_std, indent_std, 0);
-                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try printer.out.number(@intCast(block.limit));
+                if (block.limit == 0xffffffffffffffff) try printer.add("ALL") else try countText(&printer, block.limit);
             }
+        }
+
+        /// A LIMIT / OFFSET count (the parser keeps it within bigint):
+        /// get_const_expr prints an int4 bare and an int8 as '...'::bigint.
+        fn countText(printer: *Printer, count: u64) Error!void {
+            if (count > 0x7fff_ffff_ffff_ffff) return error.InternalError;
+            if (count <= 2147483647) return printer.out.number(@intCast(count));
+            try printer.out.byte('\'');
+            try printer.out.number(@intCast(count));
+            try printer.add("'::bigint");
         }
 
         fn orderOptions(self: *const Self, printer: *Printer, key: *const Ast.OrderKey) Error!void {
@@ -1755,7 +1769,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 printer.indent += indent_std;
                 try printer.out.byte(' ');
             }
-            if (block.values != none and block.count == 0) return self.valuesText(printer, index);
+            if (block.values != none and block.set_op == .none) return self.valuesText(printer, index);
             try printer.add("SELECT");
             if (block.distinct) try printer.add(" DISTINCT");
             try self.targetList(printer, block, scope, result_names, col_names_visible);
@@ -1932,7 +1946,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     print_alias = true;
                 },
                 .values => {
+                    // A subquery that is a VALUES list: get_basic_select_query
+                    // starts it with the pretty indent's space.
                     try printer.out.byte('(');
+                    if (printer.flags.indent) try printer.out.byte(' ');
                     try self.valuesText(printer, rte.query);
                     try printer.out.byte(')');
                     print_alias = true;

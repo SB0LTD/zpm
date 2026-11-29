@@ -108,7 +108,8 @@ checked against native PostgreSQL 18.7.
 - Single-table SELECT (`B.Select.index`, chosen in the binder): leading
   key elements fixed by `= constant` or `IS NULL`, then on the next element
   a range (`<`, `<=`, `>`, `>=`, BETWEEN, `IS NOT NULL`) or an IN list (up
-  to 16 values, walked in index order, duplicates once). Bounds are
+  to 16 values walked in index order, duplicates once; longer lists walk
+  each value in list order and then drop repeated rows, B12 wave 7). Bounds are
   literals, parameters and casts, arithmetic and immutable built-in calls
   over them; the column side may be a value-preserving cast (integer
   widening, varchar/text). The whole WHERE is re-checked on every
