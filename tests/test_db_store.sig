@@ -547,6 +547,105 @@ fn parking() !void {
     try quiescent(&store);
 }
 
+// A statement parked on a row keeps its place for it (RAMSQL isolation LK9):
+// after the holder commits and before the parked statement is re-delivered,
+// a later request for that row waits behind it (NOWAIT 55P03, SKIP LOCKED
+// skips it), as PostgreSQL's waiter holds the tuple lock while it sleeps.
+// Waiters for one row run in wait order; a holder re-locks or updates in
+// place.
+fn rowWaitQueue() !void {
+    var store: Store = .{};
+    var a = Store.Connection{ .store = &store, .id = 1 };
+    var b = Store.Connection{ .store = &store, .id = 2 };
+    var c = Store.Connection{ .store = &store, .id = 3 };
+    var d = Store.Connection{ .store = &store, .id = 4 };
+    var out: DB.Result = .{};
+    try setup(&store, &c);
+
+    // LK9: B locks row 1, parks on row 2 (A's); A commits; B not re-run yet.
+    try a.beginTransaction();
+    try a.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
+    try b.beginTransaction();
+    try blocks(&b, "SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
+    try a.commitTransaction();
+    try check(b.wakeReady() and b.blocked());
+    try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT", &out);
+    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 3);
+    if (c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out)) |_| return error.RowQueueJumped else |err| try check(err == error.LockNotAvailable);
+    try c.execute("SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED", &out);
+    try check(out.row_count == 1 and out.rows[0].cells[0].integer == 3);
+    // A plain reader is not queued; a writer waits behind B.
+    try c.execute("SELECT id FROM t WHERE id = 2", &out);
+    try check(out.row_count == 1);
+    try blocks(&d, "UPDATE t SET n = 5 WHERE id = 2", &out);
+    // B runs again and keeps both rows; D now waits for B's transaction.
+    try b.execute("SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
+    try check(out.row_count == 2 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 2);
+    if (c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out)) |_| return error.RowLockLost else |err| try check(err == error.LockNotAvailable);
+    try check(d.wakeReady());
+    try blocks(&d, "UPDATE t SET n = 5 WHERE id = 2", &out);
+    try b.commitTransaction();
+    try check(d.wakeReady());
+    try d.execute("UPDATE t SET n = 5 WHERE id = 2", &out);
+    try check(out.affected_rows == 1);
+    try quiescent(&store);
+
+    // Two waiters for one row: the later one, re-delivered first, waits
+    // behind the earlier one, which then gets the row.
+    try a.beginTransaction();
+    try a.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try b.beginTransaction();
+    try blocks(&b, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try a.commitTransaction();
+    try check(b.wakeReady() and c.wakeReady());
+    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try b.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try check(out.row_count == 1);
+    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try b.commitTransaction();
+    try c.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try check(out.row_count == 1);
+    try quiescent(&store);
+
+    // A holder upgrades in place although a waiter queued for the row.
+    try b.beginTransaction();
+    try b.execute("SELECT id FROM t WHERE id = 3 FOR SHARE", &out);
+    try blocks(&c, "SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
+    try b.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
+    try check(out.row_count == 1);
+    try b.commitTransaction();
+    try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
+    try check(out.row_count == 1);
+    try quiescent(&store);
+
+    // The writer a statement waits for updates its row again in place.
+    try a.beginTransaction();
+    try a.execute("UPDATE t SET n = 1 WHERE id = 3", &out);
+    try blocks(&b, "UPDATE t SET n = n + 10 WHERE id = 3", &out);
+    try a.execute("UPDATE t SET n = 2 WHERE id = 3", &out);
+    try check(out.affected_rows == 1);
+    try a.commitTransaction();
+    try b.execute("UPDATE t SET n = n + 10 WHERE id = 3", &out);
+    try check(out.affected_rows == 1);
+    try c.execute("SELECT n FROM t WHERE id = 3", &out);
+    try check(out.rows[0].cells[0].integer == 12);
+    try quiescent(&store);
+
+    // A canceled waiter leaves the queue: the row is free again.
+    try a.beginTransaction();
+    try a.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
+    try b.beginTransaction();
+    try blocks(&b, "SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
+    try a.commitTransaction();
+    b.requestCancel();
+    if (b.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out)) |_| return error.CancelIgnored else |err| try check(err == error.QueryCanceled);
+    try b.rollbackTransaction();
+    try c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out);
+    try check(out.row_count == 1);
+    try quiescent(&store);
+}
+
 fn timers() !void {
     var store: Store = .{};
     var a = Store.Connection{ .store = &store, .id = 1 };
@@ -1053,6 +1152,7 @@ pub fn main() !void {
     try framing();
     try mutationBoundaryStore();
     try parking();
+    try rowWaitQueue();
     try timers();
     try savepoints();
     try runningControl();

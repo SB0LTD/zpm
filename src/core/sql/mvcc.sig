@@ -107,6 +107,10 @@ pub fn Mvcc(comptime config: types.Config) type {
 
         pub const TableWait = struct { table: u8, mode: locks.TableMode, seq: u64 };
 
+        /// The row a parked statement waits for (table slot, rowid, the
+        /// strength it requests) and its place in the wait order.
+        pub const RowWait = struct { table: u8, rowid: u64, mode: locks.RowMode, seq: u64 };
+
         /// A SET CONSTRAINTS name: the table OID and constraint name.
         pub const ConstraintMode = struct { oid: u32, name: V.Name, deferred: bool };
 
@@ -142,6 +146,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             waiting_for: L.Set = .{},
             /// Pending table-lock request of a parked statement (FIFO queue).
             table_wait: ?TableWait = null,
+            /// Pending row request of a parked statement (FIFO queue, like
+            /// PostgreSQL's tuple lock): valid while the statement is parked.
+            row_wait: ?RowWait = null,
             /// Sequences whose log-ahead value this transaction recorded
             /// (non-transactional: carried into the next append on abort).
             seq_dirty: Q.Set = .{},

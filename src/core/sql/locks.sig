@@ -310,7 +310,7 @@ pub fn Locks(comptime config: types.Config) type {
             self.row_free_len += 1;
         }
 
-        fn rowConflict(requested: RowMode, held: RowMode) bool {
+        pub fn rowConflict(requested: RowMode, held: RowMode) bool {
             return switch (requested) {
                 .key_share => held == .update or held == .write,
                 .share => held == .update or held == .write or held == .no_key_update,
