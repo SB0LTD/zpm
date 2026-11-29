@@ -767,7 +767,8 @@ pub fn Storage(comptime config: types.Config) type {
             /// Freed row slots below row_high (PERF-12): slot + 1 of the
             /// most recently freed, 0 when none. A free slot's `rowid`
             /// links to the next. Slots are reused only once the directory
-            /// is full, so ordinary inserts still append.
+            /// is full with fewer than 1/8 of them free (reusesFreeSlot), so
+            /// ordinary inserts still append.
             row_free: u32 = 0,
             version_high: usize = 0,
             version_used: usize = 0,
@@ -3491,9 +3492,18 @@ pub fn Storage(comptime config: types.Config) type {
             if (table.row_high < table.rows.len) return;
             if (table.row_used == table.rows.len) _ = vacuumIntervals(table, horizon, 0, table.version_high);
             if (table.row_used == table.rows.len) return error.RowCapacity;
-            // Reuse a freed slot; compact only with half the slots free (PERF-12).
-            if (table.row_free != 0 and table.row_used * 2 > table.rows.len) return;
+            if (reusesFreeSlot(table)) return;
             compact(table);
+        }
+
+        /// A full directory compacts once at least 1/8 of its slots are
+        /// free: compaction is stable (physical order and the order proofs
+        /// survive a batch delete followed by appends) and costs at most
+        /// about eight row moves per later insert. With fewer free slots it
+        /// reuses one in O(1) (PERF-12), which near-full churn needs; a reused
+        /// slot below row_high leaves the order proofs unordered.
+        fn reusesFreeSlot(table: *const Table) bool {
+            return table.row_free != 0 and (table.rows.len - table.row_used) * 8 < table.rows.len;
         }
 
         fn compact(table: *Table) void {
@@ -3548,16 +3558,13 @@ pub fn Storage(comptime config: types.Config) type {
             if (!indexRoom(table, count)) return error.IndexCapacity;
         }
 
-        /// On-demand reclamation so one new row slot fits. A full directory
-        /// reuses a freed slot (O(1), PERF-12); it compacts only when at
-        /// least half its slots are free, so compaction's O(rows) cost is
-        /// amortized over as many inserts and scans stay proportional to
-        /// the live rows.
+        /// On-demand reclamation so one new row slot fits: a full directory
+        /// compacts or reuses a freed slot (reusesFreeSlot).
         pub fn ensureRowSlot(table: *Table, horizon: u64) Error!void {
             if (table.row_high < table.rows.len) return;
             if (table.row_used == table.rows.len) _ = vacuum(table, horizon);
             if (table.row_used == table.rows.len) return error.RowCapacity;
-            if (table.row_free != 0 and table.row_used * 2 > table.rows.len) return;
+            if (reusesFreeSlot(table)) return;
             compact(table);
         }
 

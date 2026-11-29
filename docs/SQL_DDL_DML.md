@@ -102,6 +102,12 @@ checked against native PostgreSQL 18.7.
   every change.
 - Compaction moves rows to lower slots in order, so the slot tie-break
   stays valid without a rebuild.
+- A full row directory compacts once at least 1/8 of its slots are free,
+  which costs at most about eight row moves per later insert and keeps
+  physical order (and the column order proofs) across a batch delete
+  followed by appends. With fewer free slots it reuses a freed slot from a
+  free list in O(1), so near-full churn does not compact on every insert;
+  a reused slot below the high-water mark makes the order proofs unordered.
 
 ### Planner and executor
 
