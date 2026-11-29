@@ -276,7 +276,9 @@ fn secondaryIndexes() !void {
     try rejects("CREATE INDEX t_bad ON missing (g)", error.TableNotFound, names, listed);
     try rejects("DROP INDEX t_missing", error.UndefinedObject, names, listed);
     try rejects("DROP INDEX t_pkey", error.DependentObjects, names, listed);
-    try rejects("CREATE INDEX t_bad ON t USING gin (g)", error.UnsupportedStatement, names, listed);
+    // gin is a known access method since the functions lane (U-07); an
+    // integer column has no default gin operator class: 42704, as native.
+    try rejects("CREATE INDEX t_bad ON t USING gin (g)", error.UndefinedObject, names, listed);
     const noop = try replicate("CREATE INDEX IF NOT EXISTS t_ix ON t (g)");
     try check(noop.command == .create_index);
     _ = try replicate("DROP INDEX IF EXISTS t_missing");
@@ -1071,7 +1073,8 @@ fn advancedIndexes() !void {
     try rejects("CREATE INDEX bad ON a (g) INCLUDE (missing)", error.ColumnNotFound, names, listed);
     try rejects("CREATE INDEX bad ON a (g) INCLUDE (v, v)", error.DuplicateColumn, names, listed);
     try rejects("CREATE INDEX bad ON a (g) WHERE v IN (SELECT 1)", error.UnsupportedStatement, names, listed);
-    try rejects("CREATE UNIQUE INDEX bad ON a (g) WHERE v > 0", error.UnsupportedStatement, names, listed);
+    // Unique partial indexes are supported since the functions lane (U-10;
+    // contract-sql-functions covers them, with replay).
     try sameState(&[_][]const u8{ "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY indexname", "SELECT id, g, v FROM a ORDER BY id" });
     try indexAgrees(&replica, "a", "a_adv");
     // Renames reach the stored texts; a dropped column drops its indexes.

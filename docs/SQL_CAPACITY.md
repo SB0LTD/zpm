@@ -133,3 +133,27 @@ The NOTIFY queue keeps PostgreSQL's model: a bounded queue, read at each
 listener's own position. A listener that stops reading makes NOTIFY fail with
 54000 once the queue is full. PostgreSQL has the same failure, at 8 GB.
 `notify_queue` sizes it.
+
+## Session state size
+
+Every engine session (`Session.State`: one per RAMSQL connection, plus the
+Database's embedded default) holds its SQL `PREPARE` texts and settings
+inline, sized by Config:
+
+| Field | Config | Default bytes |
+|---|---|---:|
+| Shared `PREPARE` text | `prepared_text_bytes` | 65,536 |
+| Prepared statement table | `prepared_statements` (64) | about 35,800 |
+| Saved settings per savepoint level | `setting_snapshots` | about 11,000 |
+| Placeholder setting text | `setting_text_bytes` | 8,192 |
+
+That is about 125 KiB per session. Going past any of them is
+`SessionCapacity` (54000) with nothing changed.
+
+Still open: bind these per session at run time (from the server's startup
+options), as the cursor pool and write sets already are, so idle connections
+and the unused embedded default stop carrying them.
+
+Extended-protocol parameter types (up to the protocol's 65,535) live in the
+wire session's runtime-sized statement heap while Parse binds them, not in the
+Database.
