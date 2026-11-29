@@ -319,10 +319,14 @@ pub fn main(init: std.process.Init) void {
         dr.depth_func = 0b011; // less or equal
     }
     for (1..ntargets) |t| dr.targets[t] = .{ .img = &imgs[t], .blend = false };
-    dr.rect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(W), .y1 = @intCast(H) };
+    // (MF_RW/MF_RH: the draw's rectangle and viewport, inside the targets:
+    // Final Fantasy XIV's G-buffer pass drew 1904 x 1071 of 1920 x 1080)
+    const RW = @min(envNum(environ, "MF_RW", W), W);
+    const RH = @min(envNum(environ, "MF_RH", H), H);
+    dr.rect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(RW), .y1 = @intCast(RH) };
     dr.count = ntris * 3;
-    dr.center = .{ @floatFromInt(W / 2), @floatFromInt(H / 2) };
-    dr.half = .{ @floatFromInt(W / 2), @floatFromInt(H / 2) };
+    dr.center = .{ @as(f32, @floatFromInt(RW)) / 2, @as(f32, @floatFromInt(RH)) / 2 };
+    dr.half = .{ @as(f32, @floatFromInt(RW)) / 2, @as(f32, @floatFromInt(RH)) / 2 };
     dr.attrs[0] = .{ .buf = &vb, .stride = 16, .comps = 4 };
 
     out("mrtfault: {d} draws of {d} triangles, {d} targets{s}{s}{s}\n", .{ draws, ntris, ntargets, if (float3) ", target 3 RGBA32F" else "", if (rows) ", rows" else ", block linear", if (allow3d) ", the 3D engine allowed" else ", the compute raster" });

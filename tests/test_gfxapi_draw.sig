@@ -2763,6 +2763,61 @@ test "draw: 8-bit and float colour targets in one draw beside depth (a target ne
     };
 }
 
+test "draw: Direct3D's targets the fragment code never writes kept as they were (Draw.keep_unwritten): the 3D engine takes the draw, their channels off" {
+    Rtx3d.engine3d = .{};
+    Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
+    Rtx.dev.withEngine(&Rtx3d.engine3d);
+    eng_rtx.init(.{ .dev = Rtx.dev.device(), .work = &Rtx.work, .cpu_work = &cpu_work, .slabs = &rtx_slabs, .graphics = true });
+    defer eng_rtx.deinit();
+    defer eng_rtx.unloadPipeline(&mrt_pipe);
+    const e = &eng_rtx;
+    const f = struct {
+        fn w(x: f32) u32 {
+            return @bitCast(x);
+        }
+    }.w;
+    // (mrt_pipe writes outputs 0, 1 and 3; target 2 bound, never written)
+    var t0 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t0);
+    var t1 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t1);
+    var t2 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t2);
+    var t3 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&t3);
+    var zd = e.newImageSamples(W, H, .d24s8, 1) orelse return error.OutOfMemory;
+    defer e.freeImage(&zd);
+    var ab = e.newBuffer(12 * 16) orelse return error.OutOfMemory;
+    defer e.freeImage(&ab);
+    try std.testing.expect(e.promote(&t0));
+    e.fill(&t0, t0.bounds(), 0, 0);
+    e.fill(&t1, t1.bounds(), 0, 0);
+    e.fill(&t2, t2.bounds(), 0x4433_2211, 0);
+    e.fillWords(&t3, t3.bounds(), .{ f(9), f(9), f(9), f(9) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    const col = rgba(.{ 0.25, 0.5, 0.75, 1 });
+    var d = raster.Draw{ .pipe = &mrt_pipe, .color = &t0, .depth = &zd, .depth_test = true, .depth_write = true, .depth_func = 0b001, .uniforms = &col, .keep_unwritten = true };
+    d.targets[1] = .{ .img = &t1, .blend = false };
+    d.targets[2] = .{ .img = &t2, .blend = false };
+    d.targets[3] = .{ .img = &t3, .blend = false };
+    const gfx = e.stats.graphics_draws;
+    const q = fullQuad(0);
+    try featDraw(e, d, &ab, &q);
+    if (e.stats.graphics_draws != gfx + 1) {
+        for (e.said_compute) |w| if (w.len != 0) std.debug.print("keep_unwritten: on the compute kernels: {s}\n", .{w});
+        return error.WrongRasterizer;
+    }
+    var p0: [W * H * 4]u8 = undefined;
+    var p2: [W * H * 4]u8 = undefined;
+    e.read(&t0, 0, 0, W, H, &p0, W * 4, .rgba8);
+    e.read(&t2, 0, 0, W, H, &p2, W * 4, .rgba8);
+    for (0..W * H) |i| {
+        try std.testing.expectEqualSlices(u8, &.{ 64, 128, 191, 255 }, p0[i * 4 ..][0..4]);
+        // (target 2: its fill, untouched)
+        try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 0x44 }, p2[i * 4 ..][0..4]);
+    }
+}
+
 /// The RTX's compiler, but a tile kernel (gl_raster...) too big for it, as
 /// a large program's is (kir_sm120's MAX_INSTS): those draws run on the CPU.
 fn noRaster(k: *const gpu.kir.Kernel, caps: gpu.Caps, work: *gpu.Work, out: []u8) anyerror!gpu.Binary {

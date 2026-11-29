@@ -582,6 +582,13 @@ pub const Draw = struct {
     /// DrawBuffers with NONE first, a depth-only pass: `color` is then
     /// never touched and only names the draw's size).
     targets: [MAX_TARGETS]?Target = @splat(null),
+    /// A target the fragment code never writes left as it was (Direct3D:
+    /// a render target bound beside a pixel shader with no output for it
+    /// keeps its pixels, as Windows' drivers do), so the 3D engine takes
+    /// the draw with that target's channels off; else (GL) it is written
+    /// 0, by the compute kernels. Final Fantasy XIV's G-buffer passes
+    /// bind five targets and write one.
+    keep_unwritten: bool = false,
     color_off: bool = false,
     /// Multisampling (the images' `samples` > 1): the samples drawn, bit
     /// s for sample s (glSampleCoverage's, Vulkan's pSampleMask), and
@@ -2407,7 +2414,12 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         const jj = k.op2(.imin, .u32, r(jt), r(k.op2(.isub, .u32, r(n), u(1))));
         const lat = k.sel(.u32, r(listed), r(k.op3(.imad, .u32, r(jj), u(4), r(bbase))), u(0));
         const entry = k.load(.u32, memAt(b_t, 4), r(lat));
-        const tj = k.sel(.u32, r(listed), r(entry), r(jj));
+        // (a list's entry clamped below the draw's count too: the bin
+        // kernel's own compaction is the tile kernel's, and a count past
+        // what it wrote leaves a stale word in the list; its record read
+        // went 16 GiB past the scratch ring in Final Fantasy XIV's
+        // G-buffer pass, the index times the record's stride)
+        const tj = k.op2(.imin, .u32, r(k.sel(.u32, r(listed), r(entry), r(jj))), r(k.op2(.isub, .u32, r(ntri), u(1))));
         const jbase = k.op2(.shl, .u32, r(k.op2(.imul, .u32, r(tj), r(sstride))), u(2));
         const hit = k.op2(.pand, .pred, r(k.cmp(.u32, .lt, r(jt), r(n))), r(meets(&k, b_t, jbase, tx0, ty0, tx1, ty1)));
         const cut = compact(&k, sc, t, hit);
