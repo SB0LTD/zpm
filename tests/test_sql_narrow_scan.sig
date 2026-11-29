@@ -500,6 +500,39 @@ fn oracles() !void {
     try oracleS6(17, day_base + 59, day_base + 242);
     try oracleS6(200, day_base + 59, day_base + 242);
     try oracleFilter(3, 990000);
+    try oracleTopN(true);
+    try oracleTopN(false);
+}
+
+/// ORDER BY val [DESC] LIMIT 10 against a loop over the live slots (ties by
+/// slot order): the projected top-K reads val in place, 4 bytes per slot.
+fn oracleTopN(descending: bool) !void {
+    const t = table(8);
+    const val = Db.scanColumn(t, 2);
+    try exec(if (descending) "SELECT id, val FROM t_filter ORDER BY val DESC LIMIT 10" else "SELECT id, val FROM t_filter ORDER BY val LIMIT 10");
+    try check(db.workspace.query.read_stats.projected_topk_scans == 1);
+    try check(db.workspace.query.read_stats.scan_bytes == t.row_high * val.width);
+    var best: [10]usize = undefined;
+    var count: usize = 0;
+    for (0..t.scan_high) |slot| {
+        if (!live(t, slot)) continue;
+        const value = val.get(slot);
+        var at = count;
+        while (at > 0) : (at -= 1) {
+            const other = val.get(best[at - 1]);
+            if (if (descending) other >= value else other <= value) break;
+        }
+        if (at == 10) continue;
+        var move = @min(count, 9);
+        while (move > at) : (move -= 1) best[move] = best[move - 1];
+        best[at] = slot;
+        if (count < 10) count += 1;
+    }
+    try check(result.row_count == count);
+    for (best[0..count], 0..) |slot, row| {
+        const cells = result.rows[row].cells;
+        try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot) and integerOf(&cells[1]) == val.get(slot));
+    }
 }
 
 pub fn main(init: std.process.Init) !void {

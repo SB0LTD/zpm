@@ -9161,6 +9161,69 @@ pub fn Exec(comptime config: types.Config) type {
         /// cached ranks. The heap moves only slot IDs; one spare key slot is
         /// recycled on rejection/replacement. NULL placement and stable row-slot
         /// order match Sorter/StableSorter. Keep this stack frame off point reads.
+        /// A stored key that beats the heap root: strictly better, so a later
+        /// slot equal to the root never displaces it (slot order breaks ties).
+        /// Offsets order like their values; width 8 stores the raw i64.
+        inline fn topKBeats(comptime T: type, value: T, root: T, descending: bool) bool {
+            if (T == u64) {
+                const signed: i64 = @bitCast(value);
+                const worst: i64 = @bitCast(root);
+                return if (descending) signed > worst else signed < worst;
+            }
+            return if (descending) value > root else value < root;
+        }
+
+        /// The projected integer top-K over a committed, current, NOT NULL key:
+        /// the key column is read in place at its stored width, and once the
+        /// heap is full a 64-slot block keeps only the slots that beat its
+        /// root before any rank is built.
+        fn projectedTopK(comptime T: type, ctx: *E.Context, table: *const S.Table, column: S.ScanColumn, descending: bool, nulls_first: bool,
+            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats) Error!void {
+            const stored: [*]const T = @ptrCast(@alignCast(column.bytes));
+            const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
+            stats.scan_bytes += table.row_high * @sizeOf(T);
+            var root: T = 0;
+            var block: usize = 0;
+            while (block < table.row_high) : (block += 64) {
+                const block_count = @min(@as(usize, 64), table.row_high - block);
+                try ctx.session.checkpoints(block_count);
+                var live = Query.liveMask(table, block, block_count, dense);
+                if (used.* == count) {
+                    var better: u64 = 0;
+                    if (block_count == 64 and comptime builtin.zig_backend == .stage2_llvm) {
+                        // One data-parallel compare of 64 stored keys with the root.
+                        const Lane = if (T == u64) i64 else T;
+                        const keys: @Vector(64, Lane) = @bitCast(@as(@Vector(64, T), stored[block..][0..64].*));
+                        const worst: @Vector(64, Lane) = @splat(@as(Lane, @bitCast(root)));
+                        const beats: @Vector(64, bool) = if (descending) keys > worst else keys < worst;
+                        better = @bitCast(beats);
+                        if (comptime builtin.cpu.arch.endian() == .big) better = @bitReverse(better);
+                    } else for (stored[block..][0..block_count], 0..) |value, bit| {
+                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending))) << @intCast(bit);
+                    }
+                    live &= better;
+                }
+                while (live != 0) {
+                    const slot = block + @ctz(live);
+                    live &= live - 1;
+                    const value = stored[slot];
+                    const full = used.* == count;
+                    if (full and !topKBeats(T, value, root, descending)) continue;
+                    const decoded: i64 = if (T == u64) @bitCast(value) else column.base +% @as(i64, @intCast(value));
+                    var rank = @as(u64, @bitCast(decoded)) ^ 0x8000000000000000;
+                    if (descending) rank = ~rank;
+                    const candidate: u32 = if (full) spare.* else @intCast(used.*);
+                    const entry = &entries[candidate];
+                    entry.version = @intCast(slot);
+                    entry.ordinal = @intCast(slot + 1);
+                    entry.keys[0] = .{ .rank = rank, .null_rank = nulls_first };
+                    const removed = try sort_module.offerTopKSlot(indices[0..count], used, candidate, sorter);
+                    if (full) spare.* = removed;
+                    if (used.* == count) root = stored[entries[indices[0]].version];
+                }
+            }
+        }
+
         noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
             var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             var keys: [config.columns]IntegerOrder = undefined;
@@ -9178,8 +9241,19 @@ pub fn Exec(comptime config: types.Config) type {
             var spare: u32 = @intCast(count);
             const sorter: IntegerSorter = .{ .entries = &entries, .count = query.order_count, .session = ctx.session };
             const projected_values: S.ScanColumn = if (projected) S.scanColumn(table, keys[0].column) else undefined;
-            if (projected) stats.projected_topk_scans += 1;
-            rows: for (0..table.row_high) |slot| {
+            if (projected) {
+                stats.projected_topk_scans += 1;
+                const descending = keys[0].descending;
+                const nulls_first = keys[0].nulls_first;
+                switch (projected_values.width) {
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                }
+            }
+            // The projected scan ran above; the row loop serves the version path.
+            rows: for (0..if (projected) 0 else table.row_high) |slot| {
                 try ctx.session.checkpoint();
                 const full = used == count;
                 var projected_rank: u64 = undefined;
