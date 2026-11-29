@@ -4191,6 +4191,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .version => {
                     if (count != 0) return error.UndefinedFunction;
                     n.ty = .text;
+                    n.constant = false;
                 },
                 .current_schemas => {
                     try bindSignature(context, n, &.{.boolean}, types.arrayType(.name).?, true);

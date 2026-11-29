@@ -2177,6 +2177,38 @@ fn detachedTransactionDescriptions() !void {
     db.disconnect();
 }
 
+fn postgresVersionProfiles() !void {
+    for ([_]stores.PostgresVersion{ .pg16, .pg18 }) |profile_version| {
+        var store: Store = .{};
+        var db: Store.Connection = .{ .store = &store, .id = 1, .postgres_version = profile_version };
+        var session: StoreSession = .{};
+        var result: Raw.Result = .{};
+        var context: Raw.ReadContext = .{};
+        _ = try storeStartup(&session, &db, "");
+        var buffer: [Store.Connection.parameter_value_bytes]u8 = undefined;
+        try check(equal(db.parameterValue(6, &buffer), profile_version.text()));
+        for ([_][]const u8{ "SHOW server_version", "SELECT current_setting('server_version')" }) |source| {
+            _ = try storeQuery(&session, &db, source);
+            try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.text()));
+        }
+        _ = try storeQuery(&session, &db, "SHOW server_version_num");
+        try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
+        _ = try storeQuery(&session, &db, "SELECT current_setting('server_version_num')");
+        try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
+        _ = try storeQuery(&session, &db, "SELECT version()");
+        const prefix = if (profile_version == .pg16) "PostgreSQL 16.0 on " else "PostgreSQL 18.7 on ";
+        try check(std.mem.startsWith(u8, session.result.rows[0].cells[0].text.slice(), prefix));
+        context.session = db.detachedReadSession(&db.execution, null);
+        try check(context.session.postgres_version_num == profile_version.number());
+        db.read_context = &context;
+        try context.prepare(&store.database, "SELECT version()", .{ .csn = store.database.csn });
+        try db.execute("SELECT version()", &result);
+        try check(std.mem.startsWith(u8, result.rows[0].cells[0].text.slice(), prefix));
+        db.read_context = null;
+        db.disconnect();
+    }
+}
+
 fn initializedProtocolPrefixes() !void {
     var db:DB=.{};var session:Session=.{};try startup(&session,&db);
     @memset(session.heapBytes(),0xa5);
@@ -2327,6 +2359,7 @@ pub fn main(init: std.process.Init) !void {
     try initializedProtocolPrefixes();
     try detachedCandidates();
     try detachedTransactionDescriptions();
+    try postgresVersionProfiles();
     try detachedPrimaryKeys();
     try oversizedFrames();
     try roleAuthenticationContracts();

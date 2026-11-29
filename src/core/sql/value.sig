@@ -71,6 +71,8 @@ pub const Session = struct {
     regproc_numeric_output: bool = false,
     /// current_database(): the session's startup database.
     database: []const u8 = "postgres",
+    /// The frontend's explicit PostgreSQL tooling compatibility profile.
+    postgres_version_num: u32 = 180007,
     /// The implicit catalog remains visible when a PostgreSQL session
     /// installs an empty explicit schema path.
     public_schema_on_path: bool = true,

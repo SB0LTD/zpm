@@ -195,6 +195,16 @@ pub fn encodingName(value: []const u8) ?EncodingName {
 /// behaviour the engine implements (U-42).
 pub const server_version = "18.7";
 pub const server_version_num = "180007";
+/// Explicit client-tooling presentation; the SQL subset is documented by the
+/// embedding server. Keep startup, SHOW/current_setting and version() coherent.
+pub const PostgresVersion = enum {
+    pg16,
+    pg18,
+    pub fn text(self: @This()) []const u8 { return if (self == .pg16) "16.0" else server_version; }
+    pub fn numberText(self: @This()) []const u8 { return if (self == .pg16) "160000" else server_version_num; }
+    pub fn number(self: @This()) u32 { return if (self == .pg16) 160000 else 180007; }
+    pub fn major(self: @This()) u8 { return if (self == .pg16) 16 else 18; }
+};
 
 /// PostgreSQL client order, with INFO independently visible to the client.
 pub const ClientMessageLevel = enum {
@@ -1149,6 +1159,7 @@ pub fn Store(comptime Raw: type) type {
             store: *Self,
             id: u64,
             dialect: Dialect = .postgres,
+            postgres_version: PostgresVersion = .pg18,
             failed: bool = false,
             autocommit: bool = true,
             /// Transaction slot (explicit block or a parked implicit statement).
@@ -1417,7 +1428,7 @@ pub fn Store(comptime Raw: type) type {
                     2 => self.settings.dateStyle(),
                     3, 7 => "on",
                     4 => @tagName(self.settings.interval_style),
-                    6 => server_version,
+                    6 => self.postgres_version.text(),
                     8 => self.settings.timeZone(),
                     else => "",
                 };
@@ -1491,6 +1502,7 @@ pub fn Store(comptime Raw: type) type {
                 const transaction_us = if (self.in_transaction) self.transaction_us orelse statement_us else statement_us;
                 var session: Raw.SessionValues = .{.zone=self.settings.zone,.xml_document=self.settings.xml_document,.xml_binary_hex=self.settings.xml_binary_hex,.transaction_us=transaction_us,.statement_us=statement_us,
                     .clock=self.store.wall_clock,.database=if(self.database_len==0) "postgres" else self.database_name[0..self.database_len],.control=execution_control};
+                if (comptime @hasField(Raw.SessionValues, "postgres_version_num")) session.postgres_version_num = self.postgres_version.number();
                 if (comptime @hasField(Raw.SessionValues, "entropy")) session.entropy = self.store.entropy;
                 if (comptime @hasField(Raw.SessionValues, "sleep")) session.sleep = self.store.sleep;
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
@@ -1564,6 +1576,7 @@ pub fn Store(comptime Raw: type) type {
                     .mysql_last_insert_id = self.mysql_last_insert_id,
                 };
                 if (comptime keeps_value_limit) raw.session.max_value_bytes = max_value_bytes;
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "postgres_version_num")) raw.session.postgres_version_num = self.postgres_version.number();
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
@@ -2161,8 +2174,8 @@ pub fn Store(comptime Raw: type) type {
                     .default_table_access_method => "heap",
                     .default_tablespace => if (self.settings.explicit_default_tablespace) "pg_default" else "",
                     .extra_float_digits => return std.fmt.bufPrint(out, "{d}", .{self.settings.extra_float_digits}) catch unreachable,
-                    .server_version => server_version,
-                    .server_version_num => server_version_num,
+                    .server_version => self.postgres_version.text(),
+                    .server_version_num => self.postgres_version.numberText(),
                 };
                 @memcpy(out[0..value.len], value);
                 return out[0..value.len];

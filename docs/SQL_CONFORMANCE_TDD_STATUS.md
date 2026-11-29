@@ -1,5 +1,17 @@
 # SQL conformance TDD checkpoint
 
+Tooling version follow-up: PostgreSQL 16's unmodified pg_dump refuses servers
+advertising major 18. The candidate adds per-connection PG16/PG18 presentation profiles
+in the shared store, retaining PG18 as default. Startup ParameterStatus,
+SHOW/current_setting and version() must agree on both serialized and detached
+paths; version() must not fold across sessions with different profiles. This is
+a tooling compatibility profile over the documented SQL subset, not a claim of
+complete release parity. Require stock PG16/18 archives using the same binary
+with the selected explicit server option, including ACL preservation.
+The Debug PostgreSQL contract passes 17,128 assertions, including matching
+version parameters/settings/banner on ordinary and detached execution paths.
+Full product PG16/18 archive CI remains a merge requirement.
+
 Candidate follow-up, 29 November 2026: hosted dbMeter run 46257946653 passes
 all original correctness, including six complete fetch-all results through 1M
 on three engines, but only 7/16 full advantage cases. Product CI exposes

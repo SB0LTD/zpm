@@ -631,7 +631,11 @@ pub fn Eval(comptime config: types.Config) type {
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
-                .version => return textCell(catalog.version_text),
+                .version => return switch (ctx.session.postgres_version_num) {
+                    160000 => textCell(catalog.pg16_version_text),
+                    180007 => textCell(catalog.version_text),
+                    else => error.InvalidParameterValue,
+                },
                 // The first schema of the search path (ddl-dml, wave 4).
                 .current_schema => {
                     const hook = ctx.session.sequences orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
