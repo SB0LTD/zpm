@@ -17603,12 +17603,23 @@ pub fn Database(comptime config: Config) type {
             // A temporary table's copy takes the last free bank (F531).
             const temporary = self.temporaryNamespace(source.namespace);
             for (0..2) |attempt| {
+                var fallback: ?usize = null;
                 for (0..config.tables) |position| {
                     const index = if (temporary) config.tables - 1 - position else position;
-                    if (self.tables[index].live) continue;
+                    const candidate = &self.tables[index];
+                    if (candidate.live) continue;
+                    if (fallback == null) fallback = index;
+                    // The smallest free bank the copy fits (PERF-13): an
+                    // earlier, smaller bank no longer refuses the rewrite.
+                    if (candidate.rows.len < source.row_high or candidate.versions.len < source.version_high or
+                        !S.indexFits(candidate, alter.extras.index_count, source.version_used)) continue;
+                    if (destination) |best| {
+                        const chosen = &self.tables[best];
+                        if (candidate.rows.len > chosen.rows.len or (candidate.rows.len == chosen.rows.len and candidate.versions.len >= chosen.versions.len)) continue;
+                    }
                     destination = index;
-                    break;
                 }
+                if (destination == null and attempt == 1) destination = fallback;
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
@@ -19999,7 +20010,7 @@ pub fn Database(comptime config: Config) type {
         /// Null to scan: no path, a bound that cannot be evaluated, or more
         /// candidates than the workspace holds.
         noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]const u32 {
-            if (path.which == B.no_index) return null;
+            if (path.which == B.no_index and path.primary_list == ast.none) return null;
             const work = &self.workspace.query;
             if (work.ref_high <= work.ref_low) return null;
             const room = work.refs[work.ref_low..work.ref_high];

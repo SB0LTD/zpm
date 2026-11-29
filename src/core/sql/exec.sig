@@ -21,6 +21,7 @@ const xml_eval = @import("xml_eval.sig");
 const types_ext_eval = @import("types_ext_eval.sig");
 const regex_eval = @import("regex_eval.sig");
 const temporal = @import("temporal.sig");
+const join_hash = @import("join_hash.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -32,6 +33,8 @@ pub fn Exec(comptime config: types.Config) type {
     const B = binder.Binder(config);
     const Ast = ast.Ast(config);
     const Io = value_module.Io(config);
+    const JH = join_hash;
+    const JHP = join_hash.Probes(config);
     return struct {
         pub const work_rows = types.workRows(config);
         pub const work_cells = work_rows * 2 * config.columns;
@@ -54,7 +57,19 @@ pub fn Exec(comptime config: types.Config) type {
             working: List = .{},
         };
 
-        const Cache = struct { valid: bool = false, rows: List = .{} };
+        /// An uncorrelated subquery's rows for the statement, with a hashed
+        /// IN membership table over its first column (PERF-02), or the hash
+        /// memo of a correlated single-table subquery: every visible row of
+        /// its table in scan order, hashed by the correlation key.
+        const Cache = struct {
+            valid: bool = false,
+            rows: List = .{},
+            hash: enum(u8) { none, built, unusable } = .none,
+            table: JH.Table = .{},
+            has_null: bool = false,
+            memo: enum(u8) { none, built, unusable } = .none,
+            memo_keys: JH.Keys = .{},
+        };
 
         const Mark = struct { cells: usize, refs: usize };
 
@@ -112,6 +127,15 @@ pub fn Exec(comptime config: types.Config) type {
             cascade_rejected: usize = 0,
             scratch_cells: usize = 0,
             scratch_refs: usize = 0,
+            /// Hash joins (PERF-01) and their build rows; sorted fallbacks.
+            hash_joins: usize = 0,
+            hash_build_rows: usize = 0,
+            sorted_joins: usize = 0,
+            /// Hashed IN (subquery) tables and correlated subquery memos
+            /// (PERF-02) built, and memo probes answered.
+            hashed_in_lists: usize = 0,
+            memo_builds: usize = 0,
+            memo_probes: usize = 0,
         };
         pub const ReadStats = struct {
             projected_filter_scans: usize = 0,
@@ -177,7 +201,12 @@ pub fn Exec(comptime config: types.Config) type {
                 self.stream_stats = .{};
                 self.read_stats = .{};
                 for (&self.ctes) |*cte| cte.* = .{};
-                for (&self.cache) |*entry| entry.* = .{};
+                // Only the flags: the other fields are read once they say so.
+                for (&self.cache) |*entry| {
+                    entry.valid = false;
+                    entry.hash = .none;
+                    entry.memo = .none;
+                }
             }
         };
 
@@ -253,6 +282,10 @@ pub fn Exec(comptime config: types.Config) type {
             work: *Work,
             committed_only: bool = false,
             hook: E.Hook = undefined,
+            /// Correlated subqueries may keep a per-statement hash memo of
+            /// their table (PERF-02): only for a query statement, whose rows
+            /// are all computed before anything is written.
+            memo_allowed: bool = false,
 
             fn mark(self: *const Query) Mark {
                 return .{ .cells = self.work.cell_low, .refs = self.work.ref_low };
@@ -948,6 +981,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn indexedSource(table: *const S.Table, source: *const B.Source) bool {
+                if (source.index.primary_list != none) return table.primary_column != null;
                 const which = source.index.which;
                 return which != B.no_index and S.hasIndexHash(table, which) and table.indexes[which].hash == source.index.hash;
             }
@@ -958,9 +992,16 @@ pub fn Exec(comptime config: types.Config) type {
             /// filters a scan. Null when a bound cannot be evaluated.
             fn indexRows(self: *Query, source: *const B.Source, table: *const S.Table, outer: ?*const E.Context) Error!?List {
                 const path = &source.index;
-                const which: usize = path.which;
                 var ctx = self.context(outer);
                 ctx.row = null;
+                if (path.primary_list != none) {
+                    self.work.read_stats.index_scans += 1;
+                    const list: List = .{ .start = @intCast(self.work.ref_low) };
+                    const count = (try primaryListCandidates(&ctx, table, path.primary_list, self.snap, self.work.refs[self.work.ref_low..self.work.ref_high], self.session)) orelse return null;
+                    self.work.ref_low += count;
+                    return .{ .start = list.start, .count = @intCast(count) };
+                }
+                const which: usize = path.which;
                 var span: S.Span = .{};
                 const empty = evalSpan(&ctx, path, &span) catch |err| switch (err) {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
@@ -968,9 +1009,14 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 var values: [B.index_list_capacity]V.Cell = undefined;
                 var value_count: usize = 0;
+                var long_list = false;
                 if (!empty and path.list != none) {
                     value_count = listValues(&ctx, path.list, table.indexes[which].options[path.eq_count], &values) catch |err| switch (err) {
                         error.QueryCanceled, error.QueryWorkLimit => return err,
+                        error.WorkspaceCapacity => blk: {
+                            long_list = true;
+                            break :blk 0;
+                        },
                         else => return null,
                     };
                 }
@@ -982,6 +1028,31 @@ pub fn Exec(comptime config: types.Config) type {
                     key_row[table.indexes[which].keys[0]] = span.cells[0];
                     var scan = S.hashScan(table, which, &key_row);
                     while (S.hashNext(table, which, &key_row, &scan)) |version| try self.pushVisible(table, version, &list);
+                } else if (long_list) {
+                    // More distinct values than listValues sorts (LIM-29):
+                    // each value in list order, then heap order without the
+                    // duplicates equal values find.
+                    span.eq = path.eq_count + 1;
+                    var item = self.pool.nodes[path.list].b;
+                    while (item != none) : (item = self.pool.nodes[item].next) {
+                        const value = E.eval(&ctx, item) catch |err| switch (err) {
+                            error.QueryCanceled, error.QueryWorkLimit => return err,
+                            else => return null,
+                        };
+                        if (value == .null_value) continue;
+                        span.cells[path.eq_count] = value;
+                        var scan = S.indexScan(table, which, &span, false);
+                        // Repeated values can overflow before the dedupe:
+                        // the scan then decides, as without the index.
+                        while (S.scanNext(table, which, &scan)) |version| self.pushVisible(table, version, &list) catch |err| switch (err) {
+                            error.WorkspaceCapacity => return null,
+                            else => return err,
+                        };
+                    }
+                    heapOrder(table, self.work.refs[list.start..][0..list.count]);
+                    list.count = @intCast(dedupeSorted(self.work.refs[list.start..][0..list.count]));
+                    self.work.ref_low = list.start + list.count;
+                    return list;
                 } else if (path.list != none) {
                     span.eq = path.eq_count + 1;
                     for (values[0..value_count]) |*value| {
@@ -1187,13 +1258,34 @@ pub fn Exec(comptime config: types.Config) type {
                     const index_probing = source.probe == none and source.index_probe != none and stage != 0 and
                         S.hasIndexTree(&self.tables[source.table.?], source.probe_index);
                     const probing = (source.probe != none and stage != 0) or index_probing;
-                    const rows: List = if (probing) .{} else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
+                    const memo = if (stage == 0 and !probing) try self.memoRows(p, outer) else null;
+                    const rows: List = if (probing) .{} else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
                     if (tracks) {
                         matched = try self.refs(rows.count);
                         @memset(self.work.refs[matched..][0..rows.count], 0);
+                    }
+                    // Equi-joins without a usable index hash (or sort) the
+                    // inner rows once (PERF-01).
+                    if (!probing and stage != 0 and current.count >= 2 and @as(u64, current.count) * rows.count >= JH.min_pairs) hashed: {
+                        const keys = self.hashJoinKeys(p, source, stage) orelse break :hashed;
+                        const before_build = self.mark();
+                        var build = (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) orelse break :hashed;
+                        const visit: JoinVisit = .{ .p = p, .source = source, .rows = rows, .stage = stage, .last = last, .early = early, .tracks = tracks, .matched = matched, .current = current, .index = 0 };
+                        if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
+                            current = joined;
+                            continue;
+                        } else |err| {
+                            // The build's references can leave too little
+                            // room for the output the nested loop would
+                            // still fit: release them and join again, when
+                            // nothing in the statement can observe a rerun.
+                            if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                            self.release(before_build);
+                            if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
+                        }
                     }
                     var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(stage + 1) };
                     for (0..current.count) |index| {
@@ -1253,6 +1345,344 @@ pub fn Exec(comptime config: types.Config) type {
                     current = next;
                 }
                 return current;
+            }
+
+            // ---- hash joins and subquery memos (PERF-01/02) --------------
+
+            /// A hashed (or key-sorted) inner side of one join stage.
+            const JoinBuild = struct {
+                keys: JH.Keys,
+                table: JH.Table = .{},
+                /// Sorted fallback: `count` build positions at `order`,
+                /// stably ordered by key.
+                sorted: bool = false,
+                order: u32 = 0,
+                count: u32 = 0,
+            };
+
+            /// What one candidate of a join stage needs to be judged as the
+            /// nested loop judges it.
+            const JoinVisit = struct {
+                p: *const B.Plan,
+                source: *const B.Source,
+                rows: List,
+                stage: usize,
+                last: bool,
+                early: bool,
+                tracks: bool,
+                matched: u32,
+                current: Tuples,
+                index: usize,
+            };
+
+            /// Equality keys of a hash join of `source` at `stage`: from its
+            /// ON, or, in a plan with only inner joins, from WHERE (comma
+            /// joins). Null when another conjunct could fail: the nested
+            /// loop evaluates it on every pair.
+            fn hashJoinKeys(self: *const Query, p: *const B.Plan, source: *const B.Source, stage: usize) ?JH.Keys {
+                var keys: JH.Keys = .{};
+                if (source.on != none and JHP.collect(self.pool, source.on, stage, &keys)) return keys;
+                if (source.join != .inner and source.join != .cross) return null;
+                for (p.sources[0..p.source_count]) |item| if (item.join == .left or item.join == .right or item.join == .full) return null;
+                if (p.where == none or !JHP.infallible(self.pool, source.on, 0)) return null;
+                keys = .{};
+                if (JHP.collect(self.pool, p.where, stage, &keys)) return keys;
+                return null;
+            }
+
+            /// Hash of the key expressions in `ctx`, or null when one is NULL.
+            fn keyCode(ctx: *const E.Context, ids: []const u16) Error!?u64 {
+                var code = JH.seed;
+                for (ids) |id| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, id, &scratch);
+                    code = JHP.cellCode(code, cell) orelse return null;
+                }
+                return code;
+            }
+
+            /// Hashes the inner rows by their build keys. When the table
+            /// does not fit, sorts their positions by key instead (2n refs,
+            /// half released after the sort). Null when neither fits: the
+            /// nested loop runs.
+            noinline fn joinBuild(self: *Query, source: *const B.Source, ctx: *E.Context, tuple_rows: *TupleRows, stage: usize, rows: List, keys: JH.Keys) Error!?JoinBuild {
+                const n: usize = rows.count;
+                const room = self.work.ref_high - self.work.ref_low;
+                // Keep at least half the room for the stage's output; the
+                // sorted form retains only n references.
+                if (JH.Table.refsNeeded(n) <= room / 2) {
+                    const at = try self.refs(JH.Table.refsNeeded(n));
+                    const out: JoinBuild = .{ .keys = keys, .table = JH.Table.init(self.work.refs[0..], at, n), .count = rows.count };
+                    var position = n;
+                    while (position != 0) {
+                        position -= 1;
+                        try self.session.checkpoint();
+                        ctx.tuple[stage] = self.rowOf(source, self.work.refs[rows.start + position], &tuple_rows[stage]);
+                        if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                            out.table.insert(self.work.refs[0..], @intCast(position), code);
+                        } else out.table.skip(self.work.refs[0..], @intCast(position));
+                    }
+                    self.work.stream_stats.hash_joins += 1;
+                    self.work.stream_stats.hash_build_rows += n;
+                    return out;
+                }
+                if (room < 2 * n) return null;
+                const order = try self.refs(n);
+                const scratch_mark = self.mark();
+                const scratch = try self.refs(n);
+                for (0..n) |position| self.work.refs[order + position] = @intCast(position);
+                var sorter: EquiKeySorter = .{ .query = self, .source = source, .rows = rows, .keys = keys.build[0..keys.count] };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
+                self.release(scratch_mark);
+                self.work.stream_stats.sorted_joins += 1;
+                return .{ .keys = keys, .sorted = true, .order = order, .count = rows.count };
+            }
+
+            /// Orders build positions by their key columns (V.compare, the
+            /// order `=` agrees with) for the sorted join fallback.
+            const EquiKeySorter = struct {
+                query: *const Query,
+                source: *const B.Source,
+                rows: List,
+                keys: []const u16,
+                left: S.VersionRowScratch = undefined,
+                right: S.VersionRowScratch = undefined,
+
+                fn cells(self: *EquiKeySorter, position: u32, scratch: *S.VersionRowScratch) [*]const V.Cell {
+                    return self.query.rowOf(self.source, self.query.work.refs[self.rows.start + position], scratch);
+                }
+
+                pub fn order(self: *EquiKeySorter, a: u32, b: u32) Error!i8 {
+                    const left = self.cells(a, &self.left);
+                    const right = self.cells(b, &self.right);
+                    for (self.keys) |id| {
+                        const column = self.query.pool.nodes[id].column;
+                        const c = V.compare(&left[column], &right[column]);
+                        if (c != 0) return c;
+                    }
+                    return 0;
+                }
+
+                /// Build position `a`'s key against probe values.
+                fn against(self: *EquiKeySorter, a: u32, probe: []const *const V.Cell) i8 {
+                    const left = self.cells(a, &self.left);
+                    for (self.keys, probe) |id, value| {
+                        const c = V.compare(&left[self.query.pool.nodes[id].column], value);
+                        if (c != 0) return c;
+                    }
+                    return 0;
+                }
+            };
+
+            /// One hashed (or sorted) join stage: every outer tuple meets
+            /// its candidates; LEFT/FULL null-extend, RIGHT/FULL then add
+            /// the unmatched inner rows, as the nested loop does.
+            noinline fn hashStage(self: *Query, build: *const JoinBuild, base: JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows) Error!Tuples {
+                const p = base.p;
+                const stage = base.stage;
+                const outer_join = base.source.join == .left or base.source.join == .full;
+                var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(stage + 1) };
+                var visit = base;
+                for (0..base.current.count) |index| {
+                    self.setTuple(p, ctx, tuple_rows, base.current, index);
+                    visit.index = index;
+                    const any = try self.joinCandidates(build, &visit, ctx, tuple_rows, &next);
+                    if (!any and outer_join) {
+                        ctx.tuple[stage] = null;
+                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, index, absent);
+                    }
+                }
+                if (base.tracks) {
+                    for (self.handles(base.rows), 0..) |handle, position| {
+                        if (self.work.refs[base.matched + position] != 0) continue;
+                        for (0..stage) |slot| ctx.tuple[slot] = null;
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, null, handle);
+                    }
+                }
+                return next;
+            }
+
+            /// Joins the current outer tuple to the build rows whose keys
+            /// may equal its own, in inner scan order. True when any
+            /// satisfied ON (the nested loop's `any`).
+            noinline fn joinCandidates(self: *Query, build: *const JoinBuild, visit: *const JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, next: *Tuples) Error!bool {
+                var any = false;
+                const keys = build.keys.probe[0..build.keys.count];
+                if (!build.sorted) {
+                    const code = (try keyCode(ctx, keys)) orelse return false;
+                    var position = build.table.head(self.work.refs[0..], code);
+                    while (position != JH.absent) : (position = build.table.next(self.work.refs[0..], position, code)) {
+                        if (try self.joinVisit(visit, ctx, tuple_rows, next, position)) any = true;
+                    }
+                    return any;
+                }
+                // Probe keys are columns of earlier items (or an enclosing
+                // query): borrowed in place while this stage's row changes.
+                var probe: [JH.key_capacity]*const V.Cell = undefined;
+                var scratch: V.Cell = undefined;
+                for (keys, 0..) |id, k| {
+                    probe[k] = try E.evalRef(ctx, id, &scratch);
+                    if (probe[k].* == .null_value) return false;
+                }
+                var sorter: EquiKeySorter = .{ .query = self, .source = visit.source, .rows = visit.rows, .keys = build.keys.build[0..build.keys.count] };
+                var low: usize = 0;
+                var high: usize = build.count;
+                while (low < high) {
+                    try self.session.checkpoint();
+                    const middle = low + (high - low) / 2;
+                    if (sorter.against(self.work.refs[build.order + middle], probe[0..keys.len]) < 0) low = middle + 1 else high = middle;
+                }
+                while (low < build.count) : (low += 1) {
+                    const position = self.work.refs[build.order + low];
+                    if (sorter.against(position, probe[0..keys.len]) != 0) break;
+                    if (try self.joinVisit(visit, ctx, tuple_rows, next, position)) any = true;
+                }
+                return any;
+            }
+
+            /// One candidate pair, judged and emitted as the nested loop does.
+            fn joinVisit(self: *Query, visit: *const JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, next: *Tuples, position: u32) Error!bool {
+                try self.session.checkpoint();
+                const handle = self.work.refs[visit.rows.start + position];
+                ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, &tuple_rows[visit.stage]);
+                if (visit.source.on != none and (try E.truth(ctx, visit.source.on)) != true) return false;
+                if (visit.tracks) self.work.refs[visit.matched + position] = 1;
+                if (try self.joinKeep(ctx, visit.p.where, visit.stage, visit.last, visit.early)) try self.emit(next, visit.current, visit.index, handle);
+                return true;
+            }
+
+            /// Index of a plan of this statement in `plans`.
+            fn planIndexOf(self: *const Query, p: *const B.Plan) ?usize {
+                const base = @intFromPtr(&self.plans.items[0]);
+                const at = @intFromPtr(p);
+                if (at < base) return null;
+                const index = (at - base) / @sizeOf(B.Plan);
+                if (index >= self.plans.len or &self.plans.items[index] != p) return null;
+                return index;
+            }
+
+            /// The hash memo of a correlated single-table subquery (PERF-02):
+            /// built once per statement over every visible row of its table
+            /// (scan order), keyed by `column = enclosing-query column`
+            /// conjuncts of WHERE. Each run then reads only the rows whose
+            /// key hash equals the enclosing row's, in scan order; WHERE
+            /// still filters them, so the rows are the scan's (the other
+            /// conjuncts must be unable to fail). Null when the plan does not
+            /// qualify or the memo does not fit in the workspace.
+            noinline fn memoRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
+                const source = &p.sources[0];
+                const table_index = source.table orelse return null;
+                if (source.sample_method != 0 or source.lateral) return null;
+                const table = &self.tables[table_index];
+                if (indexedSource(table, source)) return null;
+                const plan_id = self.planIndexOf(p) orelse return null;
+                const cache = &self.work.cache[plan_id];
+                if (cache.memo == .unusable) return null;
+                if (cache.memo == .none) {
+                    cache.memo = .unusable;
+                    var keys: JH.Keys = .{};
+                    if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
+                    if (!try self.buildMemo(cache, source, table, keys, outer)) return null;
+                }
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                self.work.stream_stats.memo_probes += 1;
+                const code = (try keyCode(&ctx, cache.memo_keys.probe[0..cache.memo_keys.count])) orelse return list;
+                var position = cache.table.head(self.work.refs[0..], code);
+                while (position != JH.absent) : (position = cache.table.next(self.work.refs[0..], position, code)) {
+                    try self.push(&list, self.work.refs[cache.rows.start + position]);
+                }
+                return list;
+            }
+
+            /// Lists the table's visible rows and hashes them at the
+            /// persistent top of the workspace. False when they do not fit.
+            fn buildMemo(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, keys: JH.Keys, outer: ?*const E.Context) Error!bool {
+                const at = self.mark();
+                defer self.release(at);
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                var scan = S.PhysicalScan.init(table, false);
+                while (scan.next(table, table.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        self.push(&list, version) catch |err| {
+                            if (err == error.WorkspaceCapacity) return false;
+                            return err;
+                        };
+                    }
+                }
+                const n: usize = list.count;
+                const total = n + JH.Table.refsNeeded(n);
+                const work = self.work;
+                if (work.ref_high - work.ref_low < total) return false;
+                work.ref_high -= total;
+                const rows: List = .{ .start = @intCast(work.ref_high), .count = list.count };
+                @memcpy(work.refs[rows.start..][0..n], self.handles(list));
+                const hashed = JH.Table.init(work.refs[0..], work.ref_high + n, n);
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var row_scratch: S.VersionRowScratch = undefined;
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    try self.session.checkpoint();
+                    ctx.tuple[0] = self.rowOf(source, work.refs[rows.start + position], &row_scratch);
+                    if (try keyCode(&ctx, keys.build[0..keys.count])) |code| {
+                        hashed.insert(work.refs[0..], @intCast(position), code);
+                    } else hashed.skip(work.refs[0..], @intCast(position));
+                }
+                cache.rows = rows;
+                cache.table = hashed;
+                cache.memo_keys = keys;
+                cache.memo = .built;
+                self.work.stream_stats.memo_builds += 1;
+                return true;
+            }
+
+            /// `value IN (uncorrelated subquery)` through a hash table over
+            /// the cached rows' first column (PERF-02), built on first use.
+            /// True on a match, false on none; null when the table cannot
+            /// be used (small list, unhashable value or no room): the linear
+            /// scan then decides, with identical results.
+            fn hashedMembership(self: *Query, cache: *Cache, value: *const V.Cell) Error!?bool {
+                if (cache.hash == .unusable or !JHP.hashableTag(value.*)) return null;
+                const slots = self.work.refs[0..];
+                if (cache.hash == .none) {
+                    cache.hash = .unusable;
+                    const n: usize = cache.rows.count;
+                    const work = self.work;
+                    if (n < 8 or work.ref_high - work.ref_low < JH.Table.refsNeeded(n)) return null;
+                    work.ref_high -= JH.Table.refsNeeded(n);
+                    const hashed = JH.Table.init(slots, work.ref_high, n);
+                    var has_null = false;
+                    var position = n;
+                    while (position != 0) {
+                        position -= 1;
+                        try self.session.checkpoint();
+                        const candidate = &work.cells[slots[cache.rows.start + position]];
+                        if (JHP.cellCode(JH.seed, candidate)) |code| {
+                            hashed.insert(slots, @intCast(position), code);
+                        } else {
+                            hashed.skip(slots, @intCast(position));
+                            has_null = true;
+                        }
+                    }
+                    cache.table = hashed;
+                    cache.has_null = has_null;
+                    cache.hash = .built;
+                    self.work.stream_stats.hashed_in_lists += 1;
+                }
+                const code = JHP.cellCode(JH.seed, value) orelse return null;
+                var position = cache.table.head(slots, code);
+                while (position != JH.absent) : (position = cache.table.next(slots, position, code)) {
+                    try self.session.checkpoint();
+                    if (E.compareOp(.eq, value, &self.work.cells[slots[cache.rows.start + position]]) == true) return true;
+                }
+                return false;
             }
 
             // ---- general join trees (B11) ------------------------------
@@ -5321,7 +5751,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // equality lookup takes the index first.
                 const indexed = p.source_count == 1 and p.sources[0].table != null and indexedSource(&self.tables[p.sources[0].table.?], &p.sources[0]);
                 const streamable = streamEligible(p) and self.repeatable() and !self.collectingPlan(p);
-                const lookup = indexed and p.sources[0].index.eq_count != 0 and !p.sources[0].index.ranged and p.sources[0].index.list == none;
+                const lookup = indexed and ((p.sources[0].index.eq_count != 0 and !p.sources[0].index.ranged and p.sources[0].index.list == none) or p.sources[0].index.primary_list != none);
                 if (indexed and streamable and (lookup or !S.hasCompactScan(&self.tables[p.sources[0].table.?]))) {
                     const at = self.mark();
                     const stats = self.work.stream_stats;
@@ -5939,6 +6369,16 @@ pub fn Exec(comptime config: types.Config) type {
                         // All currently admitted comparison operators are
                         // strict. A NULL left operand cannot be decisive.
                         if (value == .null_value) return .null_value;
+                        // Uncorrelated `=` membership probes a hash table
+                        // (PERF-02): a match, else NULL when the list holds
+                        // a NULL, else no match, as the scan below decides.
+                        if (!p.correlated and n.op == .eq and n.input_ctype != .indeterminate) {
+                            if (try self.hashedMembership(&self.work.cache[plan_id], &value)) |found| {
+                                if (found) return .{ .boolean = !n.negated };
+                                if (self.work.cache[plan_id].has_null) return .null_value;
+                                return .{ .boolean = n.negated };
+                            }
+                        }
                         var unknown = false;
                         for (self.handles(list)) |offset| {
                             try ctx.session.checkpoint();
@@ -6073,7 +6513,7 @@ pub fn Exec(comptime config: types.Config) type {
         fn executeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
             work.reset();
             const active = work.setupValues(session);
-            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only };
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true };
             runner.hook = .{ .ptr = &runner, .run = Query.subquery };
             return runner.run(root, null);
         }
@@ -6489,6 +6929,11 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// EXPLAIN without ANALYZE: the top node of a bound index path.
         pub fn plannedOperation(query: *const B.Select) ?SelectOperation {
+            if (query.index.primary_list != none and query.table != null) {
+                if (query.limit != 0xffffffffffffffff) return .limit;
+                if (query.order_count != 0) return .sort;
+                return .primary_lookup;
+            }
             if (query.index.which == B.no_index or query.table == null) return null;
             if (query.limit != 0xffffffffffffffff) return .limit;
             if (query.order_count != 0 and !query.index.ordered) return .sort;
@@ -6592,6 +7037,44 @@ pub fn Exec(comptime config: types.Config) type {
         /// In-place heapsort of version handles by row slot (heap order, a
         /// scan's order). Each row contributes at most one visible version,
         /// so slots are distinct and stability is moot; no scratch.
+        /// The visible versions whose primary key equals a non-NULL value
+        /// of IN list `list`, in heap order without repeats (WHERE is not
+        /// applied). Null when a value cannot be evaluated or `indices`
+        /// overflows: the caller scans, as without the path.
+        fn primaryListCandidates(ctx: *E.Context, table: *const S.Table, list: u16, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session) Error!?usize {
+            if (table.primary_column == null) return null;
+            var found: usize = 0;
+            var item = ctx.pool.nodes[list].b;
+            ctx.row = null;
+            while (item != none) : (item = ctx.pool.nodes[item].next) {
+                const value = E.eval(ctx, item) catch |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit => return err,
+                    else => return null,
+                };
+                try session.checkpoint();
+                if (value == .null_value) continue;
+                const slot = S.lookupKeyAt(table, &value, snap) orelse continue;
+                const version = S.visibleAt(table, slot, snap) orelse continue;
+                if (found == indices.len) return null;
+                indices[found] = version;
+                found += 1;
+            }
+            heapOrder(table, indices[0..found]);
+            return dedupeSorted(indices[0..found]);
+        }
+
+        /// Drops adjacent repeats of a heap-ordered version list (one
+        /// visible version per row slot); returns the new length.
+        fn dedupeSorted(items: []u32) usize {
+            var kept: usize = 0;
+            for (items) |item| {
+                if (kept != 0 and items[kept - 1] == item) continue;
+                items[kept] = item;
+                kept += 1;
+            }
+            return kept;
+        }
+
         fn heapOrder(table: *const S.Table, items: []u32) void {
             if (items.len < 2) return;
             var start = items.len / 2;
@@ -6659,6 +7142,10 @@ pub fn Exec(comptime config: types.Config) type {
         /// any FROM / USING rows). Null when a bound cannot be evaluated or
         /// the candidates overflow `indices`: the caller scans instead.
         pub fn dmlCandidates(ctx: *E.Context, table: *const S.Table, path: *const B.IndexPath, snap: storage.Snapshot, indices: []u32, session: *const value_module.Session, stats: *ReadStats) Error!?usize {
+            if (path.primary_list != none) {
+                stats.index_scans += 1;
+                return primaryListCandidates(ctx, table, path.primary_list, snap, indices, session);
+            }
             if (path.which == B.no_index or !S.hasIndexHash(table, path.which) or table.indexes[path.which].hash != path.hash) return null;
             var row_scratch: S.VersionRowScratch = undefined;
             var unordered = path.*;
@@ -6684,10 +7171,15 @@ pub fn Exec(comptime config: types.Config) type {
             };
             var values: [B.index_list_capacity]V.Cell = undefined;
             var value_count: usize = 0;
+            var long_list = false;
             if (!empty and path.list != none) {
                 const option = table.indexes[path.which].options[path.eq_count];
                 value_count = listValues(ctx, path.list, option, &values) catch |err| switch (err) {
                     error.QueryCanceled, error.QueryWorkLimit => return err,
+                    error.WorkspaceCapacity => blk: {
+                        long_list = true;
+                        break :blk 0;
+                    },
                     else => return null,
                 };
             }
@@ -6695,6 +7187,30 @@ pub fn Exec(comptime config: types.Config) type {
             if (empty) return 0;
             if (path.hash) return try hashCandidates(ctx, table, row_scratch, path.which, where, snap, &span, indices, session, stats);
             var found: usize = 0;
+            if (long_list) {
+                // More distinct values than listValues sorts (LIM-29): list
+                // order, then heap order without duplicates (list paths are
+                // never ordered walks). A repeated value would judge WHERE
+                // twice on one row: only for a repeatable WHERE.
+                if (!repeatablePool(ctx.pool)) return null;
+                span.eq = path.eq_count + 1;
+                var item = ctx.pool.nodes[path.list].b;
+                while (item != none) : (item = ctx.pool.nodes[item].next) {
+                    ctx.row = null;
+                    const value = E.eval(ctx, item) catch |err| switch (err) {
+                        error.QueryCanceled, error.QueryWorkLimit => return err,
+                        else => return null,
+                    };
+                    if (value == .null_value) continue;
+                    span.cells[path.eq_count] = value;
+                    walkSpan(ctx, table, row_scratch, path, where, snap, &span, indices, &found, stop, session, stats) catch |err| switch (err) {
+                        error.WorkspaceCapacity => return null,
+                        else => return err,
+                    };
+                }
+                heapOrder(table, indices[0..found]);
+                return dedupeSorted(indices[0..found]);
+            }
             if (path.list != none) {
                 span.eq = path.eq_count + 1;
                 for (values[0..value_count]) |*value| {
@@ -6810,6 +7326,18 @@ pub fn Exec(comptime config: types.Config) type {
                 },
                 .scan => scan: {
                   if (comptime observing) observation.operation = .table_scan;
+                  if (query.index.primary_list != none) primary: {
+                    const count = (try primaryListCandidates(&ctx, table, query.index.primary_list, snap, indices, session)) orelse break :primary;
+                    stats.index_scans += 1;
+                    if (comptime observing) observation.operation = .primary_lookup;
+                    for (indices[0..count]) |version| {
+                        if (try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) {
+                            indices[found] = version;
+                            found += 1;
+                        }
+                    }
+                    break :scan;
+                  }
                   if (query.index.which != B.no_index and S.hasIndexHash(table, query.index.which) and table.indexes[query.index.which].hash == query.index.hash) {
                     if (try indexCandidates(&ctx, table, &row_scratch, query, snap, indices, locking, session, stats)) |count| {
                         if (comptime observing) observation.operation = indexOperation(&query.index);
