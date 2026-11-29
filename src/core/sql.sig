@@ -394,6 +394,26 @@ pub fn Database(comptime config: Config) type {
         /// Text I/O, casts and JSONB/NUMERIC helpers for this configuration.
         pub const Io = value_module.Io(config);
 
+        /// Caller-owned continuation for a direct base-table projection.
+        /// It owns column indices and a pinned statement snapshot, never AST,
+        /// SQL, workspace, result or borrowed row pointers.
+        pub const ResultScan = struct {
+            active: bool = false,
+            table: usize = 0,
+            oid: u32 = 0,
+            snapshot: Snapshot = .{ .csn = 0 },
+            columns: [config.columns]u16 = undefined,
+            width: usize = 0,
+            next: usize = 0,
+            high: usize = 0,
+            remaining: u64 = 0,
+            total: usize = 0,
+
+            pub fn exhausted(self: *const ResultScan) bool {
+                return self.next >= self.high or self.remaining == 0;
+            }
+        };
+
         pub const Result = struct {
             pub const ResultRow = if (types.projectionColumns(config) == config.columns) Row else struct {
                 cells: [types.projectionColumns(config)]Cell = @splat(.null_value),
@@ -1898,6 +1918,17 @@ pub fn Database(comptime config: Config) type {
                 return node.kind == .column and node.level == 0 and node.relation == 0 and node.column < count;
             }
 
+            /// A detached call cannot own a scan across transport backpressure.
+            /// The embedding must hand these plans to a transactional caller.
+            pub fn requiresResultStreaming(self: *const Context, capacity: usize) bool {
+                const prepared = self.prepared orelse return false;
+                const database = self.database orelse return false;
+                return switch (prepared) {
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, capacity),
+                    else => false,
+                };
+            }
+
             /// Binds a PostgreSQL integral PK lookup using a declared parameter
             /// type and this context's role. False means use ordinary execution.
             /// Keep the SQL buffer unchanged and the committed snapshot alive.
@@ -2651,6 +2682,7 @@ pub fn Database(comptime config: Config) type {
         /// version is built in when its values move into the heap.
         value_heap: value_store_module.Heap = .{},
         value_row: V.Row = .{},
+        result_scan_capture: ?*ResultScan = null,
 
         /// Binds out-of-line value memory (value-heap lane): `heap` holds
         /// stored text, json, jsonb and bytea values longer than
@@ -2706,7 +2738,6 @@ pub fn Database(comptime config: Config) type {
         fn literalLimit(self: *const Self) usize {
             return if (self.value_heap.enabled()) VS.maxValue(&self.value_heap) else 0;
         }
-
         /// Borrow the embedding's cluster catalogue while serving statements.
         /// The embedding keeps the provider and its rows consistent for the
         /// duration of each SQL call, including detached execution.
@@ -3581,6 +3612,7 @@ pub fn Database(comptime config: Config) type {
                 tx.lock_len = 0;
                 tx.pin = null;
                 tx.running_snap = null;
+                tx.result_scan = null;
                 tx.fresh = false;
                 tx.waiting_for = .{};
                 self.setTableWait(slot, null);
@@ -4122,6 +4154,19 @@ pub fn Database(comptime config: Config) type {
         /// subtransaction. Success merges it; a terminal error undoes it
         /// (atomicity) and leaves `result` untouched; WouldBlock keeps it
         /// open with its versions and locks (re-deliver with .resume).
+        /// Opt in to bounded direct-projection results. Ineligible statements
+        /// keep the normal executor and all of its existing errors. The caller
+        /// retains the transaction and drains/closes a returned active scan.
+        pub fn statementStreaming(self: *Self, slot: u16, source: []const u8, result: *Result, scan: *ResultScan, options: StatementOptions) Error!void {
+            if (self.result_scan_capture != null or scan.active) return error.ObjectNotInPrerequisiteState;
+            if (self.active(slot) and self.txs[slot].result_scan != null) return error.ObjectNotInPrerequisiteState;
+            scan.* = .{};
+            self.result_scan_capture = scan;
+            defer self.result_scan_capture = null;
+            errdefer self.closeResultScan(scan);
+            try self.statement(slot, source, result, options);
+        }
+
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             // Value-heap lane: a top-level statement opens a heap epoch, and
             // its result keeps no out-of-line handle afterwards.
@@ -4870,7 +4915,92 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        fn streamableSelect(tables: *const [config.tables]S.Table, pool: *const A.Pool, select: *const B.Select, capacity: usize) bool {
+            const index = select.table orelse return false;
+            const table = &tables[index];
+            if (select.where != ast.none or select.key != ast.none or select.order_count != 0 or
+                select.lock.strength != .none or select.has_nominal_types or select.limit <= capacity or
+                table.row_high <= capacity or (table.relkind != 'r' and table.relkind != 'm')) return false;
+            for (select.targets[0..select.count], select.types[0..select.count]) |id, ty| {
+                const node = &pool.nodes[id];
+                if (node.kind != .column or node.level != 0 or node.relation != 0 or node.column >= table.column_count) return false;
+                if (ty == .record or ty == .enum_value or types.elementData(ty) == .record or types.elementData(ty) == .enum_value) return false;
+            }
+            return true;
+        }
+
+        /// Fill one caller-sized batch without materializing an input list.
+        /// The caller serializes this call with mutations, releases ownership
+        /// while draining the wire, then resumes under the same snapshot.
+        pub fn nextResultScan(self: *Self, scan: *ResultScan, result: *Result, maximum: usize) Error!bool {
+            if (!scan.active or !self.active(scan.snapshot.slot)) return error.NoActiveTransaction;
+            const tx = &self.txs[scan.snapshot.slot];
+            const hold = tx.result_scan orelse return error.ObjectNotInPrerequisiteState;
+            const table = &self.tables[scan.table];
+            if (tx.epoch != scan.snapshot.epoch or hold.table != scan.table or !table.live or table.oid != scan.oid)
+                return error.ObjectNotInPrerequisiteState;
+            const count = @min(result.rows.len, maximum);
+            if (count == 0 or result.column_count != scan.width) return error.InvalidParameterValue;
+            tx.running_snap = scan.snapshot;
+            defer tx.running_snap = null;
+            self.installRole();
+            self.statementHooks(scan.snapshot.slot, scan.snapshot);
+            defer self.session.report = null;
+            result.row_count = 0;
+            result.values.used = 0;
+            result.command = .select;
+            self.outcome = .{ .command = .select, .affected = 0 };
+            var row_scratch: S.VersionRowScratch = undefined;
+            while (!scan.exhausted() and result.row_count < count) {
+                try self.session.checkpoint();
+                const version = S.visibleAt(table, scan.next, scan.snapshot) orelse {
+                    scan.next += 1;
+                    continue;
+                };
+                const row = S.borrowVersionRow(table, version, &row_scratch);
+                const values_start = result.values.used;
+                for (scan.columns[0..scan.width], 0..) |column, position| {
+                    result.copyCells(result.rows[result.row_count].cells[position..][0..1], row[column..][0..1]) catch |err| {
+                        result.values.used = values_start;
+                        // Retry this row in a fresh batch. A single row that
+                        // cannot fit remains an explicit capacity error.
+                        if (err == error.WorkspaceCapacity and result.row_count != 0) return false;
+                        return err;
+                    };
+                }
+                scan.next += 1;
+                scan.remaining -= 1;
+                scan.total += 1;
+                result.row_count += 1;
+            }
+            result.recordIdentities();
+            return scan.exhausted();
+        }
+
+        pub fn closeResultScan(self: *Self, scan: *ResultScan) void {
+            if (!scan.active) return;
+            if (self.active(scan.snapshot.slot)) {
+                const tx = &self.txs[scan.snapshot.slot];
+                if (tx.epoch == scan.snapshot.epoch) tx.result_scan = null;
+            }
+            scan.active = false;
+        }
+
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
+            if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
+                    streamableSelect(&self.tables, &self.workspace.nodes, select, output.rows.len))
+                {
+                    const table = &self.tables[select.table.?];
+                    scan.* = .{ .active = true, .table = select.table.?, .oid = table.oid,
+                        .snapshot = snap, .width = select.count, .high = table.row_high, .remaining = select.limit };
+                    for (select.targets[0..select.count], 0..) |id, index|
+                        scan.columns[index] = self.workspace.nodes.nodes[id].column;
+                    self.txs[slot].result_scan = .{ .table = scan.table, .snapshot = snap };
+                    X.writeHeader(select, output);
+                    return;
+                }
+            };
             if (self.cursor_capture) |into| if (comptime @TypeOf(output) == *Result) {
                 self.cursor_capture = null;
                 if (select.lock.strength == .none) return self.executeBoundSelect(slot, source, select, snap, Capturing(X.NoLock){ .inner = .{}, .db = self, .into = into }, output);
@@ -5504,8 +5634,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// Snapshot points of every live reader (capacity lane, B12 wave 7,
-        /// RB-13), at most five per transaction slot plus the current csn.
-        const snapshot_point_capacity = config.transactions * 5 + 1;
+        /// RB-13), at most six per transaction slot plus the current csn.
+        const snapshot_point_capacity = config.transactions * 6 + 1;
         pub const SnapshotPoints = struct {
             csns: [snapshot_point_capacity]u64 = undefined,
             len: usize = 0,
@@ -5535,6 +5665,7 @@ pub fn Database(comptime config: Config) type {
             points.len = 0;
             points.add(self.csn);
             for (&self.txs) |*tx| if (tx.active) {
+                if (tx.result_scan) |scan| points.add(scan.snapshot.csn);
                 if (tx.running_snap) |snap| points.add(snap.csn);
                 if (tx.large_objects.min_csn) |csn| points.add(csn);
                 if (tx.copy_table != null) points.add(tx.copy_snap.csn);
@@ -20604,6 +20735,10 @@ pub fn Database(comptime config: Config) type {
             // A statement suspended under a nested one may be scanning this
             // table: its row slots must not move (B11 wave 4).
             if (self.nested_depth != 0 and table.row_high >= table.rows.len and self.suspendedTable(table_index)) return error.RowCapacity;
+            if (table.row_high >= table.rows.len) for (&self.txs) |*reader| {
+                if (reader.active) if (reader.result_scan) |scan| if (scan.table == table_index)
+                    return error.RowCapacity;
+            };
             const stored = try VS.ownedRow(self, cells);
             try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);

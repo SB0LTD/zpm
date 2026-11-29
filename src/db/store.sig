@@ -1129,6 +1129,7 @@ pub fn Store(comptime Raw: type) type {
             pub const DetachedKeyView = if (@hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "cachedPrimaryKeyView")) Raw.ReadContext.PrimaryKeyView else void;
 
             pub const Result = Raw.Result;
+            const has_result_scans = @hasDecl(Raw, "ResultScan") and @hasDecl(Raw, "statementStreaming");
             pub const simple_query_batches = @hasDecl(Raw, "preflightPostgresBatch");
 
             const SimpleQueryBatch = struct {
@@ -1171,6 +1172,11 @@ pub fn Store(comptime Raw: type) type {
             pending: Pending = .{},
             cancel_requested: bool = false,
             running_statement: bool = false,
+            result_scan: if (has_result_scans) Raw.ResultScan else void = if (has_result_scans) .{} else {},
+            result_scan_requested: bool = false,
+            result_scan_implicit: bool = false,
+            result_output_active: bool = false,
+            result_scan_error: ?anyerror = null,
             execution: ExecutionControl = .{},
             execution_deadline_ns: ?i64 = null,
             transaction_deadline_ns: ?i64 = null,
@@ -1445,6 +1451,7 @@ pub fn Store(comptime Raw: type) type {
                 return &raw.session;
             }
             pub fn detachedReadEligible(self:*const Connection) bool {
+                if (self.resultStreamActive()) return false;
                 // Detached reads run as the bootstrap superuser: a session
                 // after SET ROLE keeps the serialized (privilege-checked) path.
                 if (comptime has_engine_session and @hasField(@TypeOf(self.engine_session), "listener")) {
@@ -1593,6 +1600,7 @@ pub fn Store(comptime Raw: type) type {
 
             fn endTransaction(self: *Connection, committed: bool) void {
                 self.deferred_fail_scope = false;
+                self.discardResultScan();
                 self.transaction_us = null;
                 self.transaction_deadline_ns = null;
                 self.settings = if (committed or !self.in_transaction) self.base else self.tx_start;
@@ -1615,6 +1623,7 @@ pub fn Store(comptime Raw: type) type {
             pub fn commitTransactionWith(self: *Connection, result: ?*Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 if (!self.in_transaction) return;
+                self.discardResultScan();
                 const slot = self.tx.?;
                 // COMMIT finalizes session state as well as row versions.
                 // An intervening request may have installed a different session.
@@ -1681,6 +1690,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// A codec-level error inside a block fails it like a statement error.
             pub fn failTransaction(self: *Connection) void {
+                if (self.resultStreamActive()) self.abortResultStream();
                 if (self.id == 0 or !self.in_transaction or self.failed) return;
                 // A detached read cannot touch the shared engine (PERF-05):
                 // its block's failed scope is applied on the serialized lane
@@ -1913,7 +1923,7 @@ pub fn Store(comptime Raw: type) type {
             /// A cancel request for this connection (key already verified by
             /// the caller). Running work observes it at an execution checkpoint.
             pub fn requestCancel(self: *Connection) void {
-                if (self.pending.active or self.running_statement) self.cancel_requested = true;
+                if (self.pending.active or self.running_statement or self.result_output_active) self.cancel_requested = true;
             }
 
             /// Earliest timer of a parked statement (deadlock check, lock or
@@ -2548,12 +2558,12 @@ pub fn Store(comptime Raw: type) type {
                 };
                 self.statement_commit_error = null;
                 const outcome = if (comptime has_engine_session and @hasDecl(Raw, "StatementTransactionControl"))
-                    self.db().statement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit, .implicit = implicit,
+                    self.runStatement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit, .implicit = implicit,
                         .transaction_control = if (nonatomic) Raw.StatementTransactionControl{ .context = @ptrCast(self), .end = &endStatementTransaction } else null })
                 else if (comptime has_engine_session)
-                    self.db().statement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit, .implicit = implicit })
+                    self.runStatement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit, .implicit = implicit })
                 else
-                    self.db().statement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit });
+                    self.runStatement(slot, source, result, .{ .@"resume" = resuming, .writes = writes, .hold_result = implicit });
                 outcome catch |err| {
                     if (err == error.WouldBlock) {
                         if (!resuming) {
@@ -2587,7 +2597,132 @@ pub fn Store(comptime Raw: type) type {
                         self.refreshTransactionTimeout();
                     }
                 }
+                if (self.resultStreamActive()) {
+                    self.result_scan_implicit = implicit;
+                    self.result_output_active = true;
+                    return;
+                }
                 return self.finish(slot, implicit, result);
+            }
+
+            fn runStatement(self: *Connection, slot: u16, source: []const u8, result: *Result, options: @typeInfo(@TypeOf(Raw.statement)).@"fn".param_types[4].?) !void {
+                if (comptime has_result_scans) if (self.result_scan_requested and self.read_context == null)
+                    return self.db().statementStreaming(slot, source, result, &self.result_scan, options);
+                return self.db().statement(slot, source, result, options);
+            }
+
+            pub fn resultStreamActive(self: *const Connection) bool {
+                if (comptime has_result_scans) return self.result_scan.active;
+                return false;
+            }
+
+            pub fn resultStreamEndsTransaction(self: *Connection, source: []const u8) bool {
+                if (!self.resultStreamActive()) return false;
+                const ending_command = self.db().control(source) catch return false;
+                return switch (ending_command) { .commit, .rollback => true, else => false };
+            }
+
+            fn discardResultScan(self: *Connection) void {
+                if (comptime has_result_scans) if (self.result_scan.active) self.db().closeResultScan(&self.result_scan);
+                self.result_scan_implicit = false;
+                self.result_output_active = false;
+                self.result_scan_error = null;
+            }
+
+            /// Abandon an output portal without failing an explicit block.
+            /// An unfinished autocommit SELECT still owns an implicit slot.
+            pub fn closeResultStream(self: *Connection) void {
+                if (!self.resultStreamActive()) {
+                    self.result_scan_error = null;
+                    return;
+                }
+                const implicit = self.result_scan_implicit;
+                self.discardResultScan();
+                if (implicit) self.terminal(true);
+            }
+
+            pub fn abortResultStream(self: *Connection) void {
+                if (!self.resultStreamActive()) return;
+                const implicit = self.result_scan_implicit;
+                self.discardResultScan();
+                self.terminal(implicit);
+            }
+
+            pub fn nextResultBatch(self: *Connection, result: *Result, maximum: usize) !bool {
+                if (comptime !has_result_scans) return error.UnsupportedStatement;
+                if (self.result_scan_error) |err| {
+                    self.result_scan_error = null;
+                    return err;
+                }
+                if (!self.resultStreamActive()) return error.ObjectNotInPrerequisiteState;
+                self.running_statement = true;
+                defer {
+                    self.running_statement = false;
+                    if (comptime has_control) self.store.database.session.control = null;
+                }
+                pollExecution(self) catch |err| {
+                    self.abortResultStream();
+                    return err;
+                };
+                return self.db().nextResultScan(&self.result_scan, result, maximum) catch |err| {
+                    self.abortResultStream();
+                    return err;
+                };
+            }
+
+            pub fn finishResultStream(self: *Connection, result: *Result) !void {
+                if (!self.resultStreamActive()) return error.ObjectNotInPrerequisiteState;
+                const slot = self.tx orelse return error.NoActiveTransaction;
+                const implicit = self.result_scan_implicit;
+                self.discardResultScan();
+                try self.finish(slot, implicit, result);
+            }
+
+            /// The embedding polls while the peer cannot drain output. Release
+            /// SQL resources immediately, retaining the error until buffered
+            /// complete wire frames have drained and the codec can report it.
+            pub fn pollResultStream(self: *Connection) void {
+                if (!self.resultStreamActive() or !self.result_output_active) return;
+                pollExecution(self) catch |err| {
+                    self.abortResultStream();
+                    self.result_scan_error = err;
+                };
+            }
+
+            pub fn resultStreamDeadline(self: *const Connection) ?i64 {
+                return if (self.result_output_active) self.execution_deadline_ns else null;
+            }
+
+            pub fn pauseResultStream(self: *Connection) void {
+                self.result_output_active = false;
+                self.execution_deadline_ns = null;
+                self.cancel_requested = false;
+            }
+
+            pub fn resumeResultStream(self: *Connection) !void {
+                if (self.result_scan_error) |err| {
+                    self.result_scan_error = null;
+                    return err;
+                }
+                if (!self.resultStreamActive()) return error.ObjectNotInPrerequisiteState;
+                self.result_output_active = true;
+                const statement_timeout = self.settings.statement_timeout_ms;
+                const transaction_timeout = self.settings.transaction_timeout_ms;
+                self.execution_deadline_ns = if (statement_timeout != 0 and
+                    (transaction_timeout == 0 or statement_timeout < transaction_timeout))
+                    self.monotonicNow() +| (@as(i64, statement_timeout) * 1000000) else null;
+            }
+
+            pub fn executeStreaming(self: *Connection, source: []const u8, result: *Result) !void {
+                self.result_scan_requested = true;
+                defer self.result_scan_requested = false;
+                try self.executeMode(source, result, false);
+            }
+
+            pub fn executeExtendedStreaming(self: *Connection, source: []const u8, result: *Result) !void {
+                self.result_scan_requested = true;
+                defer self.result_scan_requested = false;
+                try self.executeMode(source, result, true);
             }
 
             fn pollExecution(context: ?*anyopaque) ExecutionError!void {

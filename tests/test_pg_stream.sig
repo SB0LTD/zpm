@@ -56,6 +56,7 @@ const Io = struct {
     }
 };
 pub fn main() !void {
+    try @import("test_sql_result_stream.sig").runTests();
     const startup = "\x00\x03\x00\x00user\x00ramsql\x00database\x00ramsql\x00\x00";
     integer(startup.len + 4);
     append(startup);

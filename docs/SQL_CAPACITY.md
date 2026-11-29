@@ -1,5 +1,11 @@
 # SQL capacities: runtime write sets, snapshot intervals and fair shares
 
+The [projection result-stream candidate](SQL_RESULT_STREAMING.md) makes the
+result-row budget a batch size for eligible PostgreSQL direct projections.
+Other query shapes retain their materialized result/workspace limits. Streaming
+snapshots also join the interval-reclamation points and prevent row compaction
+until closed; they do not copy a table or allocate storage per returned row.
+
 B12 wave 7, capacity lane. Contract: `contract-sql-capacity`
 (`tests/test_sql_capacity.sig`). No change-record format changed: the lane
 uses none of its assigned operation numbers (123-124).

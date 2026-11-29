@@ -1,5 +1,19 @@
 # SQL conformance TDD checkpoint
 
+## Bounded fetch-all result candidate — 29 November 2026
+
+This candidate integrates merged main `fc47291b` with direct-projection result
+scans, transaction-held MVCC snapshot points, owned value batches and PostgreSQL
+DataRow continuations through backpressure. The original dbMeter fetch-all
+SQL/data and 4096/2048 work/result budgets remain unchanged. See
+[ownership, finite scope and gates](SQL_RESULT_STREAMING.md). Contracts run inside
+`run-contract-pg_stream` with tiny budgets, concurrent commits/reclamation,
+out-of-line values, text/binary limited portals, cancellation, timeout and
+cleanup. Fresh Debug/ReleaseSafe, JDBC, PG16/18 and hosted CI must qualify this
+combined runtime. The team's 434/434 scoreboard remains scoped to its recorded
+fixtures; it does not establish full-result streaming, universal speed or
+production readiness.
+
 ## Merged-wave integration regressions — 28 November 2026
 
 RamSQL's first wave-5/6 qualification of ZPM `4a78bff9` found two real

@@ -25,7 +25,9 @@ pub fn Server(comptime Database: type, comptime Protocol: type, comptime input_c
                     if (@hasField(@TypeOf(reply), "blocked") and reply.blocked) return error.StatementBlocked;
                     const partial = reply.consumed == 0 and reply.written != 0;
                     if (partial and !queued) {
-                        if (comptime @hasDecl(Protocol, "continuingSimpleQuery")) {
+                        if (comptime @hasDecl(Protocol, "continuingResponse")) {
+                            if (!session.continuingResponse()) return error.InvalidProtocolReply;
+                        } else if (comptime @hasDecl(Protocol, "continuingSimpleQuery")) {
                             if (!session.continuingSimpleQuery()) return error.InvalidProtocolReply;
                         } else return error.InvalidProtocolReply;
                     }

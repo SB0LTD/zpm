@@ -389,6 +389,7 @@ pub fn Session(comptime DB: type) type {
 /// and caller-owned scratch. The configured scratch is required until the
 /// connection has finished startup.
 pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool) type {
+    const has_result_streams = @hasDecl(DB, "executeStreaming") and @hasDecl(DB, "nextResultBatch") and @hasDecl(DB, "resultStreamActive");
     const T = pg_types.Types(DB.Result);
     const has_copy = @hasDecl(DB, "copyBegin");
     const inline_wide_values = @hasDecl(DB.Result, "inline_value_bytes") and DB.Result.inline_value_bytes != 0;
@@ -517,6 +518,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             format_count: usize = 0,
             row: usize = 0,
             complete: bool = false,
+            streaming: bool = false,
             result_rows: usize = 0,
             affected: usize = 0,
             rolled_back: bool = false,
@@ -730,6 +732,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn dropPortal(self: *Self, p: *Portal) void {
             if (!p.live) return;
+            if (p.streaming) {
+                if (comptime has_result_streams) {
+                    if (self.current_database) |db| db.closeResultStream()
+                    else self.close_scan_pending = true;
+                }
+                p.streaming = false;
+            }
             p.live = false;
             if (p.rows_block) |block| self.heapFree(block);
             p.rows_block = null;
@@ -803,6 +812,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Largest accepted frame (LIM-28; configureMaxMessage).
         max_message: usize = max_packet,
         result: DB.Result = .{},
+        /// Valid only during handle(); never retained between codec calls.
+        current_database: ?*DB = null,
+        close_scan_pending: bool = false,
+        row_stream_requested: bool = false,
         /// Inline-result builds: the bounded wide-value memory of `result`
         /// (DB.Result.inline_value_bytes; 54000 beyond it), bound on first
         /// use. External-result builds bind wide values with the rows.
@@ -813,6 +826,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         backend_secret: u32 = 0,
         copy: CopyState = .{},
         simple_batch: SimpleBatch = .{},
+        /// One pending frontend frame, drained in caller-sized result batches.
+        /// The frame stays buffered until completion; a limited Execute can
+        /// suspend its portal with the database snapshot still retained.
+        result_response: struct {
+            kind: enum { none, simple, batch, extended } = .none,
+            portal: usize = 0,
+            limit: u32 = 0,
+            emitted: usize = 0,
+        } = .{},
         /// Messages lane (B11 wave 6): the client's query text the running
         /// statement came from, where the statement starts in it, and the
         /// first byte from which engine positions no longer map onto it
@@ -912,6 +934,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return self.simple_batch.source_length != 0;
         }
 
+        pub fn continuingResponse(self: *const Self) bool {
+            return self.continuingSimpleQuery() or self.result_response.kind != .none;
+        }
+
         /// A completed COPY can leave SQL work runnable without socket input.
         pub fn queuedSimpleQuery(self: *const Self) bool {
             return self.simple_batch.owned and self.copy.mode == .none;
@@ -924,7 +950,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Session ownership, database immutability, private Describe support,
         /// idle autocommit state and output capacity remain caller obligations.
         fn detachedReady(self: *const Self) bool {
-            return self.startup and !self.failed and !self.continuingSimpleQuery() and self.copy.mode==.none and self.active_portal==null and
+            return self.startup and !self.failed and !self.continuingResponse() and self.copy.mode==.none and self.active_portal==null and
                 self.oversize_remaining==0 and (self.authentication==null or self.authentication.?.state==.complete);
         }
         pub fn detachedCandidate(self:*Self,input:[]const u8) ?DetachedCandidate {
@@ -1149,6 +1175,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
+            self.current_database = db;
+            defer self.current_database = null;
+            if (self.close_scan_pending) {
+                if (comptime has_result_streams) db.closeResultStream();
+                self.close_scan_pending = false;
+            }
             if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
             if (comptime inline_wide_values) {
                 if (self.result.values.bytes.len == 0) self.result.bindValueMemory(&self.wide_values);
@@ -1237,6 +1269,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         return .{ .consumed = total, .written = w.at, .close = true };
                     }
                     w.at = 0;
+                    self.abortResultResponse(db);
                     try writeNotice(db, &w);
                     try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
@@ -1250,7 +1283,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     break :blk false;
                 };
             }
-            return .{ .consumed = if (self.continuingSimpleQuery() and !self.simple_batch.owned) 0 else total, .written = w.at, .close = close };
+            return .{ .consumed = if (self.result_response.kind != .none or (self.continuingSimpleQuery() and !self.simple_batch.owned)) 0 else total, .written = w.at, .close = close };
         }
 
         fn handleStartup(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
@@ -1705,11 +1738,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// A simple Query drops the unnamed statement and portal; a
         /// suspended portal keeps its rows in the heap (RB-18).
         fn beginSimpleFrame(self: *Self, db: *DB, source: []const u8) !void {
-            _ = source;
+            const portals = self.portalSlots();
+            // Query destroys the unnamed portal. Do so before trying to spill
+            // rows: an unfinished database scan is intentionally not spilled.
+            if (portals.len != 0 and portals[0].streaming) self.dropPortal(&portals[0]);
+            if (comptime has_result_streams and @hasDecl(DB, "resultStreamEndsTransaction")) {
+                if (db.resultStreamEndsTransaction(source)) if (self.active_portal) |index|
+                    self.dropPortal(&portals[index]);
+            }
             try self.releaseResult(db);
             const statements = self.statementSlots();
             if (statements.len != 0) self.dropStatement(&statements[0]);
-            const portals = self.portalSlots();
             if (portals.len != 0) self.dropPortal(&portals[0]);
         }
 
@@ -1857,6 +1896,50 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
+        fn resultStreamActive(db: *const DB) bool {
+            if (comptime has_result_streams) return db.resultStreamActive();
+            return false;
+        }
+
+        fn abortResultResponse(self: *Self, db: *DB) void {
+            if (comptime has_result_streams) {
+                if (db.resultStreamActive()) db.abortResultStream();
+            }
+            if (self.active_portal) |index| if (self.portalSlots()[index].streaming) {
+                self.dropPortal(&self.portalSlots()[index]);
+            };
+            self.result_response = .{};
+        }
+
+        fn resultBatch(self: *Self, db: *DB, w: *Writer, formats: []const u16) !bool {
+            if (comptime !has_result_streams) return error.UnsupportedStatement;
+            const response = &self.result_response;
+            const maximum = if (response.limit == 0) self.result.rows.len else
+                @min(self.result.rows.len, response.limit - response.emitted);
+            const finished = try db.nextResultBatch(&self.result, maximum);
+            try self.rows(db, w, formats, 0, self.result.row_count);
+            response.emitted += self.result.row_count;
+            if (response.kind == .extended) self.portalSlots()[response.portal].result_rows += self.result.row_count;
+            if (finished) try db.finishResultStream(&self.result);
+            return finished;
+        }
+
+        fn extendedResultBatch(self: *Self, db: *DB, p: *Portal, w: *Writer) !void {
+            const finished = try self.resultBatch(db, w, p.formats[0..p.format_count]);
+            if (finished) {
+                p.result_rows = self.result_response.emitted;
+                try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
+                p.complete = true;
+                p.streaming = false;
+                self.active_portal = null;
+                self.result_response = .{};
+            } else if (self.result_response.limit != 0 and self.result_response.emitted == self.result_response.limit) {
+                if (comptime has_result_streams) db.pauseResultStream();
+                try w.empty('s');
+                self.result_response = .{};
+            }
+        }
+
         /// Produce one complete command's responses using the same result and
         /// output capacities as a single query. Advance only after execution;
         /// parked statements are redelivered without rerunning prior commands.
@@ -1866,23 +1949,36 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
-            try db.beginSimpleQueryStep();
-            try DB.checkSimpleQueryUtility(command_source);
+            const resuming = self.result_response.kind == .batch;
+            if (!resuming) {
+                try db.beginSimpleQueryStep();
+                try DB.checkSimpleQueryUtility(command_source);
+            }
             const copying = has_copy and word(command_source, "copy");
-            const large = if (!copying) try simpleLargeObject(db, command_source, w) else false;
+            const large = if (!copying and !resuming) try simpleLargeObject(db, command_source, w) else false;
+            var streamed: ?usize = null;
             if (copying) {
                 try self.startCopy(db, command_source, w, null, .{ .source = source, .command_start = span.start });
             } else if (!large) {
-                try self.execute(db, command_source);
-                self.discardProtocolState(null);
-                try self.simpleResult(db, w);
+                if (!resuming) {
+                    try self.executeRows(db, command_source);
+                    self.discardProtocolState(null);
+                    try self.simpleResult(db, w);
+                    if (resultStreamActive(db)) self.result_response = .{ .kind = .batch };
+                }
+                if (self.result_response.kind == .batch) {
+                    if (!try self.resultBatch(db, w, &.{})) return;
+                    streamed = self.result_response.emitted;
+                    self.result_response = .{};
+                }
             }
             self.simple_batch.position = boundaries.position;
             self.simple_batch.remaining -= 1;
             if (self.copy.mode == .in) return;
             const final = self.simple_batch.remaining == 0;
             if (final) try db.finishSimpleQueryBatch(true);
-            if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
+            if (streamed) |count| try commandFor(w, command_source, "select", count, 0, false)
+            else if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
             if (final) {
                 self.simple_batch = .{};
                 self.closeIdlePortals(db);
@@ -1897,6 +1993,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     var source = try r.string();
                     try self.validText(source);
                     try r.done();
+                    if (self.result_response.kind == .simple) {
+                        if (try self.resultBatch(db, w, &.{})) {
+                            const count = self.result_response.emitted;
+                            self.result_response = .{};
+                            try commandFor(w, source, "select", count, 0, false);
+                            try self.ready(db, w);
+                        }
+                        return false;
+                    }
                     if (comptime has_simple_batch) if (self.continuingSimpleQuery()) {
                         try self.simpleBatchStep(db, source, w);
                         return false;
@@ -1934,10 +2039,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     } else if (try simpleLargeObject(db, source, w)) {
                         try largeCompletion(w);
                     } else {
-                        try self.execute(db, source);
+                        try self.executeRows(db, source);
                         self.discardProtocolState(null);
                         try self.simpleResult(db, w);
-                        try self.command(w, source);
+                        if (resultStreamActive(db)) {
+                            self.result_response = .{ .kind = .simple };
+                            if (!try self.resultBatch(db, w, &.{})) return false;
+                            const count = self.result_response.emitted;
+                            self.result_response = .{};
+                            try commandFor(w, source, "select", count, 0, false);
+                        } else try self.command(w, source);
                     }
                     try self.ready(db, w);
                 },
@@ -2023,6 +2134,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         } else try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
                         return false;
                     }
+                    if (p.streaming) {
+                        if (self.result_response.kind == .none) {
+                            if (comptime has_result_streams) try db.resumeResultStream();
+                            self.result_response = .{ .kind = .extended, .portal = index, .limit = limit };
+                        }
+                        else if (self.result_response.kind != .extended or self.result_response.portal != index or self.result_response.limit != limit)
+                            return error.ProtocolViolation;
+                        try self.extendedResultBatch(db, p, w);
+                        return false;
+                    }
                     if (p.rows_block != null) {
                         try self.executeReleased(p, limit, w);
                         return false;
@@ -2059,6 +2180,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         p.command = self.completed();
                     }
                     if (p.format_count > 1 and p.format_count != self.result.column_count) return error.ProtocolViolation;
+                    if (resultStreamActive(db)) {
+                        p.streaming = true;
+                        self.result_response = .{ .kind = .extended, .portal = index, .limit = limit };
+                        try self.extendedResultBatch(db, p, w);
+                        return false;
+                    }
                     const first = p.row;
                     const end = if (limit == 0) self.result.row_count else @min(self.result.row_count, p.row + limit);
                     try self.rows(db, w, @as([]const u16, p.formats[0..p.format_count]), p.row, end);
@@ -2125,11 +2252,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                 }
             };
+            self.row_stream_requested = true;
+            defer self.row_stream_requested = false;
             try self.executeMode(db, self.portalSource(portal_value), true);
             self.discardProtocolState(portal_value);
         }
 
         fn execute(self: *Self, db: *DB, source: []const u8) !void {
+            return self.executeMode(db, source, false);
+        }
+
+        fn executeRows(self: *Self, db: *DB, source: []const u8) !void {
+            self.row_stream_requested = true;
+            defer self.row_stream_requested = false;
             return self.executeMode(db, source, false);
         }
 
@@ -2165,7 +2300,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
                 if (forward and @hasDecl(DB, "takeNotification")) try db.execute(source, &self.result);
             } else {
-                if (extended and @hasDecl(DB, "executeExtended")) {
+                if (comptime has_result_streams) {
+                    if (self.row_stream_requested) {
+                        if (extended) try db.executeExtendedStreaming(source, &self.result)
+                        else try db.executeStreaming(source, &self.result);
+                    } else if (extended and @hasDecl(DB, "executeExtended")) {
+                        try db.executeExtended(source, &self.result);
+                    } else try db.execute(source, &self.result);
+                } else if (extended and @hasDecl(DB, "executeExtended")) {
                     try db.executeExtended(source, &self.result);
                 } else try db.execute(source, &self.result);
                 // ROLLBACK TO closes portals created after the savepoint.
@@ -2950,6 +3092,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn releaseResult(self: *Self, db: *DB) !void {
             const active = self.active_portal orelse return;
             const p = &self.portalSlots()[active];
+            // A live database scan cannot be materialized into the protocol
+            // heap. Keep the ordinary multi-portal spill path unchanged.
+            if (p.streaming) return error.PortalBusy;
             var compacted = false;
             while (true) {
                 var out: Writer = .{ .bytes = self.heapTail() };
