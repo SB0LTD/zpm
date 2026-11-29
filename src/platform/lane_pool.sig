@@ -4,10 +4,11 @@
 //! until all of its lanes have returned.
 //!
 //! A statement asks for helpers; the pool grants only idle helpers and only
-//! while the CPU budget has room: `running` (the caller's count of statements
-//! executing now, including the requester) plus helpers already working must
-//! stay within `cpu_budget`. A saturated server therefore runs every scan on
-//! the statement's own thread, and a lone statement can use the idle CPUs.
+//! while at most half of the CPU budget is occupied by `running` (the caller's
+//! count of statements executing now, including the requester) plus helpers
+//! already working; grants then fill the rest of `cpu_budget`. A busy server
+//! therefore runs every scan on the statement's own thread, and a lone
+//! statement can use the idle CPUs.
 const std = @import("std");
 const threads = @import("worker_thread");
 
@@ -115,7 +116,11 @@ pub fn LanePool(comptime capacity: usize) type {
             if (wanted == 0 or self.count == 0) return 0;
             const running: u32 = if (self.running) |counter| @max(counter.load(.monotonic), 1) else 1;
             const working = self.busy.load(.monotonic);
-            var allowed = @min(wanted, self.cpu_budget -| (@as(usize, running) + working));
+            const occupied = @as(usize, running) + working;
+            // Statements arrive in bursts: a server already using half of its
+            // budget is about to need the rest for its own statements.
+            if (occupied * 2 > self.cpu_budget) return 0;
+            var allowed = @min(wanted, self.cpu_budget - occupied);
             var claimed: u64 = 0;
             while (allowed != 0) {
                 const idle = self.idle.load(.monotonic);

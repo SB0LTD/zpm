@@ -66,13 +66,17 @@ pub fn main(init: std.process.Init) !void {
     // A smaller request is honored exactly.
     var two: Sum = .{};
     try check(pool.run(2, &Sum.task, &two) == (if (workers.available) @as(usize, 3) else 1));
-    // Busy statements consume the CPU budget: 8 running leave none, 5 leave 3.
+    // Busy statements consume the CPU budget: 8 or 5 running (more than half
+    // of 8) leave none; 4 running leave the other 4.
     running.store(8, .release);
     var busy: Sum = .{};
     try check(pool.run(7, &Sum.task, &busy) == 1 and busy.total.load(.acquire) == busy.expected());
     running.store(5, .release);
+    var half: Sum = .{};
+    try check(pool.run(7, &Sum.task, &half) == 1 and half.total.load(.acquire) == half.expected());
+    running.store(4, .release);
     var some: Sum = .{};
-    try check(pool.run(7, &Sum.task, &some) == (if (workers.available) @as(usize, 4) else 1));
+    try check(pool.run(7, &Sum.task, &some) == (if (workers.available) @as(usize, 5) else 1));
     running.store(1, .release);
     // Concurrent requesters share the helpers; no lane is lost or duplicated.
     if (workers.available) {

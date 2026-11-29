@@ -184,7 +184,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// Rows one lane claims at a time, and the rows a lane must have
         /// before a scan asks for it.
         pub const lane_chunk_rows: usize = 16384;
-        pub const lane_min_rows: usize = 2 * lane_chunk_rows;
+        pub const lane_min_rows: usize = 4 * lane_chunk_rows;
 
         /// Runs a chunked scan of slots [0, rows) on lane 0 plus up to
         /// `helpers` granted lanes. K supplies `begin(lane)`, preparing a
