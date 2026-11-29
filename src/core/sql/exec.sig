@@ -11142,7 +11142,12 @@ pub fn Exec(comptime config: types.Config) type {
                   if (stored_reverse) |reverse| {
                     var unordered = query.*;
                     unordered.order_count = 0;
-                    if (try projectedFilterScan(&ctx, table, &unordered, snap, indices, committed_only, false, stats)) |count| {
+                    // Integration: the scan lane's filter scan takes the lane hook, its
+                    // chunk scratch and the slot-projection flag. Lanes restore the
+                    // physical order this branch relies on; an ordered statement never
+                    // projects by slot (as use_slots below requires order_count == 0).
+                    const lane_scratch: []u32 = if (config.external_workspace) work.refs[index_capacity..@max(index_capacity, work.refs.len -| (work.top_refs + work.pinned_refs))] else &.{};
+                    if (try projectedFilterScan(&ctx, table, &unordered, snap, indices, committed_only, false, stats, work.lanes, lane_scratch, false)) |count| {
                         if (comptime observing) observation.operation = .compact_filter;
                         found = count;
                         if (reverse) reverseRun(indices[0..found]);
