@@ -182,6 +182,15 @@ fn stackDepth() !void {
         try thread.join();
         try same(worker_outcome[0..worker_outcome_len], "StackDepthExceeded");
         try rows("SELECT walk(5)", "X");
+        // RB-27: one statement at the deepest nesting the Config allows (62
+        // nested calls) on the reactor stack: it runs, or (with frames too
+        // large for the stack) fails with 54001; it never overflows.
+        var deep: workers.Thread = .{};
+        try deep.start(deepStatementOnWorker, null);
+        try deep.join();
+        const outcome = worker_outcome[0..worker_outcome_len];
+        std.debug.print("RB-27: 62 nested calls on a {d} KiB worker stack: {s}\n", .{ workers.stack_bytes / 1024, outcome });
+        try check(std.mem.eql(u8, outcome, "1") or std.mem.eql(u8, outcome, "StackDepthExceeded"));
     }
     // A statement-level nest of built-ins inside nested routine calls.
     try run("CREATE FUNCTION nest(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF n <= 0 THEN RETURN 0; END IF; " ++
@@ -194,6 +203,12 @@ var worker_outcome: [64]u8 = undefined;
 var worker_outcome_len: usize = 0;
 
 var worker_result: DB.Result = .{};
+
+fn deepStatementOnWorker(_: ?*anyopaque) void {
+    const name: []const u8 = if (db.execute("SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))", &worker_result)) |_| "1" else |err| @errorName(err);
+    @memcpy(worker_outcome[0..name.len], name);
+    worker_outcome_len = name.len;
+}
 
 fn deepOnWorker(_: ?*anyopaque) void {
     const name: []const u8 = if (db.execute("SELECT walk(63)", &worker_result)) |_| "accepted" else |err| @errorName(err);
@@ -265,8 +280,12 @@ fn singleEvaluation() !void {
     try expect("SELECT lo_unlink(500001), lo_unlink(500002)", "1|1");
     try expect("SELECT a, pg_advisory_lock(a) FROM two", "1|;2|");
     try expect("SELECT pg_advisory_unlock(1), pg_advisory_unlock(1), pg_advisory_unlock(2), pg_advisory_unlock(2)", "t|f|t|f");
-    // An error in a later row fails the statement (no publish-time UB).
+    // An error in a later row fails the statement (no publish-time UB) and
+    // leaves the caller's result untouched.
     try rejects("SELECT a, 1 / (a - 2) FROM two", "DivisionByZero");
+    try expect("SELECT 4242", "4242");
+    if (db.execute("SELECT a, 1 / (a - 2) FROM two", &result_storage)) |_| try check(false) else |err| try check(err == error.DivisionByZero);
+    try check(result_storage.row_count == 1 and result_storage.column_count == 1 and result_storage.rows[0].cells[0].integer == 4242);
 }
 
 // ---- RB-04: sequence CACHE ---------------------------------------------------
@@ -391,6 +410,9 @@ fn limits() !void {
     try run("SET search_path = s1, s2, s3, s4, s5, s6, s7, s8, s9, s10");
     try expect("SELECT x FROM deep", "42");
     try run("RESET search_path");
+    // LIM-41: an XPath union's node set is merge-sorted into document order.
+    try expect("SELECT xpath('//c | //b | //a', '<r><a i=\"1\"/><b i=\"2\"/><c i=\"3\"/><a i=\"4\"/><b i=\"5\"/><c i=\"6\"/></r>')",
+        "{\"<a i=\\\"1\\\"/>\",\"<b i=\\\"2\\\"/>\",\"<c i=\\\"3\\\"/>\",\"<a i=\\\"4\\\"/>\",\"<b i=\\\"5\\\"/>\",\"<c i=\\\"6\\\"/>\"}");
 }
 
 // ---- RB-20, RB-25, RB-33, RB-34, RB-35 -----------------------------------------
@@ -479,6 +501,49 @@ fn valueInputs() !void {
     var good = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x0f };
     const len = try Wire.literal(&good, 1700, 1, &out);
     try same(out[0..len], "'9999'::numeric");
+}
+
+/// RB-32: PostgreSQL 17 infinite intervals, as PostgreSQL 18.7.
+fn infiniteIntervals() !void {
+    reset();
+    try rows("SELECT 'infinity'::interval, '-infinity'::interval, '+infinity'::interval, ' Infinity '::interval", "infinity|-infinity|infinity|infinity");
+    try rejects("SELECT 'infinity 1 day'::interval", "InvalidDatetimeFormat");
+    try rows("SELECT '2147483647 months 2147483647 days 2562047788:00:54.775807'::interval", "infinity");
+    try rows("SELECT -('infinity'::interval), -('-infinity'::interval)", "-infinity|infinity");
+    try rows("SELECT 'infinity'::interval + '1 day', '1 day' + '-infinity'::interval, 'infinity'::interval - '-infinity'::interval", "infinity|-infinity|infinity");
+    try rejects("SELECT 'infinity'::interval + '-infinity'::interval", "DatetimeFieldOverflow");
+    try rejects("SELECT 'infinity'::interval - 'infinity'::interval", "DatetimeFieldOverflow");
+    try rows("SELECT timestamp '2020-01-01' + 'infinity'::interval, timestamp '2020-01-01' - 'infinity'::interval, 'infinity'::timestamp + 'infinity'::interval", "infinity|-infinity|infinity");
+    try rejects("SELECT 'infinity'::timestamp - 'infinity'::interval", "DatetimeFieldOverflow");
+    try rows("SELECT 'infinity'::timestamp - timestamp '2020-01-01', timestamp '2020-01-01' - 'infinity'::timestamp, '-infinity'::timestamp - timestamp '2020-01-01'", "infinity|-infinity|-infinity");
+    try rejects("SELECT 'infinity'::timestamp - 'infinity'::timestamp", "DatetimeFieldOverflow");
+    try rows("SELECT timestamptz '2020-01-01 00:00+00' + 'infinity'::interval, date '2020-01-01' + 'infinity'::interval, date '2020-01-01' - 'infinity'::interval", "infinity|infinity|-infinity");
+    try rejects("SELECT time '10:00' + 'infinity'::interval", "DatetimeFieldOverflow");
+    try same(field(error.DatetimeFieldOverflow, .message), "cannot add infinite interval to time");
+    try rejects("SELECT timetz '10:00+00' - 'infinity'::interval", "DatetimeFieldOverflow");
+    try same(field(error.DatetimeFieldOverflow, .message), "cannot subtract infinite interval from time");
+    try rows("SELECT 'infinity'::interval * 2, 'infinity'::interval * -0.5, 'infinity'::interval / 3, '-infinity'::interval / -3, '1 day'::interval / 'infinity'::float8", "infinity|-infinity|infinity|infinity|00:00:00");
+    try rejects("SELECT 'infinity'::interval * 0", "DatetimeFieldOverflow");
+    try rows("SELECT '1 day'::interval * 'infinity'::float8, '-1 day'::interval * 'infinity'::float8", "infinity|-infinity");
+    try rejects("SELECT '0'::interval * 'infinity'::float8", "DatetimeFieldOverflow");
+    try rejects("SELECT 'infinity'::interval / 'infinity'::float8", "DatetimeFieldOverflow");
+    try rows("SELECT 'infinity'::interval > '1000000 years'::interval, '-infinity'::interval < '-1000000 years', 'infinity'::interval = 'infinity'::interval", "t|t|t");
+    try rows("SELECT isfinite('infinity'::interval), isfinite('1 day'::interval)", "f|t");
+    try rows("SELECT justify_hours('infinity'::interval), justify_days('-infinity'::interval), justify_interval('infinity'::interval)", "infinity|-infinity|infinity");
+    try rows("SELECT extract(epoch from 'infinity'::interval), extract(hour from '-infinity'::interval), extract(year from 'infinity'::interval), extract(minute from 'infinity'::interval)", "Infinity|-Infinity|Infinity|NULL");
+    try rows("SELECT date_part('day', 'infinity'::interval), date_part('second', 'infinity'::interval)", "Infinity|NULL");
+    try rows("SELECT date_trunc('hour', 'infinity'::interval), date_trunc('year', '-infinity'::interval)", "infinity|-infinity");
+    try rows("SELECT sum(x), avg(x), max(x), min(x) FROM (VALUES ('1 day'::interval), ('infinity')) v(x)", "infinity|infinity|infinity|1 day");
+    try rejects("SELECT sum(x) FROM (VALUES ('-infinity'::interval), ('infinity')) v(x)", "DatetimeFieldOverflow");
+    try rejects("SELECT avg(x) FROM (VALUES ('-infinity'::interval), ('infinity')) v(x)", "DatetimeFieldOverflow");
+    try rows("SELECT age('infinity'::timestamp, timestamp '2020-01-01')", "infinity");
+    try rejects("SELECT 'infinity'::interval::time", "DatetimeFieldOverflow");
+    try rows("SELECT interval 'infinity' hour to minute, 'infinity'::interval(2)", "infinity|infinity");
+    // Stored and replayed as the sentinel fields.
+    try run("CREATE TABLE iv (id int PRIMARY KEY, a interval)");
+    try run("INSERT INTO iv VALUES (1, 'infinity'), (2, '-infinity'), (3, '1 day')");
+    try sameState(&.{"SELECT id, a, isfinite(a) FROM iv ORDER BY a"});
+    try rows("SELECT id FROM iv ORDER BY a", "2;3;1");
 }
 
 /// RB-26: checkWellFormedRecursion (42P19), as PostgreSQL 18.7.
@@ -586,6 +651,7 @@ pub fn main() !void {
     try undefinedBehaviour();
     try recursion();
     try valueInputs();
+    try infiniteIntervals();
     try catalogWidths();
     std.debug.print("contract-sql-safety: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

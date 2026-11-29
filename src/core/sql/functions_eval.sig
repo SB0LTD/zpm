@@ -729,6 +729,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .isfinite => return .{ .boolean = switch (cells[0]) {
                     .date => |days| temporal.finiteDate(days),
                     .timestamp, .timestamptz => |us| temporal.finiteTimestamp(us),
+                    .interval => |span| temporal.finiteInterval(span),
                     else => true,
                 } },
                 else => unreachable,
@@ -744,7 +745,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .null_value => .null_value,
                 .timestamp => |us| .{ .timestamp = try temporal.timestampPlus(us, duration) },
                 .timestamptz => |us| .{ .timestamptz = try temporal.timestamptzPlus(us, duration, &ctx.session.zone) },
-                .time => |us| .{ .time = time_of_day.plus(us, duration, false) },
+                .time => |us| if (temporal.finiteInterval(duration)) V.Cell{ .time = time_of_day.plus(us, duration, false) } else return error.DatetimeFieldOverflow,
                 else => unreachable,
             };
         }

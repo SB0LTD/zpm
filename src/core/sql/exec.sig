@@ -392,6 +392,8 @@ pub fn Exec(comptime config: types.Config) type {
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
+                        // "step size cannot be infinite" (22023, RB-32).
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
@@ -700,6 +702,8 @@ pub fn Exec(comptime config: types.Config) type {
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
+                        // "step size cannot be infinite" (22023, RB-32).
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
@@ -6922,14 +6926,46 @@ pub fn Exec(comptime config: types.Config) type {
             }
             // Each target is evaluated exactly once (B12 wave 7, RB-03):
             // volatile calls (set_config, lo_create, advisory locks) run once
-            // per row, and an error or cancel fails the statement with no
-            // rows published.
+            // per row. The rows are staged in the free workspace first, so a
+            // failing or cancelled projection leaves the result untouched;
+            // without room for them they are written in place and a failure
+            // publishes no rows.
+            const width = query.count;
+            if (plain) {
+                writeHeader(query, result);
+                for (0..rows) |row_index| {
+                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
+                }
+                result.row_count = rows;
+                return;
+            }
+            if (work.cell_high >= work.cell_low and rows * width <= work.cell_high - work.cell_low) {
+                // Reserved while the targets run (a nested statement takes
+                // the free workspace above it).
+                const base = work.cell_low;
+                const free = work.cells[base..][0 .. rows * width];
+                work.cell_low = base + rows * width;
+                defer work.cell_low = base;
+                for (0..rows) |row_index| {
+                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    ctx.row = cells;
+                    for (query.targets[0..width], 0..) |id, column| {
+                        const n = &pool.nodes[id];
+                        free[row_index * width + column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
+                    }
+                }
+                writeHeader(query, result);
+                for (0..rows) |row_index| @memcpy(result.rows[row_index].cells[0..width], free[row_index * width ..][0..width]);
+                result.row_count = rows;
+                return;
+            }
             writeHeader(query, result);
             errdefer result.row_count = 0;
             for (0..rows) |row_index| {
                 const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
                 ctx.row = cells;
-                for (query.targets[0..query.count], 0..) |id, column| {
+                for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
                     result.rows[row_index].cells[column] = if (n.kind == .column) cells[n.column] else try E.eval(&ctx, id);
                 }
