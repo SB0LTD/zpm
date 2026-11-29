@@ -118,6 +118,11 @@ program order is that row's evaluation order.
   - `SUM`: int2/int4 to int8, int8 to numeric, kept as i128 accumulators. The
     exact widening is proved like `sumPrefixesFitI64`: i64 lanes when every
     prefix fits, else i128.
+  - The row path's int8 SUM raises 22003 at the first prefix, in scan order,
+    that overflows. So an int8-result SUM is vectorized in any order only when
+    the argument's interval and the row count prove that no prefix can overflow.
+    Otherwise it runs on one lane, adding lanes in slot order with the per-row
+    check, which reproduces the same row.
   - `MIN`, `MAX`, `AVG` (i128 sum and count).
   - `COUNT(DISTINCT x)` (section 6).
   - `FILTER (WHERE ..)` as a per-aggregate mask.
