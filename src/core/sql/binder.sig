@@ -6846,40 +6846,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(id).ty == .unknown) try coerce(context, id, .text);
         }
 
-        fn isPredicate(n: *const ast.Node) bool {
-            return switch (n.kind) {
-                .test_op, .between, .in_list, .like, .row_compare, .row_in => true,
-                .binary => n.op == .eq or n.op == .ne or n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge,
-                else => false,
-            };
-        }
-
-        /// WHERE: at most Config.predicates leaf predicates; must be boolean.
+        /// WHERE / ON / policy qualifications: must be boolean. Any number
+        /// of leaf predicates (LIM-07): Config.predicates only sizes the
+        /// compact scan filters, whose collectors keep the general
+        /// evaluator for conditions with more leaves.
         fn bindWhere(context: *const Context, scope: *const Scope, root: u16) Error!u16 {
             if (root == none) return none;
-            var stack: [config.expr_depth + 2]u16 = undefined;
-            var used: usize = 1;
-            stack[0] = root;
-            var leaves: usize = 0;
-            while (used != 0) {
-                used -= 1;
-                const n = context.node(stack[used]);
-                switch (n.kind) {
-                    .and_op, .or_op => {
-                        stack[used] = n.b;
-                        stack[used + 1] = n.a;
-                        used += 2;
-                    },
-                    .not_op => {
-                        stack[used] = n.a;
-                        used += 1;
-                    },
-                    else => if (isPredicate(n)) {
-                        leaves += 1;
-                    },
-                }
-            }
-            if (leaves > config.predicates) return error.PredicateCapacity;
             try typeExpr(context, scope, root);
             try booleanArgument(context, root);
             return root;
@@ -6904,10 +6876,18 @@ pub fn Binder(comptime config: types.Config) type {
                 if (n.kind != .binary or n.op != .eq) continue;
                 const left = context.node(n.a);
                 const right = context.node(n.b);
-                if (left.kind == .column and left.column == primary and right.constant and storedTag(entry, primary, right.ty)) return n.b;
-                if (right.kind == .column and right.column == primary and left.constant and storedTag(entry, primary, left.ty)) return n.a;
+                if (left.kind == .column and left.column == primary and statementConstant(right) and storedTag(entry, primary, right.ty)) return n.b;
+                if (right.kind == .column and right.column == primary and statementConstant(left) and storedTag(entry, primary, left.ty)) return n.a;
             }
             return none;
+        }
+
+        /// A value fixed for the whole statement: a constant subtree, a
+        /// statement parameter ($n of PREPARE / EXECUTE) or a routine
+        /// variable (PERF-11/15: prepared and routine statements probe the
+        /// primary key instead of scanning). Evaluating them cannot fail.
+        fn statementConstant(n: *const ast.Node) bool {
+            return n.constant or n.kind == .param or (n.kind == .function and n.func == .routine_param);
         }
 
         // ---- ordered index paths (B11 wave 5) ------------------------------
@@ -6945,6 +6925,11 @@ pub fn Binder(comptime config: types.Config) type {
             unique_lookup: bool = false,
             /// A USING hash index: one equality (eq[0]), heap order.
             hash: bool = false,
+            /// `primary key IN (bounds)` (the in_list node; `which` stays
+            /// no_index): each value is looked up through the primary key,
+            /// the versions read in heap order without repeats, WHERE
+            /// re-checked on each. Used when no index gives an equality.
+            primary_list: u16 = none,
         };
 
         fn collectConjuncts(context: *const Context, root: u16, out: *[index_conjuncts]u16) usize {
@@ -7009,6 +6994,9 @@ pub fn Binder(comptime config: types.Config) type {
             const n = context.node(id);
             switch (n.kind) {
                 .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param => return true,
+                // A column of an enclosing query is fixed while a correlated
+                // subquery runs (PERF-02: the inner side's index serves it).
+                .column => return n.level != 0,
                 .cast, .unary => return indexBound(context, n.a, depth + 1),
                 .binary => return switch (n.op) {
                     .add, .sub, .mul, .div, .mod, .concat => indexBound(context, n.a, depth + 1) and indexBound(context, n.b, depth + 1),
@@ -7102,7 +7090,9 @@ pub fn Binder(comptime config: types.Config) type {
             var count: usize = 0;
             while (item != none) : (item = context.node(item).next) {
                 count += 1;
-                if (count > index_list_capacity or !boundFor(context, entry, element, item)) return false;
+                // Lists longer than index_list_capacity walk their values
+                // in list order (LIM-29); a list path is never ordered.
+                if (!boundFor(context, entry, element, item)) return false;
             }
             return count != 0;
         }
@@ -7441,9 +7431,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// filters them with its WHERE as it filters a scan.
         fn planIndex(context: *const Context, table: usize, where: u16) IndexPath {
             const entry = &context.tables[table];
-            if (entry.index_count == 0 or where == none) return .{};
+            if (where == none) return .{};
             var terms: [index_conjuncts]u16 = undefined;
             const count = collectConjuncts(context, where, &terms);
+            if (entry.index_count == 0) return primaryListPath(context, table, terms[0..count]);
             var best: IndexPath = .{};
             var best_score: usize = 0;
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
@@ -7456,7 +7447,22 @@ pub fn Binder(comptime config: types.Config) type {
                     best_score = score;
                 }
             }
+            if (best.eq_count == 0) {
+                const primary = primaryListPath(context, table, terms[0..count]);
+                if (primary.primary_list != none) return primary;
+            }
             return best;
+        }
+
+        /// `primary key IN (bounds)` among the conjuncts: one primary-key
+        /// lookup per value (the IN list itself stays in WHERE).
+        fn primaryListPath(context: *const Context, table: usize, terms: []const u16) IndexPath {
+            const entry = &context.tables[table];
+            const primary = entry.primary_column orelse return .{};
+            for (terms) |term| {
+                if (listBound(context, entry, term, plainElement(@intCast(primary)))) return .{ .primary_list = term };
+            }
+            return .{};
         }
 
         fn pathScore(path: *const IndexPath) usize {
@@ -7470,9 +7476,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// key equality keeps its own lookup.
         fn chooseIndex(context: *const Context, table: usize, out: *const Select) IndexPath {
             const entry = &context.tables[table];
-            if (entry.index_count == 0 or out.key != none) return .{};
+            if (out.key != none) return .{};
             var terms: [index_conjuncts]u16 = undefined;
             const count = collectConjuncts(context, out.where, &terms);
+            if (entry.index_count == 0) return primaryListPath(context, table, terms[0..count]);
             var best: IndexPath = .{};
             var best_score: usize = 0;
             for (entry.indexes[0..entry.index_count], 0..) |*index, which| {

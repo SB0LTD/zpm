@@ -395,8 +395,11 @@ else is bound into statement-scoped plans (`Config.subqueries` query blocks,
   (`RowCapacity` beyond).
 
 WHERE keeps a row only when its predicate is TRUE. A top-level `pk = constant`
-conjunct (any constant expression) uses the primary-key index. At most
-`Config.predicates` leaf predicates may appear in one WHERE (`PredicateCapacity`).
+conjunct (any constant expression, statement parameter or routine variable)
+uses the primary-key index; `pk IN (list)` looks each value up through it.
+WHERE, ON and policy conditions take any number of leaf predicates:
+`Config.predicates` only sizes the compact scan filters, and conditions with
+more leaves use general evaluation (B12 wave 7).
 ORDER BY takes up to `columns` keys: expressions, output positions (out of
 range is `InvalidColumnReference`, 42P10) or output names, each with ASC/DESC and
 NULLS FIRST/LAST, then LIMIT. Sorting is a stable merge sort; with NULL first

@@ -20010,7 +20010,7 @@ pub fn Database(comptime config: Config) type {
         /// Null to scan: no path, a bound that cannot be evaluated, or more
         /// candidates than the workspace holds.
         noinline fn dmlIndexRows(self: *Self, ctx: *E.Context, table_index: usize, path: *const B.IndexPath, snap: Snapshot) Error!?[]const u32 {
-            if (path.which == B.no_index) return null;
+            if (path.which == B.no_index and path.primary_list == ast.none) return null;
             const work = &self.workspace.query;
             if (work.ref_high <= work.ref_low) return null;
             const room = work.refs[work.ref_low..work.ref_high];
