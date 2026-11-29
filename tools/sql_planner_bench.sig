@@ -182,6 +182,26 @@ const cases = [_]Case{
     .{ .name = "join_dim_key_fact_first", .sql = "SELECT COUNT(*), SUM(t.val) FROM {t} t JOIN {d} d ON t.id = d.id WHERE d.id = 7" },
     .{ .name = "join_nonidx_dim_key", .sql = "SELECT COUNT(*), SUM(t.val) FROM {d} d JOIN {t} t ON t.k = d.id WHERE d.id = 7" },
     .{ .name = "fact_filter", .sql = "SELECT COUNT(*), SUM(val) FROM {t} WHERE k = 7" },
+    // ---- DISTINCT, bounded ORDER BY, grouped outer joins --------------
+    .{ .name = "distinct_lowcard", .sql = "SELECT DISTINCT grp FROM {t}" },
+    .{ .name = "distinct_lowcard_as_group", .sql = "SELECT grp FROM {t} GROUP BY grp" },
+    .{ .name = "distinct_lowcard_order", .sql = "SELECT DISTINCT grp FROM {t} ORDER BY grp" },
+    .{ .name = "distinct_filter", .sql = "SELECT DISTINCT grp FROM {t} WHERE val > 500000" },
+    .{ .name = "distinct_keys_counted", .sql = "SELECT COUNT(*) FROM (SELECT DISTINCT k FROM {t}) q" },
+    .{ .name = "distinct_keys_as_group", .sql = "SELECT COUNT(*) FROM (SELECT k FROM {t} GROUP BY k) q" },
+    .{ .name = "distinct_pair", .sql = "SELECT DISTINCT grp, id % 7 FROM {t}" },
+    .{ .name = "distinct_join", .sql = "SELECT DISTINCT d.x FROM {t} t JOIN {d} d ON d.id = t.k" },
+    .{ .name = "topn_offset", .sql = "SELECT id, val FROM {t} ORDER BY val DESC LIMIT 10 OFFSET 100" },
+    .{ .name = "topn_offset_filter", .sql = "SELECT id, val FROM {t} WHERE grp = 3 ORDER BY val DESC LIMIT 10 OFFSET 100" },
+    .{ .name = "topn_limit110", .sql = "SELECT id, val FROM {t} ORDER BY val DESC LIMIT 110" },
+    .{ .name = "topn_expr", .sql = "SELECT id, val FROM {t} ORDER BY val * 2 DESC LIMIT 10" },
+    .{ .name = "topn_expr_sum", .sql = "SELECT id, val FROM {t} ORDER BY val + grp DESC, id LIMIT 10" },
+    .{ .name = "topn_expr_offset", .sql = "SELECT id, val FROM {t} ORDER BY val + grp DESC, id LIMIT 10 OFFSET 100" },
+    .{ .name = "left_join_group", .sql = "SELECT d.x, COUNT(t.id) FROM {d} d LEFT JOIN {t} t ON t.k = d.id GROUP BY d.x" },
+    .{ .name = "left_join_group_keys", .sql = "SELECT COUNT(*), SUM(q.c) FROM (SELECT d.id, COUNT(t.id) AS c FROM {d} d LEFT JOIN {t} t ON t.k = d.id GROUP BY d.id) q" },
+    .{ .name = "left_join_group_sum", .sql = "SELECT d.x, COUNT(*), SUM(t.val), MIN(t.val) FROM {d} d LEFT JOIN {t} t ON t.k = d.id GROUP BY d.x" },
+    .{ .name = "inner_join_group", .sql = "SELECT d.x, COUNT(t.id) FROM {d} d JOIN {t} t ON t.k = d.id GROUP BY d.x" },
+    .{ .name = "left_join_group_fact_first", .sql = "SELECT t.grp, COUNT(d.id) FROM {t} t LEFT JOIN {d} d ON d.id = t.k GROUP BY t.grp" },
 };
 
 fn render(buffer: []u8, template: []const u8, size: *const Size, bound: usize) []const u8 {

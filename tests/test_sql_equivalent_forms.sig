@@ -20,6 +20,7 @@ const sql = @import("sql");
 
 const config: sql.Config = .{
     .external_storage = true,
+    .external_workspace = true,
     .compact_integral_scans = true,
     .block_presence_filters = true,
     .factorized_aggregates = true,
@@ -53,11 +54,35 @@ const budgets: [6]DB.TableBudget = .{
 const refs = 16384 * 4 * 8;
 const bytes = DB.backingBytesFor(budgets, refs) catch unreachable;
 var memory: [bytes]u8 align(64) = undefined;
+const workspace_bytes = DB.queryWorkspaceBytes(config.work_rows) catch unreachable;
+var workspace: [workspace_bytes]u8 align(64) = undefined;
 var db: DB = .{};
+
+// A second database with the rows of f4 and d4 and a query workspace far
+// smaller than them: 256 work rows (4096 cells) and 4096 references for
+// 8000 rows. A statement that answers there cannot have held its input.
+const tight_work_rows = 256;
+const tight_refs = 4096;
+const tight_budgets: [6]DB.TableBudget = .{
+    .{ .rows = 8192, .versions = 16384 },
+    .{ .rows = 512, .versions = 1024 },
+    .{ .rows = 16, .versions = 32 },
+    .{ .rows = 16, .versions = 32 },
+    .{ .rows = 16, .versions = 32 },
+    .{ .rows = 16, .versions = 32 },
+};
+const tight_bytes = DB.backingBytesFor(tight_budgets, tight_refs) catch unreachable;
+var tight_memory: [tight_bytes]u8 align(64) = undefined;
+const tight_workspace_bytes = DB.queryWorkspaceBytes(tight_work_rows) catch unreachable;
+var tight_workspace: [tight_workspace_bytes]u8 align(64) = undefined;
+var tight: DB = .{};
+/// The database `execute` and `run` address.
+var active: *DB = &db;
 var r: DB.Result = .{};
 var checks: usize = 0;
 var phase: []const u8 = "setup";
 var verbose = false;
+var quiet = false;
 
 fn check(ok: bool) !void {
     checks += 1;
@@ -92,28 +117,44 @@ const Path = struct {
 const Run = struct { work: u64, rows: usize, sequence: u64, bag: u64, path: Path };
 
 fn execute(source: []const u8) !void {
-    db.execute(source, &r) catch |err| {
-        std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+    active.execute(source, &r) catch |err| {
+        if (!quiet) std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
     };
 }
 
+/// A hash of result rows first .. first + count, in order.
+fn sequenceOf(first: usize, count: usize) !u64 {
+    var sequence: u64 = 0xcbf29ce484222325;
+    var buffer: [DB.Io.format_bytes]u8 = undefined;
+    for (r.rows[first..][0..count]) |*row| {
+        var one: u64 = 0xcbf29ce484222325;
+        for (row.cells[0..r.column_count]) |*cell| {
+            const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &active.session, &buffer);
+            for (text) |byte| one = (one ^ byte) *% 0x100000001b3;
+            one = (one ^ 0x1f) *% 0x100000001b3;
+        }
+        sequence = (sequence ^ one) *% 0x100000001b3;
+    }
+    return sequence;
+}
+
 fn run(source: []const u8) !Run {
     var control: sql.ExecutionControl = .{};
-    db.session.control = &control;
-    defer db.session.control = null;
-    db.workspace.query.stream_stats = .{};
-    db.workspace.query.read_stats = .{};
+    active.session.control = &control;
+    defer active.session.control = null;
+    active.workspace.query.stream_stats = .{};
+    active.workspace.query.read_stats = .{};
     try execute(source);
-    const s = db.workspace.query.stream_stats;
-    const q = db.workspace.query.read_stats;
+    const s = active.workspace.query.stream_stats;
+    const q = active.workspace.query.read_stats;
     var sequence: u64 = 0xcbf29ce484222325;
     var bag: u64 = 0;
     var buffer: [DB.Io.format_bytes]u8 = undefined;
     for (r.rows[0..r.row_count]) |*row| {
         var one: u64 = 0xcbf29ce484222325;
         for (row.cells[0..r.column_count]) |*cell| {
-            const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &db.session, &buffer);
+            const text = if (cell.* == .null_value) "\x00N" else try DB.Io.format(cell, false, &active.session, &buffer);
             for (text) |byte| one = (one ^ byte) *% 0x100000001b3;
             one = (one ^ 0x1f) *% 0x100000001b3;
         }
@@ -203,6 +244,22 @@ const pairs = [_]Pair{
     // ---- order the access path already has --------------------------
     .{ .name = "order by stored key", .a = "SELECT id, val FROM {f} WHERE id <= 10", .b = "SELECT id, val FROM {f} WHERE id <= 10 ORDER BY id" },
     .{ .name = "order by stored key filter", .a = "SELECT id, val FROM {f} WHERE grp = 3 AND val > 900000", .b = "SELECT id, val FROM {f} WHERE grp = 3 AND val > 900000 ORDER BY id" },
+    // ---- DISTINCT is GROUP BY the select list -------------------------
+    // (DISTINCT rows leave in select-list order, as they always have:
+    // without an ORDER BY that is one more sort of the distinct rows.)
+    .{ .name = "distinct as group by", .a = "SELECT grp FROM {f} GROUP BY grp ORDER BY grp", .b = "SELECT DISTINCT grp FROM {f} ORDER BY grp" },
+    .{ .name = "distinct unordered", .a = "SELECT grp FROM {f} GROUP BY grp", .b = "SELECT DISTINCT grp FROM {f}", .ordered = false },
+    .{ .name = "distinct two columns", .a = "SELECT grp, k FROM {f} WHERE k <= 20 GROUP BY grp, k ORDER BY grp, k", .b = "SELECT DISTINCT grp, k FROM {f} WHERE k <= 20 ORDER BY grp, k" },
+    .{ .name = "distinct filtered", .a = "SELECT k FROM {f} WHERE val > 900000 GROUP BY k ORDER BY k", .b = "SELECT DISTINCT k FROM {f} WHERE val > 900000 ORDER BY k" },
+    .{ .name = "distinct limited", .a = "SELECT grp FROM {f} GROUP BY grp ORDER BY grp DESC LIMIT 3", .b = "SELECT DISTINCT grp FROM {f} ORDER BY grp DESC LIMIT 3" },
+    .{ .name = "distinct expression", .a = "SELECT grp % 3, k % 2 FROM {f} GROUP BY grp % 3, k % 2 ORDER BY 1, 2", .b = "SELECT DISTINCT grp % 3, k % 2 FROM {f} ORDER BY 1, 2" },
+    .{ .name = "distinct counted", .a = "SELECT count(*) FROM (SELECT k FROM {f} GROUP BY k) q", .b = "SELECT count(*) FROM (SELECT DISTINCT k FROM {f}) q", .percent = 125 },
+    .{ .name = "distinct over a join", .a = "SELECT d.x FROM {f} f JOIN {d} d ON d.id = f.k GROUP BY d.x ORDER BY d.x", .b = "SELECT DISTINCT d.x FROM {f} f JOIN {d} d ON d.id = f.k ORDER BY d.x" },
+    // ---- a bounded ORDER BY by an expression keeps LIMIT rows too ------
+    // (its work is the column form's plus one evaluation of the key per
+    // row; sorting every row would cost ten times that)
+    .{ .name = "sort key expression", .a = "SELECT id, val FROM {f} ORDER BY val DESC, id LIMIT 10", .b = "SELECT id, val FROM {f} ORDER BY val * 2 DESC, id LIMIT 10", .same_path = false, .one_sided = true, .percent = 500 },
+    .{ .name = "sort key expression filtered", .a = "SELECT id, val FROM {f} WHERE grp = 3 ORDER BY val DESC, id LIMIT 10", .b = "SELECT id, val FROM {f} WHERE grp = 3 ORDER BY val + 1 DESC, id LIMIT 10", .same_path = false, .one_sided = true, .percent = 500 },
     // ---- joins ------------------------------------------------------
     .{ .name = "key on a joined table", .a = "SELECT count(*), sum(f.val) FROM {f} f WHERE f.id = 7", .b = "SELECT count(*), sum(f.val) FROM {d} d JOIN {f} f ON f.id = d.id WHERE d.id = 7", .same_path = false, .one_sided = true, .percent = 400 },
     .{ .name = "join driven from either side", .a = "SELECT count(*), sum(f.val) FROM {d} d JOIN {f} f ON f.id = d.id WHERE d.x = 7", .b = "SELECT count(*), sum(f.val) FROM {f} f JOIN {d} d ON f.id = d.id WHERE d.x = 7", .same_path = false, .one_sided = true, .percent = 250 },
@@ -228,8 +285,50 @@ const constants = [_]Constant{
     .{ .name = "numeric subquery less", .with = "SELECT count(*) FROM {f} WHERE val < (SELECT avg(val) FROM {f})", .alone = "SELECT ceil(avg(val))::int FROM {f}", .literal = "SELECT count(*) FROM {f} WHERE val < " },
 };
 
+/// `part` is `whole` with its first `skip` rows left out.
+const Offset = struct { whole: []const u8, part: []const u8, skip: usize, keep: usize };
+
+const offsets = [_]Offset{
+    .{ .whole = "SELECT id, val FROM {f} ORDER BY val DESC, id LIMIT 15", .part = "SELECT id, val FROM {f} ORDER BY val DESC, id LIMIT 5 OFFSET 10", .skip = 10, .keep = 5 },
+    .{ .whole = "SELECT id, val FROM {f} WHERE grp = 3 ORDER BY val, id LIMIT 40", .part = "SELECT id, val FROM {f} WHERE grp = 3 ORDER BY val, id LIMIT 8 OFFSET 32", .skip = 32, .keep = 8 },
+    .{ .whole = "SELECT id, val + grp FROM {f} ORDER BY val + grp DESC, id LIMIT 25", .part = "SELECT id, val + grp FROM {f} ORDER BY val + grp DESC, id LIMIT 5 OFFSET 20", .skip = 20, .keep = 5 },
+    .{ .whole = "SELECT name FROM {f} ORDER BY id DESC LIMIT 12", .part = "SELECT name FROM {f} ORDER BY id DESC OFFSET 7 ROWS FETCH NEXT 5 ROWS ONLY", .skip = 7, .keep = 5 },
+};
+
+/// Statements whose work is linear in their input.
+const linear = [_][]const u8{
+    "SELECT DISTINCT grp FROM {f}",
+    "SELECT DISTINCT grp FROM {f} ORDER BY grp",
+    "SELECT DISTINCT grp, k % 5 FROM {f} WHERE val > 100000",
+    "SELECT count(*) FROM (SELECT DISTINCT k FROM {f}) q",
+    "SELECT DISTINCT d.x FROM {f} f JOIN {d} d ON d.id = f.k",
+    "SELECT id, val FROM {f} ORDER BY val DESC, id LIMIT 5 OFFSET 20",
+    "SELECT id, val FROM {f} WHERE grp <> 3 ORDER BY val, id LIMIT 5 OFFSET 100",
+    "SELECT id, val FROM {f} ORDER BY val * 2 DESC, id LIMIT 10",
+    "SELECT id, val FROM {f} ORDER BY val + grp DESC, id LIMIT 10 OFFSET 30",
+};
+
+/// Statements that answer in a workspace smaller than their input.
+const bounded_memory = [_][]const u8{
+    "SELECT DISTINCT grp FROM {f}",
+    "SELECT DISTINCT grp FROM {f} ORDER BY grp DESC LIMIT 3",
+    "SELECT DISTINCT grp, k % 5 FROM {f} WHERE val > 100000 ORDER BY 1, 2",
+    "SELECT DISTINCT d.x FROM {f} f JOIN {d} d ON d.id = f.k ORDER BY d.x",
+    "SELECT id, val FROM {f} ORDER BY val DESC, id LIMIT 5 OFFSET 20",
+    "SELECT id, val FROM {f} WHERE grp <> 3 ORDER BY val, id LIMIT 5 OFFSET 100",
+    "SELECT id, val FROM {f} ORDER BY val * 2 DESC, id LIMIT 10",
+    "SELECT id, val FROM {f} ORDER BY val + grp DESC, id LIMIT 10 OFFSET 30",
+};
+
+/// And statements that cannot: their result alone is larger.
+const unbounded_memory = [_][]const u8{
+    "SELECT count(*) FROM (SELECT DISTINCT id FROM f4) q",
+    "SELECT count(*) FROM (SELECT id FROM f4 ORDER BY val) q",
+};
+
 fn setup() !void {
     try db.bindMemoryFor(&memory, budgets, refs);
+    try db.bindWorkspaceMemory(&workspace, config.work_rows);
     var buffer: [512]u8 = undefined;
     for ([_]usize{ 1, 4 }) |scale| {
         try execute(try std.fmt.bufPrint(&buffer, "CREATE TABLE f{d} (id int PRIMARY KEY, k int NOT NULL, grp int NOT NULL, val int NOT NULL, name text NOT NULL)", .{scale}));
@@ -247,6 +346,21 @@ fn setup() !void {
             try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO f{d} SELECT i, ((i::bigint * 7919 + 13) % 1000003) % {d} + 1, i % 10, ((i::bigint * 1103515245 + 12345) % 2147483647) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ scale, keys, low, low + 999 }));
         }
         try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO d{d} SELECT i, i % 10, 'label-' || i FROM generate_series(1, {d}) i", .{ scale, keys }));
+    }
+    // The tight database: f4's rows and d4's, loaded a few rows at a time.
+    try tight.bindMemoryFor(&tight_memory, tight_budgets, tight_refs);
+    try tight.bindWorkspaceMemory(&tight_workspace, tight_work_rows);
+    active = &tight;
+    defer active = &db;
+    try execute("CREATE TABLE f4 (id int PRIMARY KEY, k int NOT NULL, grp int NOT NULL, val int NOT NULL, name text NOT NULL)");
+    try execute("CREATE TABLE d4 (id int PRIMARY KEY, x int NOT NULL, label text NOT NULL)");
+    var low: usize = 1;
+    while (low <= 8000) : (low += 50) {
+        try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO f4 SELECT i, ((i::bigint * 7919 + 13) % 1000003) % 400 + 1, i % 10, ((i::bigint * 1103515245 + 12345) % 2147483647) % 1000003, 'row-' || i FROM generate_series({d}, {d}) i", .{ low, low + 49 }));
+    }
+    low = 1;
+    while (low <= 400) : (low += 50) {
+        try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO d4 SELECT i, i % 10, 'label-' || i FROM generate_series({d}, {d}) i", .{ low, low + 49 }));
     }
 }
 
@@ -307,6 +421,60 @@ pub fn main(init: std.process.Init) !void {
         try check(four.rows == 1 and r.rows[0].cells[0].integer == count and r.rows[0].cells[1].integer == count and r.rows[0].cells[3].integer == count * 2);
         if (!within(four.work, once.work, 110)) std.debug.print("repeated subquery (x{d}): work {d} once, {d} four times\n", .{ scale, once.work, four.work });
         try check(within(four.work, once.work, 110));
+    }
+    // OFFSET n LIMIT k returns rows n .. n + k of the same order for the
+    // work of LIMIT n + k: the scan keeps n + k rows, not its input.
+    phase = "offset";
+    for (offsets) |shape| {
+        for ([_]usize{ 1, 4 }) |scale| {
+            const whole = try run(sized(&first, shape.whole, scale));
+            try check(whole.rows == shape.skip + shape.keep);
+            const expected = try sequenceOf(shape.skip, shape.keep);
+            const part = try run(sized(&second, shape.part, scale));
+            if (verbose) std.debug.print("{s}\t{d}\t{d}\t{d}\t{d}\n", .{ shape.part, scale, whole.work, part.work, part.rows });
+            try check(part.rows == shape.keep and part.sequence == expected);
+            if (!within(part.work, whole.work, 110)) std.debug.print("{s} (x{d}): work {d}, LIMIT n + k {d}\n", .{ shape.part, scale, part.work, whole.work });
+            try check(within(part.work, whole.work, 110));
+            try check(part.path.same(whole.path));
+        }
+    }
+    // Work grows with the rows read, not faster: 4x the rows, about 4x
+    // the work (a sort of every row would add its comparisons' share,
+    // a pass per distinct value or per skipped row far more).
+    phase = "growth";
+    for (linear) |shape| {
+        const small = try run(sized(&first, shape, 1));
+        const large = try run(sized(&first, shape, 4));
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, small.work, large.work });
+        const bounded = large.work * 100 <= (small.work + 64) * 450;
+        if (!bounded) std.debug.print("{s}: work {d} at n, {d} at 4n\n", .{ shape, small.work, large.work });
+        try check(bounded);
+    }
+    // Memory: the same statements over 8000 rows in a workspace of 256
+    // work rows return what the roomy database returns. Their state is
+    // the distinct values or the OFFSET + LIMIT rows.
+    phase = "bounded memory";
+    for (bounded_memory) |shape| {
+        const roomy = try run(sized(&first, shape, 4));
+        active = &tight;
+        const narrow = run(sized(&first, shape, 4));
+        active = &db;
+        const answer = try narrow;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work, answer.rows });
+        try check(answer.rows == roomy.rows and answer.sequence == roomy.sequence);
+    }
+    // The workspace there is small indeed: a result of every distinct key
+    // (8000 of them) or every row sorted does not fit, and says so.
+    for (unbounded_memory) |shape| {
+        active = &tight;
+        quiet = true;
+        const outcome = run(shape);
+        quiet = false;
+        active = &db;
+        if (outcome) |_| {
+            std.debug.print("{s}: fits a workspace of {d} work rows\n", .{ shape, tight_work_rows });
+            try check(false);
+        } else |err| try check(err == error.WorkspaceCapacity);
     }
     var buffer: [128]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-equivalent-forms\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});

@@ -1196,6 +1196,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// spelling: the executor runs it on the single-table path.
             twin_root: u16 = none,
             twin: Select = undefined,
+            /// The twin's OFFSET: `twin.limit` counts these rows too, and
+            /// the single-table path drops them from the front.
+            twin_skip: u64 = 0,
             /// Uncorrelated scalar subqueries that a top-level WHERE
             /// conjunct of the root block `constant_root` compares
             /// (rootConstants): the executor evaluates them first and the
@@ -14005,6 +14008,39 @@ pub fn Binder(comptime config: types.Config) type {
                 p.limit_expr == none and p.offset_expr == none and p.grouping_sets == none and !p.locking and !p.carry;
         }
 
+        // ---- DISTINCT as GROUP BY (planner lane) ---------------------------
+
+        /// `SELECT DISTINCT a, b FROM ...` is `SELECT a, b FROM ... GROUP BY
+        /// a, b`: both keep one row per distinct value of the select list,
+        /// NULLs equal, the first row of each in input order. A block that
+        /// neither groups nor aggregates and whose targets hold no
+        /// subquery, window or set-returning call (which a grouped block
+        /// would evaluate after grouping instead of per row) is bound as
+        /// the grouped form: its keys are the select list. It then takes
+        /// every grouping path the engine has, in memory proportional to
+        /// the distinct values instead of the input, and its ORDER BY and
+        /// LIMIT apply to the groups as they did to the distinct rows.
+        fn distinctAsGroup(context: *const Context, q: *const Ast.Select, p: *Plan, aggregated: bool) Error!bool {
+            if (!q.distinct or q.distinct_on_count != 0 or aggregated or p.key_count != 0 or q.having != none or q.group_count != 0) return false;
+            // TDS reports which result columns cannot be NULL from the block's
+            // FROM items, which a grouped block does not keep.
+            if (context.dialect == .tds) return false;
+            if (q.grouping_sets != none or q.rollup or q.window_defs != none or p.grouping_sets != none or p.general_join) return false;
+            if (p.unnest_column != none or p.set_call_count != 0 or p.source_count == 0 or p.count == 0 or p.count > p.keys.len) return false;
+            if (p.width != p.count or q.lock.strength != .none) return false;
+            for (p.targets[0..p.count]) |target| {
+                if (countSublinks(context, target) != 0 or containsWindow(context, target)) return false;
+                const ty = context.node(target).ty;
+                if (ty == .unknown or context.node(target).collation_state == .conflict) return false;
+                sortableType(ty) catch return false;
+            }
+            for (p.targets[0..p.count]) |target| {
+                p.keys[p.key_count] = try cloneTree(context, target);
+                p.key_count += 1;
+            }
+            return true;
+        }
+
         // ---- decorrelation (planner lane) ----------------------------------
 
         /// `inner column = outer column` over one hashable cell type: the
@@ -14460,6 +14496,7 @@ pub fn Binder(comptime config: types.Config) type {
             var decor_inner: [decor_capacity]u16 = undefined;
             const user_keys = p.key_count;
             try decorrelate(context, q, p, sublink, saw, &decor_inner);
+            const distinct_grouped = try distinctAsGroup(context, q, p, saw);
             p.rollup=q.rollup;
             p.grouped = q.rollup or p.key_count != 0 or saw or p.having != none or p.grouping_sets != none;
             if (p.grouped) {
@@ -14472,7 +14509,11 @@ pub fn Binder(comptime config: types.Config) type {
                 p.window_aggregate_count=p.agg_count;
                 for (p.targets[0..p.count]) |target| try groupify(context, p, target);
                 try groupify(context, p, p.having);
-                for (order_refs[0..q.order_count]) |ref| if (ref == .expr) try groupify(context, p, ref.expr);
+                for (order_refs[0..q.order_count]) |ref| if (ref == .expr) groupify(context, p, ref.expr) catch |err| {
+                    // A sort key outside the select list of a DISTINCT bound
+                    // as GROUP BY is DISTINCT's error, not GROUP BY's.
+                    return if (distinct_grouped and err == error.GroupingError) error.InvalidColumnReference else err;
+                };
                 for (on_refs[0..q.distinct_on_count]) |ref| if (ref == .expr) try groupify(context, p, ref.expr);
                 for (0..p.count) |column| {
                     p.tys[column] = context.node(p.targets[column]).ty;
@@ -14490,7 +14531,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const order_count = q.order_count;
             if (plain_distinct) {
-                p.distinct = .all;
+                // The sort keys below order the rows as DISTINCT always
+                // has; a block grouped by its select list is distinct
+                // already and skips the pass that drops repeats.
+                p.distinct = if (distinct_grouped) .none else .all;
                 for (order[0..order_count]) |key| appendKey(p, key);
                 for (0..p.count) |column| {
                     try keyCollation(context, p.targets[column], false);
@@ -15018,13 +15062,17 @@ pub fn Binder(comptime config: types.Config) type {
             const table = source.table orelse return;
             if (source.view != null or source.plan != none or source.cte != no_cte or source.sample_method != 0 or source.lateral or source.expansion) return;
             if (p.grouped or p.rollup or p.grouping_sets != none or p.window_count != 0 or p.distinct != .none or p.unnest_column != none or
-                p.set_call_count != 0 or p.with_ties or p.limit_expr != none or p.offset_expr != none or p.offset != 0 or
+                p.set_call_count != 0 or p.with_ties or p.limit_expr != none or p.offset_expr != none or
                 p.locking or p.carry or p.correlated or p.decor.count != 0) return;
             if (p.count == 0 or p.count > config.columns or p.order_count > config.columns) return;
+            // OFFSET n LIMIT k reads the first n + k rows of the order and
+            // returns the last k of them; without a LIMIT there is no bound
+            // to give the scan, and the block stays as it is.
+            if (p.offset != 0 and (p.limit == 0xffffffffffffffff or p.limit > 0xffffffffffffffff - p.offset)) return;
             for (p.required[0..p.width]) |required| if (!required) return;
             for (p.targets[0..p.width]) |target| if (!twinExpression(context, target)) return;
             if (!twinExpression(context, p.where)) return;
-            var out: Select = .{ .table = table, .targets = undefined, .names = undefined, .types = undefined, .count = p.count, .where = p.where, .key = none, .order = undefined, .order_count = p.order_count, .limit = p.limit };
+            var out: Select = .{ .table = table, .targets = undefined, .names = undefined, .types = undefined, .count = p.count, .where = p.where, .key = none, .order = undefined, .order_count = p.order_count, .limit = p.limit + p.offset };
             for (0..p.count) |column| {
                 const target = context.node(p.targets[column]);
                 out.targets[column] = p.targets[column];
@@ -15044,6 +15092,7 @@ pub fn Binder(comptime config: types.Config) type {
             out.key = primaryKey(context, &context.tables[table], out.where);
             out.index = chooseIndex(context, table, &out);
             plans.twin = out;
+            plans.twin_skip = p.offset;
             plans.twin_root = root;
         }
 

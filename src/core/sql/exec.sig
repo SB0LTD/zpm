@@ -7344,7 +7344,7 @@ pub fn Exec(comptime config: types.Config) type {
             // once the subqueries its WHERE compares are literals.
             if (plans.twin_root == root and (literal or plans.constant_root != root)) {
                 work.reset();
-                return select(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work);
+                return selectMode(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work, null, plans.twin_skip);
             }
             const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
@@ -7613,24 +7613,56 @@ pub fn Exec(comptime config: types.Config) type {
             return reverse;
         }
 
+        /// The computed sort keys of the two rows a bounded ORDER BY
+        /// compares most (planner lane): the row being offered and the
+        /// worst row kept. Each row's keys are evaluated once, when it is
+        /// offered; a comparison then reads them instead of evaluating
+        /// both rows' expressions again.
+        const KeyMemo = struct {
+            const width = @min(config.columns, 4);
+            const empty: u32 = 0xffffffff;
+            versions: [2]u32 = .{ empty, empty },
+            last: u1 = 0,
+            cells: [2][width]V.Cell = undefined,
+
+            /// The keys of row `version` that are not plain columns,
+            /// evaluated on first sight.
+            fn row(memo: *KeyMemo, sorter: *const Sorter, version: u32) Error!*const [width]V.Cell {
+                for (0..2) |slot| if (memo.versions[slot] == version) {
+                    memo.last = @intCast(slot);
+                    return &memo.cells[slot];
+                };
+                const slot: u1 = 1 - memo.last;
+                memo.versions[slot] = empty;
+                sorter.ctx.row = S.borrowVersionRow(sorter.table, version, sorter.row_scratch);
+                for (sorter.query.order[0..sorter.query.order_count], 0..) |*key, index| {
+                    if (sorter.ctx.pool.nodes[key.expr].kind != .column) memo.cells[slot][index] = try E.eval(sorter.ctx, key.expr);
+                }
+                memo.versions[slot] = version;
+                memo.last = slot;
+                return &memo.cells[slot];
+            }
+        };
+
         const Sorter = struct {
             ctx: *E.Context,
             table: *const S.Table,
             query: *const B.Select,
             row_scratch: *S.VersionRowScratch,
+            memo: ?*KeyMemo = null,
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
                 try self.ctx.session.checkpoint();
-                for (self.query.order[0..self.query.order_count]) |*key| {
+                for (self.query.order[0..self.query.order_count], 0..) |*key, index| {
                     const node = &self.ctx.pool.nodes[key.expr];
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
-                    const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else blk: {
+                    const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else if (self.memo) |memo| &(try memo.row(self, left))[index] else blk: {
                         self.ctx.row = S.borrowVersionRow(self.table, left, self.row_scratch);
                         av = try E.eval(self.ctx, key.expr);
                         break :blk &av;
                     };
-                    const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else blk: {
+                    const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else if (self.memo) |memo| &(try memo.row(self, right))[index] else blk: {
                         self.ctx.row = S.borrowVersionRow(self.table, right, self.row_scratch);
                         bv = try E.eval(self.ctx, key.expr);
                         break :blk &bv;
@@ -8270,16 +8302,20 @@ pub fn Exec(comptime config: types.Config) type {
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
         pub fn select(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
-            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null);
+            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0);
         }
 
         pub fn observeSelect(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
-            try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation);
+            try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
         }
 
-        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype) Error!void {
+        /// `skip`: leading rows of the ordered, limited result that are not
+        /// returned (the OFFSET of a single-table twin, whose `query.limit`
+        /// already counts them: the scan keeps OFFSET + LIMIT rows, never
+        /// the whole input).
+        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
             const observing = @TypeOf(observation) != @TypeOf(null);
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
@@ -8325,9 +8361,15 @@ pub fn Exec(comptime config: types.Config) type {
             // The same proof for a statement without LIMIT.
             const stored_reverse: ?bool = if (!locking and column_order and query.order_count != 0 and query.limit == 0xffffffffffffffff and query.key == none) layoutOrder(table, pool, query) else null;
             var ordered = layout_reverse != null;
-            const top_k = !locking and column_order and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
+            // A bounded ORDER BY keeps its LIMIT best rows in a heap. Sort
+            // keys that are expressions qualify when evaluating them again
+            // changes nothing (planner lane): each row's keys are evaluated
+            // once as it is read, so a failing key fails the statement as
+            // it does when every row is collected and sorted.
+            const top_k = !locking and (column_order or repeatablePool(pool)) and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
             var row_scratch: S.VersionRowScratch = undefined;
-            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch };
+            var key_memo: KeyMemo = .{};
+            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
             const stable: StableSorter = .{ .base = &sorter };
             if (query.limit != 0) switch (try candidates(&ctx, table, query.key, snap)) {
                 .empty => if (comptime observing) {
@@ -8419,6 +8461,14 @@ pub fn Exec(comptime config: types.Config) type {
                             const version = S.visibleAt(table, slot, snap) orelse continue;
                             if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
                             if (top_k) {
+                                if (sorter.memo) |memo| {
+                                    _ = try memo.row(&sorter, version);
+                                } else if (!column_order) {
+                                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                                    for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
+                                        _ = try E.eval(&ctx, key.expr);
+                                    };
+                                }
                                 try sort_module.offerTopK(indices[0..@intCast(query.limit)], &found, version, &stable);
                             } else {
                                 if (found == indices.len) return error.WorkspaceCapacity;
@@ -8469,14 +8519,16 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 found = kept;
             }
-            const rows: usize = if (query.limit < found) @intCast(query.limit) else found;
+            const limited: usize = if (query.limit < found) @intCast(query.limit) else found;
+            const skipped: usize = @intCast(@min(skip, @as(u64, limited)));
+            const rows: usize = limited - skipped;
             if (comptime !observing) if (rows > result.rows.len) return error.WorkspaceCapacity;
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
-            if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[0..rows]);
+            if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[skipped..][0..rows]);
             if (comptime observing) {
                 // Targets run once per output row, as they would publish.
-                if (!plain) for (indices[0..rows]) |version| {
+                if (!plain) for (indices[skipped..][0..rows]) |version| {
                     ctx.row = S.borrowVersionRow(table, version, &row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
                 };
@@ -8494,7 +8546,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (plain) {
                 writeHeader(query, result);
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                     for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
                 }
                 result.row_count = rows;
@@ -8508,7 +8560,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.cell_low = base + rows * width;
                 defer work.cell_low = base;
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
@@ -8523,7 +8575,7 @@ pub fn Exec(comptime config: types.Config) type {
             writeHeader(query, result);
             errdefer result.row_count = 0;
             for (0..rows) |row_index| {
-                const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];
