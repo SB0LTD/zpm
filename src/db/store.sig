@@ -3103,7 +3103,9 @@ pub fn Store(comptime Raw: type) type {
             pub fn executeDetachedPrimaryKey(self: *Connection, source: []const u8, oid: u32, key: ?i64, fallback: []const u8, result: *Result) !bool {
                 if (comptime !detached_primary_key) return false;
                 const context = self.read_context orelse return false;
-                if (self.id == 0 or !self.running_statement or self.failed or self.in_transaction or self.tx != null or
+                // A lazy transaction block reads its PK plans here too (at
+                // the snapshot the plan was prepared for: the block's).
+                if (self.id == 0 or !self.running_statement or self.failed or (self.in_transaction and !self.lazy_block) or self.tx != null or
                     !self.autocommit or self.pending.active or self.dialect != .postgres) return false;
                 if (comptime has_engine_session) {
                     if (self.engine_session.values.role != 0 or self.engine_session.sessionUser() != 10) return false;
@@ -3113,8 +3115,9 @@ pub fn Store(comptime Raw: type) type {
                 };
                 if (!context.primaryKeyMatches(source, data_type)) return false;
                 const raw = &self.store.database;
-                const snap: Raw.Snapshot = .{.csn=raw.csn};
+                const snap: Raw.Snapshot = if (self.lazy_block) context.snapshot else .{.csn=raw.csn};
                 const argument: Raw.Cell = if (key) |value| .{.integer=value} else .null_value;
+                if (self.lazy_block) self.recordLazyReads(context);
                 if (!try context.runPrimaryKey(raw, snap, &argument, result)) try context.execute(raw, fallback, snap, result);
                 return true;
             }
