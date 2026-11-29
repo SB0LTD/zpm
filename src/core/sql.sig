@@ -1789,14 +1789,28 @@ pub fn Database(comptime config: Config) type {
                 try self.validate(db,source,null);
                 self.prepared=null;
                 self.preparation_error=null;self.database=db;self.source=source;self.snapshot=snapshot;
+                // Out-of-line values (value-heap lane): long literals and
+                // constants the binder folds land in the context's value
+                // region; run() keeps them below its floor.
+                const work = &self.workspace.query;
+                work.floor_values = 0;
+                const spills = self.valueLimit(db) != 0;
+                if (spills) {
+                    work.values = .{ .bytes = work.valueBacking() };
+                    self.session.value_bytes = &work.values;
+                }
+                defer if (spills) {
+                    self.session.value_bytes = null;
+                };
                 self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return err;};
+                if (spills) work.floor_values = work.values.used;
             }
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
                 self.session.domains=&self.domain_hook;
-                var parsed=try P.parseWithOptions(source,&self.workspace.nodes,.{.dialect=self.dialect});
+                var parsed=try P.parseWithOptions(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0});
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
                 try self.session.checkpoint();
@@ -2099,8 +2113,10 @@ pub fn Database(comptime config: Config) type {
                 // region, as Database.statement arranges for its own.
                 const spills = self.valueLimit(db) != 0;
                 if (spills) {
-                    self.workspace.query.values = .{ .bytes = self.workspace.query.valueBacking() };
-                    self.session.value_bytes = &self.workspace.query.values;
+                    // Above what prepare() placed (folded constants, literals).
+                    const work = &self.workspace.query;
+                    work.values = .{ .bytes = work.valueBacking()[work.floor_values..] };
+                    self.session.value_bytes = &work.values;
                 }
                 defer if (spills) {
                     self.session.value_bytes = null;
