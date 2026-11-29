@@ -1767,6 +1767,12 @@ pub fn Store(comptime Raw: type) type {
                 return err;
             }
 
+            /// `described` with a DETAIL.
+            fn describedDetail(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype, comptime detail_format: []const u8, detail_args: anytype) @TypeOf(err) {
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).detail(detail_format, detail_args);
+                return err;
+            }
+
             /// A waiting statement's timer: PostgreSQL's lock_timeout,
             /// statement_timeout and deadlock messages.
             fn waitFailure(self: *Connection, err: anyerror) anyerror {
@@ -1989,7 +1995,10 @@ pub fn Store(comptime Raw: type) type {
                         }
                         switch (encodingName(value) orelse return error.InvalidSettingValue) {
                             .supported => |encoding| target.client_encoding = encoding,
-                            .other => |name| return self.described(error.UnsupportedStatement, "conversion between {s} and UTF8 is not supported", .{name}),
+                            // check_client_encoding: an encoding PostgreSQL
+                            // knows, without a conversion here (0A000, the
+                            // conversion as DETAIL; guc.c's primary message).
+                            .other => |name| return self.describedDetail(error.UnsupportedStatement, "invalid value for parameter \"client_encoding\": \"{s}\"", .{value}, "Conversion between {s} and UTF8 is not supported.", .{name}),
                         }
                     },
                     .client_min_messages => target.client_min_messages = if (is_default and value.len == 0) .notice else
