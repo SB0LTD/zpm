@@ -4806,6 +4806,9 @@ test "Q4_K and Q6_K on the emulated RTX 2080 Ti (kir_sm120 for sm_75; sm120_emu 
         // (lfm3_any's narrow passes: one lane, two slots, 3 and 8 tokens)
         try testMatrixRtx(.{ .lanes = 1, .slots = 2 }, f, 3, 21, 30);
         try testMatrixRtx(.{ .lanes = 1, .slots = 2 }, f, 8, 13, 8);
+        // (its tuner's wide workgroups: 256 threads, rows not in whole groups)
+        try testMatrixRtx(.{ .lanes = 1, .slots = 2, .threads = 256 }, f, 1, 37, 30);
+        try testMatrixRtx(.{ .lanes = 2, .slots = 4, .threads = 256 }, f, 1, 21, 8);
     }
 }
 

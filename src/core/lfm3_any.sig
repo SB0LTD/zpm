@@ -332,12 +332,20 @@ pub const TILED_VARIANTS = 3;
 pub const LAYOUT_LANES = [_]u32{ 1, 2, 4 };
 pub const LAYOUT_SLOTS = [_]u32{ 1, 2, 4, 8 };
 pub const LAYOUT_UNROLLS = [_]u32{ 1, 2, 4 };
+/// The workgroups' threads of LAYOUTS' last part (one block an iteration):
+/// four times the rows a workgroup, a quarter the workgroups (a 7680-row
+/// pass is 1920 workgroups of 64 threads in the 1-lane 2-slot layout).
+pub const WIDE_THREADS = 256;
 pub const LAYOUTS = layouts: {
-    var out: [LAYOUT_LANES.len * LAYOUT_SLOTS.len * LAYOUT_UNROLLS.len]kernels.Layout = undefined;
+    const base = LAYOUT_LANES.len * LAYOUT_SLOTS.len * LAYOUT_UNROLLS.len;
+    var out: [base + LAYOUT_LANES.len * LAYOUT_SLOTS.len]kernels.Layout = undefined;
     for (LAYOUT_UNROLLS, 0..) |un, ui| {
         for (LAYOUT_SLOTS, 0..) |sl, si| {
             for (LAYOUT_LANES, 0..) |la, li| out[(ui * LAYOUT_SLOTS.len + si) * LAYOUT_LANES.len + li] = .{ .lanes = la, .unroll = un, .slots = sl };
         }
+    }
+    for (LAYOUT_SLOTS, 0..) |sl, si| {
+        for (LAYOUT_LANES, 0..) |la, li| out[base + si * LAYOUT_LANES.len + li] = .{ .lanes = la, .slots = sl, .threads = WIDE_THREADS };
     }
     break :layouts out;
 };
@@ -345,7 +353,7 @@ pub const LAYOUTS = layouts: {
 /// with what each of LAYOUTS took a tensor when timed streaming over the
 /// shape's `tensors` (ns; 0: not timed: it did not build for this GPU, or
 /// the shape has fewer blocks than its step).
-pub const Tuned = struct { q4: bool, rows: u32, blocks: u32, lanes: u32, unroll: u32 = 1, slots: u32 = 1, tensors: u32 = 0, ns: [LAYOUTS.len]u64 = @splat(0) };
+pub const Tuned = struct { q4: bool, rows: u32, blocks: u32, lanes: u32, unroll: u32 = 1, slots: u32 = 1, threads: u32 = 64, tensors: u32 = 0, ns: [LAYOUTS.len]u64 = @splat(0) };
 pub const MAX_TUNED = 32;
 /// Dispatches one call may send (Work's capacity).
 pub const MAX_DISPATCHES = 4096;
@@ -774,7 +782,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             // build for this GPU is left out)
             const default_lanes = kernels.Layout.of(caps).lanes;
             for (LAYOUTS, 0..) |lay, li| {
-                if (lay.lanes == default_lanes and lay.unroll == 1 and lay.slots == 1) continue;
+                if (lay.lanes == default_lanes and lay.unroll == 1 and lay.slots == 1 and lay.threads == 64) continue;
                 if (used.q4) self.build(&self.k.q4k1[li], kernels.matrixWith(s, caps, lay, .q4_k, 1)) catch {
                     self.k.q4k1[li] = null;
                 };
@@ -999,7 +1007,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// compiled; also the same probe twice in one run, the second's
         /// code fetched again or not. False: no timestamps, or a probe did
         /// not build or run.
-        pub fn fetchProbe(self: *Self, ns: *[FETCH_PROBES.len]u64, sizes: *[FETCH_PROBES.len]u32, twice_ns: *u64, chain: *LaunchChain) bool {
+        pub fn fetchProbe(self: *Self, ns: *[FETCH_PROBES.len]u64, sizes: *[FETCH_PROBES.len]u32, twice_ns: *[FETCH_PROBES.len]u64, chain: *LaunchChain) bool {
+            twice_ns.* = @splat(0);
             const s = kir.Storage{ .insts = &self.work.insts, .tys = &self.work.tys };
             const out = self.dev.alloc(256, .device) catch return false;
             defer self.dev.free(out);
@@ -1039,15 +1048,16 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                         if (dependent) chain.dependent_ns = self.dev.lastRunNs() else chain.apart_ns = self.dev.lastRunNs();
                     }
                 }
-                // (the 4096 straight one twice in a run: a barrier between,
-                // as two dependent launches)
-                if (pr.n == 4096 and !pr.loop) {
+                // (each straight one twice in a run: a barrier between, as
+                // two dependent launches; the second's code fetched again,
+                // or kept where it fits)
+                if (!pr.loop) {
                     var l = List{ .work = self.work };
                     l.what = .{ .kernel = "fetch probe" };
                     l.add(&prog.?, .{ 1, 1, 1 }, &.{out}, &.{}) catch return false;
                     l.add(&prog.?, .{ 1, 1, 1 }, &.{out}, &.{}) catch return false;
                     self.runNow(&l) catch return false;
-                    twice_ns.* = self.dev.lastRunNs();
+                    twice_ns[i] = self.dev.lastRunNs();
                 }
             }
             return true;
@@ -1597,6 +1607,53 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             _ = self.forward(c, input, output) catch return null;
             if (self.prof.runs == 0) return null;
             return &self.prof;
+        }
+
+        /// What kinds of dispatch cost in a call, in context: the call's
+        /// whole list run, and again without the dispatches whose kind
+        /// starts with any of `drop` ("matrix:layers" and "matrix:out": the
+        /// layers' matrices, the logits'; the others then read what the left out
+        /// ones last wrote: the times are the point, not the numbers); the
+        /// best of three runs (ns, the device's). The call is not completed:
+        /// the cache does not move on, its conv state is put back. A
+        /// profile's per-dispatch times give one dispatch's time to its
+        /// neighbour (a launch's cost shows in the next); the difference of
+        /// two such totals is the left-out kinds' own. null: no timestamps,
+        /// or it failed.
+        pub fn timeWithout(self: *Self, c: *Cache, input: executor.Input, output: executor.Output, drop: []const []const u8) ?u64 {
+            var call = self.begin(c, input, output) catch return null;
+            defer {
+                @memcpy(c.conv.cpu[0..call.conv_bytes], self.conv_snapshot.cpu[0..call.conv_bytes]);
+                self.dev.toDevice(c.conv, 0, call.conv_bytes);
+            }
+            const l = &call.list;
+            var j: usize = 0;
+            for (0..l.n) |i| {
+                const k = l.work.descs[i].kernel;
+                const in_layer = l.work.descs[i].layer != null;
+                var dropped = false;
+                // ("matrix:layers" the layers' matrices, "matrix:out" the
+                // logits' one; any other a kind's first letters)
+                for (drop) |d| dropped = dropped or if (std.mem.eql(u8, d, "matrix:layers"))
+                    std.mem.startsWith(u8, k, "matrix") and in_layer
+                else if (std.mem.eql(u8, d, "matrix:out"))
+                    std.mem.startsWith(u8, k, "matrix") and !in_layer
+                else
+                    std.mem.startsWith(u8, k, d);
+                if (dropped) continue;
+                l.work.dispatches[j] = l.work.dispatches[i];
+                l.work.descs[j] = l.work.descs[i];
+                j += 1;
+            }
+            if (j == 0) return 0;
+            var best: u64 = std.math.maxInt(u64);
+            for (0..3) |_| {
+                self.runNowSlice(l.work.dispatches[0..j]) catch return null;
+                const ns = self.dev.lastRunNs();
+                if (ns == 0) return null;
+                best = @min(best, ns);
+            }
+            return best;
         }
 
         /// A call made and not yet run: its dispatches, its tokens.
@@ -2713,11 +2770,11 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// The one-token program of `lay` (the default's own, or an
         /// alternate's); null when it was not built.
         fn matrixProgram(self: *Self, q4: bool, lay: kernels.Layout) ?*const Program {
-            if (lay.lanes == kernels.Layout.of(self.caps).lanes and lay.unroll == 1 and lay.slots == 1) {
+            if (lay.lanes == kernels.Layout.of(self.caps).lanes and lay.unroll == 1 and lay.slots == 1 and lay.threads == 64) {
                 const p = if (q4) &self.k.q4k[0] else &self.k.q6k[0];
                 return if (p.*) |*pp| pp else null;
             }
-            for (LAYOUTS, 0..) |x, li| if (x.lanes == lay.lanes and x.unroll == lay.unroll and x.slots == lay.slots) {
+            for (LAYOUTS, 0..) |x, li| if (x.lanes == lay.lanes and x.unroll == lay.unroll and x.slots == lay.slots and x.threads == lay.threads) {
                 const p = if (q4) &self.k.q4k1[li] else &self.k.q6k1[li];
                 return if (p.*) |*pp| pp else null;
             };
@@ -2727,7 +2784,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// The layout a one-token pass over `m` takes.
         fn layoutOf(self: *const Self, m: MatrixInfo) kernels.Layout {
             for (self.tuned[0..self.n_tuned]) |t| {
-                if (t.q4 == m.q4 and t.rows == m.rows and t.blocks == m.blocks) return .{ .lanes = t.lanes, .unroll = t.unroll, .slots = t.slots };
+                if (t.q4 == m.q4 and t.rows == m.rows and t.blocks == m.blocks) return .{ .lanes = t.lanes, .unroll = t.unroll, .slots = t.slots, .threads = t.threads };
             }
             return .{ .lanes = kernels.Layout.of(self.caps).lanes };
         }
@@ -2782,6 +2839,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                             tu.lanes = lay.lanes;
                             tu.unroll = lay.unroll;
                             tu.slots = lay.slots;
+                            tu.threads = lay.threads;
                         }
                     }
                 }
