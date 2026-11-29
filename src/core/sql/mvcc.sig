@@ -191,6 +191,10 @@ pub fn Mvcc(comptime config: types.Config) type {
             session: u64 = 0,
             /// SERIALIZABLE conflict tracking record (ssi.sig), if any.
             ssi: ?u16 = null,
+            /// txid_current / pg_current_xact_id ran in this transaction
+            /// (B11 wave 7, functions lane): PostgreSQL then has assigned
+            /// it an id, which the *_if_assigned forms report.
+            xid_assigned: bool = false,
 
             pub fn ref(self: *const Tx, slot: usize) storage.TxRef {
                 return .{ .slot = @intCast(slot), .epoch = self.epoch, .sub = @intCast(self.sub_len) };

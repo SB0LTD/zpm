@@ -25,7 +25,7 @@
 
 const std = @import("std");
 
-pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow, NumericCapacity };
+pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow, NumericCapacity, InternalError };
 
 /// IS_VALID_TIMESTAMP: 4714-11-24 BC .. 294276 AD, or +-infinity.
 fn validTimestamp(us: i64) Error!i64 {
@@ -266,8 +266,9 @@ pub fn Types(comptime Result: type) type {
                 // regtypesend is oidsend.
                 .regtype, .regproc => |value| try putInt(u32, out, &at, value),
                 .pg_internal_char => |value| try put(out, &at, &.{value}),
-                // tsvectorsend / tsquerysend binary forms are not provided.
-                .tsvector, .tsquery => return error.UnsupportedBinaryType,
+                // tsvectorsend / tsquerysend (B11 wave 7, U-37).
+                .tsvector => |*value| at += try Io.TextSearch.vectorSend(value.slice(), out[at..]),
+                .tsquery => |*value| at += try Io.TextSearch.querySend(value.slice(), out[at..]),
                 .point => |value| {
                     try putInt(u64, out, &at, @bitCast(value.x));
                     try putInt(u64, out, &at, @bitCast(value.y));
@@ -531,6 +532,18 @@ pub fn Types(comptime Result: type) type {
             return Io.RangeText.construct(Io.typeOfData(data_type), &lower, &upper, &flag_text) catch error.ProtocolViolation;
         }
 
+        /// tsvectorrecv / tsqueryrecv (B11 wave 7, U-37): the canonical text.
+        noinline fn receiveTextSearch(bytes: []const u8, data_type: DataType) Error!Cell {
+            const TS = Io.TextSearch;
+            var text: TS.Out = .{};
+            if (data_type == .tsvector) try TS.vectorReceive(bytes, &text) else try TS.queryReceive(bytes, &text);
+            var value: Io.Text = .{};
+            if (text.len > value.bytes.len) return error.ProtocolViolation;
+            @memcpy(value.bytes[0..text.len], text.slice());
+            value.len = text.len;
+            return if (data_type == .tsvector) .{ .tsvector = value } else .{ .tsquery = value };
+        }
+
         fn decodeBinary(bytes: []const u8, data_type: DataType) Error!Cell {
             if (Io.elementData(data_type) != null) return decodeArray(bytes, data_type);
             if (Io.rangeSubtype(Io.typeOfData(data_type)) != null) return decodeRange(bytes, data_type);
@@ -573,7 +586,7 @@ pub fn Types(comptime Result: type) type {
                     if (bytes.len != 4) return error.ProtocolViolation;
                     return .{ .regtype = getInt(u32, bytes) };
                 },
-                .tsvector, .tsquery => return error.UnsupportedBinaryType,
+                .tsvector, .tsquery => return receiveTextSearch(bytes, data_type),
                 .xml => {
                     var text: Io.Text = .{};
                     if (bytes.len > text.bytes.len) return error.ProtocolViolation;

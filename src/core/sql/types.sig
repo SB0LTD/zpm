@@ -14,6 +14,7 @@ const range_module = @import("range.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
 const jsonpath_module = @import("jsonpath.sig");
+const text_search = @import("text_search.sig");
 
 pub const Config = struct {
     /// Caller supplies row/version/index buffers and query reference workspace.
@@ -1578,7 +1579,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B12 wave 7 (wire lane): DISCARD ALL / TEMP / PLANS / SEQUENCES.
     discard_all, discard_temp, discard_plans, discard_sequences,
     // B12 wave 7 (ddl-compat lane): REINDEX, CLUSTER, CHECKPOINT.
-    reindex, cluster, checkpoint };
+    reindex, cluster, checkpoint,
+    // B11 wave 7 (functions lane).
+    drop_extension };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -1962,10 +1965,9 @@ pub fn Values(comptime config: Config) type {
                 // regtype sorts with oid's operators (binary coercible).
                 .regtype => |value| order(u32, value, right.regtype),
                 .regproc => |value| order(u32, value, right.regproc),
-                // No ordering operators are offered (42883); the canonical
-                // text keeps internal order and equality consistent.
-                .tsvector => |*value| bytesOrder(value.slice(), right.tsvector.slice()),
-                .tsquery => |*value| bytesOrder(value.slice(), right.tsquery.slice()),
+                // tsvector_cmp and tsquery_cmp (B11 wave 7, U-30).
+                .tsvector => |*value| text_search.compareVectors(value.slice(), right.tsvector.slice()),
+                .tsquery => |*value| text_search.TextSearch(config.text_bytes, config.expr_depth).compareQueries(value.slice(), right.tsquery.slice()),
                 .pg_internal_char => |value| order(u8, value, right.pg_internal_char),
             };
         }
@@ -2013,9 +2015,15 @@ pub fn Values(comptime config: Config) type {
             switch (value.*) {
                 .integer => |integer| return wordHash(@bitCast(integer), tag),
                 .pg_internal_char => |byte| return wordHash(byte, tag),
-                .text, .bytea, .xml, .tsvector, .tsquery => |*text| {
+                .text, .bytea, .xml, .tsvector => |*text| {
                     mix(&code, tag);
                     for (text.slice()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                // tsquery equality ignores operand weights and prefixes.
+                .tsquery => |*text| {
+                    mix(&code, tag);
+                    var bytes: text_search.QueryKeyBytes = .{ .text = text.slice() };
+                    while (bytes.next()) |byte| code = (code ^ byte) *% 1099511628211;
                 },
                 .boolean => |boolean| return wordHash(@intFromBool(boolean), tag),
                 .float4 => |float| return wordHash(@bitCast(normalFloat(@floatCast(float))), tag),

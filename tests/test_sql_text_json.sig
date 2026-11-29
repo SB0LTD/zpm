@@ -17,7 +17,7 @@ const std = @import("std");
 const sql = @import("sql");
 const batteries = @import("sql_text_json_batteries.sig");
 
-const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .integer_bits = 32, .nulls_first_ascending = false, .sequences = 8, .expr_nodes = 1024, .work_rows = 256, .result_rows = 64 });
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 512, .integer_bits = 32, .nulls_first_ascending = false, .sequences = 8, .expr_nodes = 1024, .work_rows = 512, .result_rows = 64 });
 const Io = DB.Io;
 var assertions: usize = 0;
 var db: DB = .{};

@@ -20,6 +20,7 @@ const time_of_day = @import("time_of_day.sig");
 const datetime_format = @import("datetime_format.sig");
 const float_text = @import("float_text.sig");
 const bytea_module = @import("bytea.sig");
+const functions_builtin = @import("functions_builtin.sig");
 const builtins = @import("functions_eval.sig");
 const stats = @import("aggregates_stat.sig");
 const array_eval = @import("array_eval.sig");
@@ -2118,10 +2119,12 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .json_set_call => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
+                // B11 wave 7 (functions lane): md5, encode, format, random, ...
+                .builtin_immutable, .builtin_stable, .builtin_volatile => return functions_builtin.Eval(config, @This()).call(ctx, n),
                 .is_json => {
                     // ExecEvalJsonIsPredicate: invalid text is false; jsonb
                     // keys are always unique.

@@ -966,7 +966,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var slot: *u16 = &n.b;
             var position: usize = 0;
             while (slot.* != none) : (position += 1) {
-                if (!chosen.variadic) try self.coerce(slot, chosen.args[position], -1);
+                if (!chosen.variadic or position < chosen.variadic_from) try self.coerce(slot, chosen.args[position], -1);
                 slot = &self.node(slot.*).next;
             }
             if (chosen.aggregate) n.integer = 2;

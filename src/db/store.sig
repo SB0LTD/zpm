@@ -767,6 +767,15 @@ pub fn Store(comptime Raw: type) type {
         /// Wall clock in PostgreSQL-epoch microseconds; null without one
         /// (now() and friends then fail with 0A000).
         wall_clock: ?*const fn () ?i64 = null,
+        /// The operating system's cryptographic random source (B11 wave 7,
+        /// functions lane: gen_random_uuid, uuidv7, pgcrypto's random
+        /// functions and random()'s first seed): fills every byte and
+        /// returns true, or false when none is available. Null: those
+        /// functions raise XX000 "could not generate random values".
+        entropy: ?*const fn (out: []u8) bool = null,
+        /// Suspends the calling thread (pg_sleep); null waits on the wall
+        /// clock instead.
+        sleep: ?*const fn (microseconds: u64) void = null,
         /// Named time zones (RAMSQL's zone directory); null = UTC and
         /// POSIX/offset zones only.
         zone_provider: ?ZoneProvider = null,
@@ -1428,6 +1437,8 @@ pub fn Store(comptime Raw: type) type {
                 const transaction_us = if (self.in_transaction) self.transaction_us orelse statement_us else statement_us;
                 var session: Raw.SessionValues = .{.zone=self.settings.zone,.xml_document=self.settings.xml_document,.xml_binary_hex=self.settings.xml_binary_hex,.transaction_us=transaction_us,.statement_us=statement_us,
                     .clock=self.store.wall_clock,.database=if(self.database_len==0) "postgres" else self.database_name[0..self.database_len],.control=execution_control};
+                if (comptime @hasField(Raw.SessionValues, "entropy")) session.entropy = self.store.entropy;
+                if (comptime @hasField(Raw.SessionValues, "sleep")) session.sleep = self.store.sleep;
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime @hasField(Raw.SessionValues, "interval_style")) session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
@@ -1495,6 +1506,8 @@ pub fn Store(comptime Raw: type) type {
                 };
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_control) raw.session.control = if (self.running_statement) &self.execution else null;
                 if (comptime has_engine_session) {
                     raw.session_state = &self.engine_session;

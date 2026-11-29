@@ -159,6 +159,7 @@
 //! not an ascending one: OIDs are taken when CREATE runs, so concurrent DDL
 //! commits out of OID order. The OID counter keeps the maximum seen.
 const types = @import("types.sig");
+const index_catalog = @import("index_catalog.sig");
 const collation_module = @import("collation.sig");
 const storage = @import("storage.sig");
 const numeric = @import("numeric.sig");
@@ -737,10 +738,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (table.indexes[0..table.index_count]) |*index| {
                 try writer.int(u32, index.oid);
                 try writer.name(index.name.slice());
-                try writer.int(u8, @as(u8, @intFromBool(index.unique)) | (@as(u8, @intFromBool(index.nulls_not_distinct)) << 1) | (@as(u8, @intFromBool(index.hash)) << 2));
+                // Flag 8 (B11 wave 7, functions lane): an operator class
+                // byte per key element follows the options; bits 4-6 hold
+                // the access method (index_catalog.Method). Definitions
+                // without either keep their earlier bytes.
+                var classes = false;
+                for (index.opclasses[0..index.key_count]) |code| classes = classes or code != 0;
+                try writer.int(u8, @as(u8, @intFromBool(index.unique)) | (@as(u8, @intFromBool(index.nulls_not_distinct)) << 1) | (@as(u8, @intFromBool(index.hash)) << 2) |
+                    (@as(u8, @intFromBool(classes)) << 3) | (index.method << 4));
                 try writer.int(u8, index.key_count);
                 try writer.bytes(index.keyColumns());
                 try writer.bytes(index.options[0..index.key_count]);
+                if (classes) try writer.bytes(index.opclasses[0..index.key_count]);
                 try writer.int(u8, index.include_count);
                 try writer.bytes(index.includes[0..index.include_count]);
                 for ([_][]const u8{ index.expressions.slice(), index.predicate.slice() }) |text| {
@@ -2200,14 +2209,33 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (previous.oid == index.oid or types.same(previous.name.slice(), index.name.slice())) return error.InvalidChangeRecord;
                 }
                 const flags = try reader.int(u8);
-                if (flags > 7) return error.InvalidChangeRecord;
+                if (flags > 127) return error.InvalidChangeRecord;
                 index.unique = flags & 1 != 0;
                 index.nulls_not_distinct = flags & 2 != 0;
                 index.hash = flags & 4 != 0;
+                index.method = flags >> 4;
+                if (index.method >= index_catalog.method_count or (index.hash and index.method != 0)) return error.InvalidChangeRecord;
                 index.key_count = try reader.int(u8);
                 if (index.key_count == 0 or index.key_count > config.columns) return error.InvalidChangeRecord;
                 @memcpy(index.keys[0..index.key_count], try reader.take(index.key_count));
                 @memcpy(index.options[0..index.key_count], try reader.take(index.key_count));
+                index.opclasses = @splat(0);
+                if (flags & 8 != 0) {
+                    @memcpy(index.opclasses[0..index.key_count], try reader.take(index.key_count));
+                    var named = false;
+                    for (index.opclasses[0..index.key_count]) |code| {
+                        if (code >= index_catalog.opclass_count) return error.InvalidChangeRecord;
+                        if (!index_catalog.opclassMethod(@enumFromInt(code), @enumFromInt(index.method), index.hash)) return error.InvalidChangeRecord;
+                        named = named or code != 0;
+                    }
+                    if (!named) return error.InvalidChangeRecord;
+                }
+                // A catalog-only method: never unique, no ordering options,
+                // no INCLUDE columns (checked below with the columns).
+                if (index.method != 0) {
+                    if (index.unique) return error.InvalidChangeRecord;
+                    for (index.options[0..index.key_count]) |option| if (option != 0) return error.InvalidChangeRecord;
+                }
                 var expressions: usize = 0;
                 for (index.keyColumns(), index.options[0..index.key_count]) |column, option| {
                     if (option > 3) return error.InvalidChangeRecord;
@@ -2215,6 +2243,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 }
                 index.include_count = try reader.int(u8);
                 if (index.include_count > config.columns) return error.InvalidChangeRecord;
+                if (index.method != 0 and index.include_count != 0) return error.InvalidChangeRecord;
                 @memcpy(index.includes[0..index.include_count], try reader.take(index.include_count));
                 for (index.includes[0..index.include_count]) |column| if (column >= out.count) return error.InvalidChangeRecord;
                 try decodeText(reader, &index.expressions);
@@ -2224,9 +2253,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     if (byte == 0) parts += 1;
                 }
                 if (parts != expressions) return error.InvalidChangeRecord;
-                // Unique indexes over expressions (B11 wave 6) are valid;
-                // a unique partial index never is.
-                if (index.unique and index.predicate.len != 0) return error.InvalidChangeRecord;
+                // Unique indexes over expressions (B11 wave 6) and unique
+                // partial indexes (B11 wave 7, functions lane: the same
+                // layout; binaries before it rejected them) are valid.
                 // A hash index has one key element, no ordering options, no
                 // INCLUDE columns and is never unique.
                 if (index.hash) {

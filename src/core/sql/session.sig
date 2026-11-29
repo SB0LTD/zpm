@@ -247,6 +247,10 @@ pub fn Sessions(comptime config: types.Config) type {
             /// tx_start (and base) were taken for the open transaction:
             /// a transaction that changes no setting copies none (lazy).
             tx_snapshot: bool = false,
+            /// random() / random(min, max) / random_normal() / setseed()
+            /// state (B11 wave 7, functions lane): PostgreSQL's per-backend
+            /// pg_prng state, seeded from the entropy hook on first use.
+            prng: @import("pg_prng.sig").State = .{},
 
             pub fn customName(self: *const State, entry: *const Custom) []const u8 {
                 return spanText(&self.custom_text, entry.name);

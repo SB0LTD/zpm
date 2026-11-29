@@ -122,6 +122,19 @@ pub const Session = struct {
     /// Domain coercion (domains lane, B11 wave 6; set by the Database for
     /// each statement); null rejects version-2 domains (0A000).
     domains: ?*const DomainHook = null,
+    /// B11 wave 7 (functions lane). The operating system's cryptographic
+    /// random source (gen_random_uuid, uuidv7, gen_random_bytes, gen_salt,
+    /// and the first seed of random()): fills every byte and returns true,
+    /// or false when no strong random value is available (XX000 "could not
+    /// generate random values", as PostgreSQL without a strong source).
+    /// Set by the Store from its embedder (RAMSQL: the entropy package).
+    entropy: ?*const fn (out: []u8) bool = null,
+    /// Suspends the calling thread for about `microseconds` (pg_sleep);
+    /// null makes pg_sleep wait on `clock` instead.
+    sleep: ?*const fn (microseconds: u64) void = null,
+    /// The session's pg_prng state (random, setseed; set by the Database
+    /// for each statement); null rejects them (0A000).
+    prng: ?*@import("pg_prng.sig").State = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -273,7 +286,11 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // session's temporary schema (B11 wave 5, F531).
     my_temp_schema, other_temp_schema,
     // pg_cancel_backend / pg_terminate_backend of pid `x` (B12 wave 7).
-    cancel_backend, terminate_backend };
+    cancel_backend, terminate_backend,
+    // B11 wave 7 (functions lane): the running transaction's id
+    // (txid_current, pg_current_xact_id; flags 1: only when already
+    // assigned, else null_value).
+    xact_id };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
@@ -633,8 +650,10 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // ordinary comparison operators here.
     if (a == .point or b == .point or a == .box or b == .box) return null;
     if (a == .void or b == .void) return null;
-    // xml and jsonpath have no comparison operators; tsvector/tsquery have none here.
-    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
+    // xml and jsonpath have no comparison operators; tsvector and tsquery
+    // compare only with their own type.
+    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
         return if (characterType(other)) .text else null;

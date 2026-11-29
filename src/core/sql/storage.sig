@@ -643,6 +643,18 @@ pub fn Storage(comptime config: types.Config) type {
             /// them by value. Derived from `expressions` by the engine
             /// whenever a definition is installed; never logged.
             program: KeyPrograms.Program = .{},
+            /// Access method (B11 wave 7, functions lane): 0 btree (hash per
+            /// `hash`), else an index_catalog.Method whose definition is
+            /// catalog-only (no entries; never planned).
+            method: u8 = 0,
+            /// Non-default operator class per key element
+            /// (index_catalog.Opclass; 0: the type's default).
+            opclasses: [config.columns]u8 = @splat(0),
+
+            /// A catalog-only index (gin, gist, brin, spgist).
+            pub fn catalogOnly(self: *const Index) bool {
+                return self.method != 0;
+            }
 
             pub fn keyColumns(self: *const Index) []const u8 {
                 return self.keys[0..self.key_count];
@@ -1109,7 +1121,8 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether index `which` has entries (a hash or a tree); others are
         /// scanned over the version arena.
         pub fn hasIndexHash(table: *const Table, which: usize) bool {
-            return which < activeHashCount(table);
+            // A catalog-only index (B11 wave 7) holds no entries.
+            return which < activeHashCount(table) and !table.indexes[which].catalogOnly();
         }
 
         /// Whether index `which` is an ordered index with a tree.
@@ -1149,6 +1162,7 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return;
             for (0..activeHashCount(table)) |which| {
+                if (table.indexes[which].catalogOnly()) continue;
                 if (!table.indexes[which].hash) {
                     treeInsert(table, which, version);
                     continue;
@@ -1185,6 +1199,7 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return;
             for (0..activeHashCount(table)) |which| {
+                if (table.indexes[which].catalogOnly()) continue;
                 if (!table.indexes[which].hash) {
                     treeDelete(table, which, version);
                     continue;
@@ -1288,7 +1303,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// as PostgreSQL's index build does). A dead version's error orders
         /// as NULL; no snapshot reads it.
         pub fn keysAdmit(table: *const Table, index: *const Index) Error!void {
-            if (index.hash) return;
+            if (index.hash or index.catalogOnly()) return;
             var row_scratch: VersionRowScratch = undefined;
             for (0..table.version_high) |version| {
                 const entry = &table.versions[version];
@@ -1320,7 +1335,7 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn admitVersion(table: *const Table, cells: []const V.Cell) Error!void {
             if (comptime !index_storage) return;
             for (table.indexes[0..table.index_count]) |*index| {
-                if (index.hash) continue;
+                if (index.hash or index.catalogOnly()) continue;
                 if (try keyBytes(index, cells) > config.index_key_bytes) return error.IndexCapacity;
             }
         }
@@ -1436,6 +1451,8 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return .free;
             const index = &table.indexes[which];
+            // A partial unique index (B11 wave 7, functions lane).
+            if (index.program.has_predicate) return partialUniqueCheck(table, which, cells, own_slot, snap, control);
             if (index.ordersExpressions()) return expressionUniqueCheck(table, which, cells, own_slot, snap, control);
             if (!index.nulls_not_distinct) for (index.keyColumns()) |column| {
                 if (column != expression_key and cells[column] == .null_value) return .free;
@@ -1465,6 +1482,51 @@ pub fn Storage(comptime config: types.Config) type {
                 const version = &table.versions[entry];
                 if (version.rowSlot() == own_slot) continue;
                 if (!sameColumns(index.keyColumns(), borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                if (classify(version, entry, snap, &waiting)) |state| return state;
+            }
+            return if (waiting) |slot| .{ .wait = slot } else .free;
+        }
+
+        /// UNIQUE check of a partial index (B11 wave 7, functions lane): a
+        /// row outside the predicate conflicts with none; candidates are
+        /// the rows with an equal key that are inside it.
+        noinline fn partialUniqueCheck(table: *const Table, which: usize, cells: *const [config.columns]V.Cell, own_slot: u32, snap: Snapshot, control: ?*types.ExecutionControl) Error!KeyState {
+            var row_scratch: VersionRowScratch = undefined;
+            const index = &table.indexes[which];
+            if (!try KeyPrograms.predicateHolds(&index.program, cells)) return .free;
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            _ = try expressionValues(index, cells, &values);
+            if (!index.nulls_not_distinct) {
+                var ordinal: usize = 0;
+                for (index.keyColumns()) |column| {
+                    if (column == expression_key) {
+                        if (index.ordersExpressions() and values[ordinal] == .null_value) return .free;
+                        ordinal += 1;
+                    } else if (cells[column] == .null_value) return .free;
+                }
+            }
+            var waiting: ?u16 = null;
+            if (hasIndexHash(table, which) and !index.hash) {
+                var span: Span = undefined;
+                keySpan(index, cells, &values, &span);
+                var scan = indexScan(table, which, &span, false);
+                while (scanNext(table, which, &scan)) |entry| {
+                    if (control) |accounting| try accounting.checkpoint();
+                    const version = &table.versions[entry];
+                    if (version.rowSlot() == own_slot) continue;
+                    const row = borrowVersionRow(table, entry, &row_scratch);
+                    if (!sameKey(index, row, cells, &values)) continue;
+                    if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
+                    if (classify(version, entry, snap, &waiting)) |state| return state;
+                }
+                return if (waiting) |slot| .{ .wait = slot } else .free;
+            }
+            for (table.versions[0..table.version_high], 0..) |*version, entry| {
+                if (control) |accounting| try accounting.checkpoint();
+                if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
+                const row = borrowVersionRow(table, entry, &row_scratch);
+                if (!sameKey(index, row, cells, &values)) continue;
+                if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -1547,6 +1609,13 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether an update changed any key element of index `index`
         /// (expression elements by their values, B11 wave 6).
         pub fn indexKeyChanged(index: *const Index, old: *const [config.columns]V.Cell, new: *const [config.columns]V.Cell) bool {
+            // A row entering a partial index's predicate is checked again
+            // (B11 wave 7, functions lane).
+            if (index.program.has_predicate) {
+                const before = KeyPrograms.predicateHolds(&index.program, old[0..]) catch return true;
+                const after = KeyPrograms.predicateHolds(&index.program, new[0..]) catch return true;
+                if (before != after) return true;
+            }
             var ordinal: usize = 0;
             for (index.keyColumns()) |column| {
                 if (column == expression_key) {
