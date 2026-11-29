@@ -255,7 +255,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
     // regprocedure input and output, to_regprocedure (B11 wave 6).
-    to_regprocedure, regprocedure_in, regprocedure_out };
+    to_regprocedure, regprocedure_in, regprocedure_out,
+    // Backend signals (B12 wave 7, ddl-compat; activity.sig).
+    pg_cancel_backend, pg_terminate_backend };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -1033,7 +1035,7 @@ pub fn Ast(comptime config: types.Config) type {
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the
         /// stored definition parsed into the statement pool by the facade.
-        pub const Refresh = struct { name: TableRef = .{}, with_data: bool = true, query: u16 = none };
+        pub const Refresh = struct { name: TableRef = .{}, with_data: bool = true, query: u16 = none, concurrently: bool = false };
 
         /// SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
         pub const SetConstraints = struct {
@@ -1119,6 +1121,9 @@ pub fn Ast(comptime config: types.Config) type {
             replace: bool = false,
             conflict: ?OnConflict = null,
             returning: Returning = .{},
+            /// `WITH ... INSERT` (B12 wave 7): the query block holding the
+            /// WITH list, or none. An INSERT ... SELECT's query takes them.
+            with: u16 = none,
         };
 
         pub const OrderKey = struct {
@@ -1310,6 +1315,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// Row-security quals AND-ed into WHERE (privileges lane, wave
             /// 6): their columns need no SELECT.
             security: u16 = none,
+            /// `WITH ... UPDATE` (B12 wave 7): the query block holding the
+            /// WITH list (CTEs visible to FROM and subqueries), or none.
+            with: u16 = none,
         };
 
         pub const Delete = struct {
@@ -1325,6 +1333,8 @@ pub fn Ast(comptime config: types.Config) type {
             current_of: ?Ident = null,
             /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
             security: u16 = none,
+            /// `WITH ... DELETE` (B12 wave 7), as Update.with.
+            with: u16 = none,
         };
 
         /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO
@@ -1529,7 +1539,62 @@ pub const Locking = struct {
     of_set: bool = false,
     of_other: Ident = .{},
     of_other_set: bool = false,
+    /// Every locking clause (B12 wave 7, ddl-compat): a clause without OF
+    /// sets `all_strength` / `all_wait`; each OF name keeps its clause's
+    /// strength and wait. PostgreSQL applies the strongest strength and
+    /// the strongest wait policy (NOWAIT > SKIP LOCKED > block) a relation
+    /// is named with. The general query engine reads these.
+    all_strength: LockStrength = .none,
+    all_wait: LockWait = .block,
+    name_count: u8 = 0,
+    names: [lock_names]Ident = undefined,
+    name_strength: [lock_names]LockStrength = undefined,
+    name_wait: [lock_names]LockWait = undefined,
+    clauses: u8 = 0,
 };
+
+/// OF names across a block's locking clauses (54001 beyond).
+pub const lock_names = 8;
+
+/// PostgreSQL's LCS_asString: the clause's words in messages.
+pub fn lockWords(strength: LockStrength) []const u8 {
+    return switch (strength) {
+        .none, .update => "FOR UPDATE",
+        .no_key_update => "FOR NO KEY UPDATE",
+        .share => "FOR SHARE",
+        .key_share => "FOR KEY SHARE",
+    };
+}
+
+/// The stronger of two row-lock strengths (PostgreSQL LockClauseStrength order).
+pub fn strongerLock(a: LockStrength, b: LockStrength) LockStrength {
+    const rank = struct {
+        fn of(s: LockStrength) u8 {
+            return switch (s) {
+                .none => 0,
+                .key_share => 1,
+                .share => 2,
+                .no_key_update => 3,
+                .update => 4,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
+
+/// The stronger wait policy (PostgreSQL: LockWaitBlock < LockWaitSkip < LockWaitError).
+pub fn strongerWait(a: LockWait, b: LockWait) LockWait {
+    const rank = struct {
+        fn of(w: LockWait) u8 {
+            return switch (w) {
+                .block => 0,
+                .skip_locked => 1,
+                .nowait => 2,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
 
 pub const Isolation = enum { default, read_uncommitted, read_committed, repeatable_read, serializable };
 
@@ -1573,8 +1638,43 @@ pub const SettingValue = struct {
 /// by a single statement.
 pub const PreparedTransactionAction = enum { prepare, commit, rollback };
 
+/// VACUUM / ANALYZE / REINDEX / CLUSTER / CHECKPOINT (B12 wave 7,
+/// ddl-compat): options, targets and ANALYZE column lists.
+pub const maintenance_targets = 8;
+pub const maintenance_columns = 16;
+pub const MaintenanceOperation = enum { vacuum, analyze, reindex, cluster, checkpoint };
+pub const ReindexKind = enum { none, index, table, schema, database, system };
+pub const MaintenanceTarget = struct {
+    schema: ?Ident = null,
+    name: Ident = .{},
+    only: bool = false,
+    column_start: u8 = 0,
+    column_count: u8 = 0,
+};
+pub const Maintenance = struct {
+    operation: MaintenanceOperation,
+    full: bool = false,
+    /// VACUUM ... ANALYZE.
+    analyze: bool = false,
+    verbose: bool = false,
+    concurrently: bool = false,
+    reindex: ReindexKind = .none,
+    /// REINDEX DATABASE / SYSTEM name, when given.
+    database: ?Ident = null,
+    /// CLUSTER table USING index.
+    using: ?Ident = null,
+    /// An option PostgreSQL does not know (42601 with its position).
+    bad_option: ?Span = null,
+    /// A column list without ANALYZE (VACUUM; 42601).
+    columns_without_analyze: bool = false,
+    target_count: u8 = 0,
+    targets: [maintenance_targets]MaintenanceTarget = undefined,
+    column_count: u8 = 0,
+    columns: [maintenance_columns]Ident = undefined,
+};
+
 pub const Control = union(enum) {
-    maintenance: struct { operation: enum { vacuum, analyze }, schema: ?Ident, name: Ident },
+    maintenance: Maintenance,
     begin: Characteristics,
     commit: void,
     rollback: void,

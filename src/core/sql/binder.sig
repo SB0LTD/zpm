@@ -83,7 +83,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const DropRelation = struct { slot: usize, cascade: bool, command: types.CommandTag };
 
         /// REFRESH MATERIALIZED VIEW: the view slot and its bound query.
-        pub const Refresh = struct { slot: usize, plan: u16, with_data: bool };
+        pub const Refresh = struct { slot: usize, plan: u16, with_data: bool, concurrently: bool = false };
 
         /// SET CONSTRAINTS: ALL, or constraint names (by table OID and
         /// constraint name), and the mode.
@@ -185,7 +185,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (q.item_count + 1 > config.relations) return error.StatementTooComplex;
             var sources = context.*;
             sources.star_exempt = block;
-            const plan_id = try bindPlan(&sources, block, null, null, false);
+            const plan_id = try bindPlan(&sources, block, null, scope.ctes, false);
             const p = &plans.items[plan_id];
             var expected: usize = 0;
             for (q.items[0..q.item_count], 0..) |*item, position| {
@@ -210,6 +210,20 @@ pub fn Binder(comptime config: types.Config) type {
             if (expected != p.count) return error.UnsupportedStatement;
             scope.rel_count = q.item_count + 1;
             root.* = plan_id;
+        }
+
+        /// The WITH list of WITH ... UPDATE / DELETE (B12 wave 7): its
+        /// entries, visible to FROM / USING items and subqueries. A
+        /// data-modifying entry there is 0A000 (not yet run on this path).
+        fn bindDmlWith(context: *const Context, with: u16, env: *CteEnv) Error!?*const CteEnv {
+            if (with == none) return null;
+            if (context.plans == null) return error.UnsupportedStatement;
+            const q = &context.pool.queries[with];
+            for (q.ctes[0..q.cte_count]) |*cte| {
+                if (cte.dml != .none) return error.UnsupportedStatement;
+                try bindCte(context, q, cte, null, env);
+            }
+            return env;
         }
 
         /// ON CONFLICT on the primary key (the only unique index). DO UPDATE
@@ -792,6 +806,10 @@ pub fn Binder(comptime config: types.Config) type {
             sample_method: u8 = 0,
             sample_percent: u16 = none,
             sample_seed: u16 = none,
+            /// A partitioned or inheritance family's UNION ALL, or a
+            /// row-security expansion: the engine's own derived table, which
+            /// a locking clause reaches through (B12 wave 7).
+            expansion: bool = false,
         };
 
         pub const Window=struct {
@@ -927,8 +945,27 @@ pub fn Binder(comptime config: types.Config) type {
             ties_limit: u64 = 0xffffffffffffffff,
             tie_keys: [config.columns]SortKey = undefined,
             tie_key_count: usize = 0,
+            /// Row locking in the general engine (B12 wave 7, ddl-compat;
+            /// PostgreSQL LockRows): per FROM item, the strength this plan
+            /// locks its rows with (none: not locked here) and the wait
+            /// policy. A derived item (subquery, view, partitioned family,
+            /// row-security expansion) locks the base rows its rows carry.
+            lock_strength: [config.relations]ast.LockStrength = @splat(.none),
+            lock_wait: [config.relations]ast.LockWait = @splat(.block),
+            locking: bool = false,
+            /// An enclosing locking clause reaches this plan's rows: each
+            /// output row carries `carry_count` cells after `width` naming
+            /// the base rows (table index << 32 | version) of the FROM items
+            /// in `carry_sources`, in item order (a derived item's own
+            /// carried cells in place).
+            carry: bool = false,
+            carry_count: u8 = 0,
+            carry_sources: std.StaticBitSet(config.relations) = .empty,
         };
 
+        /// Base rows a plan's output rows can carry for an enclosing
+        /// locking clause (54001 beyond).
+        pub const lock_carry_capacity = 2 * config.relations;
         pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed };
 
         pub const CteDef = struct {
@@ -1046,7 +1083,13 @@ pub fn Binder(comptime config: types.Config) type {
                 .create_schema => .create_schema,
                 .drop_schema => .drop_schema,
                 .control => |control| switch (control) {
-                    .maintenance => |spec| if (spec.operation == .vacuum) .vacuum else .analyze,
+                    .maintenance => |spec| switch (spec.operation) {
+                        .vacuum => .vacuum,
+                        .analyze => .analyze,
+                        .reindex => .reindex,
+                        .cluster => .cluster,
+                        .checkpoint => .checkpoint,
+                    },
                     .begin, .set_transaction => .begin,
                     .commit, .commit_chain => .commit,
                     .rollback, .rollback_to, .rollback_chain => .rollback,
@@ -2404,6 +2447,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "pg_advisory_unlock", .func = .pg_advisory_unlock },
                 .{ .name = "pg_advisory_unlock_shared", .func = .pg_advisory_unlock_shared },
                 .{ .name = "pg_backend_pid", .func = .pg_backend_pid },
+                .{ .name = "pg_cancel_backend", .func = .pg_cancel_backend },
+                .{ .name = "pg_terminate_backend", .func = .pg_terminate_backend },
                 // Access privilege inquiry (privileges lane, B11 wave 5).
                 .{ .name = "has_table_privilege", .func = .has_table_privilege },
                 .{ .name = "has_column_privilege", .func = .has_column_privilege },
@@ -3753,6 +3798,13 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_backend_pid => {
                     try bindSignature(context, n, &[_]ast.Type{}, .int4, true);
+                    n.constant = false;
+                },
+                // pg_cancel_backend(int4), pg_terminate_backend(int4
+                // [, timeout int8 DEFAULT 0]): VOLATILE, STRICT (B12 wave 7).
+                .pg_cancel_backend, .pg_terminate_backend => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    if (count == 2 and n.func == .pg_terminate_backend) try bindSignature(context, n, &.{ .int4, .int8 }, .boolean, true) else try bindSignature(context, n, &.{.int4}, .boolean, true);
                     n.constant = false;
                 },
                 // obj_description(oid [, name]), col_description(oid, int4),
@@ -10321,19 +10373,25 @@ pub fn Binder(comptime config: types.Config) type {
             const plan_id = try bound;
             n.integer = plan_id;
             const plan = &plans.items[plan_id];
-            if (n.kind != .exists_subquery and plan.count != 1) return error.Syntax;
+            // `(a, b) = (SELECT ...)`: field n.column of an n.relation-wide row.
+            const row_field = n.kind == .scalar_subquery and n.boolean;
+            if (row_field and plan.count != n.relation) return fail(context, error.Syntax).message("number of columns does not match number of values", .{}).raise();
+            if (n.kind != .exists_subquery and plan.count != 1 and !row_field) return error.Syntax;
             switch (n.kind) {
                 .scalar_subquery => {
                     if (n.func == .array_subquery) {
                         if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
                         n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
                     } else {
-                        n.ty = plan.tys[0];
-                        n.typmod = plan.typmods[0];
+                        const field: usize = if (n.boolean) n.column else 0;
+                        if (plan.tys[field] == .unknown and n.boolean) try castColumn(context, plan_id, field, .text);
+                        n.ty = plan.tys[field];
+                        n.typmod = plan.typmods[field];
                     }
                     // The subquery's output column collation, implicit.
                     if (!n.collate_clause) {
-                        n.collation = planColumnCollation(context, plan, 0, plan.tys[0]);
+                        const field: usize = if (n.boolean and n.func != .array_subquery) n.column else 0;
+                        n.collation = planColumnCollation(context, plan, field, plan.tys[field]);
                         n.collation_state = .implicit;
                         if (n.collation == collation.none_oid) {
                             n.collation_state = .none;
@@ -10470,7 +10528,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindPlan(context: *const Context, query_index: u16, parent: ?*const Scope, env: ?*const CteEnv, branch: bool) Error!u16 {
             const q = &context.pool.queries[query_index];
-            if (q.lock.strength != .none) return error.UnsupportedStatement;
+            if (q.lock.strength != .none and q.values != none) return fail(context, error.UnsupportedStatement).message("{s} cannot be applied to VALUES", .{ast.lockWords(q.lock.strength)}).raise();
             var local: CteEnv = .{ .parent = env };
             var visible = env;
             if (q.cte_count != 0) {
@@ -12630,6 +12688,13 @@ pub fn Binder(comptime config: types.Config) type {
                 lifted.targets[0].expr = try replacePartitionAncestorTarget(context, q.targets[0].expr, function, column);
                 return bindCore(context, &lifted, parent, env, branch);
             }
+            // PostgreSQL checks a locking clause's DISTINCT, GROUP BY and
+            // HAVING before grouping (B12 wave 7).
+            if (q.lock.strength != .none) {
+                if (q.distinct or q.distinct_on_count != 0) return lockingRefused(context, q.lock.strength, "is not allowed with DISTINCT clause");
+                if (q.group_count != 0 or q.grouping_sets != none or q.rollup) return lockingRefused(context, q.lock.strength, "is not allowed with GROUP BY clause");
+                if (q.having != none) return lockingRefused(context, q.lock.strength, "is not allowed with HAVING clause");
+            }
             const plans = plansOf(context);
             const id = try plans.add();
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
@@ -12673,6 +12738,7 @@ pub fn Binder(comptime config: types.Config) type {
                     rel.plan = child;
                     source.plan = child;
                     if (item.secured_table != none) rel.read_table = item.secured_table;
+                    source.expansion = item.view and item.view_table == none;
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);
@@ -12789,7 +12855,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     scope.set_calls = null;
                     if (star_calls != 0) {
-                        if (q.lock.strength != .none) return error.UnsupportedStatement;
+                        if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
                         try collectSetCalls(context, context.node(target.expr).a, p, false);
                         if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                     }
@@ -12802,7 +12868,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (branch) try typeExpr(context, &scope, target.expr) else try valueExpr(context, &scope, target.expr);
                 scope.set_calls = null;
                 if (set_calls != 0) {
-                    if (q.lock.strength != .none) return error.UnsupportedStatement;
+                    if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
                     try collectSetCalls(context, target.expr, p, false);
                     if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                 }
@@ -12951,7 +13017,134 @@ pub fn Binder(comptime config: types.Config) type {
                     p.non_null_columns.set(column);
                 };
             }
+            if (q.lock.strength != .none) try bindLocking(context, q, &scope, id);
             return id;
+        }
+
+        // ---- row locking (B12 wave 7, ddl-compat) ---------------------
+
+        noinline fn lockingRefused(context: *const Context, strength: ast.LockStrength, what: []const u8) Error {
+            return fail(context, error.UnsupportedStatement).message("{s} {s}", .{ ast.lockWords(strength), what }).raise();
+        }
+
+        /// PostgreSQL CheckSelectLocking over a bound plan (0A000).
+        fn checkLocking(context: *const Context, p: *const Plan, strength: ast.LockStrength) Error!void {
+            if (p.set_op != .none) return lockingRefused(context, strength, "is not allowed with UNION/INTERSECT/EXCEPT");
+            if (p.distinct != .none) return lockingRefused(context, strength, "is not allowed with DISTINCT clause");
+            if (p.key_count != 0 or p.grouping_sets != none or p.rollup) return lockingRefused(context, strength, "is not allowed with GROUP BY clause");
+            if (p.having != none) return lockingRefused(context, strength, "is not allowed with HAVING clause");
+            if (p.grouped) return lockingRefused(context, strength, "is not allowed with aggregate functions");
+            if (p.window_count != 0) return lockingRefused(context, strength, "is not allowed with window functions");
+            if (p.unnest_column != none or p.set_call_count != 0) return lockingRefused(context, strength, "is not allowed with set-returning functions in the target list");
+        }
+
+        /// PostgreSQL transformLockingClause: a clause without OF locks every
+        /// table of the block and of its derived tables (functions, VALUES and
+        /// WITH queries are skipped); an OF name must be a FROM item's name
+        /// (42P01) that is a table or a derived table (0A000 otherwise).
+        noinline fn bindLocking(context: *const Context, q: *const Ast.Select, scope: *const Scope, id: u16) Error!void {
+            const plans = plansOf(context);
+            try checkLocking(context, &plans.items[id], q.lock.strength);
+            const lock = &q.lock;
+            if (lock.all_strength != .none) {
+                for (0..plans.items[id].source_count) |index| try lockSource(context, id, index, lock.all_strength, lock.all_wait, false);
+            }
+            for (0..lock.name_count) |entry| {
+                const wanted = toName(context, lock.names[entry]);
+                const strength = lock.name_strength[entry];
+                const found = for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                    if (types.same(rel.name.slice(), wanted.slice())) break index;
+                } else null;
+                const index = found orelse return failAt(context, error.TableNotFound, identStart(lock.names[entry])).message("relation \"{s}\" in {s} clause not found in FROM clause", .{ wanted.slice(), ast.lockWords(strength) }).raise();
+                try lockSource(context, id, index, strength, lock.name_wait[entry], true);
+            }
+            const p = &plans.items[id];
+            for (0..p.source_count) |index| {
+                if (p.lock_strength[index] == .none) continue;
+                p.locking = true;
+                if (nullableItem(p, index)) return lockingRefused(context, p.lock_strength[index], "cannot be applied to the nullable side of an outer join");
+            }
+        }
+
+        /// One FROM item of a locking clause.
+        fn lockSource(context: *const Context, id: u16, index: usize, strength: ast.LockStrength, wait: ast.LockWait, named: bool) Error!void {
+            const plans = plansOf(context);
+            const source = &plans.items[id].sources[index];
+            if (source.table == null) {
+                if (source.cte != no_cte) {
+                    if (named) return lockingRefused(context, strength, "cannot be applied to a WITH query");
+                    return;
+                }
+                if (source.plan == none) return; // a system view or sequence: no rows to lock
+                const child = &plans.items[source.plan];
+                if (child.function != none) {
+                    if (named) return lockingRefused(context, strength, if (child.series == .json_table or child.series == .xml_table) "cannot be applied to a table function" else "cannot be applied to a function");
+                    return;
+                }
+                if (child.values != none) {
+                    if (named) return lockingRefused(context, strength, "cannot be applied to VALUES");
+                    return;
+                }
+                try carryLocks(context, source.plan, strength, source.expansion);
+            }
+            const p = &plans.items[id];
+            p.lock_strength[index] = ast.strongerLock(p.lock_strength[index], strength);
+            p.lock_wait[index] = ast.strongerWait(p.lock_wait[index], wait);
+        }
+
+        /// A locking clause reaching a derived table: its rows carry the
+        /// base rows of every table it reads (PostgreSQL propagates the
+        /// clause into the subquery). The engine's own family and
+        /// row-security expansions may be UNION ALLs; a user's set
+        /// operation is 0A000.
+        fn carryLocks(context: *const Context, plan_id: u16, strength: ast.LockStrength, expansion: bool) Error!void {
+            const plans = plansOf(context);
+            const c = &plans.items[plan_id];
+            if (c.carry) return;
+            if (c.set_op != .none) {
+                if (!expansion or c.set_op != .@"union" or !c.set_all) return checkLocking(context, c, strength);
+                try carryLocks(context, c.left, strength, true);
+                try carryLocks(context, c.right, strength, true);
+                const left = &plans.items[c.left];
+                const right = &plans.items[c.right];
+                if (left.carry_count != right.carry_count) return lockingRefused(context, strength, "is not allowed with UNION/INTERSECT/EXCEPT");
+                c.carry = true;
+                c.carry_count = left.carry_count;
+                return;
+            }
+            if (c.function != none or c.values != none) {
+                c.carry = true;
+                return;
+            }
+            try checkLocking(context, c, strength);
+            var count: usize = 0;
+            for (0..c.source_count) |index| {
+                const source = &c.sources[index];
+                if (source.table != null) {
+                    count += 1;
+                } else if (source.cte == no_cte and source.plan != none and plans.items[source.plan].function == none and plans.items[source.plan].values == none) {
+                    try carryLocks(context, source.plan, strength, source.expansion);
+                    count += plans.items[source.plan].carry_count;
+                } else continue;
+                if (nullableItem(c, index)) return lockingRefused(context, strength, "cannot be applied to the nullable side of an outer join");
+                c.carry_sources.set(index);
+            }
+            if (count > lock_carry_capacity) return error.StatementTooComplex;
+            c.carry = true;
+            c.carry_count = @intCast(count);
+        }
+
+        /// Whether an outer join can NULL-extend FROM item `index`: the right
+        /// operand of a LEFT or FULL join (with its parenthesized group), or
+        /// an item before a RIGHT or FULL join.
+        fn nullableItem(p: *const Plan, index: usize) bool {
+            for (p.sources[0 .. index + 1], 0..) |*source, start| {
+                if (source.join != .left and source.join != .full) continue;
+                const end: usize = if (source.group_end != none) source.group_end else start;
+                if (index >= start and index <= end) return true;
+            }
+            for (p.sources[index + 1 .. p.source_count]) |*later| if (later.join == .right or later.join == .full) return true;
+            return false;
         }
 
         fn containsWindow(context:*const Context,id:u16) bool {
@@ -13899,6 +14092,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // through Database.familyMutation, one member at a time.
                     if (!family and !update.only and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     var out: Update = .{ .table = index, .values = @splat(none), .where = none, .key = none };
+                    var with_env: CteEnv = .{};
+                    scope.ctes = try bindDmlWith(context, update.with, &with_env);
                     if (update.from != none) try bindSources(context, update.from, &scope, &out.from, &out.offsets);
                     for (update.assignments[0..update.count]) |*item| {
                         const column = try columnIndex(context, entry, item.column);
@@ -13939,6 +14134,8 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (!family and !delete.only and hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement;
                     var out: Delete = .{ .table = index, .where = none, .key = none };
+                    var with_env: CteEnv = .{};
+                    scope.ctes = try bindDmlWith(context, delete.with, &with_env);
                     if (delete.using != none) try bindSources(context, delete.using, &scope, &out.using, &out.offsets);
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
                     out.current_of = delete.current_of;
@@ -14361,7 +14558,7 @@ pub fn Binder(comptime config: types.Config) type {
             // changed in child tables too" (42P16).
             if (context.family_target == null and hasChildren(context, entry.oid)) {
                 if (alter.only) return error.InvalidTableDefinition;
-                for (alter.actions[0..alter.count]) |*action| if (action.* != .alter_type) return error.UnsupportedStatement;
+                for (alter.actions[0..alter.count]) |*action| if (action.* != .alter_type and action.* != .add_column and action.* != .rename_column) return error.UnsupportedStatement;
                 out.family_type = true;
             }
             out.rewrites[position] = converted;
@@ -14617,7 +14814,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
             // its partitions); other changes keep their relkind check.
             var type_only = alter.count != 0;
-            for (alter.actions[0..alter.count]) |*action| type_only = type_only and action.* == .alter_type;
+            for (alter.actions[0..alter.count]) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column);
             var only_legacy_options = true;
             var sets_defaults = alter.count != 0;
             var has_legacy_options = false;
@@ -14659,9 +14856,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return error.UnsupportedStatement;
             var out = alterOf(context, index, .alter_table);
             out.sets_defaults = sets_defaults;
-            // Inheritance and partition definitions keep their column lists.
-            if (entry.parent != 0 or hasChildren(context, entry.oid)) for (alter.actions[0..alter.count]) |*action| switch (action.*) {
-                .add_column, .drop_column, .rename_column => return error.UnsupportedStatement,
+            // Inheritance and partition definitions keep their column lists:
+            // ADD COLUMN and RENAME COLUMN on a family root recurse into
+            // every member (B12 wave 7, ddl-compat; PostgreSQL ATSimpleRecursion),
+            // ONLY is 42P16, and a member alone keeps its parent's list.
+            if (context.family_target == null and (entry.parent != 0 or hasChildren(context, entry.oid))) for (alter.actions[0..alter.count]) |*action| switch (action.*) {
+                .drop_column => return error.UnsupportedStatement,
+                .add_column, .rename_column => {
+                    // PostgreSQL: "cannot add column to a partition" (42809),
+                    // "cannot rename inherited column" (42P16).
+                    if (entry.parent != 0) {
+                        const partition = entry.partition.bound != .none;
+                        if (action.* == .add_column and partition) return fail(context, error.WrongObjectType).message("cannot add column to a partition", .{}).raise();
+                        if (action.* == .rename_column and partition) return fail(context, error.InvalidTableDefinition).message("cannot rename inherited column \"{s}\"", .{toName(context, action.rename_column.from).slice()}).raise();
+                        return error.UnsupportedStatement;
+                    }
+                    if (alter.only and action.* == .add_column) return fail(context, error.InvalidTableDefinition).message("column must be added to child tables too", .{}).raise();
+                    if (alter.only) return error.InvalidTableDefinition;
+                    out.family_type = true;
+                },
                 else => {},
             };
             // Views keep their stored text: their tables keep column names.
@@ -15823,7 +16036,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..plan.count) |column| {
                 if (dataType(plan.tys[column]) != entry.columns[column].data_type) return error.InvalidObjectDefinition;
             }
-            return .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data } };
+            return .{ .refresh_view = .{ .slot = index, .plan = root, .with_data = refresh.with_data, .concurrently = refresh.concurrently } };
         }
 
         /// CREATE TABLE ... AS query [WITH [NO] DATA]: the columns are the

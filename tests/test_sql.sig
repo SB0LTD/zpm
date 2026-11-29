@@ -595,7 +595,7 @@ fn commitBoundary() !void {
         "INSERT INTO t VALUES (5, 'bad'); DELETE FROM t",
         "UPDATE t SET value = NULL", "UPDATE t SET missing = 1",
         "UPDATE t SET id = 5 trailing", "DELETE FROM t trailing",
-        "DELETE FROM missing", "SELECT * FROM t; DELETE FROM t", "VACUUM",
+        "DELETE FROM missing", "SELECT * FROM t; DELETE FROM t", "VACUUM missing",
     };
     const calls = probe.calls;
     for (invalid) |source| {

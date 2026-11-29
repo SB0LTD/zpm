@@ -222,6 +222,10 @@ pub const Config = struct {
     /// Elements of one CREATE SCHEMA statement (ddl-alter, wave 5; more
     /// is 54000).
     schema_elements: usize = 16,
+    /// Objects one DROP statement names (B12 wave 7, ddl-compat; more is
+    /// 54001), and the bytes of one item's DROP command.
+    drop_list_items: usize = 64,
+    drop_item_bytes: usize = 2048,
     /// Relations a CREATE VIEW names unqualified that resolve outside
     /// public: the stored text qualifies them (ddl-alter; more is 54000).
     view_qualifiers: usize = 16,
@@ -1563,7 +1567,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 6 (domains lane).
     alter_domain,
     // B12 wave 7 (wire lane): DISCARD ALL / TEMP / PLANS / SEQUENCES.
-    discard_all, discard_temp, discard_plans, discard_sequences };
+    discard_all, discard_temp, discard_plans, discard_sequences,
+    // B12 wave 7 (ddl-compat lane): REINDEX, CLUSTER, CHECKPOINT.
+    reindex, cluster, checkpoint };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

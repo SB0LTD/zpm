@@ -873,7 +873,8 @@ fn materializedViews() !void {
     try rejects("DELETE FROM mv", error.WrongObjectType, matview_probes[0], "1|31|2;2|30|2;3|50|1");
     try rejects("TRUNCATE mv", error.WrongObjectType, matview_probes[0], "1|31|2;2|30|2;3|50|1");
     try rejects("REFRESH MATERIALIZED VIEW a", error.WrongObjectType, matview_probes[0], "1|31|2;2|30|2;3|50|1");
-    try rejects("REFRESH MATERIALIZED VIEW CONCURRENTLY mv", error.UnsupportedStatement, matview_probes[0], "1|31|2;2|30|2;3|50|1");
+    // CONCURRENTLY needs a unique index (55000, B12 wave 7).
+    try rejects("REFRESH MATERIALIZED VIEW CONCURRENTLY mv", error.ObjectNotInPrerequisiteState, matview_probes[0], "1|31|2;2|30|2;3|50|1");
     try rejects("DROP TABLE a", error.DependentObjects, matview_probes[0], "1|31|2;2|30|2;3|50|1");
     try rejects("DROP VIEW mv", error.WrongObjectType, matview_probes[0], "1|31|2;2|30|2;3|50|1");
     // A view over a materialized view, and an index on one.
@@ -1157,7 +1158,9 @@ fn inheritance() !void {
     try statement(parent_tx, "DELETE FROM a WHERE id <> 1");
     try same(try rows(parent_tx, inherit_probes[0]), "1|1|0;1|1|5");
     db.abort(parent_tx);
-    try rejects("ALTER TABLE a ADD COLUMN w INT", error.UnsupportedStatement, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
+    // ADD COLUMN on a parent recurses into its children (B12 wave 7,
+    // contract-sql-ddl-compat); DROP COLUMN stays outside the subset.
+    try rejects("ALTER TABLE a DROP COLUMN v", error.UnsupportedStatement, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");
     try rejects("CREATE TABLE bad (v TEXT) INHERITS (a)", error.TypeMismatch, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("CREATE TABLE bad (x INT) INHERITS (missing)", error.TableNotFound, "SELECT COUNT(*) FROM pg_class WHERE relname = 'bad'", "0");
     try rejects("DROP TABLE a", error.DependentObjects, inherit_probes[0], "1|1|5;1|1|10;2|1|21;3|2|30;9|1|7");

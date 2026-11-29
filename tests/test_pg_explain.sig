@@ -81,7 +81,8 @@ pub fn main() !void {
     try report(&admin, "EXPLAIN (FORMAT JSON, ANALYZE 1) SELECT id FROM explain_test LIMIT 0",
         "[{\"Plan\":{\"Node Type\":\"Limit\",\"Actual Rows\":0,\"Actual Loops\":1}}]");
     try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT XML, ANALYZE) SELECT 1", &result));
-    try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT JSON, BUFFERS) SELECT 1", &result));
+    // BUFFERS is accepted (B12 wave 7); an unknown option is 42601.
+    try reject(error.Syntax, admin.execute("EXPLAIN (FORMAT JSON, BOGUS) SELECT 1", &result));
     try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM explain_test", &result));
     try reject(error.Syntax, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE, ANALYZE) SELECT 1", &result));
     try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT JSON) SELECT count(*) FROM explain_test", &result));

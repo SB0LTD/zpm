@@ -267,7 +267,9 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     collation_name,
     // The session's temporary schema OID and whether `x` is another
     // session's temporary schema (B11 wave 5, F531).
-    my_temp_schema, other_temp_schema };
+    my_temp_schema, other_temp_schema,
+    // pg_cancel_backend / pg_terminate_backend of pid `x` (B12 wave 7).
+    cancel_backend, terminate_backend };
 
 pub fn routineOid(session: *const Session, input: []const u8, strict: bool) Error!?u32 {
     if (types.same(input, "-")) return 0;

@@ -1157,6 +1157,49 @@ pub fn Store(comptime Raw: type) type {
             /// A detached read failed this block (PERF-05); the engine scope
             /// failure is applied on the next serialized request.
             deferred_fail_scope: bool = false,
+            /// pg_stat_activity (B12 wave 7, ddl-compat): the running or last
+            /// statement's text (track_activity_query_size bytes) and when
+            /// the session last changed state (PostgreSQL-epoch us).
+            activity_query: [activity_query_bytes]u8 = undefined,
+            activity_query_len: u16 = 0,
+            state_change_us: ?i64 = null,
+
+            pub const activity_query_bytes = 1024;
+
+            /// This connection as pg_stat_activity shows it (B12 wave 7):
+            /// the server adds the client address, port and connection
+            /// start, then passes it to Database.activity_registry's visit.
+            /// Slices point into the connection.
+            pub fn activitySession(self: *const Connection, out: anytype) void {
+                out.* = .{};
+                if (comptime has_engine_session) {
+                    out.pid = @bitCast(self.engine_session.pid);
+                    out.engine_session = self.engine_session.id;
+                    out.role = self.engine_session.sessionUser();
+                }
+                out.database_oid = self.store.database_oid;
+                out.database = self.database_name[0..self.database_len];
+                out.application_name = self.settings.applicationName();
+                const running = self.running_statement or self.pending.active;
+                out.state = if (running) .active else if (self.in_transaction and self.failed) .idle_in_transaction_aborted else if (self.in_transaction) .idle_in_transaction else .idle;
+                out.xact_start_us = if (self.in_transaction or running) self.transaction_us orelse self.statement_us else null;
+                out.query_start_us = self.statement_us;
+                out.state_change_us = self.state_change_us;
+                out.query = self.activity_query[0..self.activity_query_len];
+                out.slot = self.tx;
+            }
+
+            /// Keeps the statement's text for pg_stat_activity (clipped on a
+            /// UTF-8 boundary below activity_query_bytes, as PostgreSQL).
+            fn noteActivity(self: *Connection, source: []const u8) void {
+                var length = @min(source.len, activity_query_bytes - 1);
+                if (length < source.len) while (length > 0 and source[length] & 0xc0 == 0x80) {
+                    length -= 1;
+                };
+                @memcpy(self.activity_query[0..length], source[0..length]);
+                self.activity_query_len = @intCast(length);
+                self.state_change_us = self.statement_us;
+            }
 
             pub const Notification = NotificationType;
 
@@ -2414,8 +2457,10 @@ pub fn Store(comptime Raw: type) type {
                     }
                 }
                 self.running_statement = true;
+                if (!resuming) self.noteActivity(source);
                 defer {
                     self.running_statement = false;
+                    self.state_change_us = self.store.wallNow();
                     if (comptime has_control) self.store.database.session.control = null;
                 }
                 const writes = if (self.store.storageReady()) |_| true else |_| false;
