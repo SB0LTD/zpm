@@ -113,6 +113,7 @@ const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
 const row_types = @import("sql/row_types.sig");
+const qualified_names = @import("sql/qualified_names.sig");
 const numeric_module = @import("sql/numeric.sig");
 const temporal_module = @import("sql/temporal.sig");
 const tzif_module = @import("sql/tzif.sig");
@@ -13453,6 +13454,9 @@ pub fn Database(comptime config: Config) type {
                     const given = if (op.left == 0) wanted[1..] else wanted[0..];
                     if (std.mem.eql(u32, given, args[0..count])) return .{ .builtin = op.function_oid };
                 }
+                for (catalog_module.access_methods) |am| {
+                    if (types.same(am.handler_name, name) and count == 1 and args[0] == catalog_module.internal_type_oid) return .{ .builtin = am.handler };
+                }
             }
             if (report) return self.raiseWith(error.UndefinedFunction).message("function \"{s}\" does not exist", .{trimmed}).raise();
             return error.UndefinedFunction;
@@ -13471,16 +13475,21 @@ pub fn Database(comptime config: Config) type {
         /// names nothing (or is malformed) is NULL.
         fn postgresProcedureLookup(ptr: *anyopaque, raw: []const u8, strict: bool) Error!?u32 {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const text = std.mem.trim(u8, raw, " \t\r\n");
-            if (text.len == 1 and text[0] == '-') return 0;
-            if (text.len != 0 and text.len <= 10) digits: {
-                var value: u64 = 0;
-                for (text) |byte| {
-                    if (byte < '0' or byte > '9') break :digits;
-                    value = value * 10 + (byte - '0');
-                }
-                if (value <= 0xffff_ffff) return @intCast(value);
+            // parseDashOrOid (B12 wave 7): exactly `-`, or digits as oidin
+            // reads them; any other text is a signature.
+            switch (qualified_names.dashOrOid(raw)) {
+                .oid => |oid| return oid,
+                .invalid => {
+                    if (!strict) return null;
+                    return value_module.oidInputFailure(&self.session, error.InvalidTextRepresentation, raw);
+                },
+                .out_of_range => {
+                    if (!strict) return null;
+                    return value_module.oidInputFailure(&self.session, error.NumericValueOutOfRange, raw);
+                },
+                .name => {},
             }
+            const text = std.mem.trim(u8, raw, " \t\r\n");
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
             const found = self.signatureFunction(text, snap, strict) catch |err| {
@@ -13517,6 +13526,12 @@ pub fn Database(comptime config: Config) type {
                     pair = .{ op.left, op.right };
                     args = if (op.left == 0) pair[1..] else pair[0..];
                     break op.function_name;
+                } else for (catalog_module.access_methods) |am| {
+                    // An access method handler takes internal (B12 wave 7).
+                    if (am.handler != oid) continue;
+                    pair[0] = catalog_module.internal_type_oid;
+                    args = pair[0..1];
+                    break am.handler_name;
                 } else return null;
                 writer.add(name);
                 writer.add("(");
@@ -13550,6 +13565,15 @@ pub fn Database(comptime config: Config) type {
             return out[0..text.len];
         }
 
+        /// A catalog pseudo-type by name (internal, table_am_handler, ...):
+        /// an unquoted spelling in any case, else `exact`.
+        fn pseudoTypeOid(name: []const u8, exact: bool) ?u32 {
+            for (catalog_module.builtin_pseudo_types) |pseudo| {
+                if (if (exact) types.same(name, pseudo.name) else types.keyword(name, pseudo.name)) return pseudo.oid;
+            }
+            return null;
+        }
+
         /// A type name of a signature text (parseTypeString): a built-in
         /// (`pg_catalog.` names too), else a domain, enum, composite or
         /// table row type or an array type of one (`name[]`, `_name`),
@@ -13572,12 +13596,14 @@ pub fn Database(comptime config: Config) type {
             if (types.regtypeInput(spelled)) |oid| {
                 if (oid != 0 and !std.ascii.isDigit(spelled[0])) return oid;
             } else |_| {}
+            // Pseudo-types (`bthandler(internal)`, B12 wave 7).
+            if (pseudoTypeOid(spelled, false)) |oid| return oid;
             // pg_catalog.int4 / pg_catalog._int4.
             if (spelled.len > "pg_catalog.".len and std.ascii.eqlIgnoreCase(spelled[0.."pg_catalog.".len], "pg_catalog.")) {
                 var buffer: [64]u8 = undefined;
                 const name = identifierText(spelled["pg_catalog.".len..], &buffer) catch return null;
                 if (types.typeByCatalogName(name)) |data_type| return types.typeOid(data_type);
-                return null;
+                return pseudoTypeOid(name, true);
             }
             return postgresTypeOid(@ptrCast(self), spelled) catch |err| switch (err) {
                 error.InvalidName => return null,
@@ -14722,24 +14748,56 @@ pub fn Database(comptime config: Config) type {
             return oid;
         }
 
+        /// regprocin / to_regproc of a routine name (B12 wave 7): the text
+        /// is a qualified name as stringToQualifiedNameList reads it, then
+        /// DeconstructQualifiedName (more than three names is 42601, a
+        /// catalog other than the current database 0A000, both also for
+        /// to_regproc) and the routines of that name (42883 none, 42725
+        /// several). Without `strict` the name syntax, missing and
+        /// ambiguous cases are NULL.
         fn postgresRoutineLookup(ptr: *anyopaque, raw: []const u8, strict: bool) Error!?u32 {
-            const self: *const Self = @ptrCast(@alignCast(ptr));
-            const missing: Error!?u32 = if (strict) error.UndefinedFunction else null;
-            const whitespace = " \t\r\n";
-            var namespace: ?u32 = null;
-            var name_text = raw;
-            if (regclassSeparator(raw)) |dot| {
-                name_text = raw[dot + 1 ..];
-                if (regclassSeparator(name_text) != null) return missing;
-                const schema = namespaceIdentifier(std.mem.trim(u8, raw[0..dot], whitespace)) catch return missing;
-                namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), self.seq_snap)) orelse return missing;
-            }
-            const name = namespaceIdentifier(std.mem.trim(u8, name_text, whitespace)) catch return missing;
-            const oid = self.routineByName(namespace, name.slice()) catch |err| {
-                if (err == error.AmbiguousFunction and !strict) return null;
-                return err;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var names: [3]qualified_names.Name = undefined;
+            const count = qualified_names.split(raw, &names) catch {
+                if (!strict) return null;
+                return self.regprocFailure(error.InvalidName, raw);
             };
-            return oid orelse return missing;
+            if (count > names.len) return self.regprocFailure(error.Syntax, raw);
+            if (count == 3 and !std.mem.eql(u8, names[0].slice(), self.session.database)) return self.regprocFailure(error.UnsupportedStatement, raw);
+            var namespace: ?u32 = null;
+            if (count > 1) {
+                namespace = (try self.namespaceForUsage(self.session.role, names[count - 2].slice(), self.seq_snap)) orelse {
+                    if (!strict) return null;
+                    return self.regprocFailure(error.UndefinedFunction, raw);
+                };
+            }
+            const oid = self.routineByName(namespace, names[count - 1].slice()) catch |err| {
+                if (err != error.AmbiguousFunction) return err;
+                if (!strict) return null;
+                return self.regprocFailure(err, raw);
+            };
+            return oid orelse {
+                if (!strict) return null;
+                return self.regprocFailure(error.UndefinedFunction, raw);
+            };
+        }
+
+        /// regprocin's messages for routine name `raw` (messages lane).
+        noinline fn regprocFailure(self: *Self, err: Error, raw: []const u8) Error {
+            const builder = self.raiseWith(err);
+            return switch (err) {
+                error.InvalidName => builder.message("invalid name syntax", .{}).raise(),
+                error.AmbiguousFunction => builder.message("more than one function named \"{s}\"", .{raw}).raise(),
+                error.UndefinedFunction => builder.message("function \"{s}\" does not exist", .{raw}).raise(),
+                error.Syntax => builder.message("improper qualified name (too many dotted names): {s}", .{self.qualifiedNameText(raw)}).raise(),
+                error.UnsupportedStatement => builder.message("cross-database references are not implemented: {s}", .{self.qualifiedNameText(raw)}).raise(),
+                else => err,
+            };
+        }
+
+        /// NameListToString of a qualified-name text, in the message scratch.
+        fn qualifiedNameText(self: *Self, raw: []const u8) []const u8 {
+            return self.message_scratch[0..qualified_names.join(raw, &self.message_scratch)];
         }
 
         fn postgresRoutineName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
