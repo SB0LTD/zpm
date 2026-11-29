@@ -808,6 +808,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// use. External-result builds bind wide values with the rows.
         wide_values: if (inline_wide_values) [DB.Result.inline_value_bytes]u8 else void = if (inline_wide_values) undefined else {},
         active_portal: ?usize = null,
+        /// Every live portal has an index below this bound (Bind raises it;
+        /// closeIdlePortals drops them all and resets it). Starts at the
+        /// maximum, so the first close also scans slots kept from before.
+        portal_high: usize = std.math.maxInt(usize),
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
@@ -932,6 +936,176 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return self.detachedFrame(input) catch null;
         }
 
+        /// A transaction control statement the reactor may answer without the
+        /// exclusive lane (lazy transaction blocks, round 3): one complete
+        /// simple Query holding exactly BEGIN / START TRANSACTION with
+        /// transaction modes, or COMMIT / END / ROLLBACK / ABORT. Anything
+        /// else (comments, AND CHAIN, a second statement) is left to the
+        /// serialized path, which also issues every warning.
+        pub const DetachedControl = struct {
+            kind: enum { begin, commit, rollback },
+            modes: ControlModes = if (ControlModes == void) {} else .{},
+            consumed: usize,
+            /// The statement text (for pg_stat_activity), in the input.
+            source: []const u8 = &.{},
+        };
+        const ControlModes = if (@hasDecl(DB, "LazyBeginModes")) DB.LazyBeginModes else void;
+
+        pub fn detachedControl(self: *Self, input: []const u8) ?DetachedControl {
+            if (comptime ControlModes == void) return null;
+            if (!self.waiting_for_command or !self.detachedReady() or input.len < 6 or input[0] != 'Q') return null;
+            if (comptime has_admission) if (self.admission.rejected) return null;
+            const size = read32(input[1..5]);
+            if (size < 5 or size > self.max_message or @as(usize, size) + 1 > input.len) return null;
+            const body = input[5 .. @as(usize, size) + 1];
+            if (body[body.len - 1] != 0) return null;
+            var control = parseControl(body[0 .. body.len - 1]) orelse return null;
+            control.consumed = @as(usize, size) + 1;
+            control.source = body[0 .. body.len - 1];
+            return control;
+        }
+
+        /// Answer a recognized control statement under the caller's shared
+        /// gate. Null: the connection cannot take it lazily (the caller
+        /// hands the frame to the serialized path, nothing was consumed).
+        pub fn handleDetachedControl(self: *Self, db: *DB, control: DetachedControl, output: []u8) error{BufferTooSmall}!?Reply {
+            if (comptime ControlModes == void) return null;
+            if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            const tag: []const u8 = switch (control.kind) {
+                .begin => if (db.lazyBegin(control.modes, control.source)) "BEGIN" else return null,
+                .commit => if (db.lazyEnd(true, control.source)) |committed| (if (committed) "COMMIT" else "ROLLBACK") else return null,
+                .rollback => if (db.lazyEnd(false, control.source)) |_| "ROLLBACK" else return null,
+            };
+            var w: Writer = .{ .bytes = output };
+            const frame = try w.begin('C');
+            try w.string(tag);
+            w.end(frame);
+            try self.readyAfterDetachedRead(db, &w);
+            return .{ .consumed = control.consumed, .written = w.at };
+        }
+
+        fn controlWord(text: []const u8, at: *usize) ?[]const u8 {
+            var i = at.*;
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
+            const start = i;
+            if (i < text.len and (text[i] == ',' or text[i] == ';')) {
+                at.* = i + 1;
+                return text[start .. i + 1];
+            }
+            while (i < text.len and ((text[i] >= 'a' and text[i] <= 'z') or (text[i] >= 'A' and text[i] <= 'Z'))) i += 1;
+            if (i == start) {
+                at.* = i;
+                return null;
+            }
+            at.* = i;
+            return text[start..i];
+        }
+
+        fn controlIs(token: ?[]const u8, expected: []const u8) bool {
+            const actual = token orelse return false;
+            if (actual.len != expected.len) return false;
+            for (actual, expected) |a, e| if ((if (a >= 'a' and a <= 'z') a - 32 else a) != e) return false;
+            return true;
+        }
+
+        /// BEGIN [WORK | TRANSACTION] [modes], START TRANSACTION [modes],
+        /// COMMIT | END [WORK | TRANSACTION] [AND NO CHAIN],
+        /// ROLLBACK | ABORT [WORK | TRANSACTION] [AND NO CHAIN], with an
+        /// optional trailing semicolon. Modes: ISOLATION LEVEL ..., READ
+        /// ONLY, READ WRITE, [NOT] DEFERRABLE, optionally comma separated,
+        /// each at most once.
+        fn parseControl(text: []const u8) ?DetachedControl {
+            if (comptime ControlModes == void) return null;
+            var at: usize = 0;
+            const first = controlWord(text, &at);
+            var control: DetachedControl = .{ .kind = .begin, .consumed = 0 };
+            var modes_allowed = false;
+            if (controlIs(first, "BEGIN")) {
+                modes_allowed = true;
+            } else if (controlIs(first, "START")) {
+                if (!controlIs(controlWord(text, &at), "TRANSACTION")) return null;
+                modes_allowed = true;
+            } else if (controlIs(first, "COMMIT") or controlIs(first, "END")) {
+                control.kind = .commit;
+            } else if (controlIs(first, "ROLLBACK") or controlIs(first, "ABORT")) {
+                control.kind = .rollback;
+            } else return null;
+            var tok = controlWord(text, &at);
+            if (!controlIs(first, "START") and (controlIs(tok, "WORK") or controlIs(tok, "TRANSACTION"))) tok = controlWord(text, &at);
+            var seen_isolation = false;
+            var seen_access = false;
+            var seen_deferrable = false;
+            var after_mode = false;
+            var seen_comma = false;
+            while (tok) |current| {
+                if (controlIs(tok, ";")) {
+                    if (seen_comma and !after_mode) return null;
+                    tok = controlWord(text, &at);
+                    break;
+                }
+                if (!modes_allowed) {
+                    // AND NO CHAIN only (AND CHAIN starts the next block).
+                    if (!controlIs(tok, "AND") or !controlIs(controlWord(text, &at), "NO") or !controlIs(controlWord(text, &at), "CHAIN")) return null;
+                    modes_allowed = false;
+                    tok = controlWord(text, &at);
+                    if (tok != null and !controlIs(tok, ";")) return null;
+                    continue;
+                }
+                if (controlIs(tok, ",")) {
+                    if (!after_mode) return null;
+                    after_mode = false;
+                    seen_comma = true;
+                    tok = controlWord(text, &at);
+                    continue;
+                }
+                _ = current;
+                if (controlIs(tok, "ISOLATION")) {
+                    if (seen_isolation or !controlIs(controlWord(text, &at), "LEVEL")) return null;
+                    seen_isolation = true;
+                    const level = controlWord(text, &at);
+                    if (controlIs(level, "SERIALIZABLE")) {
+                        control.modes.isolation = .serializable;
+                    } else if (controlIs(level, "REPEATABLE")) {
+                        if (!controlIs(controlWord(text, &at), "READ")) return null;
+                        control.modes.isolation = .repeatable_read;
+                    } else if (controlIs(level, "READ")) {
+                        const which = controlWord(text, &at);
+                        if (controlIs(which, "COMMITTED")) {
+                            control.modes.isolation = .read_committed;
+                        } else if (controlIs(which, "UNCOMMITTED")) {
+                            control.modes.isolation = .read_uncommitted;
+                        } else return null;
+                    } else return null;
+                } else if (controlIs(tok, "READ")) {
+                    if (seen_access) return null;
+                    seen_access = true;
+                    const which = controlWord(text, &at);
+                    if (controlIs(which, "ONLY")) {
+                        control.modes.read_only = true;
+                    } else if (controlIs(which, "WRITE")) {
+                        control.modes.read_only = false;
+                    } else return null;
+                } else if (controlIs(tok, "DEFERRABLE")) {
+                    if (seen_deferrable) return null;
+                    seen_deferrable = true;
+                    control.modes.deferrable = true;
+                } else if (controlIs(tok, "NOT")) {
+                    if (seen_deferrable or !controlIs(controlWord(text, &at), "DEFERRABLE")) return null;
+                    seen_deferrable = true;
+                    control.modes.deferrable = false;
+                } else return null;
+                after_mode = true;
+                tok = controlWord(text, &at);
+            }
+            if (tok != null or (modes_allowed and !after_mode and seen_comma)) return null;
+            // Only whitespace may follow.
+            while (at < text.len) : (at += 1) switch (text[at]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return null,
+            };
+            return control;
+        }
+
         pub const DetachedKeyExchange = struct {
             key: DetachedPrimaryKey,
             formats: []const u8,
@@ -1022,7 +1196,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             // A detached read cannot open an implicit extended transaction.
             self.closeIdlePortals(db);
-            try self.ready(db, &w);
+            try self.readyAfterDetachedRead(db, &w);
             return .{ .consumed = exchange.consumed, .written = w.at };
         }
 
@@ -1207,6 +1381,36 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .close = sync.close,
                 .blocked = sync.blocked,
                 .cancel = sync.cancel,
+            };
+        }
+
+        /// A detached Describe of a portal followed, in the same input, by
+        /// an unlimited Execute of that portal and Sync (psycopg's shape
+        /// for its first executions): all three run under the caller's one
+        /// read ownership on the plan it bound for the Describe, so Describe
+        /// costs a copy of the row description, not another parse and bind.
+        pub fn handleDetachedDescribeExecuteSync(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
+            const described = try self.handle(db, input, output);
+            if (input.len < 7 or input[0] != 'D' or input[5] != 'P' or described.consumed == 0 or
+                described.close or described.blocked or described.cancel != null or !self.detachedReady()) return described;
+            const size = read32(input[1..5]);
+            if (size < 6 or @as(usize, size) + 1 != described.consumed) return described;
+            const name = input[6..described.consumed - 1];
+            const next = input[described.consumed..];
+            if (next.len < 5 or next[0] != 'E') return described;
+            const execute_size = read32(next[1..5]);
+            if (@as(usize, execute_size) + 1 > next.len or execute_size != 4 + name.len + 1 + 4) return described;
+            const body = next[5 .. @as(usize, execute_size) + 1];
+            if (!equal(body[0..name.len], name) or body[name.len] != 0 or read32(body[name.len + 1 ..][0..4]) != 0) return described;
+            const remaining = output[described.written..];
+            if (remaining.len < try self.requiredCapacity()) return described;
+            const rest = try self.handleDetachedExecuteSync(db, next, remaining);
+            return .{
+                .consumed = described.consumed + rest.consumed,
+                .written = described.written + rest.written,
+                .close = rest.close,
+                .blocked = rest.blocked,
+                .cancel = rest.cancel,
             };
         }
 
@@ -1515,6 +1719,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try w.byte('I');
             w.end(ready_at);
             self.startup = true;
+            // The session now waits for its first command, as after any
+            // ReadyForQuery: its first request may take a detached path.
+            self.waiting_for_command = true;
         }
         fn reportParameters(db: *DB, w: *Writer, mask: u16) !void {
             if (!@hasDecl(DB, "takeParameterChanges")) return;
@@ -1530,7 +1737,25 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // as PostgreSQL's ProcessCompletedNotifies), then changed reported
             // settings, before ReadyForQuery.
             try writeNotifications(db, w);
-            if (@hasDecl(DB, "takeParameterChanges")) try reportParameters(db, w, db.takeParameterChanges());
+            // A read on a detached context runs no SET or role change, so no
+            // reported setting can have changed: skip formatting and
+            // comparing all of them (round 3, cheap statements).
+            const detached = comptime @hasField(DB, "read_context");
+            if (@hasDecl(DB, "takeParameterChanges")) {
+                if (!detached or db.read_context == null) try reportParameters(db, w, db.takeParameterChanges());
+            }
+            const p = try w.begin('Z');
+            try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
+            w.end(p);
+            self.waiting_for_command = true;
+        }
+        /// ReadyForQuery after a fused detached key read. The exchange
+        /// started idle, right after a ReadyForQuery that reported every
+        /// changed setting, and a detached read runs no SET or role change:
+        /// the reported parameters cannot have changed, so they are not
+        /// formatted and compared again.
+        fn readyAfterDetachedRead(self: *Self, db: *DB, w: *Writer) !void {
+            try writeNotifications(db, w);
             const p = try w.begin('Z');
             try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
             w.end(p);
@@ -2111,7 +2336,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn closeIdlePortals(self: *Self, db: *DB) void {
             if (!@hasDecl(DB, "transactionStatus") or db.transactionStatus() == 'I') {
-                for (self.portalSlots()) |*p| self.dropPortal(p);
+                const slots = self.portalSlots();
+                // Only slots below portal_high can be live: an idle
+                // exchange (no Bind since the last close) touches none.
+                for (slots[0..@min(self.portal_high, slots.len)]) |*p| self.dropPortal(p);
+                self.portal_high = 0;
                 self.active_portal = null;
             }
         }
@@ -2885,6 +3114,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             next.block = self.heapCommit(rendered, .portal_sql, self.portalIndex(slot));
             next.live = true;
             slot.* = next;
+            self.portal_high = @max(self.portal_high, self.portalIndex(slot) + 1);
             try w.empty('2');
         }
 

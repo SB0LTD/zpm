@@ -63,8 +63,42 @@ pub const Region = struct {
 /// Reads the native page size; this standard-library query does not allocate.
 pub fn pageSize() usize { return std.heap.pageSize(); }
 
+/// Transparent huge pages for large, fully committed regions (Linux).
+/// A process may turn them off before it reserves (the application's
+/// opt-out); other platforms have no unprivileged equivalent and ignore it.
+pub var transparent_huge_pages: bool = true;
+/// Regions at least this large (and fully charged, see Hint) are aligned to
+/// huge_page_bytes and advised MADV_HUGEPAGE.
+pub const huge_region_threshold: usize = 64 * 1024 * 1024;
+pub const huge_page_bytes: usize = 2 * 1024 * 1024;
+
+pub const Hint = enum {
+    /// Native pages only.
+    default,
+    /// The caller's charge covers the whole reservation (resident memory can
+    /// reach it without exceeding the budget), so huge pages may back it.
+    committed,
+};
+
+/// Whether reserveFor(bytes, .committed) asks for huge pages here.
+pub fn hugeEligible(bytes: usize) bool {
+    return builtin.os.tag == .linux and transparent_huge_pages and bytes >= huge_region_threshold;
+}
+
 pub fn reserve(bytes: usize) Error!Region {
+    return reserveFor(bytes, .default);
+}
+
+/// Like reserve. A .committed region of at least huge_region_threshold bytes
+/// on Linux starts on a huge_page_bytes boundary and is advised
+/// MADV_HUGEPAGE, so the kernel can back it with 2 MiB pages under the
+/// distribution default THP mode `madvise` (no privilege needed): random
+/// point reads over a multi-gigabyte store then miss the TLB far less. The
+/// alignment slack is unmapped again at once; the region keeps exactly
+/// `bytes` of address space and never more resident memory than that.
+pub fn reserveFor(bytes: usize, hint: Hint) Error!Region {
     if (bytes == 0) return error.InvalidCapacity;
+    if (builtin.os.tag == .linux and hint == .committed and hugeEligible(bytes)) return reserveHuge(bytes);
     if (builtin.os.tag == .windows) {
         const ptr = Win.VirtualAlloc(null, bytes, 0x3000, 4) orelse return error.MemoryReservationFailed;
         return .{ .bytes = @as([*]u8, @ptrCast(ptr))[0..bytes] };
@@ -77,4 +111,22 @@ pub fn reserve(bytes: usize) Error!Region {
         if (@intFromPtr(ptr) == ~@as(usize, 0)) return error.MemoryReservationFailed;
         return .{ .bytes = @as([*]u8, @ptrCast(ptr))[0..bytes] };
     } else return error.UnsupportedPlatform;
+}
+
+fn reserveHuge(bytes: usize) Error!Region {
+    const linux = std.os.linux;
+    const page = pageSize();
+    const length = std.mem.alignForward(usize, bytes, page);
+    const span = @addWithOverflow(length, huge_page_bytes);
+    if (span[1] != 0) return error.InvalidCapacity;
+    const rc = linux.mmap(null, span[0], .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.MemoryReservationFailed;
+    const start = std.mem.alignForward(usize, rc, huge_page_bytes);
+    // Return the unaligned head and the tail beyond the region at once.
+    if (start != rc) _ = linux.munmap(@ptrFromInt(rc), start - rc);
+    const end = start + length;
+    if (rc + span[0] != end) _ = linux.munmap(@ptrFromInt(end), rc + span[0] - end);
+    // A kernel without THP refuses the hint: the region stays usable.
+    _ = linux.madvise(@ptrFromInt(start), length, linux.MADV.HUGEPAGE);
+    return .{ .bytes = @as([*]u8, @ptrFromInt(start))[0..bytes] };
 }

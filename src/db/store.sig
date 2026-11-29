@@ -697,6 +697,16 @@ pub fn Store(comptime Raw: type) type {
     const ExecutionError = if (@hasDecl(Raw, "SqlError")) Raw.SqlError else anyerror;
     const has_engine_session = @hasDecl(Raw, "SessionState");
     const EngineSession = if (has_engine_session) Raw.SessionState else struct {};
+    // Lazy transaction blocks (round 3): BEGIN's modes, the isolation level
+    // type and one bit per table the block has read.
+    const lazy_blocks = has_engine_session and @hasDecl(Raw, "control") and @hasDecl(Raw, "beginModes") and
+        @hasField(Raw, "locks") and @hasField(Raw, "txs") and @hasDecl(Raw, "ReadContext");
+    const ControlKind = if (lazy_blocks) @typeInfo(@typeInfo(@TypeOf(Raw.control)).@"fn".return_type.?).error_union.payload else void;
+    const LazyModes = if (lazy_blocks) @FieldType(ControlKind, "begin") else void;
+    const LazyLevel = if (lazy_blocks) @FieldType(@FieldType(EngineSession, "values"), "isolation") else void;
+    const lazy_table_count = if (lazy_blocks) @typeInfo(@FieldType(Raw, "tables")).array.len else 0;
+    const LazyTables = [(lazy_table_count + 63) / 64]u64;
+    const PrimaryKeyPlans = if (@hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "PrimaryKeyCache")) Raw.ReadContext.PrimaryKeyCache else void;
     const NotificationType = if (has_engine_session) Raw.Notification else struct {};
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
@@ -798,6 +808,11 @@ pub fn Store(comptime Raw: type) type {
         /// Zero means no work limit. Units count expression/operator/row steps,
         /// not elapsed time. Each connection owns its execution control.
         max_query_work: u64 = 0,
+        /// Lazy transaction blocks that have read something (a snapshot to
+        /// keep or ACCESS SHARE locks to hold). A writer entering the
+        /// exclusive lane materializes them first (materializeLazy).
+        lazy_pending: std.atomic.Value(u32) = .init(0),
+
         interrupt_context: ?*anyopaque = null,
         /// May service cancellation I/O, but must not execute SQL/reenter a
         /// database operation. requestCancel is safe from this callback.
@@ -1123,6 +1138,11 @@ pub fn Store(comptime Raw: type) type {
         const SavedSettings = struct { current: Settings, base: Settings };
         const ReportedValue = struct { bytes: [reported_value_bytes]u8 = @splat(0), len: u16 = 0, valid: bool = false };
 
+        /// Count of lazy blocks a writer must materialize before it runs.
+        pub fn lazyPending(self: *const Self) u32 {
+            return self.lazy_pending.load(.acquire);
+        }
+
         pub const Connection = struct {
             pub const detached_primary_key = if (@hasDecl(Raw, "ReadContext")) @hasDecl(Raw.ReadContext, "primaryKeyMatches") else false;
             pub const detached_cached_primary_key = if (@hasDecl(Raw, "ReadContext")) @hasDecl(Raw.ReadContext, "runCachedPrimaryKey") else false;
@@ -1130,6 +1150,8 @@ pub fn Store(comptime Raw: type) type {
 
             pub const Result = Raw.Result;
             pub const simple_query_batches = @hasDecl(Raw, "preflightPostgresBatch");
+            /// BEGIN's transaction modes (lazy blocks; void without them).
+            pub const LazyBeginModes = LazyModes;
 
             const SimpleQueryBatch = struct {
                 statement_us: ?i64,
@@ -1213,6 +1235,30 @@ pub fn Store(comptime Raw: type) type {
             /// A detached read failed this block (PERF-05); the engine scope
             /// failure is applied on the next serialized request.
             deferred_fail_scope: bool = false,
+            /// Lazy transaction block (round 3, server lane): an explicit
+            /// READ COMMITTED or REPEATABLE READ block begun without a
+            /// transaction slot. BEGIN and the COMMIT or ROLLBACK of a block
+            /// that has only read never enter the exclusive lane; its reads
+            /// run detached with PostgreSQL's snapshot rules (a snapshot per
+            /// statement, or the block's snapshot taken by its first
+            /// statement). The first statement that needs a transaction
+            /// (a write, a lock, FOR UPDATE, a sequence, DDL, SAVEPOINT, SET,
+            /// SHOW ...) materializes it: the slot, BEGIN's modes, ACCESS
+            /// SHARE on every table read so far and the block's first
+            /// snapshot, so nothing it has seen changes.
+            lazy_block: bool = false,
+            lazy_modes: LazyModes = if (LazyModes == void) {} else .{},
+            /// The csn of the block's first statement (REPEATABLE READ reads
+            /// at it; it is the slot's transaction snapshot once materialized).
+            lazy_snapshot: ?u64 = null,
+            lazy_tables: LazyTables = @splat(0),
+            /// Counted in Store.lazy_pending.
+            lazy_registered: bool = false,
+            /// This connection's retained prepared PK plans (round 3), lent
+            /// to the reactor's read context for each of its requests. The
+            /// owner provides the storage (a server's client slot), so the
+            /// connection itself stays small for embedders and stacks.
+            primary_key_plans: ?*PrimaryKeyPlans = null,
             /// pg_stat_activity (B12 wave 7, ddl-compat): the running or last
             /// statement's text (track_activity_query_size bytes) and when
             /// the session last changed state (PostgreSQL-epoch us).
@@ -1461,6 +1507,8 @@ pub fn Store(comptime Raw: type) type {
             /// SHARE locks (Context.markTableReads).
             fn detachedTransactionState(self:*const Connection) bool {
                 if (self.autocommit and !self.in_transaction and self.tx == null) return true;
+                if (self.lazy_block) return self.dialect == .postgres and !self.postgres_extended_implicit and
+                    self.simple_query_batch == null and !self.deferred_fail_scope;
                 if (comptime !@hasDecl(Raw, "detachedTransactionReadable")) return false;
                 const slot = self.tx orelse return false;
                 return self.in_transaction and self.dialect == .postgres and !self.postgres_extended_implicit and
@@ -1508,7 +1556,7 @@ pub fn Store(comptime Raw: type) type {
 
             fn detachedCacheProfile(self: *const Connection) bool {
                 const settings = &self.engine_session.values;
-                if (self.dialect != .postgres or
+                if (self.dialect != .postgres or self.lazy_block or
                     self.store.max_query_work != 0 or self.settings.statement_timeout_ms != 0 or
                     self.settings.lock_timeout_ms != 0 or self.settings.xml_document or self.settings.xml_binary_hex or self.settings.date_order != .mdy or
                     self.settings.interval_style != .postgres or
@@ -1575,6 +1623,204 @@ pub fn Store(comptime Raw: type) type {
                 return raw;
             }
 
+            /// BEGIN with these modes may open a lazy block now: a fresh
+            /// PostgreSQL block on the detached-read identity, without a
+            /// transaction timeout, a LISTEN cursor or pending work, at READ
+            /// UNCOMMITTED, READ COMMITTED or REPEATABLE READ. SERIALIZABLE
+            /// takes its slot at BEGIN (its reads are tracked for SSI).
+            fn lazyBeginAllowed(self: *const Connection, modes: LazyModes) bool {
+                if (comptime !lazy_blocks) return false;
+                if (self.id == 0 or self.in_transaction or self.tx != null or self.failed or self.dialect != .postgres or
+                    !self.autocommit or self.postgres_extended_implicit or self.simple_query_batch != null or
+                    self.settings.transaction_timeout_ms != 0 or self.pending.active or
+                    self.staged_sequence != 0 or self.staged_failed or !self.detachedIdentity()) return false;
+                if (comptime @hasField(@TypeOf(self.engine_session), "listener")) {
+                    if (self.engine_session.listener != null) return false;
+                }
+                return switch (self.lazyLevel(modes)) {
+                    .read_uncommitted, .read_committed, .repeatable_read => true,
+                    else => false,
+                };
+            }
+
+            fn lazyLevel(self: *const Connection, modes: LazyModes) LazyLevel {
+                return switch (modes.isolation) {
+                    .default => self.engine_session.values.isolation,
+                    .read_uncommitted => .read_uncommitted,
+                    .read_committed => .read_committed,
+                    .repeatable_read => .repeatable_read,
+                    .serializable => .serializable,
+                };
+            }
+
+            /// The block state beginTransaction sets, without a slot.
+            fn beginLazy(self: *Connection, modes: LazyModes) void {
+                self.in_transaction = true;
+                self.failed = false;
+                self.transaction_us = self.store.wallNow();
+                self.transaction_deadline_ns = null;
+                self.tx_start = self.settings;
+                self.base = self.settings;
+                self.saved_len = 0;
+                self.lazy_block = true;
+                self.lazy_modes = modes;
+                self.lazy_snapshot = null;
+                @memset(&self.lazy_tables, 0);
+            }
+
+            fn clearLazy(self: *Connection) void {
+                if (comptime !lazy_blocks) return;
+                if (self.lazy_registered) {
+                    self.lazy_registered = false;
+                    _ = self.store.lazy_pending.fetchSub(1, .acq_rel);
+                }
+                self.lazy_block = false;
+                self.lazy_snapshot = null;
+                @memset(&self.lazy_tables, 0);
+            }
+
+            fn registerLazy(self: *Connection) void {
+                if (self.lazy_registered) return;
+                self.lazy_registered = true;
+                _ = self.store.lazy_pending.fetchAdd(1, .acq_rel);
+            }
+
+            /// A lazy block that has read something: a writer must
+            /// materialize it before it runs (its snapshot is a reclamation
+            /// point and its reads hold ACCESS SHARE).
+            pub fn lazyNeedsMaterializing(self: *const Connection) bool {
+                return self.lazy_block and self.lazy_registered;
+            }
+
+            /// Whether this connection's open block is a lazy block whose
+            /// reads may run detached (the caller holds the shared gate).
+            pub fn lazyReadable(self: *const Connection) bool {
+                return self.lazy_block and !self.failed and self.detachedReadEligible();
+            }
+
+            /// Lazy BEGIN without the exclusive lane (the caller holds the
+            /// shared gate). False leaves BEGIN to the serialized path.
+            pub fn lazyBegin(self: *Connection, modes: LazyModes, source: []const u8) bool {
+                if (comptime !lazy_blocks) return false;
+                if (!self.lazyBeginAllowed(modes)) return false;
+                self.beginLazy(modes);
+                self.noteLazyActivity(source);
+                return true;
+            }
+
+            /// pg_stat_activity shows a block's statements (its last one
+            /// while it idles in transaction), on the read lane too.
+            fn noteLazyActivity(self: *Connection, source: []const u8) void {
+                self.statement_us = self.store.wallNow();
+                self.noteActivity(source);
+            }
+
+            /// COMMIT or ROLLBACK of a lazy block without the exclusive lane
+            /// (shared gate). Returns whether the block committed (a failed
+            /// block's COMMIT is a ROLLBACK), or null when the block is not
+            /// lazy (the serialized path ends it).
+            pub fn lazyEnd(self: *Connection, committing: bool, source: []const u8) ?bool {
+                if (!self.lazy_block or self.postgres_extended_implicit or self.simple_query_batch != null) return null;
+                const committed = committing and !self.failed;
+                self.endTransaction(committed);
+                self.noteLazyActivity(source);
+                return committed;
+            }
+
+            /// The snapshot csn of this connection's next detached read: a
+            /// lazy block's first statement fixes the block snapshot, which
+            /// REPEATABLE READ reads at; READ COMMITTED reads `current`.
+            pub fn detachedReadCsn(self: *Connection, current: u64) u64 {
+                if (!self.lazy_block) return current;
+                if (self.lazy_snapshot == null) {
+                    self.lazy_snapshot = current;
+                    self.registerLazy();
+                }
+                return if (self.lazyLevel(self.lazy_modes) == .repeatable_read) self.lazy_snapshot.? else current;
+            }
+
+            fn lazyTable(self: *Connection, table: usize) void {
+                if (table >= lazy_table_count) return;
+                self.lazy_tables[table / 64] |= @as(u64, 1) << @intCast(table % 64);
+                self.registerLazy();
+            }
+
+            /// The base tables a detached read of a lazy block read: they are
+            /// its ACCESS SHARE locks once it materializes. Mirrors
+            /// ReadContext.markTableReads.
+            fn recordLazyReads(self: *Connection, context: *const Raw.ReadContext) void {
+                if (comptime !lazy_blocks) return;
+                if (context.prepared) |plan| switch (plan) {
+                    .simple => |select| if (select.table) |table| self.lazyTable(table),
+                    .primary_key => |key| if (key.select.table) |table| self.lazyTable(table),
+                    .general => {},
+                };
+                for (context.workspace.plans.items[0..context.workspace.plans.len]) |*block| {
+                    for (block.sources[0..block.source_count]) |*item| if (item.table) |table| self.lazyTable(table);
+                }
+            }
+
+            /// Give a lazy block its transaction slot (exclusive lane: this
+            /// connection's own serialized statement, or a writer entering
+            /// the lane). The slot gets BEGIN's modes, ACCESS SHARE on every
+            /// table the block read and, once a statement ran, the block's
+            /// first snapshot as its transaction snapshot. A writer calling
+            /// it for another connection reinstalls its own session after.
+            pub fn materializeLazy(self: *Connection) !void {
+                if (comptime !lazy_blocks) return;
+                if (!self.lazy_block) return;
+                const raw = self.db();
+                const slot = try raw.begin();
+                errdefer raw.abort(slot);
+                try raw.beginModes(slot, self.lazy_modes);
+                for (self.lazy_tables, 0..) |word, index| {
+                    var bits = word;
+                    while (bits != 0) : (bits &= bits - 1) raw.locks.markShadowShare(index * 64 + @ctz(bits), slot);
+                }
+                if (self.lazy_snapshot) |csn| {
+                    raw.txs[slot].snapshot_csn = csn;
+                    raw.txs[slot].snapshot_cid = 0;
+                }
+                self.tx = slot;
+                self.clearLazy();
+            }
+
+            /// A lazy block a writer could not give a transaction slot
+            /// (transaction capacity): it can no longer keep its snapshot or
+            /// locks, so it is aborted. Its statements fail (25P02) until
+            /// COMMIT or ROLLBACK ends it.
+            pub fn abortLazy(self: *Connection) void {
+                if (!self.lazy_block) return;
+                if (self.lazy_registered) {
+                    self.lazy_registered = false;
+                    _ = self.store.lazy_pending.fetchSub(1, .acq_rel);
+                }
+                self.lazy_snapshot = null;
+                @memset(&self.lazy_tables, 0);
+                self.failed = true;
+            }
+
+            /// This connection's retained PK plans, for its read context.
+            pub fn primaryKeyPlans(self: *Connection) ?*PrimaryKeyPlans {
+                return if (comptime PrimaryKeyPlans == void) null else self.primary_key_plans;
+            }
+
+            /// The owner's storage for this connection's retained PK plans
+            /// (a fresh connection starts with none).
+            pub fn bindPrimaryKeyPlans(self: *Connection, plans: *PrimaryKeyPlans) void {
+                if (comptime PrimaryKeyPlans == void) return;
+                plans.* = .{};
+                self.primary_key_plans = plans;
+            }
+
+            pub const PrimaryKeyPlanStorage = PrimaryKeyPlans;
+
+            /// Reinstall this connection's session after a writer has
+            /// materialized other connections' lazy blocks.
+            pub fn installSession(self: *Connection) void {
+                if (self.id != 0) _ = self.db();
+            }
+
             pub fn beginTransaction(self: *Connection) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 try self.settleOwnStaged();
@@ -1592,6 +1838,7 @@ pub fn Store(comptime Raw: type) type {
             }
 
             fn endTransaction(self: *Connection, committed: bool) void {
+                self.clearLazy();
                 self.deferred_fail_scope = false;
                 self.transaction_us = null;
                 self.transaction_deadline_ns = null;
@@ -1615,6 +1862,12 @@ pub fn Store(comptime Raw: type) type {
             pub fn commitTransactionWith(self: *Connection, result: ?*Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 if (!self.in_transaction) return;
+                if (self.lazy_block) {
+                    // Nothing written, no slot: COMMIT (of a failed block:
+                    // ROLLBACK) only ends the block.
+                    self.endTransaction(!self.failed);
+                    return;
+                }
                 const slot = self.tx.?;
                 // COMMIT finalizes session state as well as row versions.
                 // An intervening request may have installed a different session.
@@ -2206,11 +2459,19 @@ pub fn Store(comptime Raw: type) type {
             pub fn describe(self: *Connection, source: []const u8, result: *Result) !void {
                 if (self.id == 0) return error.InvalidConnection;
                 if(comptime @hasDecl(Raw,"ReadContext")) if(self.read_context) |context| {
-                    if(self.failed or self.in_transaction or self.tx!=null or !self.autocommit or self.pending.active) return error.InvalidParameterValue;
+                    if(self.failed or (self.in_transaction and !self.lazy_block) or self.tx!=null or !self.autocommit or self.pending.active) return error.InvalidParameterValue;
                     if(context.preparation_error) |err| switch(err) {
                         error.QueryCanceled,error.QueryWorkLimit=>return err,
                         else=>{},
                     };
+                    // The reactor bound this request's statement already (a
+                    // portal or statement Describe, round 3): describe that
+                    // plan, a copy of its row description, and keep it for
+                    // the Execute that may follow in the same request. Only
+                    // an executable plan of this request is ever retained,
+                    // so its source is stable for the request.
+                    if (context.prepared != null and context.preparation_error == null and
+                        context.database == &self.store.database and same(source, context.source)) return context.describeResult(result);
                     // Describe may receive a transient interpolation buffer;
                     // never inspect a source retained from an earlier call.
                     return context.describe(&self.store.database,source,.{.csn=self.store.database.csn},result);
@@ -2245,12 +2506,17 @@ pub fn Store(comptime Raw: type) type {
                         const fresh = !self.in_transaction;
                         const promote = self.postgres_extended_implicit or self.implicitSimpleQueryBlock();
                         if (comptime has_engine_session) {
-                            try self.beginTransaction();
-                            // BEGIN inside a block only warns (its modes are ignored).
-                            if (fresh) {
-                                try self.db().beginModes(self.tx.?, modes);
-                            } else if (promote) {
-                                try self.db().setTransaction(self.tx.?, modes);
+                            if (fresh and self.lazyBeginAllowed(modes)) {
+                                self.beginLazy(modes);
+                            } else {
+                                try self.beginTransaction();
+                                // BEGIN inside a block only warns (its modes are ignored).
+                                if (fresh) {
+                                    try self.db().beginModes(self.tx.?, modes);
+                                } else if (promote) {
+                                    try self.materializeLazy();
+                                    try self.db().setTransaction(self.tx.?, modes);
+                                }
                             }
                         } else {
                             if (modes.isolation == .repeatable_read or modes.isolation == .serializable) return error.UnsupportedStatement;
@@ -2696,6 +2962,7 @@ pub fn Store(comptime Raw: type) type {
 
             fn copyOpen(self: *Connection, source: []const u8, storage: ?*Result) !Raw.CopyInfo {
                 if (self.id == 0) return error.InvalidConnection;
+                if (!self.failed) try self.materializeLazy();
                 if (comptime @hasDecl(Raw, "copyStorage")) self.db().copyStorage(storage);
                 if (self.pending.active) {
                     const slot = self.tx.?;
@@ -2836,7 +3103,9 @@ pub fn Store(comptime Raw: type) type {
             pub fn executeDetachedPrimaryKey(self: *Connection, source: []const u8, oid: u32, key: ?i64, fallback: []const u8, result: *Result) !bool {
                 if (comptime !detached_primary_key) return false;
                 const context = self.read_context orelse return false;
-                if (self.id == 0 or !self.running_statement or self.failed or self.in_transaction or self.tx != null or
+                // A lazy transaction block reads its PK plans here too (at
+                // the snapshot the plan was prepared for: the block's).
+                if (self.id == 0 or !self.running_statement or self.failed or (self.in_transaction and !self.lazy_block) or self.tx != null or
                     !self.autocommit or self.pending.active or self.dialect != .postgres) return false;
                 if (comptime has_engine_session) {
                     if (self.engine_session.values.role != 0 or self.engine_session.sessionUser() != 10) return false;
@@ -2846,8 +3115,9 @@ pub fn Store(comptime Raw: type) type {
                 };
                 if (!context.primaryKeyMatches(source, data_type)) return false;
                 const raw = &self.store.database;
-                const snap: Raw.Snapshot = .{.csn=raw.csn};
+                const snap: Raw.Snapshot = if (self.lazy_block) context.snapshot else .{.csn=raw.csn};
                 const argument: Raw.Cell = if (key) |value| .{.integer=value} else .null_value;
+                if (self.lazy_block) self.recordLazyReads(context);
                 if (!try context.runPrimaryKey(raw, snap, &argument, result)) try context.execute(raw, fallback, snap, result);
                 return true;
             }
@@ -2895,6 +3165,7 @@ pub fn Store(comptime Raw: type) type {
                 if (self.read_context == null) try self.settleOwnStaged();
                 if (self.failed or self.pending.active) return error.TransactionFailed;
                 if (self.dialect != .postgres or self.read_context != null) return error.UnsupportedStatement;
+                try self.materializeLazy();
                 if (extended) try self.beginExtendedGroup();
                 const implicit = !self.in_transaction;
                 if (implicit) try self.beginTransaction();
@@ -2934,6 +3205,10 @@ pub fn Store(comptime Raw: type) type {
                     if(context.prepared==null and context.preparation_error==null)
                         try context.prepare(&self.store.database,source,context.snapshot);
                     if(comptime @hasDecl(Raw.ReadContext,"markTableReads")) if(self.in_transaction) if(self.tx) |slot| context.markTableReads(&self.store.database,slot);
+                    if (self.lazy_block) {
+                        self.recordLazyReads(context);
+                        self.noteLazyActivity(source);
+                    }
                     if (comptime has_read_cache) if (self.store.read_result_cache) |cache| {
                         if (self.detachedCacheProfile()) return context.runCached(result, cache);
                     };
@@ -2999,6 +3274,13 @@ pub fn Store(comptime Raw: type) type {
                 const command_kind = self.db().control(source) catch |err| {
                     self.failTransaction();
                     return err;
+                };
+                // A lazy block's first statement that is not BEGIN, COMMIT or
+                // ROLLBACK runs serialized with the block's transaction slot.
+                if (self.lazy_block) switch (command_kind) {
+                    .begin, .commit, .rollback => {},
+                    .none => if (!self.failed) try self.materializeLazy(),
+                    else => try self.materializeLazy(),
                 };
                 // PostgreSQL runs the first command of an extended group
                 // outside a transaction block: a CALL / DO there may end the

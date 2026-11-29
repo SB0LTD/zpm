@@ -234,6 +234,28 @@ fn largeWait(listener: tcp.Socket, port: u16) !void {
     try check(read[high] and !read[0] and !read[active + 1]);
 }
 
+/// A client that pipelines a request and closes: the close shows only once
+/// the request is read, and reading it is unaffected.
+fn peerClosedBehindInput(listener: tcp.Socket, port: u16) !void {
+    phase = "peer close behind unread input";
+    const client = try connect(port);
+    var read: [1]bool = .{false};
+    var write: [1]bool = .{false};
+    var none_read: [0]bool = .{};
+    var none_write: [0]bool = .{};
+    _ = try ready(listener, &.{}, &none_read, &none_write);
+    const accepted = (try tcp.accept(listener)) orelse return error.AcceptNotReady;
+    defer tcp.close(accepted);
+    try check((try tcp.send(client, "abc")) == 3);
+    tcp.close(client);
+    _ = try ready(listener, &.{accepted}, &read, &write);
+    try check(read[0]);
+    try check(!tcp.peerClosed(accepted));
+    var buf: [8]u8 = undefined;
+    try check((try tcp.recv(accepted, &buf)) == 3 and std.mem.eql(u8, buf[0..3], "abc"));
+    try check(tcp.peerClosed(accepted));
+}
+
 pub fn main(init: std.process.Init) !void {
     report_io = init.io;
     try tcp.init();
@@ -285,6 +307,15 @@ pub fn main(init: std.process.Init) !void {
     try check(std.mem.eql(u8, buf[0..5], "world"));
     try check((try tcp.send(accepted, "")) == 0);
     try check((try tcp.recv(accepted, buf[0..0])) == 0);
+    phase = "peer open";
+    try check(!tcp.peerClosed(accepted));
+    try check((try tcp.send(client, "q")) == 1);
+    write = .{ false, false };
+    _ = try ready(listener, &.{ accepted, tcp.invalid_socket }, &read, &write);
+    // Unread input is not a close and is not consumed.
+    try check(!tcp.peerClosed(accepted));
+    try check((try tcp.recv(accepted, &buf)) == 1 and buf[0] == 'q');
+    try check(tcp.peerClosed(tcp.invalid_socket));
     // Both interfaces reject mismatched and over-capacity readiness sets.
     phase = "invalid readiness sets";
     if (tcp.wait(listener, &.{accepted}, &no_read, &no_write, 0)) |_| {
@@ -302,7 +333,11 @@ pub fn main(init: std.process.Init) !void {
     write = .{ false, false };
     _ = try ready(listener, &.{ accepted, tcp.invalid_socket }, &read, &write);
     try check(read[0]);
+    phase = "peer close seen without consuming input";
+    try check(tcp.peerClosed(accepted));
+    try check(tcp.peerClosed(accepted));
     try check((try tcp.recv(accepted, &buf)) == 0);
+    try peerClosedBehindInput(listener, port);
     tcp.close(tcp.invalid_socket);
     try backpressure(listener, port);
     try largeWait(listener, port);

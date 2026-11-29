@@ -17,6 +17,10 @@ const jsonpath_module = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 
 pub const Config = struct {
+    /// Count the steps of point reads (primary-key lookups, version visits,
+    /// hash probes) in Storage.path_stats, for contracts that keep the
+    /// point-read path proven. Off in production builds: no code at all.
+    path_stats: bool = false,
     /// Caller supplies row/version/index buffers and query reference workspace.
     /// Stored-row capacity then comes from those buffers, not rows_per_table.
     /// Cells/results/schema/transaction capacities remain separately budgeted.
