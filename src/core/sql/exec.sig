@@ -2890,9 +2890,9 @@ pub fn Exec(comptime config: types.Config) type {
                 return mask;
             }
 
-            fn comparisonMask(comptime op: ast.Op, table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats:?*StreamStats) u64 {
+            fn comparisonMask(comptime op: ast.Op, table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
                 if(comptime S.presence_enabled and op==.eq) if(predicate.presence and !S.blockMayContain(table,predicate.column,start,count,predicate.value)) {
-                    if(stats) |value| value.presence_rejected_blocks+=1;
+                    if(rejected) |value| value.*+=1;
                     return 0;
                 };
                 const column = S.scanColumn(table, predicate.column);
@@ -2912,15 +2912,16 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             /// The rows of a 64-slot block that pass `predicate`.
-            fn predicateMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats: ?*StreamStats) u64 {
-                if (predicate.list_count != 0) return listMask(table, start, count, predicate, stats);
+            /// `rejected` counts blocks the presence filter rejects.
+            fn predicateMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
+                if (predicate.list_count != 0) return listMask(table, start, count, predicate, rejected);
                 return switch (predicate.op) {
-                    .eq => comparisonMask(.eq, table, start, count, predicate, stats),
-                    .ne => comparisonMask(.ne, table, start, count, predicate, stats),
-                    .lt => comparisonMask(.lt, table, start, count, predicate, stats),
-                    .le => comparisonMask(.le, table, start, count, predicate, stats),
-                    .gt => comparisonMask(.gt, table, start, count, predicate, stats),
-                    .ge => comparisonMask(.ge, table, start, count, predicate, stats),
+                    .eq => comparisonMask(.eq, table, start, count, predicate, rejected),
+                    .ne => comparisonMask(.ne, table, start, count, predicate, rejected),
+                    .lt => comparisonMask(.lt, table, start, count, predicate, rejected),
+                    .le => comparisonMask(.le, table, start, count, predicate, rejected),
+                    .gt => comparisonMask(.gt, table, start, count, predicate, rejected),
+                    .ge => comparisonMask(.ge, table, start, count, predicate, rejected),
                     else => unreachable,
                 };
             }
@@ -2929,7 +2930,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// item's inequality mask. Every item mask already excludes NULL
             /// column values. An IN list consults the block presence filter
             /// once for all its items.
-            fn listMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats: ?*StreamStats) u64 {
+            fn listMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
                 const pool = predicate.pool.?;
                 const in_list = predicate.op == .eq;
                 if (comptime S.presence_enabled) if (in_list and predicate.presence) {
@@ -2939,7 +2940,7 @@ pub fn Exec(comptime config: types.Config) type {
                         item = pool.nodes[item].next;
                     } else false;
                     if (!may_contain) {
-                        if (stats) |value| value.presence_rejected_blocks += 1;
+                        if (rejected) |value| value.* += 1;
                         return 0;
                     }
                 };
@@ -2957,6 +2958,33 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn sparseComparisonMask(table: *const S.Table, start: usize, selected_mask: u64, predicate: CompactPredicate) u64 {
+                if (predicate.list_count == 0) {
+                    // One offset test for the block; each selected row reads
+                    // its stored offset at the column's width.
+                    const column = S.scanColumn(table, predicate.column);
+                    var eligible = selected_mask;
+                    if (!predicate.nonnull) {
+                        const bit = @as(u64, 1) << @intCast(predicate.column);
+                        var remaining = selected_mask;
+                        while (remaining != 0) {
+                            const index = @ctz(remaining);
+                            remaining &= remaining - 1;
+                            if (table.scan_nonnull[start + index] & bit == 0) eligible &= ~(@as(u64, 1) << @intCast(index));
+                        }
+                    }
+                    const t = offsetTest(column, predicate.op, predicate.value);
+                    switch (t.outcome) {
+                        .none => return 0,
+                        .all => return eligible,
+                        .compare => {},
+                    }
+                    return switch (column.width) {
+                        1 => sparseOffsets(u8, column.bytes + start, eligible, t),
+                        2 => sparseOffsets(u16, column.wide16() + start, eligible, t),
+                        4 => sparseOffsets(u32, column.wide32() + start, eligible, t),
+                        else => sparseOffsets(i64, column.raw() + start, eligible, t),
+                    };
+                }
                 const single = [_]CompactPredicate{predicate};
                 var remaining = selected_mask;
                 var matched: u64 = 0;
@@ -2964,6 +2992,27 @@ pub fn Exec(comptime config: types.Config) type {
                     const bit = @ctz(remaining);
                     remaining &= remaining - 1;
                     if (compactKeep(table, start + bit, &single)) matched |= @as(u64, 1) << @intCast(bit);
+                }
+                return matched;
+            }
+
+            /// The eligible of a block whose stored element passes the
+            /// offset test (raw i64 for width 8).
+            fn sparseOffsets(comptime T: type, values: [*]const T, eligible: u64, t: OffsetTest) u64 {
+                const k: T = if (T == i64) @bitCast(t.offset) else @intCast(t.offset);
+                var remaining = eligible;
+                var matched: u64 = 0;
+                while (remaining != 0) {
+                    const index = @ctz(remaining);
+                    remaining &= remaining - 1;
+                    const value = values[index];
+                    const passes = switch (t.op) {
+                        .eq => value == k, .ne => value != k,
+                        .lt => value < k, .le => value <= k,
+                        .gt => value > k, .ge => value >= k,
+                        else => unreachable,
+                    };
+                    matched |= @as(u64, @intFromBool(passes)) << @intCast(index);
                 }
                 return matched;
             }
@@ -2977,7 +3026,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return sparseComparisonMask(table, start, selected_mask, predicate);
                 }
                 const stats = &self.work.stream_stats;
-                return selected_mask & predicateMask(table, start, count, predicate, stats);
+                return selected_mask & predicateMask(table, start, count, predicate, &stats.presence_rejected_blocks);
             }
 
             const CompactFold = struct {
@@ -3068,7 +3117,7 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoints(count);
                     var mask=liveMask(table,start,count,dense);
                     visited+=@popCount(mask);
-                    for (predicates[0..predicate_count]) |predicate| mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats);
+                    for (predicates[0..predicate_count]) |predicate| mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
                     if (fused and p.key_count!=0 and key_nonnull) {
                         var key_block:[64]i64=undefined;var value_block:[64]i64=undefined;
                         const keys=S.scanColumn(table,domain.column).block(start,key_block[0..count]);
@@ -3340,7 +3389,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const visible=@popCount(mask);
                             self.work.stream_stats.rows+=visible;
                             try self.session.checkpoints(visible);
-                            mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats);
+                            mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
@@ -3505,9 +3554,9 @@ pub fn Exec(comptime config: types.Config) type {
                     lane_stats.sparse += 1;
                     return sparseComparisonMask(table, start, selected_mask, predicate);
                 }
-                var counters: StreamStats = .{};
-                const matched = selected_mask & predicateMask(table, start, count, predicate, &counters);
-                lane_stats.rejected += counters.presence_rejected_blocks;
+                var rejected: usize = 0;
+                const matched = selected_mask & predicateMask(table, start, count, predicate, &rejected);
+                lane_stats.rejected += rejected;
                 return matched;
             }
 
@@ -9706,11 +9755,12 @@ pub fn Exec(comptime config: types.Config) type {
                     for (predicates, 0..) |predicate, position| {
                         const selected = @popCount(mask);
                         lane_stats.charged += selected;
-                        lane_stats.bytes += @as(usize, if (selected <= 8) selected else count) * S.scanColumn(table, predicate.column).width;
-                        var counters: StreamStats = .{};
-                        mask = if (selected <= 8) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &counters);
-                        lane_stats.rejected += counters.presence_rejected_blocks;
-                        if (selected > 8) probe.note(predicates, position, counters.presence_rejected_blocks != 0);
+                        const sparse = selected <= 8;
+                        lane_stats.bytes += @as(usize, if (sparse) selected else count) * S.scanColumn(table, predicate.column).width;
+                        var rejected: usize = 0;
+                        mask = if (sparse) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &rejected);
+                        lane_stats.rejected += rejected;
+                        if (!sparse) probe.note(predicates, position, rejected != 0);
                         if (mask == 0) break;
                     }
                     while (mask != 0) {
@@ -9816,11 +9866,12 @@ pub fn Exec(comptime config: types.Config) type {
                     // Comparisons borrow their column and evaluate one literal;
                     // subsequent AND terms run only for preceding TRUE rows.
                     const selected = @popCount(mask);
-                    var counters: StreamStats = .{};
+                    var rejected: usize = 0;
                     try ctx.session.checkpoints(selected);
-                    stats.scan_bytes += @as(usize, if (selected <= 8) selected else count) * S.scanColumn(table, predicate.column).width;
-                    mask = if (selected <= 8) Query.sparseComparisonMask(table, start, mask, predicate) else mask & Query.predicateMask(table, start, count, predicate, &counters);
-                    if (selected > 8) probe.note(predicates[0..used], position, counters.presence_rejected_blocks != 0);
+                    const sparse = selected <= 8;
+                    stats.scan_bytes += @as(usize, if (sparse) selected else count) * S.scanColumn(table, predicate.column).width;
+                    mask = if (sparse) Query.sparseComparisonMask(table, start, mask, predicate) else mask & Query.predicateMask(table, start, count, predicate, &rejected);
+                    if (!sparse) probe.note(predicates[0..used], position, rejected != 0);
                     if(mask==0) break;
                 }
                 while(mask!=0) {

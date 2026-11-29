@@ -507,6 +507,40 @@ fn oracles() !void {
     try oracleTopN(false);
 }
 
+/// Projected filter output of `width` columns (id, grp, val in that order,
+/// first `width`) against a loop: every cell a reader can see belongs to
+/// this statement, and each returned cell costs 16 written bytes.
+fn projectedColumns(width: usize, group: i64, floor: i64) !void {
+    const t = table(8);
+    const grp = Db.scanColumn(t, 1);
+    const val = Db.scanColumn(t, 2);
+    var text: [256]u8 = undefined;
+    const lists = [_][]const u8{ "id", "id, grp", "id, grp, val" };
+    try exec(try std.fmt.bufPrint(&text, "SELECT {s} FROM t_filter WHERE grp = {d} AND val > {d}", .{ lists[width - 1], group, floor }));
+    try check(db.workspace.query.read_stats.projected_filter_slots == 1 and result.column_count == width);
+    var row: usize = 0;
+    for (0..t.scan_high) |slot| {
+        if (!live(t, slot) or grp.get(slot) != group or val.get(slot) <= floor) continue;
+        const cells = result.rows[row].cells;
+        try check(integerOf(&cells[0]) == Db.scanValue(t, 0, slot));
+        if (width > 1) try check(integerOf(&cells[1]) == group);
+        if (width > 2) try check(integerOf(&cells[2]) == val.get(slot));
+        row += 1;
+    }
+    try check(result.row_count == row and row > 0);
+    try check(db.workspace.query.read_stats.result_cell_bytes == row * width * 16);
+}
+
+/// A wide result after a narrow one and the reverse, with different rows:
+/// the cells read are always this statement's.
+fn wideAfterNarrow() !void {
+    try projectedColumns(3, 3, 900000);
+    try projectedColumns(1, 4, 990000);
+    try projectedColumns(3, 4, 950000);
+    try projectedColumns(2, 7, 900000);
+    try projectedColumns(3, 1, 999000);
+}
+
 fn listed(items: []const i64, value: i64) bool {
     for (items) |item| if (item == value) return true;
     return false;
@@ -738,11 +772,13 @@ pub fn main(init: std.process.Init) !void {
     try checkScanBytes();
     try oracles();
     try inListCases();
+    try wideAfterNarrow();
     // Holes in the fact directory: the oracles skip non-live slots too.
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try oracles();
     try inListCases();
+    try wideAfterNarrow();
     try checkReencode();
     std.debug.print("{{\"suite\":\"sql-narrow-scan\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
