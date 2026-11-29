@@ -428,6 +428,11 @@ pub fn Ops(comptime digits: usize) type {
             const weight = @divFloor(exponent, 4);
             // first = floor(|v| / 10000^weight) mod 10000.
             const shift: i32 = 4 * weight + @as(i32, value.dscale);
+            if (shift >= 0 and raw <= ~@as(u128, 0) and pow10[@intCast(shift)] <= ~@as(u128, 0)) {
+                // Ordinary values: native 128-bit division.
+                const narrow: u128 = @as(u128, @intCast(raw)) / @as(u128, @intCast(pow10[@intCast(shift)]));
+                return .{ .weight = weight, .first = @intCast(narrow % 10000) };
+            }
             const whole: u512 = if (shift >= 0) raw / pow10[@intCast(shift)] else raw * pow10[@intCast(-shift)];
             return .{ .weight = weight, .first = @intCast(whole % 10000) };
         }
@@ -457,8 +462,19 @@ pub fn Ops(comptime digits: usize) type {
                 if (-shift >= pow10.len or digitCount(denominator) + @as(usize, @intCast(-shift)) > 150) return error.NumericCapacity;
                 denominator *= pow10[@intCast(-shift)];
             }
-            var q = numerator / denominator;
-            const r = numerator % denominator;
+            // Ordinary operands (both below 2^128 after scaling) divide in
+            // native 128-bit arithmetic; the u512 routine is a software loop.
+            var q: u512 = undefined;
+            var r: u512 = undefined;
+            if (numerator <= ~@as(u128, 0) and denominator <= ~@as(u128, 0)) {
+                const narrow_numerator: u128 = @intCast(numerator);
+                const narrow_denominator: u128 = @intCast(denominator);
+                q = narrow_numerator / narrow_denominator;
+                r = narrow_numerator % narrow_denominator;
+            } else {
+                q = numerator / denominator;
+                r = numerator % denominator;
+            }
             if (rounding and r != 0 and r >= denominator - r) q += 1;
             return make(q, rscale, a.negative != b.negative);
         }
@@ -576,8 +592,17 @@ pub fn Ops(comptime digits: usize) type {
             if (drop_wide >= 150) return make(0, target, false);
             const drop: usize = @intCast(drop_wide);
             const unit = pow10[drop];
-            const remainder = raw % unit;
-            raw /= unit;
+            // Ordinary coefficients round in native 128-bit arithmetic.
+            const remainder: u512 = if (raw <= ~@as(u128, 0) and unit <= ~@as(u128, 0)) blk: {
+                const narrow: u128 = @intCast(raw);
+                const narrow_unit: u128 = @intCast(unit);
+                raw = narrow / narrow_unit;
+                break :blk narrow % narrow_unit;
+            } else blk: {
+                const rest = raw % unit;
+                raw /= unit;
+                break :blk rest;
+            };
             if (remainder * 2 >= unit) raw += 1;
             if (scale < 0) raw *= pow10[@intCast(-scale)];
             return make(raw, target, value.negative);
