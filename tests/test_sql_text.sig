@@ -1311,7 +1311,8 @@ fn textSearch() !void {
     // A non-literal configuration has no regconfig to resolve.
     try rejects("SELECT to_tsvector(name, 'x') FROM (VALUES ('simple')) v(name)", error.UndefinedFunction);
 
-    // No comparison, ordering or grouping operators here (42883).
+    // Comparison, ordering and grouping follow tsvector_cmp / tsquery_cmp
+    // (B11 wave 7, functions lane; native PostgreSQL 18.7 results).
     try exec("CREATE TABLE docs(id INT PRIMARY KEY, body TEXT, tsv TSVECTOR, q TSQUERY)");
     try exec("INSERT INTO docs VALUES (1, 'The fat cat', to_tsvector('simple', 'The fat cat'), 'fat & cat'), (2, 'A lean rat', to_tsvector('simple', 'A lean rat'), to_tsquery('simple', 'rat <-> !cat')), (3, NULL, NULL, NULL)");
     try rows("SELECT id, tsv FROM docs ORDER BY id", "1|'cat':3 'fat':2 'the':1;2|'a':1 'lean':2 'rat':3;3|NULL");
@@ -1321,9 +1322,9 @@ fn textSearch() !void {
     try rows("SELECT tsv::text, q::text FROM docs WHERE id = 2", "'a':1 'lean':2 'rat':3|'rat' <-> !'cat'");
     try rows("SELECT data_type FROM information_schema.columns WHERE table_name = 'docs' AND column_name IN ('tsv', 'q') ORDER BY column_name", "tsquery;tsvector");
     try rows("SELECT typname, typlen, typcategory, typarray FROM pg_type WHERE oid IN (3614, 3615) ORDER BY oid", "tsvector|-1|U|3643;tsquery|-1|U|3645");
-    try rejects("SELECT tsv FROM docs ORDER BY tsv", error.UndefinedFunction);
-    try rejects("SELECT DISTINCT q FROM docs", error.UndefinedFunction);
-    try rejects("SELECT tsv = tsv FROM docs", error.UndefinedFunction);
+    try rows("SELECT tsv FROM docs ORDER BY tsv", "'a':1 'lean':2 'rat':3;'cat':3 'fat':2 'the':1;NULL");
+    try rows("SELECT DISTINCT q FROM docs ORDER BY q", "'fat' & 'cat';'rat' <-> !'cat';NULL");
+    try rows("SELECT id, tsv = tsv, tsv < (SELECT tsv FROM docs WHERE id = 1) FROM docs ORDER BY id", "1|t|f;2|t|t;3|NULL|NULL");
     try rejects("INSERT INTO docs VALUES (4, 'x', 'a:0', NULL)", error.Syntax);
     try rejects("INSERT INTO docs VALUES (4, 'x', NULL, 'a &'), (5, 'y', NULL, NULL)", error.Syntax);
     try rejects("INSERT INTO docs VALUES (4, 'x', 'a'::text, NULL)", error.TypeMismatch);
