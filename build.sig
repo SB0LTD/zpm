@@ -384,6 +384,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // B12 wave 7 executor lane: hash joins, hashed IN, subquery memos and
     // index lists equal the nested loop and native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-executor", "tests/test_sql_executor.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
+    // equals `.{}` for the database, store, read context and sessions.
+    _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+        importEntry("mysql", "src/db/mysql.sig"),     importEntry("tds", "src/db/tds.sig"),
+    });
     _ = try ctx.addModule("resource_observation", "src/core/resource_observation.sig");
     const machine_resources=try ctx.addModule("machine_resources", "src/platform/machine_resources.sig");
     try wire(ctx,machine_resources,"resource_observation","src/core/resource_observation.sig");
