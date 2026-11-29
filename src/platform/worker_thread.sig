@@ -17,6 +17,7 @@ const Win = struct {
     extern "ntdll" fn RtlReleaseSRWLockShared(*usize) callconv(.winapi) void;
     extern "ntdll" fn RtlWaitOnAddress(*const anyopaque, *const anyopaque, usize, *const i64) callconv(.winapi) i32;
     extern "ntdll" fn RtlWakeAddressAll(*const anyopaque) callconv(.winapi) void;
+    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
 };
 pub const Entry = *const fn (?*anyopaque) void;
 /// Worker stack size. Debug frames are far larger than optimized ones: no
@@ -122,8 +123,38 @@ pub const RwLock=struct {
     native:usize=0,
     state:std.atomic.Value(u32)=.init(0),
     writers:std.atomic.Value(u32)=.init(0),
+    /// Linux: readers parked in lockRead (for yieldWrite).
+    readers_waiting:std.atomic.Value(u32)=.init(0),
     signal:Signal=.{},
     const exclusive:u32=0x80000000;
+
+    /// Cooperative yield for a long exclusive holder (RB-12): when readers
+    /// are queued, release the write lock, let them in, then take it back.
+    /// The caller must keep every other writer out meanwhile (it holds a
+    /// separate mutex that writers take before this lock), and must be at a
+    /// point where the protected data is consistent for readers. Returns
+    /// whether the lock was released. Windows SRW locks expose no waiter
+    /// count: the lock is released and retaken around one scheduler yield.
+    pub fn yieldWrite(self:*RwLock) bool {
+        if(builtin.os.tag==.windows) {
+            Win.RtlReleaseSRWLockExclusive(&self.native);
+            _=Win.SwitchToThread();
+            Win.RtlAcquireSRWLockExclusive(&self.native);
+            return true;
+        }
+        if(self.readers_waiting.load(.seq_cst)==0) return false;
+        self.unlockWrite();
+        // Queued readers decrement readers_waiting once they hold the lock.
+        // Bounded: a reader that never runs cannot stall the writer.
+        var spins:usize=0;
+        while(self.readers_waiting.load(.seq_cst)!=0 and spins<4096) : (spins+=1) {
+            if(spins%64==63) {
+                if(builtin.os.tag==.linux) _=std.os.linux.sched_yield() else std.atomic.spinLoopHint();
+            } else std.atomic.spinLoopHint();
+        }
+        self.lockWrite();
+        return true;
+    }
     pub fn tryLockRead(self:*RwLock) bool {
         if(builtin.os.tag==.windows) return Win.RtlTryAcquireSRWLockShared(&self.native)!=0;
         if(self.writers.load(.acquire)!=0) return false;
@@ -133,6 +164,9 @@ pub const RwLock=struct {
     }
     pub fn lockRead(self:*RwLock) void {
         if(builtin.os.tag==.windows) {Win.RtlAcquireSRWLockShared(&self.native);return;}
+        if(self.tryLockRead()) return;
+        _=self.readers_waiting.fetchAdd(1,.seq_cst);
+        defer _=self.readers_waiting.fetchSub(1,.seq_cst);
         while(true) {
             const epoch=self.signal.epoch.load(.acquire);
             if(self.tryLockRead()) return;

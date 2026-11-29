@@ -886,6 +886,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return 0;
         }
 
+        /// After ReadyForQuery with no live portal, COPY or queued statement,
+        /// nothing reads the result storage before the next statement
+        /// rewrites it: an owner may return its pages to the OS (PERF-16).
+        pub fn resultStorageIdle(self: *const Self) bool {
+            if (!self.startup or !self.waiting_for_command or self.copy.mode != .none or self.continuingSimpleQuery() or
+                self.active_portal != null or self.oversize_remaining != 0) return false;
+            const storage = self.storage orelse return true;
+            for (storage.portals) |*portal_value| if (portal_value.live) return false;
+            return true;
+        }
+
         pub fn waitingForCopyInput(self: *const Self) bool {
             return self.copy.mode == .in;
         }
@@ -1291,7 +1302,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try self.offerScram(startup_request.user, w);
                     return false;
                 }
-                if (!try self.admitStartup(db, startup_request, w)) return true;
+                if (!try self.admitStartup(db, startup_request, w, null)) return true;
                 try self.authenticationComplete(db, w);
                 return false;
             }
@@ -1350,14 +1361,33 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.startup = true;
         }
 
-        fn admitStartup(self: *Self, db: *DB, startup_request: StartupAdmission, w: *Writer) !bool {
+        fn admitStartup(self: *Self, db: *DB, startup_request: StartupAdmission, w: *Writer, scram_final: ?[]const u8) !bool {
             self.invokeAdmission(db, startup_request) catch |err| {
                 self.admission.rejected = true;
                 if (self.authentication) |*auth| auth.state = .failed;
+                // A refused startup setting is reported after authentication,
+                // as PostgreSQL applies startup options in InitPostgres:
+                // SASLFinal (SCRAM), AuthenticationOk, then the FATAL.
+                if (startupSettingError(err)) {
+                    if (scram_final) |final| {
+                        const p = try w.begin('R');
+                        try w.u32be(12);
+                        try w.append(final);
+                        w.end(p);
+                    }
+                    const ok = try w.begin('R');
+                    try w.u32be(0);
+                    w.end(ok);
+                }
                 try startupFailure(db, w, err);
                 return false;
             };
             return true;
+        }
+
+        fn startupSettingError(err: anyerror) bool {
+            return err == error.InvalidSettingValue or err == error.UndefinedSetting or err == error.InvalidParameterValue or
+                err == error.Syntax;
         }
 
         /// FATAL for a refused startup: the store's description of the
@@ -1412,7 +1442,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (has_admission and self.routing()) {
                     const startup_request = try inspectRoutedStartup(self.startupScratch()[0..self.admission.len], .scram);
                     self.admission.len = 0;
-                    if (!try self.admitStartup(db, startup_request, w)) return true;
+                    if (!try self.admitStartup(db, startup_request, w, final)) return true;
                 } else if (self.role_authentication) {
                     if (comptime @hasDecl(DB, "bindAuthenticatedRole")) {
                         db.bindAuthenticatedRole(auth.verifier.identity()) catch |err| {
