@@ -102,17 +102,22 @@ Config), same WSL2 host and sitting; PostgreSQL 18.7 timed through psql
 (includes a local round trip). See the B12 wave-7 executor report for the
 full table; headline numbers:
 
-| Query (10k rows) | before | after | PostgreSQL 18.7 |
+| Query | before | after | PostgreSQL 18.7 |
 |---|---|---|---|
-| self-join on a non-key column | 1,479-2,173 ms | 1.1-1.2 ms | 1.3-2.4 ms |
-| LEFT JOIN on a non-key column | 2,611 ms | 1.4 ms | 1.5-2.2 ms |
-| IN (subquery) | 455-572 ms | 1.2-1.4 ms | 1.2-1.6 ms |
-| NOT IN (subquery) | 436-543 ms | 1.1-1.4 ms | 1.4-2.7 ms |
-| correlated EXISTS | 2,430-2,944 ms | 2.0-2.5 ms | 1.2-2.6 ms |
-| PK IN 20 values (100k table) | 24.7-30.8 ms | 0.018 ms | 0.23 ms |
-| EXECUTE prepared PK lookup | 340-454 us | 8.4 us | - |
+| self-join on a non-key column, 10k | 1,479-2,173 ms | 1.12-1.23 ms | 1.28 ms (audit), 2.39 ms (busy host) |
+| LEFT JOIN on a non-key column, 10k | 2,611 ms | 1.23-1.39 ms | 1.46 ms (audit), 2.21 ms |
+| self-join, 100k | about 137 s (extrapolated) | 17.7 ms | 28.1 ms (busy host) |
+| IN (subquery), 10k | 455-572 ms | 1.22-1.43 ms | 1.22 ms (audit), 1.63 ms |
+| NOT IN (subquery), 10k | 436-543 ms | 1.14-1.45 ms | 1.41 ms (audit), 2.69 ms |
+| correlated EXISTS, 10k | 2,430-2,944 ms | 2.0-2.5 ms | 1.15 ms (audit), 2.62 ms |
+| correlated EXISTS, indexed inner, 10k | 1,883-2,410 ms | 3.9 ms (index per row) | - |
+| `pk IN` 20 values, 100k table | 24.7-30.8 ms | 0.018 ms | 0.23 ms |
+| EXECUTE of a prepared PK lookup | 310-454 us | 5.7-8.4 us | - |
+| psql `\du`-like, 400 roles | 348 ms | 38 ms | - |
 
-1k to 10k scales linearly (self-join 0.12-0.15 ms to 1.1-1.2 ms).
+1k to 10k scales linearly (self-join 0.12-0.15 ms to 1.1-1.2 ms; IN 0.11-0.15 ms to
+1.2-1.4 ms). Fixed per-statement costs (SELECT 1, point reads, single-row
+INSERT) are unchanged within run-to-run noise in interleaved A/B runs.
 
 ## Validation
 
