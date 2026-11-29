@@ -384,6 +384,23 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // B12 wave 7 executor lane: hash joins, hashed IN, subquery memos and
     // index lists equal the nested loop and native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-executor", "tests/test_sql_executor.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: decorrelated and key-memoized correlated blocks equal
+    // the written form and native PostgreSQL 16, and cost near-linear work.
+    _ = try addContract(ctx, test_sql, "contract-sql-decorrelate", "tests/test_sql_decorrelate.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: equivalent spellings of one query return the same rows
+    // for the same work on the same access path, at two table sizes.
+    _ = try addContract(ctx, test_sql, "contract-sql-equivalent-forms", "tests/test_sql_equivalent_forms.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: the in-process cost probe (work units and time per
+    // query shape at two table sizes); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sql_planner_bench.sig",
+        .output_name = "sql-planner-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
     // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
     // equals `.{}` for the database, store, read context and sessions.
     _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{

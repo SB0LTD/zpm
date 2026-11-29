@@ -134,6 +134,23 @@ listener's own position. A listener that stops reading makes NOTIFY fail with
 54000 once the queue is full. PostgreSQL has the same failure, at 8 GB.
 `notify_queue` sizes it.
 
+## Correlated subqueries and the query workspace (planner lane)
+
+A correlated subquery is planned so that its cost does not grow with outer
+rows times inner rows (docs/SQL_PLANNER_FORMS.md): it runs once per
+statement keyed by its correlation columns, or once per distinct key, or
+through an index on the correlation key. The keyed rows and memos live in
+the statement's query workspace (`work_rows`). When none of them fits and
+no index serves the key, the subquery would have to read its tables whole
+for every outer row. The executor allows that for 16 outer rows per
+subquery and statement (`Exec.decor_rescans`), then fails the statement
+with 54000 (WorkspaceCapacity) and a message naming the workspace, instead
+of slowing down without saying so. Raise `work_rows` or index the
+correlation key. The other planner limits (four key pairs per decorrelated
+block, eight enclosing columns and a bounded share of the workspace per
+key memo, four statement constants) fall back to the written form and
+never fail a statement.
+
 ## Session state size
 
 Every engine session (`Session.State`: one per RAMSQL connection, plus the

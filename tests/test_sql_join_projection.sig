@@ -147,7 +147,9 @@ pub fn main() !void {
     try db.execute("PREPARE joined(INT) AS " ++ select ++ " WHERE f.id=$1 ORDER BY f.amount LIMIT 1", &result);
     try db.execute("EXECUTE joined(17)", &result);
     try check(result.row_count == 1 and result.rows[0].cells[0].integer == 17);
-    try check(db.workspace.query.stream_stats.joined_topk_plans == 1);
+    // A primary key fixed by WHERE reads that one row and joins from it
+    // (planner lane, binder sourceKey); no scan operator runs.
+    try check(db.workspace.query.stream_stats.joined_topk_plans == 1 or db.workspace.query.read_stats.key_probes == 1);
     try db.execute("EXECUTE joined(NULL)", &result);
     try check(result.row_count == 0);
 

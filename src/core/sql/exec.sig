@@ -71,6 +71,34 @@ pub fn Exec(comptime config: types.Config) type {
             has_null: bool = false,
             memo: enum(u8) { none, built, unusable } = .none,
             memo_keys: JH.Keys = .{},
+            /// A decorrelated block (binder Plan.decor, planner lane):
+            /// `built` holds its rows for the statement in `rows`, hashed
+            /// by their key columns in `table`; `per_key` runs the written
+            /// form for each outer row instead (`limited`: because the
+            /// keyed rows did not fit the workspace; `rescans` counts the
+            /// runs that then read the block's tables whole).
+            decor: enum(u8) { none, built, per_key } = .none,
+            limited: bool = false,
+            rescans: u32 = 0,
+            /// The one row an aggregating block yields over no input,
+            /// computed on first need (`no_row`: HAVING rejects it).
+            empty: enum(u8) { unknown, row, no_row } = .unknown,
+            empty_row: u32 = 0,
+            /// The cell offset of the block's written form (decorPerKey),
+            /// once copied.
+            written: bool = false,
+            written_at: u32 = 0,
+            /// A correlated block's rows by the values of the enclosing
+            /// columns it reads (binder Plan.params): an open-addressed
+            /// table of entry cell offsets at `keyed_slots`. `closed`
+            /// keeps answering but takes no new entry.
+            keyed: enum(u8) { none, open, closed, unusable } = .none,
+            keyed_slots: u32 = 0,
+            keyed_mask: u32 = 0,
+            keyed_used: u32 = 0,
+            keyed_cells: u32 = 0,
+            keyed_hits: u32 = 0,
+            keyed_runs: u32 = 0,
         };
 
         const Mark = struct { cells: usize, refs: usize };
@@ -138,6 +166,18 @@ pub fn Exec(comptime config: types.Config) type {
             hashed_in_lists: usize = 0,
             memo_builds: usize = 0,
             memo_probes: usize = 0,
+            /// Decorrelated blocks (planner lane): keyed results built,
+            /// their probes, and runs of a block's written form for one
+            /// outer row.
+            decor_builds: usize = 0,
+            decor_probes: usize = 0,
+            decor_rescans: usize = 0,
+            /// First joins driven from the second item (planner lane).
+            reverse_joins: usize = 0,
+            /// Correlated blocks answered from their key memo, and their
+            /// runs with a memo open.
+            keyed_hits: usize = 0,
+            keyed_runs: usize = 0,
         };
         pub const ReadStats = struct {
             projected_filter_scans: usize = 0,
@@ -193,6 +233,12 @@ pub fn Exec(comptime config: types.Config) type {
             floor_refs: usize = 0,
             top_refs: usize = 0,
             floor_values: usize = 0,
+            /// Contracts only (kept across resets): correlated blocks run
+            /// as written for every outer row, with no keyed result and no
+            /// key memo (the table memo of PERF-02 stays). The oracle the
+            /// planner lane is checked against
+            /// (tests/test_sql_decorrelate.sig).
+            written_only: bool = false,
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
@@ -219,6 +265,12 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.valid = false;
                     entry.hash = .none;
                     entry.memo = .none;
+                    entry.decor = .none;
+                    entry.limited = false;
+                    entry.rescans = 0;
+                    entry.empty = .unknown;
+                    entry.written = false;
+                    entry.keyed = .none;
                 }
             }
         };
@@ -310,6 +362,39 @@ pub fn Exec(comptime config: types.Config) type {
             /// their table (PERF-02): only for a query statement, whose rows
             /// are all computed before anything is written.
             memo_allowed: bool = false,
+            /// What the statement's expression pool holds (poolState).
+            pool_state: PoolState = .unknown,
+            /// The running block's operators may be replayed (repeatable).
+            repeat: bool = false,
+            /// The written form of a decorrelated block while it runs for
+            /// one outer row: a plan copy standing for plan `alias_id`.
+            alias: ?*const B.Plan = null,
+            alias_id: usize = 0,
+            /// The root block when every subquery it evaluates has been
+            /// settled into a literal for this run (settle), else none.
+            settled_root: u16 = none,
+
+            /// `plain`: no subquery and only repeatable functions (every
+            /// operator may be replayed); `sublinks`: subqueries, only
+            /// repeatable functions; `effects`: a function whose calls
+            /// cannot be repeated or moved (volatile, a routine).
+            const PoolState = enum(u8) { unknown, plain, sublinks, effects };
+
+            fn poolState(self: *Query) PoolState {
+                if (self.pool_state == .unknown) {
+                    var state: PoolState = .plain;
+                    for (self.pool.nodes[0..self.pool.len]) |node| {
+                        if (node.kind == .function) {
+                            if (ast.canRepeatFunction(node.func)) continue;
+                            state = .effects;
+                            break;
+                        }
+                        if (node.kind == .scalar_subquery or node.kind == .exists_subquery or node.kind == .in_subquery) state = .sublinks;
+                    }
+                    self.pool_state = state;
+                }
+                return self.pool_state;
+            }
 
             fn mark(self: *const Query) Mark {
                 return .{ .cells = self.work.cell_low, .refs = self.work.ref_low };
@@ -1021,6 +1106,18 @@ pub fn Exec(comptime config: types.Config) type {
                 if (source.sample_method != 0) return self.sampledRows(source, outer);
                 if (source.table) |index| {
                     const table = &self.tables[index];
+                    if (source.key != none) {
+                        // WHERE fixes the primary key (binder sourceKey):
+                        // the item is that one row, or no row.
+                        var list: List = .{ .start = @intCast(self.work.ref_low) };
+                        var ctx = self.context(outer);
+                        const key = try E.eval(&ctx, source.key);
+                        self.work.read_stats.key_probes += 1;
+                        if (key != .null_value) if (S.lookupKeyAt(table, &key, self.snap)) |slot| if (S.visibleAt(table, slot, self.snap)) |version| {
+                            try self.push(&list, version);
+                        };
+                        return list;
+                    }
                     if (indexedSource(table, source)) if (try self.indexRows(source, table, outer)) |list| return list;
                     var list: List = .{ .start = @intCast(self.work.ref_low) };
                     var scan = S.PhysicalScan.init(table, synchronize_scan and self.session.synchronize_seqscans);
@@ -1048,7 +1145,14 @@ pub fn Exec(comptime config: types.Config) type {
                     } else try hook.rows(hook.ptr, view, &sink);
                     return sink.list;
                 }
-                return self.run(source.plan, outer);
+                return self.blockRows(source.plan, outer);
+            }
+
+            /// The rows of a FROM item's block for the enclosing row in
+            /// `outer`: a decorrelated LATERAL block answers by key.
+            fn blockRows(self: *Query, plan_id: u16, outer: ?*const E.Context) Error!List {
+                if (self.plans.items[plan_id].decor.count != 0) return self.decorRows(plan_id, outer orelse return error.InternalError);
+                return self.run(plan_id, outer);
             }
 
             fn indexedSource(table: *const S.Table, source: *const B.Source) bool {
@@ -1311,6 +1415,12 @@ pub fn Exec(comptime config: types.Config) type {
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
             fn join(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
+                return self.joinFrom(p, outer, null);
+            }
+
+            /// The join, continued after `start` when it holds the tuples
+            /// of the first two items already (reverseStart).
+            fn joinFrom(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
                 if (p.general_join) return self.joinGeneral(p, outer);
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
@@ -1318,11 +1428,12 @@ pub fn Exec(comptime config: types.Config) type {
                     const kept = try keep(&ctx, p.where, null);
                     return .{ .start = @intCast(self.work.ref_low), .count = @intFromBool(kept), .width = 0 };
                 }
-                var current: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 1, .width = 0 };
+                var current: Tuples = start orelse .{ .start = @intCast(self.work.ref_low), .count = 1, .width = 0 };
                 var early = self.earlyAvailable(p.where, p.source_count - 1) and self.prefixJoinsSafe(p);
                 for (p.sources[0..p.source_count]) |source| if (source.join == .left or source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
+                    if (start != null and stage < 2) continue;
                     const last = stage + 1 == p.source_count;
                     // An ordered index probe (B11 wave 5) needs the index's
                     // tree; without it the inner table is scanned.
@@ -1416,6 +1527,107 @@ pub fn Exec(comptime config: types.Config) type {
                     current = next;
                 }
                 return current;
+            }
+
+            // ---- the driving side of the first join (planner lane) -------
+
+            /// Rows of the larger table that one row of the smaller one
+            /// must stand for before the first join is driven from the
+            /// smaller: a probe through the primary key and the general
+            /// operators after it cost about that many scanned rows.
+            const reverse_ratio: u64 = 64;
+
+            /// A join of the first two items that the binder found
+            /// reversible (Source.reverse) may be driven from the second
+            /// item when that table has at most an eighth of the first
+            /// table's row slots. Not when the first item has a cheaper
+            /// path of its own (a key, an index), nor for a block that runs
+            /// per outer row (its memo serves it).
+            fn reverseCandidate(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
+                if (p.source_count < 2 or p.general_join) return false;
+                const first = &p.sources[0];
+                if (first.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
+                const big = &self.tables[first.table orelse return false];
+                const small = &self.tables[p.sources[1].table orelse return false];
+                if (indexedSource(big, first)) return false;
+                return @as(u64, small.row_high) * 8 <= big.row_high;
+            }
+
+            const SlotOrder = struct {
+                refs: [*]const u32,
+                base: u32,
+
+                pub fn order(self: *const SlotOrder, a: u32, b: u32) Error!i8 {
+                    const x = self.refs[self.base + a * 3];
+                    const y = self.refs[self.base + b * 3];
+                    return if (x < y) -1 else if (x > y) 1 else 0;
+                }
+            };
+
+            /// The tuples of the first two items, driven from the second,
+            /// when few enough of its rows pass the WHERE conjuncts over it
+            /// alone (one for every `reverse_ratio` row slots of the first
+            /// table); null otherwise, and the join runs as written. Each
+            /// such row probes the first table's primary key; the pairs
+            /// that pass ON and the WHERE conjuncts over both are put in
+            /// the order the written join yields them: the first table's
+            /// rows in heap order, each with its matches in the second
+            /// item's scan order (a stable sort by row slot). Reading the
+            /// smaller table and probing the larger one's key visits fewer
+            /// rows than reading the larger table, whichever was written
+            /// first.
+            noinline fn reverseStart(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?Tuples {
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                const table = &self.tables[first.table.?];
+                const last = p.source_count == 2;
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                const rows = try self.sourceRows(second, outer, false, 1, none);
+                // The second item's rows that its own conjuncts keep.
+                const kept: u32 = @intCast(self.work.ref_low);
+                var kept_count: u32 = 0;
+                for (self.handles(rows)) |handle| {
+                    try self.session.checkpoint();
+                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    if (!try self.earlyKeepWithin(&ctx, p.where, 1, 1, false)) continue;
+                    self.work.refs[try self.refs(1)] = handle;
+                    kept_count += 1;
+                }
+                if (@as(u64, kept_count) * reverse_ratio > table.row_high) return null;
+                self.work.stream_stats.reverse_joins += 1;
+                const pairs: u32 = @intCast(self.work.ref_low);
+                var count: u32 = 0;
+                for (0..kept_count) |index| {
+                    try self.session.checkpoint();
+                    const handle = self.work.refs[kept + index];
+                    ctx.tuple[0] = null;
+                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    const key = try E.eval(&ctx, first.reverse);
+                    if (key == .null_value) continue;
+                    self.work.stream_stats.probes += 1;
+                    const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
+                    const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                    ctx.tuple[0] = S.borrowVersionRow(table, version, &tuple_rows[0]);
+                    if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
+                    if (!try self.joinKeep(&ctx, p.where, 1, last, true)) continue;
+                    const at = try self.refs(3);
+                    self.work.refs[at] = slot;
+                    self.work.refs[at + 1] = version;
+                    self.work.refs[at + 2] = handle;
+                    count += 1;
+                }
+                const order = try self.refs(@as(usize, count) * 2);
+                for (0..count) |index| self.work.refs[order + index] = @intCast(index);
+                const sorter: SlotOrder = .{ .refs = self.work.refs[0..].ptr, .base = pairs };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..count], self.work.refs[order + count ..][0..count], &sorter);
+                const start = try self.refs(@as(usize, count) * 2);
+                for (0..count) |index| {
+                    const pair = pairs + self.work.refs[order + index] * 3;
+                    self.work.refs[start + index * 2] = self.work.refs[pair + 1];
+                    self.work.refs[start + index * 2 + 1] = self.work.refs[pair + 2];
+                }
+                return .{ .start = start, .count = count, .width = 2 };
             }
 
             // ---- hash joins and subquery memos (PERF-01/02) --------------
@@ -1625,12 +1837,378 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Index of a plan of this statement in `plans`.
             fn planIndexOf(self: *const Query, p: *const B.Plan) ?usize {
+                if (self.alias == p) return self.alias_id;
                 const base = @intFromPtr(&self.plans.items[0]);
                 const at = @intFromPtr(p);
                 if (at < base) return null;
                 const index = (at - base) / @sizeOf(B.Plan);
                 if (index >= self.plans.len or &self.plans.items[index] != p) return null;
                 return index;
+            }
+
+            // ---- decorrelated blocks (planner lane) ----------------------
+
+            /// The rows of decorrelated block `plan_id` (binder Plan.decor)
+            /// for the enclosing row in `outer`: the rows whose key columns
+            /// equal the outer key values. The block runs once per
+            /// statement and its rows stay at the persistent top of the
+            /// workspace, hashed by key (decorBuild); each outer row costs
+            /// one probe. A NULL key on either side equals nothing. A key
+            /// without rows yields no row, or the one row over no input of
+            /// an aggregate without GROUP BY. Handles are cell offsets of
+            /// rows `p.width` wide whose first `p.count` cells are the
+            /// block's output.
+            noinline fn decorRows(self: *Query, plan_id: u16, outer: *const E.Context) Error!List {
+                const p = &self.plans.items[plan_id];
+                const cache = &self.work.cache[plan_id];
+                if (cache.decor == .none) try self.decorBuild(plan_id, p, cache);
+                if (cache.decor == .per_key) return self.decorPerKey(plan_id, p, cache, outer);
+                var ctx = self.context(outer);
+                self.work.stream_stats.decor_probes += 1;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                const count: usize = p.decor.count;
+                var scratch: [B.decor_capacity]V.Cell = undefined;
+                var values: [B.decor_capacity]*const V.Cell = undefined;
+                var code: ?u64 = JH.seed;
+                for (0..count) |index| {
+                    values[index] = try E.evalRef(&ctx, p.decor.outer[index], &scratch[index]);
+                    if (code) |seen| code = JHP.cellCode(seen, values[index]);
+                }
+                if (code) |wanted| {
+                    const slots = self.work.refs[0..];
+                    var position = cache.table.head(slots, wanted);
+                    while (position != JH.absent) : (position = cache.table.next(slots, position, wanted)) {
+                        try self.session.checkpoint();
+                        const handle = slots[cache.rows.start + position];
+                        const keys = self.work.cells[handle + p.decor.column ..][0..count];
+                        var equal = true;
+                        for (keys, values[0..count]) |*key, value| {
+                            if (E.compareOp(.eq, value, key) != true) {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        if (equal) try self.push(&list, handle);
+                    }
+                }
+                if (list.count == 0 and p.decor.empty_group) {
+                    if (try self.decorEmpty(p, cache)) |handle| try self.push(&list, handle);
+                }
+                return list;
+            }
+
+            /// Runs a decorrelated block once and hashes its rows by key.
+            /// The keyed run reads rows no outer row may ever ask for, so
+            /// it cannot decide that the statement fails: when it fails on
+            /// a row, does not fit the workspace, or may not run at all (a
+            /// data-modifying statement, a locking block, a function whose
+            /// calls cannot be moved), the block's written form runs for
+            /// each outer row instead (decorPerKey).
+            noinline fn decorBuild(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
+                cache.decor = .per_key;
+                if (self.work.written_only or !self.memo_allowed or p.carry or p.locking or self.poolState() == .effects) return;
+                const at = self.mark();
+                defer self.release(at);
+                if (self.decorKeyed(plan_id, p, cache)) |_| {
+                    cache.decor = .built;
+                    self.work.stream_stats.decor_builds += 1;
+                } else |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    error.WorkspaceCapacity => cache.limited = true,
+                    else => {},
+                }
+            }
+
+            fn decorKeyed(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
+                const list = try self.run(plan_id, null);
+                const work = self.work;
+                const n: usize = list.count;
+                const table_refs = JH.Table.refsNeeded(n);
+                // Rows, their handles and the table, or nothing.
+                if (work.cell_high - work.cell_low < n * p.width or work.ref_high - work.ref_low < n + table_refs) return error.WorkspaceCapacity;
+                const rows = try self.persist(list, p.width);
+                work.ref_high -= table_refs;
+                const slots = work.refs[0..];
+                const hashed = JH.Table.init(slots, work.ref_high, n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    const keys = work.cells[slots[rows.start + position] + p.decor.column ..][0..p.decor.count];
+                    var code: ?u64 = JH.seed;
+                    for (keys) |*key| {
+                        if (code) |seen| code = JHP.cellCode(seen, key);
+                    }
+                    if (code) |known| hashed.insert(slots, @intCast(position), known) else hashed.skip(slots, @intCast(position));
+                }
+                try self.session.checkpoints(n);
+                cache.rows = rows;
+                cache.table = hashed;
+            }
+
+            /// The one row an aggregating block without GROUP BY yields over
+            /// no input (COUNT 0, the other aggregates NULL), computed once
+            /// and kept at the persistent top; null when HAVING rejects it.
+            noinline fn decorEmpty(self: *Query, p: *const B.Plan, cache: *Cache) Error!?u32 {
+                if (cache.empty == .unknown) {
+                    const at = self.mark();
+                    defer self.release(at);
+                    var out: List = .{ .start = @intCast(self.work.ref_low) };
+                    const group_row = try self.cells(p.key_count + p.agg_count);
+                    for (0..p.key_count) |column| self.work.cells[group_row + column] = .null_value;
+                    const input: Tuples = .{ .start = 0, .count = 0, .width = @intCast(p.source_count) };
+                    for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                        self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, input, 0, 0, 0, null) else .null_value;
+                    }
+                    var group_ctx = self.context(null);
+                    group_ctx.tuple[group_relation] = self.row(group_row);
+                    if (try keep(&group_ctx, p.having, null)) try self.projectRow(p, &group_ctx, &out);
+                    if (out.count == 0) {
+                        cache.empty = .no_row;
+                    } else {
+                        const kept = try self.persist(out, p.width);
+                        cache.empty_row = self.work.refs[kept.start];
+                        cache.empty = .row;
+                    }
+                }
+                return if (cache.empty == .row) cache.empty_row else null;
+            }
+
+            /// Outer rows for which a correlated block may read its tables
+            /// whole after its keyed rows (or its memo) did not fit the
+            /// workspace; the next one fails the statement (54000).
+            pub const decor_rescans: u32 = 16;
+
+            /// One more run of a correlated block over its whole input
+            /// because nothing keyed fits the workspace. The cost of such
+            /// runs grows with outer rows times inner rows, so only
+            /// `decor_rescans` of them are allowed; then the statement
+            /// fails with the limit named instead of slowing down silently.
+            fn countRescan(self: *Query, cache: *Cache) Error!void {
+                if (cache.rescans == decor_rescans) {
+                    if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message("a correlated subquery does not fit the query workspace ({d} cells, {d} references; work_rows): it read its tables whole for {d} outer rows", .{ self.work.cells.len, self.work.refs.len, decor_rescans });
+                    return error.WorkspaceCapacity;
+                }
+                cache.rescans += 1;
+                self.work.stream_stats.decor_rescans += 1;
+            }
+
+            /// The written form of a decorrelated block for one outer row:
+            /// a copy of the plan with the written WHERE (and its index
+            /// path), kept at the persistent top for the statement, run as
+            /// the correlated block it was written as. Its rows are the
+            /// rows of this outer row's key, so the hidden key columns
+            /// need no check.
+            noinline fn decorPerKey(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache, outer: *const E.Context) Error!List {
+                comptime {
+                    if (@alignOf(B.Plan) > @alignOf(V.Cell)) @compileError("SQL workspace must align plan copies");
+                }
+                if (!cache.written) {
+                    const work = self.work;
+                    const size = (@sizeOf(B.Plan) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    if (work.cell_high - work.cell_low < size) return error.WorkspaceCapacity;
+                    work.cell_high -= size;
+                    const written: *B.Plan = @ptrCast(@alignCast(&work.cells[work.cell_high]));
+                    written.* = p.*;
+                    written.where = p.decor.where;
+                    written.correlated = true;
+                    written.self_contained = false;
+                    written.decor = .{};
+                    if (p.source_count == 1) written.sources[0].index = p.decor.index;
+                    cache.written_at = @intCast(work.cell_high);
+                    cache.written = true;
+                }
+                const written: *const B.Plan = @ptrCast(@alignCast(&self.work.cells[cache.written_at]));
+                if (cache.limited and cache.memo != .built) {
+                    try self.countRescan(cache);
+                } else self.work.stream_stats.decor_rescans += 1;
+                const saved = self.alias;
+                const saved_id = self.alias_id;
+                self.alias = written;
+                self.alias_id = plan_id;
+                defer {
+                    self.alias = saved;
+                    self.alias_id = saved_id;
+                }
+                var list = try self.core(written, outer);
+                if (list.count == 0 and p.decor.empty_group) {
+                    list = .{ .start = @intCast(self.work.ref_low) };
+                    if (try self.decorEmpty(p, cache)) |handle| try self.push(&list, handle);
+                }
+                return list;
+            }
+
+            // ---- correlated blocks by key (planner lane) -----------------
+
+            const null_cell: V.Cell = .null_value;
+
+            /// The cell of enclosing column `param` for a block that the
+            /// context `ctx` asks for (level 1 is `ctx` itself), read as
+            /// E.columnRef reads a column node.
+            fn paramCell(ctx: *const E.Context, param: B.Param) ?*const V.Cell {
+                var owner = ctx;
+                var level = param.level;
+                while (level > 1) : (level -= 1) owner = owner.outer orelse return null;
+                if (owner.row) |single| if (param.relation == 0) return &single[param.column];
+                const base = owner.tuple[param.relation] orelse return &null_cell;
+                return &base[param.column];
+            }
+
+            /// Whether two cells hold one value in one representation, for
+            /// the types the key memo keys by (null: another type). SQL
+            /// equality is not enough: a block may show the difference
+            /// between values that compare equal (1.0 and 1.00, 0 and -0).
+            fn sameCell(a: *const V.Cell, b: *const V.Cell) ?bool {
+                if (@as(V.CellTag, a.*) != @as(V.CellTag, b.*)) return false;
+                return switch (a.*) {
+                    .null_value => true,
+                    .integer => |x| x == b.integer,
+                    .boolean => |x| x == b.boolean,
+                    .date => |x| x == b.date,
+                    .timestamp => |x| x == b.timestamp,
+                    .timestamptz => |x| x == b.timestamptz,
+                    .time => |x| x == b.time,
+                    .float8 => |x| @as(u64, @bitCast(x)) == @as(u64, @bitCast(b.float8)),
+                    .text => |*x| blk: {
+                        const left = x.slice();
+                        const right = b.text.slice();
+                        if (left.len != right.len) break :blk false;
+                        for (left, right) |l, r| if (l != r) break :blk false;
+                        break :blk true;
+                    },
+                    else => null,
+                };
+            }
+
+            /// A correlated block's rows for the row in `ctx`, computed
+            /// once per distinct value of the enclosing columns it reads
+            /// (binder Plan.params): with the statement's snapshot and no
+            /// function whose calls cannot be repeated, its rows are a
+            /// function of those values. The rows of each value stay at
+            /// the persistent top, found through a table keyed by the
+            /// exact representation of the values. The memo is an economy,
+            /// never a need: it takes a bounded share of the free
+            /// workspace and closes when that is used; values it does not
+            /// hold run the block as written (a probe costs far less than
+            /// a run, so a closed memo keeps answering).
+            noinline fn keyedRows(self: *Query, plan_id: u16, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const cache = &self.work.cache[plan_id];
+                if (cache.keyed == .none) self.keyedOpen(p, cache);
+                if (cache.keyed == .unusable) return self.run(plan_id, ctx);
+                const count: usize = p.param_count;
+                var values: [B.param_capacity]*const V.Cell = undefined;
+                var code: u64 = JH.seed;
+                for (p.params[0..count], 0..) |param, index| {
+                    const cell = paramCell(ctx, param) orelse {
+                        cache.keyed = .unusable;
+                        return self.run(plan_id, ctx);
+                    };
+                    if (sameCell(cell, cell) == null) {
+                        cache.keyed = .unusable;
+                        return self.run(plan_id, ctx);
+                    }
+                    values[index] = cell;
+                    code = JH.mix(code, if (cell.* == .null_value) 0x9e3779b9 else V.hash(cell));
+                }
+                const slots = self.work.refs[cache.keyed_slots..][0 .. @as(usize, cache.keyed_mask) + 1];
+                var at: u32 = @as(u32, @truncate(code)) & cache.keyed_mask;
+                while (slots[at] != absent) : (at = (at + 1) & cache.keyed_mask) {
+                    const entry = slots[at];
+                    var same = true;
+                    for (values[0..count], 0..) |value, index| {
+                        if (sameCell(value, &self.work.cells[entry + index]) != true) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (!same) continue;
+                    cache.keyed_hits += 1;
+                    self.work.stream_stats.keyed_hits += 1;
+                    const header: u64 = @bitCast(self.work.cells[entry + count].integer);
+                    return .{ .start = @intCast(header >> 32), .count = @truncate(header) };
+                }
+                const list = try self.run(plan_id, ctx);
+                cache.keyed_runs += 1;
+                self.work.stream_stats.keyed_runs += 1;
+                if (cache.keyed == .open) self.keyedStore(p, cache, values[0..count], at, list);
+                return list;
+            }
+
+            /// Opens the key memo of a block: a slot table at the
+            /// persistent top (at most 1/16 of the free references and
+            /// 65536 slots, half of them used) and a budget of 1/8 of the
+            /// free cells for its entries.
+            fn keyedOpen(self: *Query, p: *const B.Plan, cache: *Cache) void {
+                cache.keyed = .unusable;
+                if (self.work.written_only or !self.memo_allowed or p.param_count == 0 or p.param_count == B.param_overflow or p.carry or p.locking or
+                    p.function != none or self.poolState() == .effects) return;
+                const work = self.work;
+                const free_refs = work.ref_high - work.ref_low;
+                var size: usize = 16;
+                if (free_refs / 16 < size) return;
+                while (size < 65536 and size * 2 <= free_refs / 16) size *= 2;
+                work.ref_high -= size;
+                @memset(work.refs[work.ref_high..][0..size], absent);
+                cache.keyed_slots = @intCast(work.ref_high);
+                cache.keyed_mask = @intCast(size - 1);
+                cache.keyed_used = 0;
+                cache.keyed_hits = 0;
+                cache.keyed_runs = 0;
+                cache.keyed_cells = @intCast(@min((work.cell_high - work.cell_low) / 8, 0x7fffffff));
+                cache.keyed = .open;
+            }
+
+            /// Keeps `list` as the rows of the block for `values` in free
+            /// slot `slot`; closes the memo when the table is half full or
+            /// the entry does not fit its budget or the workspace.
+            fn keyedStore(self: *Query, p: *const B.Plan, cache: *Cache, values: []const *const V.Cell, slot: u32, list: List) void {
+                const work = self.work;
+                const entry_cells = values.len + 1;
+                const need = entry_cells + @as(usize, list.count) * p.width;
+                if ((@as(usize, cache.keyed_used) + 1) * 2 > @as(usize, cache.keyed_mask) + 1 or need > cache.keyed_cells or
+                    work.cell_high - work.cell_low < need or work.ref_high - work.ref_low < list.count)
+                {
+                    cache.keyed = .closed;
+                    return;
+                }
+                const rows = self.persist(list, p.width) catch {
+                    cache.keyed = .closed;
+                    return;
+                };
+                work.cell_high -= entry_cells;
+                const entry = work.cell_high;
+                for (values, 0..) |value, index| work.cells[entry + index] = value.*;
+                work.cells[entry + values.len] = .{ .integer = @bitCast((@as(u64, rows.start) << 32) | rows.count) };
+                work.refs[cache.keyed_slots + slot] = @intCast(entry);
+                cache.keyed_used += 1;
+                cache.keyed_cells -= @intCast(need);
+            }
+
+            /// The memo of a correlated single-table block, built on first
+            /// need; null when the plan does not qualify or the memo does
+            /// not fit. core() asks before the block's operators take
+            /// workspace of their own (a streamed group holds most of it
+            /// while it reads its input), and `counted` then charges a
+            /// run that must scan the table to the rescan limit.
+            noinline fn memoReady(self: *Query, p: *const B.Plan, outer: ?*const E.Context, counted: bool) Error!?*Cache {
+                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
+                const source = &p.sources[0];
+                const table_index = source.table orelse return null;
+                if (source.sample_method != 0 or source.lateral or source.key != none) return null;
+                const table = &self.tables[table_index];
+                if (indexedSource(table, source)) return null;
+                const plan_id = self.planIndexOf(p) orelse return null;
+                const cache = &self.work.cache[plan_id];
+                if (cache.memo == .none) {
+                    cache.memo = .unusable;
+                    var keys: JH.Keys = .{};
+                    if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
+                    if (!try self.buildMemo(cache, source, table, keys, outer)) cache.limited = true;
+                }
+                if (cache.memo == .built) return cache;
+                // The memo did not fit: this run scans the table (the
+                // written form of a decorrelated block counts its own).
+                if (counted and cache.limited and self.alias != p) try self.countRescan(cache);
+                return null;
             }
 
             /// The hash memo of a correlated single-table subquery (PERF-02):
@@ -1642,21 +2220,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// conjuncts must be unable to fail). Null when the plan does not
             /// qualify or the memo does not fit in the workspace.
             noinline fn memoRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
-                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
-                const source = &p.sources[0];
-                const table_index = source.table orelse return null;
-                if (source.sample_method != 0 or source.lateral) return null;
-                const table = &self.tables[table_index];
-                if (indexedSource(table, source)) return null;
-                const plan_id = self.planIndexOf(p) orelse return null;
-                const cache = &self.work.cache[plan_id];
-                if (cache.memo == .unusable) return null;
-                if (cache.memo == .none) {
-                    cache.memo = .unusable;
-                    var keys: JH.Keys = .{};
-                    if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
-                    if (!try self.buildMemo(cache, source, table, keys, outer)) return null;
-                }
+                const cache = (try self.memoReady(p, outer, false)) orelse return null;
                 var ctx = self.context(outer);
                 ctx.row = null;
                 var list: List = .{ .start = @intCast(self.work.ref_low) };
@@ -1790,7 +2354,7 @@ pub fn Exec(comptime config: types.Config) type {
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
                     if (end < next or end > last) return error.UnsupportedStatement;
-                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end);
+                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end, first);
                     next = end + 1;
                 }
                 return current;
@@ -1835,10 +2399,20 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Joins the operand of items j..end (the item's join kind and
             /// condition) to `left`.
-            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize) Error!Tuples {
+            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize, first: usize) Error!Tuples {
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
                 const lateral = source.lateral and end == j;
+                // WHERE conjuncts over the items before a LATERAL item are
+                // judged before it runs for a left tuple: a tuple they
+                // reject yields no row of the result, whatever the item
+                // returns. That holds for the outermost join list when no
+                // RIGHT or FULL join can null-extend the left items (a
+                // conjunct such as `x IS NULL` could accept those rows).
+                var filtered = lateral and first == 0 and p.where != none;
+                if (filtered) for (p.sources[0..p.source_count]) |item| {
+                    if (item.join == .right or item.join == .full) filtered = false;
+                };
                 // Every operand row is produced before the first output
                 // tuple, so the output stays one contiguous workspace range.
                 var lists: u32 = 0;
@@ -1847,7 +2421,24 @@ pub fn Exec(comptime config: types.Config) type {
                     lists = try self.refs(@as(usize, left.count) * 2);
                     for (0..left.count) |index| {
                         self.setTuple(p, ctx, tuple_rows, left, index);
-                        const rows = try self.run(source.plan, ctx);
+                        if (filtered and !try self.earlyKeepWithin(ctx, p.where, 0, j - 1, false)) {
+                            self.work.refs[lists + index * 2] = @intCast(self.work.ref_low);
+                            self.work.refs[lists + index * 2 + 1] = 0;
+                            continue;
+                        }
+                        // A run of the item as written leaves its scratch
+                        // below its rows: the rows move to the persistent
+                        // top and the scratch is released, so the item can
+                        // run for every left tuple (a keyed block's rows
+                        // are there already).
+                        const child = &self.plans.items[source.plan];
+                        const before = self.mark();
+                        var rows = try self.blockRows(source.plan, ctx);
+                        const keyed = child.decor.count != 0 and self.work.cache[source.plan].decor == .built;
+                        if (!keyed and !child.carry and !child.locking and child.function == none) {
+                            rows = try self.persist(rows, child.width);
+                            self.release(before);
+                        }
                         self.work.refs[lists + index * 2] = rows.start;
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
@@ -5794,7 +6385,25 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.windowOutput(p,rows,outer);
             }
 
+            /// A block's operators may be replayed when nothing they
+            /// evaluate has an effect or needs the workspace mid-operator:
+            /// no volatile function in the statement and no subquery in
+            /// this block or the blocks it reads (planner lane; a subquery
+            /// elsewhere in the statement does not run while this block's
+            /// operators do).
             fn core(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                const saved = self.repeat;
+                defer self.repeat = saved;
+                self.repeat = switch (self.poolState()) {
+                    .plain => true,
+                    .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
+                    else => false,
+                };
+                if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
+                return self.coreBlock(p, outer);
+            }
+
+            fn coreBlock(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 if (p.locking or p.carry) return self.lockedRows(p, outer);
                 if (p.unnest_column != none and !p.grouped) {
                     const tuples = try self.join(p, outer);
@@ -5809,6 +6418,21 @@ pub fn Exec(comptime config: types.Config) type {
                     return self.groupingRollup(p,outer);
                 }
                 if (try self.indexAggregates(p, outer)) |rows| return self.finish(p, rows);
+                // The driving item is one row by its primary key: the join
+                // from it is all the plan reads (the scan operators below
+                // would read the item whole).
+                if (p.source_count != 0 and p.sources[0].key != none and !p.general_join) return self.joinedRows(p, outer);
+                // Likewise when the first join is better driven from a much
+                // smaller second table through the first one's primary key.
+                if (self.reverseCandidate(p, outer)) {
+                    const at = self.mark();
+                    if (try self.reverseStart(p, outer)) |start| {
+                        const tuples = try self.joinFrom(p, outer, start);
+                        const rows = if (p.grouped) try self.group(p, tuples, outer) else try self.project(p, tuples, outer);
+                        return self.finish(p, rows);
+                    }
+                    self.release(at);
+                }
                if (self.streamProjectionEligible(p, outer)) return self.streamProjection(p);
                 if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(self.repeatable()) {
                     const at=self.mark();const stats=self.work.stream_stats;
@@ -6017,7 +6641,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (self.carries(c.left, versions)) return self.rebuildRow(c.left, versions, outer);
                     return self.rebuildRow(c.right, versions, outer);
                 }
-                if (c.function != none or c.values != none or c.correlated) return error.SerializationFailure;
+                if (c.function != none or c.values != none or c.correlated or c.decor.count != 0) return error.SerializationFailure;
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 var cursor: usize = 0;
@@ -6055,7 +6679,7 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn repeatable(self: *const Query) bool {
-                return repeatablePool(self.pool);
+                return self.repeat;
             }
 
             /// The ordered index (with a tree, not partial) whose first key
@@ -6609,12 +7233,19 @@ pub fn Exec(comptime config: types.Config) type {
                 const at = self.mark();
                 defer self.release(at);
                 var list: List = undefined;
-                if (p.correlated) {
-                    list = try self.run(plan_id, ctx);
+                if (p.decor.count != 0) {
+                    list = try self.decorRows(plan_id, ctx);
+                } else if (p.correlated) {
+                    list = try self.keyedRows(plan_id, p, ctx);
                 } else {
                     const cache = &self.work.cache[plan_id];
                     if (!cache.valid) {
-                        const rows = try self.run(plan_id, ctx);
+                        // Nothing in an uncorrelated block reads the row
+                        // that asks for it: it runs as a block of its own,
+                        // as a WITH query does, and keeps every operator a
+                        // WITH query has. A routine in the statement may
+                        // pass its frame through the context instead.
+                        const rows = try self.run(plan_id, if (self.poolState() == .effects) ctx else null);
                         cache.rows = try self.persist(rows, p.count);
                         cache.valid = true;
                     }
@@ -6639,7 +7270,7 @@ pub fn Exec(comptime config: types.Config) type {
                         // Uncorrelated `=` membership probes a hash table
                         // (PERF-02): a match, else NULL when the list holds
                         // a NULL, else no match, as the scan below decides.
-                        if (!p.correlated and n.op == .eq and n.input_ctype != .indeterminate) {
+                        if (!p.correlated and p.decor.count == 0 and n.op == .eq and n.input_ctype != .indeterminate) {
                             if (try self.hashedMembership(&self.work.cache[plan_id], &value)) |found| {
                                 if (found) return .{ .boolean = !n.negated };
                                 if (self.work.cache[plan_id].has_null) return .null_value;
@@ -6705,7 +7336,17 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Runs the plan `root` and writes its rows into `result`.
         pub fn runQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
-            const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
+            // A root block that is a single-table SELECT in everything but
+            // its spelling runs as one (binder simpleTwin, planner lane),
+            // once the subqueries its WHERE compares are literals.
+            if (plans.twin_root == root and (literal or plans.constant_root != root)) {
+                work.reset();
+                return select(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work);
+            }
+            const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
             if (list.count > result.rows.len) return error.RowCapacity;
             result.clear(0);
@@ -6774,11 +7415,122 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         fn executeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
+            return executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
+        }
+
+        fn executeSettled(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true, .settled_root = if (literal) root else none };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            return runner.run(root, null);
+        }
+
+        // ---- statement constants (planner lane) ----------------------------
+
+        /// Expression nodes rewritten for one run of a statement, and what
+        /// they held: restored when the run ends, whatever its outcome, so
+        /// the bound statement is what the binder left for the next run.
+        const Settled = struct {
+            ids: [2 * B.constant_capacity]u16 = undefined,
+            saved: [2 * B.constant_capacity]ast.Node = undefined,
+            count: usize = 0,
+
+            fn set(self: *Settled, pool: *const Ast.Pool, id: u16, node: ast.Node) void {
+                const slot: *ast.Node = @constCast(&pool.nodes[id]);
+                self.ids[self.count] = id;
+                self.saved[self.count] = slot.*;
+                self.count += 1;
+                slot.* = node;
+            }
+
+            fn restore(self: *Settled, pool: *const Ast.Pool) void {
+                while (self.count != 0) {
+                    self.count -= 1;
+                    const slot: *ast.Node = @constCast(&pool.nodes[self.ids[self.count]]);
+                    slot.* = self.saved[self.count];
+                }
+            }
+        };
+
+        /// The integer bound that makes `column op bound` equal
+        /// `column::numeric op value` for every integer: floor for > and
+        /// <=, ceiling for >= and <. Null for NaN, infinities and values
+        /// outside bigint.
+        fn integerBound(op: ast.Op, value: *const numeric_module.Numeric) ?i64 {
+            if (value.special != .finite) return null;
+            const ceiling = switch (op) {
+                .gt, .le => false,
+                .ge, .lt => true,
+                else => return null,
+            };
+            const whole = Io.Numerics.directedInteger(value, ceiling) catch return null;
+            return Io.Numerics.toInt(&whole, -9223372036854775808, 9223372036854775807) catch null;
+        }
+
+        /// Evaluates the root block's statement constants (binder
+        /// rootConstants) and rewrites each into an integer literal for
+        /// this run: an uncorrelated scalar subquery has one value under
+        /// the statement's snapshot, so the block may read it as the
+        /// literal and run exactly as it would with the literal written
+        /// out. True when every subquery the root block evaluates is now a
+        /// literal. A subquery that fails here, or yields NULL or a value
+        /// with no integer form, is left as it is: the block decides when
+        /// (and whether) it is evaluated, as before.
+        fn settle(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
+            if (plans.constant_root != root or plans.constant_count == 0 or work.written_only) return false;
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true };
             runner.hook = .{ .ptr = &runner, .run = Query.subquery };
-            return runner.run(root, null);
+            if (runner.poolState() == .effects) return false;
+            const ctx = runner.context(null);
+            var every = true;
+            for (plans.constants[0..plans.constant_count]) |constant| {
+                const sub = pool.nodes[constant.node];
+                const cell = Query.subquery(&runner, &ctx, constant.node) catch |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => {
+                        every = false;
+                        continue;
+                    },
+                };
+                var literal: ast.Node = .{ .kind = .int_literal, .ty = sub.ty, .constant = true, .next = sub.next };
+                if (constant.compare == none) {
+                    if (cell != .integer) {
+                        every = false;
+                        continue;
+                    }
+                    literal.integer = cell.integer;
+                    settled.set(pool, constant.node, literal);
+                    continue;
+                }
+                // `column::numeric op subquery`: the integer bound on the
+                // column itself (the operator mirrored when the subquery
+                // is the left operand).
+                var comparison = pool.nodes[constant.compare];
+                const op: ast.Op = if (!constant.flipped) comparison.op else switch (comparison.op) {
+                    .lt => .gt,
+                    .le => .ge,
+                    .gt => .lt,
+                    .ge => .le,
+                    else => comparison.op,
+                };
+                const bound = if (cell == .numeric) integerBound(op, &cell.numeric) else null;
+                if (bound == null) {
+                    every = false;
+                    continue;
+                }
+                literal.integer = bound.?;
+                literal.ty = pool.nodes[constant.column].ty;
+                if (constant.flipped) comparison.b = constant.column else comparison.a = constant.column;
+                settled.set(pool, constant.node, literal);
+                settled.set(pool, constant.compare, comparison);
+            }
+            return every and plans.constants_cover;
         }
 
         pub fn rowAt(work: *const Work, list: List, index: usize) [*]const V.Cell {
@@ -7570,6 +8322,8 @@ pub fn Exec(comptime config: types.Config) type {
             var column_order = true;
             for (query.order[0..query.order_count]) |key| column_order = column_order and simple(pool, key.expr);
             const layout_reverse: ?bool = if (!locking and column_order and query.order_count != 0 and query.limit <= indices.len) layoutOrder(table, pool, query) else null;
+            // The same proof for a statement without LIMIT.
+            const stored_reverse: ?bool = if (!locking and column_order and query.order_count != 0 and query.limit == 0xffffffffffffffff and query.key == none) layoutOrder(table, pool, query) else null;
             var ordered = layout_reverse != null;
             const top_k = !locking and column_order and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
             var row_scratch: S.VersionRowScratch = undefined;
@@ -7606,6 +8360,22 @@ pub fn Exec(comptime config: types.Config) type {
                         if (comptime observing) observation.operation = indexOperation(&query.index);
                         found = count;
                         ordered = query.index.ordered;
+                        break :scan;
+                    }
+                  }
+                  // ORDER BY the order the table's rows are stored in (a
+                  // strictly ordered column, layoutOrder) with no LIMIT:
+                  // every row WHERE keeps is returned, in heap order or its
+                  // reverse. The statement is then its ORDER BY-less form,
+                  // read through the same filter scan (planner lane).
+                  if (stored_reverse) |reverse| {
+                    var unordered = query.*;
+                    unordered.order_count = 0;
+                    if (try projectedFilterScan(&ctx, table, &unordered, snap, indices, committed_only, false, stats)) |count| {
+                        if (comptime observing) observation.operation = .compact_filter;
+                        found = count;
+                        if (reverse) reverseRun(indices[0..found]);
+                        ordered = true;
                         break :scan;
                     }
                   }
@@ -7658,6 +8428,12 @@ pub fn Exec(comptime config: types.Config) type {
                             if (!locking and query.order_count == 0 and found >= query.limit) break :ranges;
                         }
                     }
+                    // Heap order (no synchronized start under ORDER BY)
+                    // is the stored order: nothing to sort.
+                    if (!top_k) if (stored_reverse) |reverse| {
+                        if (reverse) reverseRun(indices[0..found]);
+                        ordered = true;
+                    };
                   }
                 },
             };

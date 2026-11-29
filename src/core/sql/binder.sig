@@ -40,6 +40,7 @@ const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
+const join_hash = @import("join_hash.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -52,6 +53,7 @@ pub fn Binder(comptime config: types.Config) type {
     const Io = value.Io(config);
     const P = parser.Parser(config);
     const RC = routine_catalog.Catalog(config);
+    const JHP = join_hash.Probes(config);
     return struct {
         /// INTEGER outside the PostgreSQL dialect and in legacy replay.
         pub const integer_type: types.DataType = if (config.integer_bits == 32) .integer32 else .integer;
@@ -854,6 +856,16 @@ pub fn Binder(comptime config: types.Config) type {
             /// Expression over earlier items equal to this table's primary
             /// key (nested-loop index probe), or none.
             probe: u16 = none,
+            /// A value fixed for the statement that a top-level WHERE
+            /// conjunct equates with this table's primary key (sourceKey,
+            /// planner lane), or none: the item is the one row with that
+            /// key, read through the primary key instead of a scan.
+            key: u16 = none,
+            /// On the first item only: an expression over the second item
+            /// equal to this table's primary key (reverseProbe, planner
+            /// lane), or none. The executor may then drive the first join
+            /// from the second item when that table is much the smaller.
+            reverse: u16 = none,
             /// A column of an earlier item equal to the first key element of
             /// ordered index `probe_index` of this table (B11 wave 5; only
             /// without a primary-key `probe`): the nested loop walks the
@@ -1033,6 +1045,65 @@ pub fn Binder(comptime config: types.Config) type {
             carry: bool = false,
             carry_count: u8 = 0,
             carry_sources: std.StaticBitSet(config.relations) = .empty,
+            /// Column references to enclosing blocks from this block and
+            /// every block inside it (planner lane; saturating). A block
+            /// the binder decorrelates accounts for each of them.
+            outer_refs: u16 = 0,
+            /// The distinct enclosing columns behind `outer_refs`, while
+            /// they fit (`param_count` = param_overflow otherwise): a
+            /// correlated block's result is a function of their values.
+            params: [param_capacity]Param = undefined,
+            param_count: u8 = 0,
+            /// The decorrelated form of a correlated sublink or LATERAL
+            /// block (docs/SQL_PLANNER_FORMS.md).
+            decor: Decor = .{},
+            /// No expression of this block, or of a block whose rows it
+            /// reads, evaluates a subquery (selfContained): its operators
+            /// may be replayed whatever the rest of the statement holds.
+            self_contained: bool = false,
+        };
+
+        /// Statement constants one root block may hold.
+        pub const constant_capacity = 4;
+
+        /// An uncorrelated scalar subquery `node` of integer type compared
+        /// in the root block's WHERE, or (`compare` set) of numeric type
+        /// compared with the integer column `column` through the cast
+        /// `cast`: `compare` is the comparison and `flipped` says the
+        /// subquery is its left operand.
+        pub const Constant = struct { node: u16, compare: u16 = none, cast: u16 = none, column: u16 = none, flipped: bool = false };
+
+        /// What reads a query block: a scalar subquery, EXISTS, IN / ANY /
+        /// ALL, or a LATERAL item of FROM.
+        pub const Sublink = enum(u8) { none, scalar, exists, in, lateral };
+
+        /// One enclosing column a correlated block reads: `level` blocks
+        /// above the block (1: the block that evaluates it).
+        pub const Param = struct { level: u8, relation: u8, column: u16 };
+        pub const param_capacity = 8;
+        pub const param_overflow: u8 = 0xff;
+
+        /// Equality pairs one decorrelated block is keyed by.
+        pub const decor_capacity = join_hash.key_capacity;
+
+        /// A correlated block whose only references to enclosing blocks
+        /// were top-level `inner column = outer column` conjuncts of WHERE,
+        /// bound without them: `count` such pairs. The block is then an
+        /// ordinary uncorrelated plan whose last `count` output columns
+        /// (targets[column..]) are the inner key columns, and which groups
+        /// by them when it aggregates; it runs once per statement and each
+        /// outer row reads the rows whose keys equal its own `outer`
+        /// values. `where` and `index` keep the written form: the executor
+        /// runs it for one outer row when the keyed result cannot be used.
+        pub const Decor = struct {
+            count: u8 = 0,
+            outer: [decor_capacity]u16 = @splat(none),
+            where: u16 = none,
+            index: IndexPath = .{},
+            column: u16 = 0,
+            /// Aggregates without GROUP BY: a key no row has still yields
+            /// the one row an aggregate over no input yields.
+            empty_group: bool = false,
         };
 
         /// Base rows a plan's output rows can carry for an enclosing
@@ -1117,12 +1188,39 @@ pub fn Binder(comptime config: types.Config) type {
             /// Sublinks (scalar, EXISTS, IN, ARRAY subqueries) being bound
             /// around the current block (checkWellFormedRecursion).
             sublink_depth: u16 = 0,
+            /// What reads the query block bindPlan binds next (planner
+            /// lane): bindPlan takes it, so nested blocks start from none.
+            sublink: Sublink = .none,
+            /// The statement's root block `twin_root` as a single-table
+            /// SELECT (simpleTwin), when it is one in everything but its
+            /// spelling: the executor runs it on the single-table path.
+            twin_root: u16 = none,
+            twin: Select = undefined,
+            /// Uncorrelated scalar subqueries that a top-level WHERE
+            /// conjunct of the root block `constant_root` compares
+            /// (rootConstants): the executor evaluates them first and the
+            /// statement then reads them as literals. `constants_cover`:
+            /// they are every subquery the root block evaluates.
+            constants: [constant_capacity]Constant = undefined,
+            constant_count: u8 = 0,
+            constant_root: u16 = none,
+            constants_cover: bool = false,
+            /// Uncorrelated scalar and EXISTS sublink blocks bound so far:
+            /// an identical later one reads the same block (sameBlock).
+            shared: [config.subqueries]u16 = undefined,
+            shared_count: usize = 0,
 
             pub fn reset(self: *Plans) void {
                 self.len = 0;
                 self.cte_len = 0;
                 self.dml_len = 0;
                 self.sublink_depth = 0;
+                self.sublink = .none;
+                self.twin_root = none;
+                self.constant_count = 0;
+                self.constant_root = none;
+                self.constants_cover = false;
+                self.shared_count = 0;
             }
 
             fn add(self: *Plans) Error!u16 {
@@ -3595,7 +3693,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(id==none) return true;
             const plans=plansOf(context);if(id>=plans.len) return false;
             if(seen[id]) return true;seen[id]=true;const p=&plans.items[id];
-            if(p.correlated) return false;
+            if(rowBound(p)) return false;
             if(p.set_op!=.none) return framePlanRepeatable(context,p.left,seen) and framePlanRepeatable(context,p.right,seen);
             for(p.targets[0..p.width]) |target| if(!frameExprRepeatable(context,target,seen)) return false;
             if(!frameExprRepeatable(context,p.where,seen) or !frameExprRepeatable(context,p.having,seen)) return false;
@@ -3628,7 +3726,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(id==none) return false;const node=context.node(id);
             if(node.kind==.column) return true;
             if(node.kind==.scalar_subquery or node.kind==.exists_subquery or node.kind==.in_subquery) {
-                if(plansOf(context).items[@intCast(node.integer)].correlated) return true;
+                if(rowBound(&plansOf(context).items[@intCast(node.integer)])) return true;
                 if(node.kind!=.in_subquery) return false;
             }
             if(frameVariable(context,node.a) or frameVariable(context,node.c)) return true;
@@ -6028,7 +6126,7 @@ pub fn Binder(comptime config: types.Config) type {
             const source=p.sources[n.relation];if(source.plan==none) return false;
             if(source.cte!=no_cte) {const cte=&plansOf(context).ctes[source.cte];if(cte.references>1 or cte.recursive) return false;}
             const child=&plansOf(context).items[source.plan];
-            if(!child.constant_source_safe or child.set_op!=.none or child.grouped or child.window_count!=0 or child.correlated or
+            if(!child.constant_source_safe or child.set_op!=.none or child.grouped or child.window_count!=0 or rowBound(child) or
                 n.column>=child.count or !child.constant_known[n.column]) return false;
             // A dependency set, not recursive re-proof of a shared expression
             // DAG, invalidates a value when later consumers materialize a CTE.
@@ -6667,6 +6765,107 @@ pub fn Binder(comptime config: types.Config) type {
             while (item != none) : (item = context.node(item).next) try context.pool.raise(id, item);
         }
 
+        // ---- canonical predicate forms (planner lane) -----------------------
+
+        /// One side of `x = a OR x = b`: a plain column `x` of this block
+        /// equal to a constant, or `x IN (constants)`; `head`..`tail` are
+        /// the constants as a list.
+        const EqualityTerm = struct { column: u16, head: u16, tail: u16, ty: ast.Type };
+
+        /// A value fixed for the statement: a constant or a parameter.
+        fn fixedOperand(context: *const Context, id: u16) bool {
+            return isConstant(context, id) or statementConstant(context.node(id));
+        }
+
+        fn equalityTerm(context: *const Context, id: u16) ?EqualityTerm {
+            const n = context.node(id);
+            if (n.input_ctype == .indeterminate or n.planned_null) return null;
+            if (n.kind == .binary and n.op == .eq) {
+                for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
+                    const column = context.node(pair[0]);
+                    const constant = context.node(pair[1]);
+                    if (column.kind != .column or column.level != 0 or !fixedOperand(context, pair[1]) or constant.next != none) continue;
+                    return .{ .column = pair[0], .head = pair[1], .tail = pair[1], .ty = constant.ty };
+                }
+                return null;
+            }
+            if (n.kind != .in_list or n.negated) return null;
+            const column = context.node(n.a);
+            if (column.kind != .column or column.level != 0 or n.b == none or !fixedOperand(context, n.b)) return null;
+            var tail = n.b;
+            const ty = context.node(tail).ty;
+            while (context.node(tail).next != none) {
+                tail = context.node(tail).next;
+                if (context.node(tail).ty != ty or !fixedOperand(context, tail)) return null;
+            }
+            return .{ .column = n.a, .head = n.b, .tail = tail, .ty = ty };
+        }
+
+        /// `x = a OR x = b` and `x IN (a, b)` are one predicate: an OR whose
+        /// sides are equalities of the same column with constants of one
+        /// type (or IN lists of such) becomes the IN list. Both are TRUE
+        /// when a constant equals x, else NULL when x or a constant is
+        /// NULL, else FALSE; constants cannot fail, so evaluating every one
+        /// changes nothing. The access paths of an IN list then serve it.
+        fn mergeEqualities(context: *const Context, id: u16) void {
+            const n = context.node(id);
+            const left = equalityTerm(context, n.a) orelse return;
+            const right = equalityTerm(context, n.b) orelse return;
+            const a = context.node(left.column);
+            const b = context.node(right.column);
+            if (a.relation != b.relation or a.column != b.column or a.ty != b.ty) return;
+            const integral = value.integral(left.ty) and value.integral(right.ty);
+            if (!integral and left.ty != right.ty) return;
+            if (!integral and !JHP.hashableType(left.ty)) return;
+            if (a.ty == .mysql_bigint_unsigned or left.ty == .mysql_bigint_unsigned or right.ty == .mysql_bigint_unsigned) return;
+            if (!integral and a.ty != left.ty) return;
+            context.node(left.tail).next = right.head;
+            var merged = n.*;
+            merged.kind = .in_list;
+            merged.a = left.column;
+            merged.b = left.head;
+            merged.c = none;
+            merged.negated = false;
+            merged.constant = false;
+            n.* = merged;
+        }
+
+        /// `NOT (a = b)` is `a <> b`, and so on for every comparison with a
+        /// negator; `NOT (x IN (...))` is `x NOT IN (...)`. Both sides are
+        /// NULL exactly when an operand is NULL, and on values the six
+        /// comparisons of one total order are complements in pairs.
+        fn negateComparison(context: *const Context, id: u16) void {
+            const n = context.node(id);
+            const inner = context.node(n.a);
+            if (inner.planned_null or inner.input_ctype == .indeterminate) return;
+            var folded = inner.*;
+            switch (inner.kind) {
+                .binary => {
+                    const operand = context.node(inner.a).ty;
+                    if (operand != context.node(inner.b).ty and !(value.integral(operand) and value.integral(context.node(inner.b).ty))) return;
+                    if (!JHP.hashableType(operand)) return;
+                    folded.op = switch (inner.op) {
+                        .eq => .ne,
+                        .ne => .eq,
+                        .lt => .ge,
+                        .le => .gt,
+                        .gt => .le,
+                        .ge => .lt,
+                        else => return,
+                    };
+                },
+                .in_list => {
+                    if (context.node(inner.a).kind == .row_constructor) return;
+                    folded.negated = !inner.negated;
+                },
+                else => return,
+            }
+            folded.next = n.next;
+            folded.name = n.name;
+            folded.depth = n.depth;
+            n.* = folded;
+        }
+
         fn simpleRangeOperand(n: *const ast.Node) bool {
             return switch (n.kind) {
                 .column, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => true,
@@ -6699,6 +6898,18 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// `left op right` over operands that are already bound.
+        fn plainComparison(context: *const Context, left: u16, right: u16, op: ast.Op) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right, .ty = .boolean });
+            const n = context.node(id);
+            try comparable(context, &n.a, &n.b);
+            n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+            try context.pool.raise(id, n.a);
+            try context.pool.raise(id, n.b);
+            try deriveCollation(context, id);
+            return id;
+        }
+
         fn rangeBoolean(context: *const Context, kind: ast.NodeKind, a: u16, b: u16) Error!u16 {
             return context.pool.add(.{ .kind = kind, .a = a, .b = b, .ty = .boolean, .constant = isConstant(context, a) and isConstant(context, b) });
         }
@@ -6709,14 +6920,27 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.node(part).kind == .row_constructor) try bindRowFields(context, scope, part) else try typeExpr(context, scope, part);
             }
             const a = context.node(n.a); const b = context.node(n.b); const c = context.node(n.c);
-            // Keep the existing compact date/integral scan shape where operands
-            // are repeatable simple values in the same comparison domain.
+            // Simple operands of one comparison domain. A date column
+            // between date bounds keeps the node: the one shape the compact
+            // date scan reads as a whole. Every other `x BETWEEN a AND b`
+            // is `x >= a AND x <= b` (planner lane): the two comparisons
+            // are what each access path and scan reads, so both spellings
+            // bind to one plan. The operands are reused (x once more).
             if (!n.symmetric and a.ty != .unknown and a.ty != .json and
                 a.kind != .row_constructor and b.kind != .row_constructor and c.kind != .row_constructor and
                 simpleRangeOperand(a) and simpleRangeOperand(b) and simpleRangeOperand(c) and
                 ((a.ty == b.ty and a.ty == c.ty) or (value.integral(a.ty) and value.integral(b.ty) and value.integral(c.ty)))) {
-                n.ty = .boolean;
-                n.constant = isConstant(context, n.a) and isConstant(context, n.b) and isConstant(context, n.c);
+                if (a.ty == .date) {
+                    n.ty = .boolean;
+                    n.constant = isConstant(context, n.a) and isConstant(context, n.b) and isConstant(context, n.c);
+                    return;
+                }
+                const again = try cloneTree(context, n.a);
+                const low = try plainComparison(context, n.a, n.b, if (n.negated) .lt else .ge);
+                const high = try plainComparison(context, again, n.c, if (n.negated) .gt else .le);
+                n.* = .{ .kind = if (n.negated) .or_op else .and_op, .a = low, .b = high, .ty = .boolean, .constant = isConstant(context, low) and isConstant(context, high), .next = n.next, .name = n.name, .depth = n.depth };
+                try context.pool.raise(id, low);
+                try context.pool.raise(id, high);
                 return;
             }
             const first = try rangeComparison(context, scope, n.a, n.b, if (n.negated) .lt else .ge);
@@ -7211,12 +7435,14 @@ pub fn Binder(comptime config: types.Config) type {
                     try booleanArgument(context, n.b);
                     n.ty = .boolean;
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+                    if (n.kind == .or_op) mergeEqualities(context, id);
                 },
                 .not_op => {
                     try typeExpr(context, scope, n.a);
                     try booleanArgument(context, n.a);
                     n.ty = .boolean;
                     n.constant = isConstant(context, n.a);
+                    negateComparison(context, id);
                 },
                 .test_op => {
                     if (context.node(n.a).kind == .row_constructor) {
@@ -7552,6 +7778,91 @@ pub fn Binder(comptime config: types.Config) type {
                 const right = context.node(n.b);
                 if (left.kind == .column and left.column == primary and statementConstant(right) and storedTag(entry, primary, right.ty)) return n.b;
                 if (right.kind == .column and right.column == primary and statementConstant(left) and storedTag(entry, primary, left.ty)) return n.a;
+            }
+            return none;
+        }
+
+        /// A top-level WHERE conjunct `pk = value` for FROM item `relation`
+        /// of a general plan, the value fixed for the statement: only the
+        /// row with that key can pass WHERE, whatever the item's join is.
+        /// The conjunct is strict, so a result row either holds a row of
+        /// the item with that key or holds none (null-extended) and fails
+        /// WHERE; reading just that row changes no result row.
+        fn sourceKey(context: *const Context, entry: *const S.Table, root: u16, relation: usize) u16 {
+            const primary = entry.primary_column orelse return none;
+            if (root == none) return none;
+            var stack: [config.expr_depth + 2]u16 = undefined;
+            var used: usize = 1;
+            stack[0] = root;
+            while (used != 0) {
+                used -= 1;
+                const n = context.node(stack[used]);
+                if (n.kind == .and_op) {
+                    if (used + 2 > stack.len) return none;
+                    stack[used] = n.b;
+                    stack[used + 1] = n.a;
+                    used += 2;
+                    continue;
+                }
+                if (n.kind != .binary or n.op != .eq) continue;
+                for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
+                    const key = context.node(pair[0]);
+                    const fixed = context.node(pair[1]);
+                    if (key.kind == .column and key.level == 0 and key.relation == relation and key.column == primary and
+                        statementConstant(fixed) and storedTag(entry, primary, fixed.ty)) return pair[1];
+                }
+            }
+            return none;
+        }
+
+        fn refsOnly(context: *const Context, id: u16, relation: usize) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => return n.level == 0 and n.relation == relation,
+                .scalar_subquery, .exists_subquery, .in_subquery, .aggregate => return false,
+                else => {},
+            }
+            if (!refsOnly(context, n.a, relation) or !refsOnly(context, n.c, relation)) return false;
+            if (!listOwner(n.kind)) return refsOnly(context, n.b, relation);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (!refsOnly(context, item, relation)) return false;
+            return true;
+        }
+
+        /// The join of the first two FROM items may be driven from either
+        /// side when it is an inner join on the first table's primary key:
+        /// a conjunct `first.pk = expression over the second item` in the
+        /// second item's ON or in WHERE. This returns that expression when
+        /// every join of the block is an inner or comma join and no ON or
+        /// WHERE conjunct can fail (the pairs the two directions judge are
+        /// then the same pairs, and none raises an error the other would
+        /// not). The executor decides by the tables' sizes (Exec.join).
+        fn reverseProbe(context: *const Context, p: *const Plan) u16 {
+            if (p.general_join or p.source_count < 2) return none;
+            const first = &p.sources[0];
+            const table = first.table orelse return none;
+            const entry = &context.tables[table];
+            const primary = entry.primary_column orelse return none;
+            if (first.sample_method != 0 or first.lateral or p.sources[1].table == null or p.sources[1].sample_method != 0) return none;
+            for (p.sources[1..p.source_count]) |*source| {
+                if (source.join != .inner and source.join != .cross) return none;
+                if (source.lateral or !JHP.infallible(context.pool, source.on, 0)) return none;
+            }
+            if (!JHP.infallible(context.pool, p.where, 0)) return none;
+            for ([_]u16{ p.sources[1].on, p.where }) |root| {
+                if (root == none) continue;
+                var terms: [index_conjuncts]u16 = undefined;
+                const count = conjunctsOf(context, root, &terms) orelse continue;
+                for (terms[0..count]) |term| {
+                    const n = context.node(term);
+                    if (n.kind != .binary or n.op != .eq) continue;
+                    for ([2][2]u16{ .{ n.a, n.b }, .{ n.b, n.a } }) |pair| {
+                        const key = context.node(pair[0]);
+                        if (key.kind == .column and key.level == 0 and key.relation == 0 and key.column == primary and
+                            refsOnly(context, pair[1], 1) and storedTag(entry, primary, context.node(pair[1]).ty)) return pair[1];
+                    }
+                }
             }
             return none;
         }
@@ -10246,14 +10557,66 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Marks every plan between `scope` and the scope `level` blocks up
         /// as correlated (re-executed per outer row).
-        fn markCorrelated(context: *const Context, scope: *const Scope, level: u8) void {
+        fn markCorrelated(context: *const Context, scope: *const Scope, level: u8, relation: usize, column: ?usize) void {
             var current: ?*const Scope = scope;
             var remaining = level;
             while (remaining != 0) : (remaining -= 1) {
                 const s = current orelse return;
-                if (s.plan != none) plansOf(context).items[s.plan].correlated = true;
+                if (s.plan != none) noteOuter(&plansOf(context).items[s.plan], if (column) |index| .{ .level = remaining, .relation = @intCast(relation), .column = @intCast(index) } else null);
                 current = s.parent;
             }
+        }
+
+        /// One more reference from `p` (or a block inside it) to the
+        /// enclosing column `param` (null: a relation's tableoid, the same
+        /// for every row).
+        fn noteOuter(p: *Plan, column: ?Param) void {
+            p.correlated = true;
+            p.outer_refs +|= 1;
+            const param = column orelse return;
+            if (p.param_count == param_overflow) return;
+            for (p.params[0..p.param_count]) |known| {
+                if (known.level == param.level and known.relation == param.relation and known.column == param.column) return;
+            }
+            if (p.param_count == param_capacity) {
+                p.param_count = param_overflow;
+                return;
+            }
+            p.params[p.param_count] = param;
+            p.param_count += 1;
+        }
+
+        /// `p` reads enclosing blocks through the block `child` inside it
+        /// whose references the binder does not list (a WITH query bound
+        /// under another block, a sampled or wrapped relation): `p` is
+        /// neither decorrelated nor memoized by key.
+        fn inheritOuter(p: *Plan, child: *const Plan) void {
+            if (!child.correlated) return;
+            p.correlated = true;
+            p.outer_refs = 0xffff;
+            p.param_count = param_overflow;
+        }
+
+        /// `p` runs `child` under its own enclosing context (a derived
+        /// table of its FROM, a set-operation branch): the child's
+        /// enclosing columns are `p`'s, at the same levels.
+        fn adoptOuter(p: *Plan, child: *const Plan) void {
+            if (!child.correlated) return;
+            p.correlated = true;
+            p.outer_refs +|= @max(child.outer_refs, 1);
+            if (child.param_count == param_overflow) {
+                p.param_count = param_overflow;
+                return;
+            }
+            const refs = p.outer_refs;
+            for (child.params[0..child.param_count]) |param| noteOuter(p, param);
+            p.outer_refs = refs;
+        }
+
+        /// The block's rows depend on the enclosing row that reads it:
+        /// correlated as written, or decorrelated and read by key.
+        fn rowBound(p: *const Plan) bool {
+            return p.correlated or p.decor.count != 0;
         }
 
         /// The domain of a routine's result column in FROM (domain-routines
@@ -10307,7 +10670,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
-            markCorrelated(context, scope, level);
+            markCorrelated(context, scope, level, relation, if (column == table_oid_column) null else column);
             if (rel.cte != no_cte) {
                 // SEARCH / CYCLE values the statement reads (T133).
                 const def = &plansOf(context).ctes[rel.cte];
@@ -10584,6 +10947,8 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const plan = &plans.items[plan_id];
             plan.correlated = true;
+            plan.outer_refs = 0xffff;
+            plan.param_count = param_overflow;
             // The result columns: OUT / TABLE parameters, else the return type.
             if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
                 // A composite result in FROM (records lane): one record
@@ -11089,9 +11454,35 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind == .in_subquery and context.node(n.a).kind == .row_constructor) return typeRowInSubquery(context, scope, n);
             if (n.kind == .in_subquery) try typeExpr(context, scope, n.a);
             plans.sublink_depth += 1;
+            // A scalar, EXISTS or IN / ANY / ALL sublink over one output
+            // column may bind decorrelated (planner lane).
+            plans.sublink = switch (n.kind) {
+                .scalar_subquery => if (n.func == .array_subquery or n.boolean) .none else .scalar,
+                .exists_subquery => .exists,
+                else => .in,
+            };
+            const first_plan = plans.len;
             const bound = bindPlan(context, @intCast(n.integer), scope, scope.ctes, false);
+            plans.sublink = .none;
             plans.sublink_depth -= 1;
-            const plan_id = try bound;
+            var plan_id = try bound;
+            // An uncorrelated scalar or EXISTS subquery identical to one
+            // bound earlier in the statement reads that block: both are
+            // the same rows under the statement's snapshot, computed once.
+            if (n.kind != .in_subquery and !(n.kind == .scalar_subquery and (n.func == .array_subquery or n.boolean)) and
+                plan_id == first_plan and plans.len == first_plan + 1 and shareable(context, &plans.items[plan_id]))
+            {
+                const twin_of: ?u16 = for (plans.shared[0..plans.shared_count]) |earlier| {
+                    if (sameBlock(context, &plans.items[earlier], &plans.items[plan_id])) break earlier;
+                } else null;
+                if (twin_of) |earlier| {
+                    plans.len = first_plan;
+                    plan_id = earlier;
+                } else {
+                    plans.shared[plans.shared_count] = plan_id;
+                    plans.shared_count += 1;
+                }
+            }
             n.integer = plan_id;
             const plan = &plans.items[plan_id];
             // `(a, b) = (SELECT ...)`: field n.column of an n.relation-wide row.
@@ -11249,6 +11640,10 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindPlan(context: *const Context, query_index: u16, parent: ?*const Scope, env: ?*const CteEnv, branch: bool) Error!u16 {
             const q = &context.pool.queries[query_index];
+            // Only this block is the sublink's: its WITH queries and the
+            // blocks inside it bind as ordinary blocks.
+            const sublink = if (context.plans) |plans| plans.sublink else .none;
+            if (context.plans) |plans| plans.sublink = .none;
             if (q.lock.strength != .none and q.values != none) return fail(context, error.UnsupportedStatement).message("{s} cannot be applied to VALUES", .{ast.lockWords(q.lock.strength)}).raise();
             var local: CteEnv = .{ .parent = env };
             var visible = env;
@@ -11262,7 +11657,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (!branch) try resolveUnknown(context, id);
                 return id;
             }
-            return bindCore(context, q, parent, visible, branch);
+            return bindCore(context, q, parent, visible, branch, sublink);
         }
 
         /// `columnN`, PostgreSQL's VALUES output column name.
@@ -11490,7 +11885,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
                 }
-                p.correlated = l.correlated or r.correlated;
+                adoptOuter(p, l);
+                adoptOuter(p, r);
                 if (!plans.ctes[id].referenced) plans.ctes[id].recursive = false;
                 if (cte.search.present or cte.cycle.present) {
                     // PostgreSQL: WITH query is not recursive (42601).
@@ -11801,7 +12197,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) {
-                if (plansOf(context).items[@intCast(n.integer)].correlated) return true;
+                if (rowBound(&plansOf(context).items[@intCast(n.integer)])) return true;
             }
             if (correlatedSublink(context, n.a) or correlatedSublink(context, n.c)) return true;
             if (listOwner(n.kind)) {
@@ -11921,7 +12317,8 @@ pub fn Binder(comptime config: types.Config) type {
             p.right = right;
             p.count = l.count;
             p.width = l.count;
-            p.correlated = l.correlated or r.correlated;
+            adoptOuter(p, l);
+            adoptOuter(p, r);
             for (0..l.count) |column| {
                 const lt = l.tys[column];
                 const rt = r.tys[column];
@@ -13382,6 +13779,8 @@ pub fn Binder(comptime config: types.Config) type {
             // References to an enclosing query re-run the scan per outer row.
             for ([_]u16{ typed_percent, typed_seed }) |arg| if (arg != none and (correlatedSublink(context, arg) or referencesLevel(context, arg, 1) or referencesLevel(context, arg, 2))) {
                 p.correlated = true;
+                p.outer_refs = 0xffff;
+                p.param_count = param_overflow;
             };
             rel.* = .{ .name = rel.name, .plan = wrapper };
             source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
@@ -13402,7 +13801,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try addTarget(context, p, node, literalName(relationColumnName(context, rel, column)));
             }
             p.width = p.count;
-            if (rel.plan != none and plans.items[rel.plan].correlated) p.correlated = true;
+            if (rel.plan != none) inheritOuter(p, &plans.items[rel.plan]);
             return id;
         }
 
@@ -13455,7 +13854,353 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        fn bindCore(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv, branch: bool) Error!u16 {
+        // ---- shared sublink blocks (planner lane) --------------------------
+
+        /// An expression whose value is the same wherever the statement
+        /// evaluates it under one row: no subquery (its block is another
+        /// plan) and only functions whose calls may be repeated.
+        fn settledExpression(context: *const Context, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return false,
+                .function => if (!ast.canRepeatFunction(n.func)) return false,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!settledExpression(context, n.a) or !settledExpression(context, n.c)) return false;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (!settledExpression(context, item)) return false;
+                return true;
+            }
+            return settledExpression(context, n.b);
+        }
+
+        /// A block that two sublinks may share: one uncorrelated SELECT
+        /// over tables with settled expressions, and none of the clauses
+        /// whose state lives outside the fields sameBlock compares.
+        fn shareable(context: *const Context, p: *const Plan) bool {
+            if (rowBound(p) or p.set_op != .none or p.values != none or p.function != none or p.dml != no_dml or p.general_join or
+                p.window_count != 0 or p.unnest_column != none or p.set_call_count != 0 or p.grouping_sets != none or p.rollup or
+                p.limit_expr != none or p.offset_expr != none or p.with_ties or p.locking or p.carry or p.distinct == .on) return false;
+            for (p.sources[0..p.source_count]) |*source| {
+                if (source.table == null or source.view != null or source.plan != none or source.cte != no_cte or
+                    source.sample_method != 0 or source.lateral or source.expansion or source.group_end != none) return false;
+                if (!settledExpression(context, source.on)) return false;
+            }
+            for (p.targets[0..p.width]) |target| if (!settledExpression(context, target)) return false;
+            for (p.keys[0..p.key_count]) |key| if (!settledExpression(context, key)) return false;
+            for (p.aggs[0..p.agg_count]) |agg| if (!settledExpression(context, agg.arg) or !settledExpression(context, agg.filter)) return false;
+            return settledExpression(context, p.where) and settledExpression(context, p.having);
+        }
+
+        /// Two shareable blocks that are the same query: the same tables
+        /// joined the same way, and structurally equal expressions
+        /// (sameExpr) in every clause.
+        fn sameBlock(context: *const Context, a: *const Plan, b: *const Plan) bool {
+            if (a.source_count != b.source_count or a.grouped != b.grouped or a.key_count != b.key_count or a.agg_count != b.agg_count or
+                a.count != b.count or a.width != b.width or a.order_count != b.order_count or a.distinct != b.distinct or
+                a.limit != b.limit or a.offset != b.offset) return false;
+            for (a.sources[0..a.source_count], b.sources[0..b.source_count]) |*x, *y| {
+                if (x.table.? != y.table.? or x.join != y.join or !sameExpr(context, x.on, y.on)) return false;
+            }
+            if (!sameExpr(context, a.where, b.where) or !sameExpr(context, a.having, b.having)) return false;
+            for (a.keys[0..a.key_count], b.keys[0..b.key_count]) |x, y| if (!sameExpr(context, x, y)) return false;
+            for (a.aggs[0..a.agg_count], b.aggs[0..b.agg_count]) |*x, *y| {
+                if (x.kind != y.kind or x.distinct != y.distinct or x.variant != y.variant or x.ty != y.ty or
+                    !sameExpr(context, x.arg, y.arg) or !sameExpr(context, x.filter, y.filter)) return false;
+            }
+            for (a.targets[0..a.width], b.targets[0..b.width]) |x, y| if (!sameExpr(context, x, y)) return false;
+            for (a.tys[0..a.count], b.tys[0..b.count]) |x, y| if (x != y) return false;
+            for (a.order[0..a.order_count], b.order[0..b.order_count]) |x, y| {
+                if (x.column != y.column or x.descending != y.descending or x.nulls_first != y.nulls_first) return false;
+            }
+            return true;
+        }
+
+        // ---- statement constants (planner lane) ----------------------------
+
+        fn countSublinks(context: *const Context, id: u16) usize {
+            if (id == none) return 0;
+            const n = context.node(id);
+            var count: usize = 0;
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => count = 1,
+                // A routine call may run an inlined body as a subquery.
+                .function => if (n.func == .routine) return 1000,
+                else => {},
+            }
+            if (n.window != none) return 1000;
+            count += countSublinks(context, n.a) + countSublinks(context, n.c);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) count += countSublinks(context, item);
+                return count;
+            }
+            return count + countSublinks(context, n.b);
+        }
+
+        /// The uncorrelated scalar subqueries that top-level WHERE
+        /// conjuncts of root block `root` compare (Plans.constants). Such a
+        /// subquery has one value for the whole statement, as a literal
+        /// has. The executor evaluates it before the block runs and lets
+        /// the block read the value as an integer literal, so the block
+        /// runs as it would with the literal written out. An integer
+        /// subquery becomes its value. A numeric one compared with an
+        /// integer column (bound as `column::numeric op subquery`) becomes
+        /// the equivalent integer bound on the column itself: for integers
+        /// x, x > v is x > floor(v), x >= v is x >= ceil(v), x < v is
+        /// x < ceil(v) and x <= v is x <= floor(v).
+        fn rootConstants(context: *const Context, root: u16) void {
+            const plans = plansOf(context);
+            plans.constant_count = 0;
+            plans.constant_root = none;
+            plans.constants_cover = false;
+            if (root >= plans.len) return;
+            const p = &plans.items[root];
+            if (p.set_op != .none or p.where == none or rowBound(p) or p.window_count != 0 or p.values != none or p.function != none) return;
+            var terms: [index_conjuncts]u16 = undefined;
+            const count = conjunctsOf(context, p.where, &terms) orelse return;
+            for (terms[0..count]) |term| {
+                const n = context.node(term);
+                if (n.kind != .binary or n.planned_null) continue;
+                switch (n.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => {},
+                    else => continue,
+                }
+                for ([2][2]u16{ .{ n.b, n.a }, .{ n.a, n.b } }, 0..) |pair, side| {
+                    const sub = context.node(pair[0]);
+                    if (sub.kind != .scalar_subquery or sub.func == .array_subquery or sub.boolean or sub.planned_null) continue;
+                    const block = &plans.items[@intCast(sub.integer)];
+                    if (rowBound(block) or block.count != 1) continue;
+                    if (plans.constant_count == constant_capacity) break;
+                    if (value.integral(sub.ty)) {
+                        plans.constants[plans.constant_count] = .{ .node = pair[0] };
+                        plans.constant_count += 1;
+                    } else if (sub.ty == .numeric and n.op != .eq and n.op != .ne) {
+                        const cast = context.node(pair[1]);
+                        if (cast.kind != .cast or cast.ty != .numeric or cast.domain_cast or cast.a == none) break;
+                        const column = context.node(cast.a);
+                        if (column.kind != .column or column.level != 0 or !value.integral(column.ty)) break;
+                        plans.constants[plans.constant_count] = .{ .node = pair[0], .compare = term, .cast = pair[1], .column = cast.a, .flipped = side == 1 };
+                        plans.constant_count += 1;
+                    }
+                    break;
+                }
+            }
+            if (plans.constant_count == 0) return;
+            plans.constant_root = root;
+            var sublinks: usize = countSublinks(context, p.where) + countSublinks(context, p.having);
+            for (p.targets[0..p.width]) |target| sublinks += countSublinks(context, target);
+            for (p.keys[0..p.key_count]) |key| sublinks += countSublinks(context, key);
+            for (p.aggs[0..p.agg_count]) |agg| sublinks += countSublinks(context, agg.arg) + countSublinks(context, agg.filter);
+            var contained = true;
+            for (p.sources[0..p.source_count]) |*source| {
+                sublinks += countSublinks(context, source.on);
+                if (source.sample_method != 0 or source.lateral or source.view != null) contained = false;
+                if (source.plan != none and !plans.items[source.plan].self_contained) contained = false;
+            }
+            plans.constants_cover = contained and sublinks == plans.constant_count and p.unnest_column == none and p.set_call_count == 0 and
+                p.limit_expr == none and p.offset_expr == none and p.grouping_sets == none and !p.locking and !p.carry;
+        }
+
+        // ---- decorrelation (planner lane) ----------------------------------
+
+        /// `inner column = outer column` over one hashable cell type: the
+        /// column of a FROM item of this block and the column of an
+        /// enclosing block, each through casts that keep its cells (their
+        /// `=` is then V.compare on the columns' own cells, join_hash.sig).
+        fn correlationPair(context: *const Context, id: u16) ?[2]u16 {
+            const n = context.node(id);
+            if (n.kind != .binary or n.op != .eq or n.input_ctype == .indeterminate) return null;
+            const left = JHP.keyColumn(context.pool, n.a) orelse return null;
+            const right = JHP.keyColumn(context.pool, n.b) orelse return null;
+            const a = context.node(left);
+            const b = context.node(right);
+            if (!JHP.hashableType(a.ty) or V.cellTag(types.dataTypeOf(a.ty)) != V.cellTag(types.dataTypeOf(b.ty))) return null;
+            if (a.relation >= config.relations or b.relation >= config.relations) return null;
+            if (a.level == 0 and b.level != 0) return .{ left, right };
+            if (b.level == 0 and a.level != 0) return .{ right, left };
+            return null;
+        }
+
+        /// The top-level conjuncts of `root` in written order; null when
+        /// they do not all fit `out`.
+        fn conjunctsOf(context: *const Context, root: u16, out: *[index_conjuncts]u16) ?usize {
+            var stack: [config.expr_depth + 2]u16 = undefined;
+            var used: usize = 1;
+            var count: usize = 0;
+            stack[0] = root;
+            while (used != 0) {
+                used -= 1;
+                const n = context.node(stack[used]);
+                if (n.kind == .and_op) {
+                    if (used + 2 > stack.len) return null;
+                    stack[used] = n.b;
+                    stack[used + 1] = n.a;
+                    used += 2;
+                    continue;
+                }
+                if (count == out.len) return null;
+                out[count] = stack[used];
+                count += 1;
+            }
+            return count;
+        }
+
+        fn referencesOuter(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column or n.kind == .catalog_tableoid) return n.level != 0;
+            if (referencesOuter(context, n.a) or referencesOuter(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (referencesOuter(context, item)) return true;
+                return false;
+            }
+            return referencesOuter(context, n.b);
+        }
+
+        /// An index path bounded by a column of an enclosing block: the
+        /// index already reads only the correlation key's rows.
+        fn pathReadsOuter(context: *const Context, path: *const IndexPath) bool {
+            if (path.which == no_index and path.primary_list == none) return false;
+            for (path.eq[0..path.eq_count]) |bound| if (referencesOuter(context, bound)) return true;
+            return referencesOuter(context, path.low) or referencesOuter(context, path.high) or
+                referencesOuter(context, path.list) or referencesOuter(context, path.primary_list);
+        }
+
+        /// Binds the block of a correlated sublink or LATERAL item without
+        /// its correlation (Plan.decor) when that is exact:
+        ///
+        /// - every reference to an enclosing block, from this block or any
+        ///   block inside it, is one side of a top-level WHERE conjunct
+        ///   `inner column = outer column` (correlationPair), so without
+        ///   those conjuncts the block reads nothing outside itself;
+        /// - the block is a plain join of FROM items with WHERE, optional
+        ///   aggregates, GROUP BY and HAVING: no DISTINCT, ORDER BY, LIMIT,
+        ///   OFFSET, window, set-returning target, sample, LATERAL item or
+        ///   locking clause, whose results depend on the rows of one key
+        ///   being the only rows;
+        /// - no index of the block's only table serves the correlation key
+        ///   (that plan already reads just the key's rows per outer row).
+        ///
+        /// The rows of the written block for an outer row are then exactly
+        /// the rows of the decorrelated block whose key columns equal the
+        /// outer values (a NULL on either side equals nothing). An
+        /// aggregating block groups by the keys, after its own GROUP BY
+        /// keys; a plain EXISTS block keeps only its distinct keys. When
+        /// the block is decorrelated (Plan.decor.count != 0), `inner` holds
+        /// the key columns, which decorOutputs appends as hidden outputs
+        /// unless the block is a plain EXISTS (its outputs are the keys
+        /// already; inner[0] is then none).
+        fn decorrelate(context: *const Context, q: *const Ast.Select, p: *Plan, sublink: Sublink, aggregated: bool, inner: *[decor_capacity]u16) Error!void {
+            if (sublink == .none or !p.correlated or p.outer_refs == 0 or p.outer_refs > decor_capacity or p.where == none) return;
+            if (p.general_join or p.unnest_column != none or p.set_call_count != 0 or p.source_count == 0 or p.grouping_sets != none) return;
+            if (q.distinct or q.distinct_on_count != 0 or q.order_count != 0 or q.limit_present or q.offset_present or
+                q.limit_expr != none or q.offset_expr != none or q.window_defs != none or q.grouping_sets != none or q.rollup or
+                q.with_ties or q.lock.strength != .none) return;
+            for (p.sources[0..p.source_count]) |*source| if (source.sample_method != 0 or source.lateral) return;
+            for (p.targets[0..p.count]) |target| if (containsWindow(context, target)) return;
+            if (p.planned_error != null) return;
+            for (p.planned_targets[0..p.count]) |pending| if (pending != null) return;
+            var terms: [index_conjuncts]u16 = undefined;
+            const count = conjunctsOf(context, p.where, &terms) orelse return;
+            var outer: [decor_capacity]u16 = undefined;
+            var kept: [index_conjuncts]u16 = undefined;
+            var kept_count: usize = 0;
+            var keys: usize = 0;
+            for (terms[0..count]) |term| {
+                if (keys < decor_capacity) if (correlationPair(context, term)) |pair| {
+                    inner[keys] = pair[0];
+                    outer[keys] = pair[1];
+                    keys += 1;
+                    continue;
+                };
+                kept[kept_count] = term;
+                kept_count += 1;
+            }
+            // Each pair holds exactly one reference to an enclosing block.
+            if (keys == 0 or keys != p.outer_refs) return;
+            if (p.source_count == 1 and pathReadsOuter(context, &p.sources[0].index)) return;
+            const grouped = aggregated or p.key_count != 0 or p.having != none;
+            // An aggregate without GROUP BY yields its row over no input
+            // for a key without rows; with HAVING, a key whose group HAVING
+            // rejects would look the same.
+            if (grouped and p.key_count == 0 and p.having != none) return;
+            const plain_exists = sublink == .exists and !grouped;
+            // IN / ANY / ALL read the set of values a key has (and whether
+            // NULL is among them): a block that does not group keeps one
+            // row per value and key instead of one per input row.
+            const value_set = sublink == .in and !grouped and p.count == 1 and blk: {
+                const target = context.node(p.targets[0]);
+                break :blk target.ty != .unknown and !target.planned_null and JHP.hashableType(target.ty) and target.collation_state != .conflict;
+            };
+            if (plain_exists) {
+                if (keys > p.names.len) return;
+            } else if (p.count + keys > p.targets.len) return;
+            if ((grouped or plain_exists or value_set) and p.key_count + keys + 1 > p.keys.len) return;
+            p.decor = .{ .count = @intCast(keys), .where = p.where, .empty_group = grouped and p.key_count == 0 };
+            for (0..keys) |index| p.decor.outer[index] = outer[index];
+            if (p.source_count == 1) p.decor.index = p.sources[0].index;
+            var chain: u16 = none;
+            for (kept[0..kept_count]) |term| {
+                chain = if (chain == none) term else try context.pool.add(.{ .kind = .and_op, .a = chain, .b = term, .ty = .boolean });
+            }
+            p.where = chain;
+            p.correlated = false;
+            if (p.source_count == 1) if (p.sources[0].table) |table| {
+                p.sources[0].index = planIndex(context, table, p.where);
+            };
+            if (plain_exists) {
+                // EXISTS reads no output column: the block keeps its keys.
+                p.count = 0;
+                for (0..keys) |index| {
+                    p.prunable[index] = false;
+                    p.constant_known[index] = false;
+                    p.constant_dependencies[index] = @splat(false);
+                    try addTarget(context, p, try cloneTree(context, inner[index]), literalName("key"));
+                }
+                p.width = p.count;
+                p.decor.column = 0;
+                // The hidden outputs are in place.
+                inner[0] = none;
+            }
+            if (grouped or plain_exists or value_set) for (0..keys) |index| {
+                p.keys[p.key_count] = try cloneTree(context, if (plain_exists) p.targets[index] else inner[index]);
+                p.key_count += 1;
+            };
+            if (value_set) {
+                // After the hidden keys, whose places decorOutputs counts
+                // from the block's own GROUP BY keys.
+                p.keys[p.key_count] = try cloneTree(context, p.targets[0]);
+                p.key_count += 1;
+            }
+        }
+
+        /// Appends a decorrelated block's key columns after its outputs:
+        /// grouped-row columns when it groups (hidden keys follow the
+        /// `user_keys` GROUP BY keys), the FROM items' columns otherwise.
+        fn decorOutputs(context: *const Context, p: *Plan, user_keys: usize, inner: *const [decor_capacity]u16) Error!void {
+            if (inner[0] == none) return;
+            p.decor.column = @intCast(p.width);
+            for (0..p.decor.count) |index| {
+                const column = context.node(inner[index]);
+                const id = if (p.grouped)
+                    try context.pool.add(.{ .kind = .column, .relation = group_relation, .column = @intCast(user_keys + index), .ty = column.ty, .typmod = column.typmod })
+                else
+                    try cloneTree(context, inner[index]);
+                p.targets[p.width] = id;
+                p.prunable[p.width] = false;
+                p.required[p.width] = true;
+                p.constant_known[p.width] = false;
+                p.planned_targets[p.width] = null;
+                p.width += 1;
+            }
+        }
+
+        fn bindCore(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv, branch: bool, sublink: Sublink) Error!u16 {
             // One set-returning target and no FROM is equivalent to scanning
             // that function. The normal projection still owns WHERE and ORDER.
             if (partitionAncestorsTarget(context, q)) |function| {
@@ -13466,7 +14211,7 @@ pub fn Binder(comptime config: types.Config) type {
                 lifted.item_count = 1;
                 const column = try context.pool.add(.{ .kind = .column, .name = call.name, .reg = .regclass });
                 lifted.targets[0].expr = try replacePartitionAncestorTarget(context, q.targets[0].expr, function, column);
-                return bindCore(context, &lifted, parent, env, branch);
+                return bindCore(context, &lifted, parent, env, branch, .none);
             }
             // PostgreSQL checks a locking clause's DISTINCT, GROUP BY and
             // HAVING before grouping (B12 wave 7).
@@ -13501,11 +14246,13 @@ pub fn Binder(comptime config: types.Config) type {
                     // references mark this plan through markCorrelated.
                     const saved = scope.rel_first;
                     scope.rel_first = enclosingGroup(q, index);
+                    plans.sublink = .lateral;
                     const child = bindPlan(context, item.query, &scope, env, false);
+                    plans.sublink = .none;
                     scope.rel_first = saved;
                     rel.plan = try child;
                     source.plan = rel.plan;
-                    source.lateral = plans.items[rel.plan].correlated;
+                    source.lateral = rowBound(&plans.items[rel.plan]);
                     // PostgreSQL: the combining JOIN type must be INNER or
                     // LEFT for a LATERAL reference (42P10).
                     if (source.lateral and (item.join == .right or item.join == .full)) return error.InvalidColumnReference;
@@ -13530,7 +14277,7 @@ pub fn Binder(comptime config: types.Config) type {
                             name.* = column.name;
                         }
                     }
-                    if (plans.items[child].correlated) plans.items[id].correlated = true;
+                    adoptOuter(&plans.items[id], &plans.items[child]);
                 } else if (lookupCte(context, env, item.name)) |cte| {
                     try recursiveReference(context, q, index, cte);
                     rel.cte = cte;
@@ -13541,7 +14288,7 @@ pub fn Binder(comptime config: types.Config) type {
                     plans.ctes[cte].referenced = true;plans.ctes[cte].references+=1;
                     // PostgreSQL: WITH query "x" does not have a RETURNING clause.
                     if (plans.ctes[cte].dml != no_dml and !plans.ctes[cte].returning) return error.UnsupportedStatement;
-                    if (plans.items[rel.plan].correlated) plans.items[id].correlated = true;
+                    inheritOuter(&plans.items[id], &plans.items[rel.plan]);
                 } else if (transitionOf(context, item)) |code| {
                     rel.plan = try bindTransition(context, code);
                     rel.name = toName(context, item.name);
@@ -13578,7 +14325,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (item.sample_method != 0) {
                     try bindSample(context, parent, env, item, &rel, &source);
-                    if (plans.items[rel.plan].correlated) plans.items[id].correlated = true;
+                    inheritOuter(&plans.items[id], &plans.items[rel.plan]);
                 }
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
@@ -13603,6 +14350,11 @@ pub fn Binder(comptime config: types.Config) type {
             if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
                 p.sources[0].index = planIndex(context, table, p.where);
             };
+            if (!p.general_join) for (p.sources[0..p.source_count], 0..) |*source, index| {
+                if (source.sample_method != 0 or source.lateral) continue;
+                if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
+            };
+            p.sources[0].reverse = reverseProbe(context, p);
             for (q.group[0..q.group_count]) |expr_id| {
                 p.keys[p.key_count] = try groupKey(context, &scope, q, expr_id);
                 try keyCollation(context, p.keys[p.key_count], false);
@@ -13705,6 +14457,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.planned_checked=true;p.planned_error=pending;
             }
+            var decor_inner: [decor_capacity]u16 = undefined;
+            const user_keys = p.key_count;
+            try decorrelate(context, q, p, sublink, saw, &decor_inner);
             p.rollup=q.rollup;
             p.grouped = q.rollup or p.key_count != 0 or saw or p.having != none or p.grouping_sets != none;
             if (p.grouped) {
@@ -13798,6 +14553,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
             }
             if (q.lock.strength != .none) try bindLocking(context, q, &scope, id);
+            if (p.decor.count != 0) try decorOutputs(context, p, user_keys, &decor_inner);
             return id;
         }
 
@@ -14091,7 +14847,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const column=try windowInput(context,input,id);n.kind=.column;n.relation=0;n.column=column;return;
             }
             if(n.kind==.scalar_subquery or n.kind==.exists_subquery or n.kind==.in_subquery) {
-                if(plansOf(context).items[@intCast(n.integer)].correlated) return error.UnsupportedStatement;
+                if(rowBound(&plansOf(context).items[@intCast(n.integer)])) return error.UnsupportedStatement;
                 if(n.kind!=.in_subquery) return;
             }
             try lowerWindowTree(context,p,input,n.a);try lowerWindowTree(context,p,input,n.c);
@@ -14204,6 +14960,137 @@ pub fn Binder(comptime config: types.Config) type {
             if(context.describe_only) return;
             try planOutputDemand(context,bound);
             try validatePlannedExpressions(context,bound);
+            if(context.plans) |plans| for(plans.items[0..plans.len],0..) |*plan,index| {
+                plan.self_contained=selfContained(context,@intCast(index),0);
+            };
+            if(query_root) |root| {
+                rootConstants(context,root);
+                simpleTwin(context,root);
+            }
+        }
+
+        /// An expression the single-table path evaluates as the general
+        /// engine does: no subquery, aggregate or window call (they need
+        /// the general engine's runner and operators), only functions whose
+        /// calls may be repeated (the single-table scans may re-evaluate a
+        /// predicate), and only columns of the block's own table.
+        fn twinExpression(context: *const Context, id: u16) bool {
+            if (id == none) return true;
+            const n = context.node(id);
+            switch (n.kind) {
+                // A statement constant is a literal by the time the block
+                // runs (the executor uses the twin only then).
+                .scalar_subquery => {
+                    const plans = plansOf(context);
+                    for (plans.constants[0..plans.constant_count]) |constant| if (constant.node == id) return true;
+                    return false;
+                },
+                .exists_subquery, .in_subquery, .aggregate => return false,
+                .function => if (!ast.canRepeatFunction(n.func)) return false,
+                .column, .catalog_tableoid => return n.level == 0 and n.relation == 0,
+                else => {},
+            }
+            if (n.window != none) return false;
+            if (!twinExpression(context, n.a) or !twinExpression(context, n.c)) return false;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (!twinExpression(context, item)) return false;
+                return true;
+            }
+            return twinExpression(context, n.b);
+        }
+
+        /// A statement that binds to the general engine only because of its
+        /// spelling (a redundant OFFSET 0, `t.*`, a parenthesized query, a
+        /// qualified table, ...) whose root block is in fact one base table
+        /// read, filtered, sorted and limited is given a single-table twin
+        /// (Plans.twin): the same targets, WHERE, ORDER BY and LIMIT with
+        /// the single-table path's primary-key probe and index path. The
+        /// executor then runs the statement exactly as it runs the simple
+        /// spelling, so both cost the same (planner lane).
+        fn simpleTwin(context: *const Context, root: u16) void {
+            const plans = plansOf(context);
+            plans.twin_root = none;
+            if (root >= plans.len or plans.cte_len != 0 or plans.dml_len != 0) return;
+            const p = &plans.items[root];
+            if (p.set_op != .none or p.values != none or p.function != none or p.dml != no_dml or p.general_join or p.source_count != 1) return;
+            const source = &p.sources[0];
+            const table = source.table orelse return;
+            if (source.view != null or source.plan != none or source.cte != no_cte or source.sample_method != 0 or source.lateral or source.expansion) return;
+            if (p.grouped or p.rollup or p.grouping_sets != none or p.window_count != 0 or p.distinct != .none or p.unnest_column != none or
+                p.set_call_count != 0 or p.with_ties or p.limit_expr != none or p.offset_expr != none or p.offset != 0 or
+                p.locking or p.carry or p.correlated or p.decor.count != 0) return;
+            if (p.count == 0 or p.count > config.columns or p.order_count > config.columns) return;
+            for (p.required[0..p.width]) |required| if (!required) return;
+            for (p.targets[0..p.width]) |target| if (!twinExpression(context, target)) return;
+            if (!twinExpression(context, p.where)) return;
+            var out: Select = .{ .table = table, .targets = undefined, .names = undefined, .types = undefined, .count = p.count, .where = p.where, .key = none, .order = undefined, .order_count = p.order_count, .limit = p.limit };
+            for (0..p.count) |column| {
+                const target = context.node(p.targets[column]);
+                out.targets[column] = p.targets[column];
+                out.names[column] = p.names[column];
+                out.types[column] = types.dataTypeOf(p.tys[column]);
+                out.typmods[column] = p.typmods[column];
+                if (target.nominal_array) {
+                    if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
+                    out.has_nominal_types = true;
+                    out.nominal_types[column] = .{ .oid = target.nominal, .len = -1 };
+                }
+            }
+            out.non_null_columns = p.non_null_columns;
+            for (p.order[0..p.order_count], 0..) |key, index| {
+                out.order[index] = .{ .expr = p.targets[key.column], .descending = key.descending, .nulls_first = key.nulls_first };
+            }
+            out.key = primaryKey(context, &context.tables[table], out.where);
+            out.index = chooseIndex(context, table, &out);
+            plans.twin = out;
+            plans.twin_root = root;
+        }
+
+        /// Whether evaluating block `id` evaluates no subquery: each of
+        /// its expressions and of the blocks its FROM reads is free of
+        /// sublinks, and it has none of the clauses whose expressions live
+        /// outside the lists walked here (planner lane).
+        fn selfContained(context: *const Context, id: u16, depth: usize) bool {
+            const plans = plansOf(context);
+            if (id >= plans.len or depth > config.subqueries) return false;
+            const p = &plans.items[id];
+            if (p.set_op != .none or p.values != none or p.function != none or p.window_count != 0 or p.unnest_column != none or
+                p.set_call_count != 0 or p.limit_expr != none or p.offset_expr != none or p.grouping_sets != none or
+                p.locking or p.carry or p.dml != no_dml or p.correlated) return false;
+            for (p.sources[0..p.source_count]) |*source| {
+                if (source.sample_method != 0 or source.lateral or source.view != null) return false;
+                if (source.cte != no_cte) {
+                    const def = &plans.ctes[source.cte];
+                    if (def.recursive or def.search or def.cycle or def.dml != no_dml) return false;
+                }
+                if (source.plan != none and !selfContained(context, source.plan, depth + 1)) return false;
+                if (sublinkIn(context, source.on)) return false;
+            }
+            for (p.targets[0..p.width]) |target| if (sublinkIn(context, target)) return false;
+            for (p.keys[0..p.key_count]) |key| if (sublinkIn(context, key)) return false;
+            for (p.aggs[0..p.agg_count]) |agg| if (sublinkIn(context, agg.arg) or sublinkIn(context, agg.filter)) return false;
+            return !sublinkIn(context, p.where) and !sublinkIn(context, p.having);
+        }
+
+        fn sublinkIn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return true,
+                // A routine call may run an inlined body through the
+                // subquery runner.
+                .function => if (n.func == .routine) return true,
+                else => {},
+            }
+            if (n.window != none) return true;
+            if (sublinkIn(context, n.a) or sublinkIn(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (sublinkIn(context, item)) return true;
+                return false;
+            }
+            return sublinkIn(context, n.b);
         }
 
         fn demandOutput(context:*const Context,plan_id:u16,column:?usize,changed:*bool) void {
@@ -14277,7 +15164,9 @@ pub fn Binder(comptime config: types.Config) type {
             // dependencies; plain derived outputs can be suppressed without changing
             // width, column numbering, bags or row cardinality.
             var conservative=bound.*!=.query;
-            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.correlated;
+            // A decorrelated block's keys read enclosing columns that no
+            // expression tree of its own names any more.
+            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.correlated or p.decor.count!=0;
             // B11 composition plans keep every output (no demand pruning).
             for(plans.items[0..plans.len]) |*p| conservative=conservative or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.grouping_sets!=none or p.function!=none or p.unnest_column!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
             for(plans.ctes[0..plans.cte_len]) |*def| conservative=conservative or def.search or def.cycle or def.dml!=no_dml;
