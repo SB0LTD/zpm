@@ -51,6 +51,7 @@ pub const ANYELEMENT: u32 = 2283;
 pub const UUID: u32 = 2950;
 pub const JSONB: u32 = 3802;
 pub const REGNAMESPACE: u32 = 4089;
+pub const REGPROCEDURE: u32 = 2202;
 /// "any" (pg_proc's VARIADIC "any"); never an expression's type.
 pub const ANY: u32 = 2276;
 
@@ -105,26 +106,26 @@ pub fn implicitCast(source: u32, target: u32) Method {
         CHAR => if (target == TEXT) .function else .none,
         NAME => if (target == TEXT) .function else .none,
         INT8 => switch (target) {
-            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE => .function,
+            REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
             else => .none,
         },
         INT2 => switch (target) {
-            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE => .function,
+            INT8, INT4, REGPROC, OID, FLOAT4, FLOAT8, NUMERIC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .function,
             else => .none,
         },
         INT4 => switch (target) {
             INT8, FLOAT4, FLOAT8, NUMERIC => .function,
-            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE => .binary,
+            REGPROC, OID, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
             else => .none,
         },
-        REGPROC => if (target == OID) .binary else .none,
+        REGPROC => if (target == OID or target == REGPROCEDURE) .binary else .none,
         TEXT => switch (target) {
             NAME, REGCLASS => .function,
             BPCHAR, VARCHAR => .binary,
             else => .none,
         },
         OID => switch (target) {
-            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE => .binary,
+            REGPROC, REGCLASS, REGTYPE, REGNAMESPACE, REGPROCEDURE => .binary,
             else => .none,
         },
         PG_NODE_TREE => if (target == TEXT) .binary else .none,
@@ -146,6 +147,7 @@ pub fn implicitCast(source: u32, target: u32) Method {
         VARBIT => if (target == BIT) .binary else .none,
         NUMERIC => if (target == FLOAT4 or target == FLOAT8) .function else .none,
         REGCLASS, REGTYPE, REGNAMESPACE => if (target == OID) .binary else .none,
+        REGPROCEDURE => if (target == OID or target == REGPROC) .binary else .none,
         else => .none,
     };
 }
@@ -391,6 +393,9 @@ pub const Function = struct {
     variadic: bool = false,
     /// The result is the type of the first argument (min, max, ...).
     polymorphic: bool = false,
+    /// A VARIADIC "any" function's leading fixed parameters (`args`
+    /// holds their types; B11 wave 7: format(text, VARIADIC "any")).
+    variadic_from: u8 = 0,
     aggregate: bool = false,
 };
 
@@ -415,6 +420,33 @@ pub const functions = [_]Function{
     .{ .name = "right", .args = &.{ TEXT, INT4 }, .result = TEXT },
     .{ .name = "repeat", .args = &.{ TEXT, INT4 }, .result = TEXT },
     .{ .name = "concat", .args = &.{ANY}, .result = TEXT, .variadic = true },
+    // B11 wave 7 (functions lane): functions_builtin.sig.
+    .{ .name = "md5", .args = &.{BYTEA}, .result = TEXT },
+    .{ .name = "sha224", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha256", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha384", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "sha512", .args = &.{BYTEA}, .result = BYTEA },
+    .{ .name = "encode", .args = &.{ BYTEA, TEXT }, .result = TEXT },
+    .{ .name = "decode", .args = &.{ TEXT, TEXT }, .result = BYTEA },
+    .{ .name = "format", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "format", .args = &.{ TEXT, ANY }, .result = TEXT, .variadic = true, .variadic_from = 1 },
+    .{ .name = "num_nulls", .args = &.{ANY}, .result = INT4, .variadic = true },
+    .{ .name = "num_nonnulls", .args = &.{ANY}, .result = INT4, .variadic = true },
+    .{ .name = "quote_nullable", .args = &.{TEXT}, .result = TEXT },
+    .{ .name = "json_typeof", .args = &.{JSON}, .result = TEXT },
+    .{ .name = "json_array_length", .args = &.{JSON}, .result = INT4 },
+    .{ .name = "make_interval", .args = &.{ INT4, INT4, INT4, INT4, INT4, INT4, FLOAT8 }, .result = INTERVAL },
+    .{ .name = "random", .args = &.{ INT4, INT4 }, .result = INT4 },
+    .{ .name = "random", .args = &.{ INT8, INT8 }, .result = INT8 },
+    .{ .name = "random", .args = &.{ NUMERIC, NUMERIC }, .result = NUMERIC },
+    .{ .name = "random_normal", .args = &.{ FLOAT8, FLOAT8 }, .result = FLOAT8 },
+    .{ .name = "uuidv4", .args = &.{}, .result = UUID },
+    .{ .name = "uuidv7", .args = &.{}, .result = UUID },
+    .{ .name = "uuidv7", .args = &.{INTERVAL}, .result = UUID },
+    .{ .name = "uuid_extract_version", .args = &.{UUID}, .result = INT2 },
+    .{ .name = "uuid_extract_timestamp", .args = &.{UUID}, .result = TIMESTAMPTZ },
+    .{ .name = "txid_current", .args = &.{}, .result = INT8 },
+    .{ .name = "txid_current_if_assigned", .args = &.{}, .result = INT8 },
     .{ .name = "abs", .args = &.{INT2}, .result = INT2 },
     .{ .name = "abs", .args = &.{INT4}, .result = INT4 },
     .{ .name = "abs", .args = &.{INT8}, .result = INT8 },
@@ -477,8 +509,9 @@ pub fn function(name: []const u8, inputs: []const u32) ?Function {
         if (candidate.variadic) {
             if (candidates.len == max_candidates) return null;
             indexes[candidates.len] = index;
+            if (inputs.len <= candidate.variadic_from) continue;
             var sig: Signature = .{ .count = inputs.len, .result = candidate.result };
-            for (sig.args[0..inputs.len]) |*arg| arg.* = ANY;
+            for (sig.args[0..inputs.len], 0..) |*arg, position| arg.* = if (position < candidate.variadic_from) candidate.args[position] else ANY;
             _ = candidates.add(sig);
             continue;
         }

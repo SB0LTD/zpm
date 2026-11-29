@@ -702,8 +702,8 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                 }
 
-                /// The wire's server_version (16.0) in initdb's format.
-                const dbms_version = "16.00.0000";
+                /// The wire's server_version (18.7) in initdb's format.
+                const dbms_version = "18.07.0000";
 
                 // ---- schemata -----------------------------------------------
 
@@ -827,7 +827,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// tgtype & (ROW | INSTEAD | event) on the view.
                 fn insteadTrigger(self: *const Self, table: *const S.Table, event: u8) bool {
                     const wanted = trigger_row | trigger_instead | event;
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (trigger.live and trigger.table_oid == table.oid and trigger.stamp.visible(self.snap) and trigger.tgtype & wanted == wanted) return true;
                     }
                     return false;
@@ -863,7 +863,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// Events covered by an unconditional DO INSTEAD rule.
                 fn ruleEvents(self: *const Self, table: *const S.Table) u8 {
                     var events: u8 = 0;
-                    for (&self.db.objects.rules) |*rule| {
+                    for (self.db.objects.rules[0..self.db.objects.rules_end]) |*rule| {
                         if (!rule.live or rule.table_oid != table.oid or !rule.stamp.visible(self.snap)) continue;
                         if (!rule.instead or rule.where.len != 0) continue;
                         events |= switch (rule.event) {
@@ -1681,6 +1681,10 @@ pub fn Rows(comptime config: types.Config) type {
                     user: ?*const RC.Routine = null,
                     builtin_args: []const u32 = &.{},
                     owner_only: bool = false,
+                    /// A built-in's OUT parameters and parameter names
+                    /// (pg_get_sequence_data; catalog.BuiltinCallback).
+                    builtin_outs: []const u32 = &.{},
+                    builtin_names: []const []const u8 = &.{},
                 };
 
                 /// Every routine pg_proc lists, in its order.
@@ -1690,7 +1694,8 @@ pub fn Rows(comptime config: types.Config) type {
                         const callback = catalog.builtin_callbacks[position];
                         return .{ .oid = callback.oid, .name = callback.name, .language = callback.language, .volatility = callback.volatility,
                             .strict = callback.strict, .result = callback.result, .source = callback.source orelse callback.name,
-                            .builtin_args = callback.args, .owner_only = callback.owner_execute_only };
+                            .builtin_args = callback.args, .owner_only = callback.owner_execute_only,
+                            .builtin_outs = callback.outs, .builtin_names = callback.names };
                     }
                     position -= catalog.builtin_callbacks.len;
                     if (position < catalog.access_methods.len) {
@@ -1802,6 +1807,12 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn typeUdtName(oid: u32) []const u8 {
                     if (types.typeFromOid(oid)) |data_type| return udtName(data_type);
+                    // OID alias types without a DataType (regclass ...):
+                    // the typname is the display name.
+                    switch (oid) {
+                        2202, 2205, 2206, 4089, 4096 => if (types.regtypeName(oid)) |name| return name,
+                        else => {},
+                    }
                     return pseudoTypeName(oid);
                 }
 
@@ -1899,8 +1910,14 @@ pub fn Rows(comptime config: types.Config) type {
                     }
                     var pair: [2]u32 = undefined;
                     const args = if (operatorRoutine(index) != null) operatorArguments(index, &pair) else routine.builtin_args;
-                    for (args) |oid| {
-                        out[count] = .{ .oid = oid, .mode = 'i', .name = "" };
+                    for (args, 0..) |oid, position| {
+                        if (count == out.len) break;
+                        out[count] = .{ .oid = oid, .mode = 'i', .name = if (position < routine.builtin_names.len) routine.builtin_names[position] else "" };
+                        count += 1;
+                    }
+                    for (routine.builtin_outs, args.len..) |oid, position| {
+                        if (count == out.len) break;
+                        out[count] = .{ .oid = oid, .mode = 'o', .name = if (position < routine.builtin_names.len) routine.builtin_names[position] else "" };
                         count += 1;
                     }
                     return out[0..count];
@@ -2335,7 +2352,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn triggers(self: *Self) Error!void {
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (!trigger.live or !trigger.stamp.visible(self.snap)) continue;
                         const table = self.visibleTable(trigger.table_oid) orelse continue;
                         if (!self.seesConstraints(table)) continue;
@@ -2383,7 +2400,7 @@ pub fn Rows(comptime config: types.Config) type {
                 fn actionOrder(self: *const Self, trigger: anytype, table: *const S.Table, event: u8) i64 {
                     var rank: i64 = 1;
                     const timing = trigger.tgtype & (trigger_before | trigger_instead);
-                    for (&self.db.objects.triggers) |*other| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*other| {
                         if (!other.live or !other.stamp.visible(self.snap) or other.table_oid != table.oid) continue;
                         if (other.tgtype & event == 0 or other.tgtype & trigger_row != trigger.tgtype & trigger_row) continue;
                         if (other.tgtype & (trigger_before | trigger_instead) != timing) continue;
@@ -2393,7 +2410,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn triggeredUpdateColumns(self: *Self) Error!void {
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (!trigger.live or !trigger.stamp.visible(self.snap)) continue;
                         const table = self.visibleTable(trigger.table_oid) orelse continue;
                         const schema = self.namespaceName(table.namespace);

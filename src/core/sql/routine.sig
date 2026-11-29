@@ -178,7 +178,27 @@ pub fn Routines(comptime config: types.Config) type {
             variadic: bool = false,
         };
 
-        pub const AlterOwner = struct { routine: DropRoutine = .{}, owner: catalog_objects.Grantee = .{} };
+        pub const AlterOwner = struct {
+            routine: DropRoutine = .{},
+            owner: catalog_objects.Grantee = .{},
+            /// The other ALTER FUNCTION / PROCEDURE forms (B12 wave 7,
+            /// ddl-compat): RENAME TO, SET SCHEMA, or an action list
+            /// (volatility, strictness, SECURITY, SET / RESET, and the
+            /// planner hints LEAKPROOF, PARALLEL, COST, ROWS kept as no-ops).
+            action: enum { owner, rename, set_schema, attributes } = .owner,
+            new_name: Name = .{},
+            /// 0 when unchanged, else 'i', 's' or 'v'.
+            volatility: u8 = 0,
+            strict: ?bool = null,
+            security_definer: ?bool = null,
+            /// SET name = value entries (`name=value`, NUL-terminated, a
+            /// value of `\x00`-free DEFAULT text removes it), RESET names
+            /// (`name=` with an empty value) and RESET ALL.
+            reset_all: bool = false,
+            settings: [RC.arg_bytes]u8 = @splat(0),
+            settings_len: usize = 0,
+            setting_count: usize = 0,
+        };
 
         pub const ExecuteTarget = struct {
             routine: DropRoutine = .{},
@@ -428,7 +448,9 @@ pub fn Routines(comptime config: types.Config) type {
                 return if (grant) .grant_execute else .revoke_execute;
             }
             if (cursor.is("do")) {
-                const next = cursor.peek() catch return null;
+                // A body that does not scan (an unterminated $$) is still a
+                // DO statement: its parse reports scan.l's 42601 (RB-35).
+                const next = cursor.peek() catch return .do_block;
                 if (next.kind == .string or (next.kind == .word and types.keyword(next.raw(source), "language"))) return .do_block;
                 return null;
             }
@@ -889,7 +911,7 @@ pub fn Routines(comptime config: types.Config) type {
         /// `SET name { TO | = } value [, ...]` or `SET name FROM CURRENT`:
         /// kept as `name=value`, the value's source text (a custom
         /// `prefix.name` too, B11 wave 5).
-        fn settingClause(cursor: *Cursor, out: *CreateRoutine) Error!void {
+        fn settingClause(cursor: *Cursor, out: anytype) Error!void {
             var name = try cursor.anyIdentifier();
             if (try cursor.takeSymbol(.dot)) {
                 const field = try cursor.anyIdentifier();
@@ -950,10 +972,98 @@ pub fn Routines(comptime config: types.Config) type {
             if (!out.routine.procedure) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
-            if (!try cursor.take("owner")) return error.UnsupportedStatement;
-            try cursor.expect("to");
-            out.owner = try executeRole(cursor);
+            if (try cursor.take("owner")) {
+                try cursor.expect("to");
+                out.owner = try executeRole(cursor);
+                return finish(cursor);
+            }
+            if (try cursor.take("rename")) {
+                try cursor.expect("to");
+                out.action = .rename;
+                out.new_name = try cursor.anyIdentifier();
+                return finish(cursor);
+            }
+            if (cursor.is("set") and wordAt(cursor, "schema")) {
+                try cursor.advance();
+                try cursor.advance();
+                out.action = .set_schema;
+                out.new_name = try cursor.anyIdentifier();
+                return finish(cursor);
+            }
+            if (cursor.is("depends") or cursor.is("no")) return error.UnsupportedStatement;
+            // The action list (PostgreSQL alterfunc_opt_list), then RESTRICT.
+            out.action = .attributes;
+            var any = false;
+            while (true) {
+                if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
+                    out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
+                    try cursor.advance();
+                } else if (try cursor.take("strict")) {
+                    out.strict = true;
+                } else if (try cursor.take("called")) {
+                    try cursor.expect("on");
+                    try cursor.expect("null");
+                    try cursor.expect("input");
+                    out.strict = false;
+                } else if (try cursor.take("returns")) {
+                    try cursor.expect("null");
+                    try cursor.expect("on");
+                    try cursor.expect("null");
+                    try cursor.expect("input");
+                    out.strict = true;
+                } else if (cursor.is("not") or cursor.is("leakproof")) {
+                    _ = try cursor.take("not");
+                    try cursor.expect("leakproof");
+                } else if (cursor.is("external") or cursor.is("security")) {
+                    if (try cursor.take("external")) try cursor.expect("security") else try cursor.expect("security");
+                    const definer = try cursor.take("definer");
+                    if (!definer) try cursor.expect("invoker");
+                    out.security_definer = definer;
+                } else if (try cursor.take("parallel")) {
+                    if (!(try cursor.take("safe") or try cursor.take("unsafe") or try cursor.take("restricted"))) return error.Syntax;
+                } else if (cursor.is("cost") or cursor.is("rows")) {
+                    try cursor.advance();
+                    if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
+                    try cursor.advance();
+                } else if (try cursor.take("set")) {
+                    try settingClause(cursor, out);
+                } else if (try cursor.take("reset")) {
+                    if (try cursor.take("all")) {
+                        out.reset_all = true;
+                    } else {
+                        var name = try cursor.anyIdentifier();
+                        if (try cursor.takeSymbol(.dot)) {
+                            const field = try cursor.anyIdentifier();
+                            if (name.len + 1 + field.len > config.name_bytes) return error.NameCapacity;
+                            name.bytes[name.len] = '.';
+                            @memcpy(name.bytes[name.len + 1 ..][0..field.len], field.slice());
+                            name.len += 1 + field.len;
+                        }
+                        try appendSetting(out, name.slice(), "");
+                    }
+                } else break;
+                any = true;
+            }
+            if (!any) return error.Syntax;
+            _ = try cursor.take("restrict");
             try finish(cursor);
+        }
+
+        fn wordAt(cursor: *Cursor, word: []const u8) bool {
+            const next = cursor.peek() catch return false;
+            return next.kind == .word and types.keyword(next.raw(cursor.source), word);
+        }
+
+        /// One `name=value` setting entry (an empty value: RESET name).
+        fn appendSetting(out: anytype, name: []const u8, value: []const u8) Error!void {
+            const length = name.len + 1 + value.len + 1;
+            if (out.settings_len + length > out.settings.len or out.setting_count == 255) return error.TextCapacity;
+            @memcpy(out.settings[out.settings_len..][0..name.len], name);
+            out.settings[out.settings_len + name.len] = '=';
+            @memcpy(out.settings[out.settings_len + name.len + 1 ..][0..value.len], value);
+            out.settings[out.settings_len + length - 1] = 0;
+            out.settings_len += length;
+            out.setting_count += 1;
         }
 
         fn routineSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
@@ -1698,6 +1808,7 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "out_of_memory", .state = "53200", .err = error.WriteSetCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.LockCapacity },
             .{ .name = "out_of_memory", .state = "53200", .err = error.VersionCapacity },
+            .{ .name = "out_of_memory", .state = "53200", .err = error.ValueHeapCapacity },
             .{ .name = "feature_not_supported", .state = "0A000", .err = error.UnsupportedStatement },
             .{ .name = "data_exception", .state = "22000", .err = error.DataException },
             .{ .name = "error_in_assignment", .state = "22005", .err = error.ErrorInAssignment },
@@ -2151,10 +2262,19 @@ pub fn Routines(comptime config: types.Config) type {
                     self.current.assignment = assigned;
                 }
 
+                /// A condition (IF, ELSIF, WHILE, EXIT / CONTINUE WHEN):
+                /// exec_eval_boolean casts the value to boolean as
+                /// exec_cast_value does (`IF 1` is true, `WHILE 3` is 22P02).
                 fn boolean(self: *Self, span: Span, mode: Mode) Error!bool {
-                    const column: V.Column = .{ .data_type = .boolean };
-                    const value = try self.evaluate(span, mode, &column);
-                    return value == .boolean and value.boolean;
+                    if (mode != .run) {
+                        _ = try self.evaluate(span, mode, null);
+                        return false;
+                    }
+                    self.noteExpression(span, false);
+                    var from: types.Type = .unknown;
+                    const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    const cell = try self.castValue(value, from, .boolean, -1);
+                    return cell == .boolean and cell.boolean;
                 }
 
                 fn columnOf(ty: types.Type, typmod: i32) V.Column {
@@ -2653,24 +2773,52 @@ pub fn Routines(comptime config: types.Config) type {
                         if (cell != .null_value and cell != .record) return error.TypeMismatch;
                         return self.store(place, cell, false);
                     }
+                    cell = try self.castValue(cell, from, place.ty, place.typmod);
+                    try self.store(place, cell, false);
+                }
+
+                /// exec_cast_value (COERCION_PLPGSQL): a value of type `from`
+                /// becomes type `to` by an assignment cast, else through the
+                /// types' text forms (I/O coercion: any type converts, the
+                /// target's input function decides; B11 wave 6). The typmod
+                /// and a domain's constraints are the caller's (D.store).
+                fn castValue(self: *Self, value: V.Cell, from: types.Type, to: types.Type, typmod: i32) Error!V.Cell {
+                    var cell = value;
                     // An enum's typmod is its type: labels are read with it
                     // (domain-routines lane).
-                    const enum_typmod: i32 = if (types.enumType(place.ty)) place.typmod else -1;
+                    const enum_typmod: i32 = if (types.enumType(to)) typmod else -1;
                     // Another enum type converts through its text, as
                     // PL/pgSQL's I/O coercion.
-                    const other_enum = cell == .enum_value and place.ty == .enum_value and place.typmod > 0 and @as(i64, cell.enum_value.type_oid) != place.typmod;
-                    if (cell != .null_value and (from != place.ty or other_enum) and from != .unknown) {
+                    const other_enum = cell == .enum_value and to == .enum_value and typmod > 0 and @as(i64, cell.enum_value.type_oid) != typmod;
+                    if (cell != .null_value and (from != to or other_enum) and from != .unknown) {
                         const session = self.host.routineSession();
-                        if (!other_enum and (value_module.castable(from, place.ty, .assignment) or (value_module.integral(from) and value_module.integral(place.ty)))) {
-                            cell = try E.cast(cell, from, place.ty, enum_typmod, session);
+                        if (!other_enum and (value_module.castable(from, to, .assignment) or (value_module.integral(from) and value_module.integral(to)))) {
+                            cell = try E.cast(cell, from, to, enum_typmod, session);
                         } else {
                             const text = try E.cast(cell, from, .text, -1, session);
-                            cell = try E.cast(text, .text, place.ty, enum_typmod, session);
+                            cell = try E.cast(text, .text, to, enum_typmod, session);
                         }
-                    } else if (cell != .null_value and from == .unknown and cell == .text and place.ty != .text) {
-                        cell = try E.cast(cell, .text, place.ty, enum_typmod, self.host.routineSession());
+                    } else if (cell != .null_value and from == .unknown and cell == .text and to != .text) {
+                        cell = try E.cast(cell, .text, to, enum_typmod, self.host.routineSession());
                     }
-                    try self.store(place, cell, false);
+                    return cell;
+                }
+
+                /// A RETURN / RETURN NEXT value of the function's result
+                /// column: exec_cast_value to the result type (I/O coercion
+                /// where no assignment cast exists), then the column's
+                /// domain. A composite result binds against its type.
+                fn resultValue(self: *Self, span: Span) Error!V.Cell {
+                    const column = &self.return_column;
+                    const to = types.typeOfData(column.data_type);
+                    if (to == .record or types.recordArray(to)) {
+                        const value = try self.evaluate(span, .run, column);
+                        return D.store(column, value, self.host.routineSession());
+                    }
+                    self.noteExpression(span, false);
+                    var from: types.Type = .unknown;
+                    const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
+                    return D.store(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
@@ -3649,8 +3797,7 @@ pub fn Routines(comptime config: types.Config) type {
                         _ = try self.evaluate(span, mode, null);
                         return .normal;
                     }
-                    const value = try self.evaluate(span, .run, &self.return_column);
-                    self.result = try D.store(&self.return_column, value, self.host.routineSession());
+                    self.result = try self.resultValue(span);
                     self.returned = true;
                     return .returned;
                 }
@@ -3706,8 +3853,7 @@ pub fn Routines(comptime config: types.Config) type {
                             _ = try self.evaluate(span, mode, null);
                             return .normal;
                         }
-                        const value = try self.evaluate(span, .run, &self.return_column);
-                        row[0] = try D.store(&self.return_column, value, self.host.routineSession());
+                        row[0] = try self.resultValue(span);
                     }
                     const sink = self.rows orelse return error.UnsupportedStatement;
                     try sink.call(sink.ptr, &row);
@@ -3995,11 +4141,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (mode != .run) return .normal;
                     // plpgsql.check_asserts = off skips the test (B11 wave 6).
                     if (!self.host.routineCheckAsserts()) return .normal;
-                    const column: V.Column = .{ .data_type = .boolean };
-                    const value = try self.evaluate(condition, .run, &column);
                     // NULL or false: assert_failure (P0004), with the message
                     // (its text) or PostgreSQL's "assertion failed".
-                    if (value == .boolean and value.boolean) return .normal;
+                    if (try self.boolean(condition, .run)) return .normal;
                     return self.assertFailed(message);
                 }
 

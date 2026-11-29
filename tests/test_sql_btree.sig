@@ -181,7 +181,9 @@ fn accessMethods() !void {
     try rejects(&with, "CREATE INDEX am_m ON am USING hash (a, b)", error.UnsupportedStatement);
     try rejects(&with, "CREATE INDEX am_d ON am USING hash (a DESC)", error.UnsupportedStatement);
     try rejects(&with, "CREATE INDEX am_n ON am USING hash (a NULLS FIRST)", error.UnsupportedStatement);
-    try rejects(&with, "CREATE INDEX am_g ON am USING gist (a)", error.UnsupportedStatement);
+    // No default gist operator class for integer without btree_gist
+    // (B11 wave 7: gist definitions exist, catalog-only).
+    try rejects(&with, "CREATE INDEX am_g ON am USING gist (a)", error.UndefinedObject);
     try rejects(&with, "CREATE INDEX am_f ON am USING foo (a)", error.UndefinedObject);
     try primary("CREATE INDEX am_h ON am USING hash (a)");
     try primary("CREATE INDEX am_b ON am (a)");
@@ -192,7 +194,7 @@ fn accessMethods() !void {
         "am_h|CREATE INDEX am_h ON public.am USING hash (a);" ++
         "am_pkey|CREATE UNIQUE INDEX am_pkey ON public.am USING btree (id)");
     try expect(&with, "SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'am%' ORDER BY 1", "am|heap;am_b|btree;am_e|btree;am_h|hash;am_pkey|btree");
-    try expect(&with, "SELECT oid, amname, amhandler, amtype FROM pg_am WHERE amtype = 'i' ORDER BY oid", "403|btree|bthandler|i;405|hash|hashhandler|i");
+    try expect(&with, "SELECT oid, amname, amhandler, amtype FROM pg_am WHERE amtype = 'i' ORDER BY oid", "403|btree|bthandler|i;405|hash|hashhandler|i;783|gist|gisthandler|i;2742|gin|ginhandler|i;3580|brin|brinhandler|i;4000|spgist|spghandler|i");
     try replicated(listing);
     try replicated("SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'am%' ORDER BY 1");
     try both("INSERT INTO am VALUES (1, 5, 1, 'x'), (2, 5, 2, 'y'), (3, NULL, 3, NULL), (4, 7, NULL, 'z')");

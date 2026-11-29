@@ -345,6 +345,9 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                     }
                     if (at == input.len or input[at] != ']') return error.InvalidTextRepresentation;
                     at += 1;
+                    // ReadArrayDimensions: an upper bound of INT_MAX is 54000
+                    // (cf. ArrayCheckBounds; B12 wave 7, RB-32).
+                    if (upper == 2147483647) return error.ProgramLimitExceeded;
                     if (upper < lower) return error.ArraySubscriptError;
                     lbounds[explicit] = @intCast(lower);
                     uppers[explicit] = upper;

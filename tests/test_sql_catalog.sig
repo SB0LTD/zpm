@@ -76,13 +76,32 @@ fn rejects(source: []const u8, wanted: anyerror) !void {
     }
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message, at the
+/// statement position (`position`: byte offset + 1; 0 for none).
+fn failsAt(source: []const u8, wanted: anyerror, message: []const u8, position: u32) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        if (err != wanted) std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse {
+            std.debug.print("{s}: no message, wanted {s}\n", .{ source, message });
+            return check(false);
+        };
+        const text = report.text(.message);
+        if (!std.mem.eql(u8, text, message) or report.position != position)
+            std.debug.print("{s}\n  got  {s} @{d}\n  want {s} @{d}\n", .{ source, text, report.position, message, position });
+        try check(std.mem.eql(u8, text, message));
+        try check(report.position == position);
+    }
+}
+
 const public_tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name";
 const public_classes = "SELECT relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY relname";
 
 fn types() !void {
     try expect("SELECT oid, typname FROM pg_catalog.pg_type WHERE typname = 'int4'", "23|int4");
     // record and _record are pseudo-types since B11 wave 5 (composite lane).
-    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "140|11|11");
+    try expect("SELECT COUNT(*), MIN(typnamespace), MAX(typnamespace) FROM pg_type", "142|11|11");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (1033,1034) ORDER BY oid", "1033|aclitem|16|1034|0;1034|_aclitem|-1|0|1033");
     try expect("SELECT oid, typname, typlen, typarray, typelem FROM pg_type WHERE oid IN (18,1002) ORDER BY oid", "18|char|1|1002|0;1002|_char|-1|0|18");
     try expect("SELECT typname, typlen, typcategory, typarray, typinput FROM pg_type WHERE oid IN (4072, 4073) ORDER BY oid", "jsonpath|-1|U|4073|jsonpath_in;_jsonpath|-1|A|0|array_in");
@@ -440,8 +459,8 @@ fn relationMetadata() !void {
     try run("CREATE INDEX t_amount ON t (amount)");
     try run("CREATE VIEW v AS SELECT id FROM t");
     try expect("SELECT 't'::pg_catalog.regclass::pg_catalog.text", "t");
-    try expect("SELECT oid, amname, amhandler, amtype FROM pg_catalog.pg_am ORDER BY oid", "2|heap|heap_tableam_handler|t;403|btree|bthandler|i;405|hash|hashhandler|i");
-    try expect("SELECT amhandler::oid,pg_typeof(amhandler)::text FROM pg_catalog.pg_am ORDER BY oid", "3|regproc;330|regproc;331|regproc");
+    try expect("SELECT oid, amname, amhandler, amtype FROM pg_catalog.pg_am ORDER BY oid", "2|heap|heap_tableam_handler|t;403|btree|bthandler|i;405|hash|hashhandler|i;783|gist|gisthandler|i;2742|gin|ginhandler|i;3580|brin|brinhandler|i;4000|spgist|spghandler|i");
+    try expect("SELECT amhandler::oid,pg_typeof(amhandler)::text FROM pg_catalog.pg_am ORDER BY oid", "3|regproc;330|regproc;331|regproc;332|regproc;333|regproc;335|regproc;334|regproc");
     try expect("SELECT to_regproc('pg_catalog.bthandler')::oid, '-'::regproc::text, (NULL::regproc)::oid, to_regproc('nonexistent')::oid",
         "330|-|NULL|NULL");
     try rejects("SELECT 'nonexistent'::regproc", error.UndefinedFunction);
@@ -460,6 +479,60 @@ fn relationMetadata() !void {
     try expect(security, "f|f");
     try run("ALTER TABLE t ENABLE ROW LEVEL SECURITY");
     try expect(security, "t|f");
+}
+
+/// regprocin / to_regproc as PostgreSQL 18.7 reads their texts (B12 wave
+/// 7; every expectation checked against native 18.7): parseDashOrOid's
+/// OIDs (oidin's octal, wrap-around and errors), stringToQualifiedNameList's
+/// name syntax, DeconstructQualifiedName's 42601 / 0A000 (raised by
+/// to_regproc as well), regprocin's 42883 / 42725 messages with the
+/// literal's position, and regprocedure over access method handlers. A
+/// table's reltype names its row type (pg_dump's relation discovery).
+fn regprocInput() !void {
+    db = .{};
+    try run("CREATE TABLE t(id INT PRIMARY KEY)");
+    try expect("SELECT reltype::regtype::text, reltype <> 0 FROM pg_class WHERE relname = 't'", "t|t");
+    try expect("SELECT typtype, typrelid = 't'::regclass, typarray::regtype::text FROM pg_type WHERE oid = (SELECT reltype FROM pg_class WHERE relname = 't')", "c|t|t[]");
+    try expect("SELECT relname, reltype = 0 FROM pg_class WHERE relname IN ('t', 't_pkey') ORDER BY relname", "t|f;t_pkey|t");
+    try expect("SELECT '0512'::regproc::text, '03'::regproc::text, '-'::regproc::oid, '0'::regproc::oid, '000'::regproc::oid",
+        "bthandler|heap_tableam_handler|0|0|0");
+    try expect("SELECT '18446744073709551615'::regproc::oid, '18446744071562067968'::regproc::oid", "4294967295|2147483648");
+    try expect("SELECT to_regproc('4294967296'), to_regproc('09'), to_regproc(''), to_regproc('\"x'), to_regproc('a.'), to_regproc('bt handler')",
+        "NULL|NULL|NULL|NULL|NULL|NULL");
+    try failsAt("SELECT '4294967296'::regproc", error.NumericValueOutOfRange, "value \"4294967296\" is out of range for type oid", 8);
+    try failsAt("SELECT '09'::regproc", error.InvalidTextRepresentation, "invalid input syntax for type oid: \"09\"", 8);
+    try failsAt("SELECT ''::regproc", error.InvalidName, "invalid name syntax", 8);
+    try failsAt("SELECT '.bthandler'::regproc", error.InvalidName, "invalid name syntax", 8);
+    try failsAt("SELECT 'pg_catalog.bthandler.'::regproc", error.InvalidName, "invalid name syntax", 8);
+    try failsAt("SELECT 'bt handler'::regproc", error.InvalidName, "invalid name syntax", 8);
+    try failsAt("SELECT '\"unterminated'::regproc", error.InvalidName, "invalid name syntax", 8);
+    try expect("SELECT to_regproc(' PG_CATALOG . \"bthandler\" ')::oid, to_regproc(chr(11) || 'bthandler' || chr(12))::oid, 'PG_CATALOG.HEAP_TABLEAM_HANDLER'::regproc::text",
+        "330|330|heap_tableam_handler");
+    try failsAt("SELECT '\"BTHANDLER\"'::regproc", error.UndefinedFunction, "function \"\"BTHANDLER\"\" does not exist", 8);
+    try failsAt("SELECT ' 330'::regproc", error.UndefinedFunction, "function \" 330\" does not exist", 8);
+    try failsAt("SELECT '\"\"'::regproc", error.UndefinedFunction, "function \"\"\"\" does not exist", 8);
+    try failsAt("SELECT 'nosuchschema.f'::regproc", error.UndefinedFunction, "function \"nosuchschema.f\" does not exist", 8);
+    try failsAt("SELECT 'A.B.C.D'::regproc", error.Syntax, "improper qualified name (too many dotted names): a.b.c.d", 8);
+    try failsAt("SELECT to_regproc('\"A\".b.c.d.e')", error.Syntax, "improper qualified name (too many dotted names): A.b.c.d.e", 0);
+    try failsAt("SELECT 'x.pg_catalog.bthandler'::regproc", error.UnsupportedStatement, "cross-database references are not implemented: x.pg_catalog.bthandler", 8);
+    try failsAt("SELECT to_regproc('x.pg_catalog.bthandler')", error.UnsupportedStatement, "cross-database references are not implemented: x.pg_catalog.bthandler", 0);
+    try expect("SELECT 'postgres.pg_catalog.bthandler'::regproc::text, to_regproc('\"postgres\".pg_catalog.bthandler')::oid", "bthandler|330");
+    try failsAt("SELECT 'postgres.nosuch.bthandler'::regproc", error.UndefinedFunction, "function \"postgres.nosuch.bthandler\" does not exist", 8);
+    try run("CREATE FUNCTION bthandler(integer) RETURNS integer LANGUAGE SQL AS 'SELECT 0'");
+    try expect("SELECT to_regproc('bthandler'), 330::regproc::text, 'public.bthandler'::regproc::text, 'pg_catalog.bthandler'::regproc::oid",
+        "NULL|pg_catalog.bthandler|public.bthandler|330");
+    try failsAt("SELECT 'bthandler'::regproc", error.AmbiguousFunction, "more than one function named \"bthandler\"", 8);
+    try run("CREATE FUNCTION access_probe(integer) RETURNS integer LANGUAGE SQL AS 'SELECT 1'");
+    try run("CREATE FUNCTION access_probe(text) RETURNS integer LANGUAGE SQL AS 'SELECT 2'");
+    try failsAt("SELECT 'public.access_probe'::regproc", error.AmbiguousFunction, "more than one function named \"public.access_probe\"", 8);
+    try expect("SELECT to_regproc('access_probe'), to_regproc('public.access_probe')", "NULL|NULL");
+    // regprocedure: handlers take internal; parseDashOrOid reads its OIDs.
+    try expect("SELECT 330::regprocedure::text, 3::regprocedure::text, 331::regprocedure::text, '0512'::regprocedure::text",
+        "bthandler(internal)|heap_tableam_handler(internal)|hashhandler(internal)|bthandler(internal)");
+    try expect("SELECT 'bthandler(internal)'::regprocedure::oid, to_regprocedure('heap_tableam_handler(INTERNAL)')::oid, to_regprocedure('pg_catalog.hashhandler(pg_catalog.internal)')::oid, 'public.bthandler'::regproc::regprocedure::text",
+        "330|3|331|bthandler(integer)");
+    try expect("SELECT to_regprocedure('heap_tableam_handler(\"INTERNAL\")'), to_regprocedure('4294967296'), to_regprocedure('09')", "NULL|NULL|NULL");
+    try rejects("SELECT '4294967296'::regprocedure", error.NumericValueOutOfRange);
 }
 
 fn collationMetadata() !void {
@@ -507,6 +580,7 @@ pub fn main(init: std.process.Init) !void {
     try replay();
     try characterMetadata();
     try relationMetadata();
+    try regprocInput();
     try collationMetadata();
     var buffer: [160]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-catalog\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });

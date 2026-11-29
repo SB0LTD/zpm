@@ -189,6 +189,12 @@ EXCEPTION texts keep failing with 54000, as before).
   objects (the engine does not track them), TRUNCATE of a referenced table.
 - Messages of COPY rows (CONTEXT `COPY t, line n`), of the large-object,
   XML, JSON path, text-search and geometry functions, and other errors not
-  listed above: they keep their fixed text or the engine error name.
+  listed above: they keep their fixed text or the default text below.
 - MySQL and TDS texts: those sessions keep their codes and receive no
   PostgreSQL notices.
+
+An engine error that reaches the codec undescribed is never shown by its
+engine name (B12 wave 7, `defaultMessage` in postgres.sig): it carries
+PostgreSQL's generic text for its condition, and a program limit (54000,
+54001, 53200) names the server capacity (Config field) it hit, for
+example `value is too long for this server (capacity "text_bytes")`.

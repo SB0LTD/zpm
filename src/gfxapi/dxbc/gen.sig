@@ -1505,6 +1505,13 @@ const Gen = struct {
         return g.res_dim[tn];
     }
 
+    /// A typed UAV's dimension, as dimOf's (2D when undeclared).
+    fn uavDimOf(g: *Gen, o: *const dxbc.Operand) u8 {
+        const n = o.index[0].imm;
+        if (n >= MAX_UAVS or g.uav_dim[n] == 0) return 3;
+        return g.uav_dim[n];
+    }
+
     fn kindOf(g: *Gen, t: *const dxbc.Operand) texture.Kind {
         const tn = t.index[0].imm;
         return if (tn < g.res_kind.len) g.res_kind[tn] else .float;
@@ -1650,12 +1657,16 @@ const Gen = struct {
         const k = g.k;
         const d = &i.operands[0];
         const res = &i.operands[2];
-        const slot = g.slotOf(res, null) orelse return;
-        const lod = g.isrc(&i.operands[1], 0, .u32);
+        // (a typed UAV's (GetDimensions of a RWTexture): its view's one
+        // level, the level operand 0; Final Fantasy XIV's compute passes
+        // size their work so, and were not run)
+        const uav = res.reg == .unordered_access_view;
+        const slot = (if (uav) g.uavSlot(res) else g.slotOf(res, null)) orelse return;
+        const lod = if (uav) u(0) else g.isrc(&i.operands[1], 0, .u32);
         const sz = texture.size(k, slot, lod);
         // (x width; y height, a 1D array's layers; z a 2D array's layers,
         // a 3D texture's depth; w the levels)
-        const dim = g.dimOf(res);
+        const dim = if (uav) g.uavDimOf(res) else g.dimOf(res);
         var raw: [4]Arg = .{ sz[0], sz[1], u(0), texture.levelCount(k, slot) };
         switch (dim) {
             2 => raw[1] = u(0),

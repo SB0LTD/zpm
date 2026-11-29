@@ -578,10 +578,31 @@ pub fn Catalog(comptime config: types.Config) type {
             triggers: [config.triggers]Trigger = @splat(.{}),
             rules: [config.rules]Rule = @splat(.{}),
             casts: [config.casts]Cast = @splat(.{}),
+            /// One past the highest slot of each pool a version has occupied
+            /// (B12 wave 7, per-statement cost): every live slot lies below
+            /// it, so lookups and the per-statement checks scan the slots in
+            /// use instead of the configured capacity (a slot is kilobytes;
+            /// 255 of them per statement were a measured cost). occupy()
+            /// raises it before a slot takes a version; reclaim() lowers it
+            /// past freed trailing slots.
+            routines_end: usize = 0,
+            triggers_end: usize = 0,
+            rules_end: usize = 0,
+            casts_end: usize = 0,
+
+            /// Slot `index` of `class` is about to hold a version.
+            pub fn occupy(self: *Set, class: Class, index: usize) void {
+                switch (class) {
+                    .routine => self.routines_end = @max(self.routines_end, index + 1),
+                    .trigger => self.triggers_end = @max(self.triggers_end, index + 1),
+                    .rule => self.rules_end = @max(self.rules_end, index + 1),
+                    .cast => self.casts_end = @max(self.casts_end, index + 1),
+                }
+            }
 
             /// The visible cast from type `source` to type `target`.
             pub fn findCast(self: *const Set, source: u32, target: u32, snap: storage.Snapshot) ?usize {
-                for (&self.casts, 0..) |*item, index| {
+                for (self.casts[0..self.casts_end], 0..) |*item, index| {
                     if (item.live and item.stamp.visible(snap) and item.source == source and item.target == target) return index;
                 }
                 return null;
@@ -589,7 +610,7 @@ pub fn Catalog(comptime config: types.Config) type {
 
             /// Another transaction's uncommitted version of that cast.
             pub fn castWriter(self: *const Set, source: u32, target: u32, snap: storage.Snapshot) ?u16 {
-                for (&self.casts) |*item| {
+                for (self.casts[0..self.casts_end]) |*item| {
                     if (!item.live or item.source != source or item.target != target) continue;
                     if (item.stamp.creatorOther(snap)) |other| return other;
                     if (item.stamp.deleterOther(snap)) |other| return other;
@@ -604,7 +625,7 @@ pub fn Catalog(comptime config: types.Config) type {
 
             /// The visible routine with this name and exact argument types.
             pub fn findRoutine(self: *const Set, namespace: u32, name: []const u8, args: []const u32, snap: storage.Snapshot) ?usize {
-                for (&self.routines, 0..) |*item, index| {
+                for (self.routines[0..self.routines_end], 0..) |*item, index| {
                     if (!item.live or item.namespace != namespace or !item.stamp.visible(snap)) continue;
                     if (!types.same(item.name.slice(), name) or !sameArgs(item.args(), args)) continue;
                     return index;
@@ -615,7 +636,7 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Another live transaction creating or dropping a routine with
             /// this signature (CREATE waits for it, as for a unique key).
             pub fn routineWriter(self: *const Set, namespace: u32, name: []const u8, args: []const u32, snap: storage.Snapshot) ?u16 {
-                for (&self.routines) |*item| {
+                for (self.routines[0..self.routines_end]) |*item| {
                     if (!item.live or item.namespace != namespace or !types.same(item.name.slice(), name) or !sameArgs(item.args(), args)) continue;
                     if (item.stamp.creatorOther(snap)) |other| if (item.stamp.xmax.epoch == 0) return other;
                     if (item.stamp.created(snap)) if (item.stamp.deleterOther(snap)) |other| return other;
@@ -624,7 +645,7 @@ pub fn Catalog(comptime config: types.Config) type {
             }
 
             pub fn routineByOid(self: *const Set, oid: u32, snap: storage.Snapshot) ?usize {
-                for (&self.routines, 0..) |*item, index| {
+                for (self.routines[0..self.routines_end], 0..) |*item, index| {
                     if (item.live and item.oid == oid and item.stamp.visible(snap)) return index;
                 }
                 return null;
@@ -634,7 +655,7 @@ pub fn Catalog(comptime config: types.Config) type {
             /// triggers of the same kind alphabetically).
             pub fn tableTriggers(self: *const Set, table_oid: u32, snap: storage.Snapshot, out: *[config.triggers]u8) usize {
                 var count: usize = 0;
-                for (&self.triggers, 0..) |*item, index| {
+                for (self.triggers[0..self.triggers_end], 0..) |*item, index| {
                     if (!item.live or item.table_oid != table_oid or !item.stamp.visible(snap)) continue;
                     var at = count;
                     while (at > 0 and types.bytesOrder(self.triggers[out[at - 1]].name.slice(), item.name.slice()) > 0) : (at -= 1) out[at] = out[at - 1];
@@ -645,14 +666,14 @@ pub fn Catalog(comptime config: types.Config) type {
             }
 
             pub fn findTrigger(self: *const Set, table_oid: u32, name: []const u8, snap: storage.Snapshot) ?usize {
-                for (&self.triggers, 0..) |*item, index| {
+                for (self.triggers[0..self.triggers_end], 0..) |*item, index| {
                     if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and types.same(item.name.slice(), name)) return index;
                 }
                 return null;
             }
 
             pub fn triggerWriter(self: *const Set, table_oid: u32, name: []const u8, snap: storage.Snapshot) ?u16 {
-                for (&self.triggers) |*item| {
+                for (self.triggers[0..self.triggers_end]) |*item| {
                     if (!item.live or item.table_oid != table_oid or !types.same(item.name.slice(), name)) continue;
                     if (item.stamp.creatorOther(snap)) |other| if (item.stamp.xmax.epoch == 0) return other;
                     if (item.stamp.created(snap)) if (item.stamp.deleterOther(snap)) |other| return other;
@@ -661,14 +682,14 @@ pub fn Catalog(comptime config: types.Config) type {
             }
 
             pub fn findRule(self: *const Set, table_oid: u32, name: []const u8, snap: storage.Snapshot) ?usize {
-                for (&self.rules, 0..) |*item, index| {
+                for (self.rules[0..self.rules_end], 0..) |*item, index| {
                     if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and types.same(item.name.slice(), name)) return index;
                 }
                 return null;
             }
 
             pub fn ruleWriter(self: *const Set, table_oid: u32, name: []const u8, snap: storage.Snapshot) ?u16 {
-                for (&self.rules) |*item| {
+                for (self.rules[0..self.rules_end]) |*item| {
                     if (!item.live or item.table_oid != table_oid or !types.same(item.name.slice(), name)) continue;
                     if (item.stamp.creatorOther(snap)) |other| if (item.stamp.xmax.epoch == 0) return other;
                     if (item.stamp.created(snap)) if (item.stamp.deleterOther(snap)) |other| return other;
@@ -679,7 +700,7 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Visible rules of a table for one event, in name order.
             pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, out: *[config.rules]u8) usize {
                 var count: usize = 0;
-                for (&self.rules, 0..) |*item, index| {
+                for (self.rules[0..self.rules_end], 0..) |*item, index| {
                     if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap)) continue;
                     var at = count;
                     while (at > 0 and types.bytesOrder(self.rules[out[at - 1]].name.slice(), item.name.slice()) > 0) : (at -= 1) out[at] = out[at - 1];
@@ -722,12 +743,15 @@ pub fn Catalog(comptime config: types.Config) type {
             pub fn reclaim(self: *Set, horizon: u64) bool {
                 var freed = false;
                 inline for (.{ "routines", "triggers", "rules", "casts" }) |field| {
-                    for (&@field(self, field)) |*item| {
+                    const end = &@field(self, field ++ "_end");
+                    const items = @field(self, field)[0..end.*];
+                    for (items) |*item| {
                         if (item.live and item.stamp.xmax.epoch != 0 and item.stamp.xmax_csn != 0 and item.stamp.xmax_csn <= horizon) {
                             item.live = false;
                             freed = true;
                         }
                     }
+                    while (end.* != 0 and !items[end.* - 1].live) end.* -= 1;
                 }
                 return freed;
             }
@@ -736,7 +760,7 @@ pub fn Catalog(comptime config: types.Config) type {
             pub fn pending(self: *const Set) usize {
                 var count: usize = 0;
                 inline for (.{ "routines", "triggers", "rules", "casts" }) |field| {
-                    for (&@field(self, field)) |*item| {
+                    for (@field(self, field)[0..@field(self, field ++ "_end")]) |*item| {
                         if (!item.live) continue;
                         if (item.stamp.xmin_csn == 0) count += 1;
                         if (item.stamp.xmax.epoch != 0 and item.stamp.xmax_csn == 0) count += 1;
@@ -1534,25 +1558,25 @@ pub fn Catalog(comptime config: types.Config) type {
         pub fn beginOverlay(overlay: *Overlay, set: *const Set) void {
             overlay.* = .{};
             var at: usize = 0;
-            for (&set.routines) |*item| {
+            for (set.routines[0..set.routines_end]) |*item| {
                 if (!item.live or !item.stamp.committedLive()) continue;
                 overlay.objects[at] = .{ .live = true, .class = .routine, .oid = item.oid, .namespace = item.namespace, .owner = item.owner, .acl = item.acl, .kind = item.kind, .return_oid = item.return_oid, .name = item.name, .arg_count = item.arg_count, .arg_oids = item.arg_oids };
                 overlay.counts[0] += 1;
                 at += 1;
             }
-            for (&set.triggers) |*item| {
+            for (set.triggers[0..set.triggers_end]) |*item| {
                 if (!item.live or !item.stamp.committedLive()) continue;
                 overlay.objects[at] = .{ .live = true, .class = .trigger, .oid = item.oid, .table_oid = item.table_oid, .function_oid = item.function_oid, .name = item.name };
                 overlay.counts[1] += 1;
                 at += 1;
             }
-            for (&set.rules) |*item| {
+            for (set.rules[0..set.rules_end]) |*item| {
                 if (!item.live or !item.stamp.committedLive()) continue;
                 overlay.objects[at] = .{ .live = true, .class = .rule, .oid = item.oid, .table_oid = item.table_oid, .name = item.name };
                 overlay.counts[2] += 1;
                 at += 1;
             }
-            for (&set.casts) |*item| {
+            for (set.casts[0..set.casts_end]) |*item| {
                 if (!item.live or !item.stamp.committedLive()) continue;
                 overlay.objects[at] = castObject(item);
                 overlay.counts[3] += 1;

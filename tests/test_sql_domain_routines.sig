@@ -17,7 +17,7 @@ const pg = @import("postgres");
 
 const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 32, .name_bytes = 63, .text_bytes = 256, .nulls_first_ascending = false,
     .integer_bits = 32, .transactions = 4, .sequences = 8, .schemas = 8, .expr_nodes = 2048, .catalog_objects = 160, .object_text_bytes = 256,
-    .work_rows = 1024, .result_rows = 64, .routines = 96, .routine_variables = 32, .casts = 8 });
+    .work_rows = 4096, .result_rows = 64, .routines = 96, .routine_variables = 32, .casts = 8 });
 const Store = @import("db_store").Store(DB);
 const Session = pg.Session(Store.Connection);
 
@@ -59,7 +59,10 @@ fn render(target: *DB, result: *const DB.Result) ![]const u8 {
                 at += 1;
             }
             const cell = &result.rows[row].cells[column];
-            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, session, &cell_buffer);
+            // regclass / regprocedure and other OID columns print as names.
+            var nominal_buffer: [512]u8 = undefined;
+            const nominal = if (cell.* == .null_value) null else try result.formatNominalTextIn(column, cell, session, &nominal_buffer);
+            const text = if (cell.* == .null_value) "NULL" else if (nominal) |used| nominal_buffer[0..used] else try DB.Io.format(cell, false, session, &cell_buffer);
             @memcpy(text_buffer[at..][0..text.len], text);
             at += text.len;
         }
@@ -674,6 +677,280 @@ fn grants() !void {
     try sameState(&.{ routine_probe });
 }
 
+// ---- PL/pgSQL result conversion --------------------------------------------
+
+/// PL/pgSQL RETURN, RETURN NEXT, OUT parameters and conditions convert as
+/// exec_cast_value (native PostgreSQL 18.7): an assignment cast, else I/O
+/// conversion through text (the target's input function decides: 22P02,
+/// 22003, 22007); signatures keep no typmods, so results and parameters
+/// are neither rounded nor truncated.
+fn returns() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+    try run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    try run("CREATE FUNCTION ri(x text) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT ri('5'), ri(' 7 '), ri(NULL)", "5|7|NULL");
+    try rejects("SELECT ri('x')", error.InvalidTextRepresentation);
+    try rejects("SELECT ri('1.5')", error.InvalidTextRepresentation);
+    try rejects("SELECT ri('99999999999')", error.IntegerOverflow);
+    try run("CREATE FUNCTION rb(x boolean) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try rejects("SELECT rb(true)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rib(x int) RETURNS boolean LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rib(1), rib(0)", "t|f");
+    try rejects("SELECT rib(2)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rn(x numeric) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rn(1.5), rn(2.4)", "2|2");
+    try run("CREATE FUNCTION rs(x int) RETURNS smallint LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rs(5)", "5");
+    try rejects("SELECT rs(300000)", error.NumericValueOutOfRange);
+    try run("CREATE FUNCTION rbig(x text) RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rbig('9000000000')", "9000000000");
+    try run("CREATE FUNCTION rnum(x numeric) RETURNS numeric(10,2) LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rnum(1.234)", "1.234");
+    try run("CREATE FUNCTION rvc(x text) RETURNS varchar(3) LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rvc('abcdef')", "abcdef");
+    try run("CREATE FUNCTION rt(x int) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rt(42)", "42");
+    try run("CREATE FUNCTION rd(x int) RETURNS date LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try rejects("SELECT rd(1)", error.InvalidDatetimeFormat);
+    try run("CREATE FUNCTION rd2(x text) RETURNS date LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rd2('2024-02-03')", "2024-02-03");
+    try run("CREATE FUNCTION rts(x timestamptz) RETURNS date LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rts('2024-02-03 10:00+00')", "2024-02-03");
+    try run("CREATE FUNCTION re(x text) RETURNS mood LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT re('ok')", "ok");
+    try rejects("SELECT re('bad')", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION re2() RETURNS mood LANGUAGE plpgsql AS $$BEGIN RETURN 'ok'::text; END$$");
+    try expect("SELECT re2()", "ok");
+    try run("CREATE FUNCTION rdom(x text) RETURNS posint LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rdom('4')", "4");
+    try rejects("SELECT rdom('0')", error.CheckViolation);
+    try run("CREATE FUNCTION rarr(x text) RETURNS int[] LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rarr('{1,2}')", "{1,2}");
+    try run("CREATE FUNCTION rarr2(x int[]) RETURNS bigint[] LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rarr2(ARRAY[1,2])", "{1,2}");
+    try run("CREATE FUNCTION rarr3(x int[]) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try rejects("SELECT rarr3(ARRAY[1,2])", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rj(x text) RETURNS jsonb LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rj('{\"a\": 1}')", "{\"a\": 1}");
+    try run("CREATE FUNCTION rj2(x jsonb) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rj2('5')", "5");
+    try rejects("SELECT rj2('\"5\"')", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rf(x float8) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rf(2.5), rf(3.5)", "2|4");
+    try run("CREATE FUNCTION rlit() RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN '5'; END$$");
+    try expect("SELECT rlit()", "5");
+    try run("CREATE FUNCTION rlit2() RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN '5'::text; END$$");
+    try expect("SELECT rlit2()", "5");
+    try run("CREATE FUNCTION rrec() RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN ROW(1, 2); END$$");
+    try rejects("SELECT rrec()", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rbp(x text) RETURNS char(3) LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rbp('ab'), length(rbp('ab'))", "ab|2");
+    try expect("SELECT rbp('abcd')", "abcd");
+    try run("CREATE FUNCTION rint(x interval) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$");
+    try expect("SELECT rint('1 day 2 hours')", "1 day 02:00:00");
+    try run("CREATE FUNCTION rv() RETURNS void LANGUAGE plpgsql AS $$BEGIN RETURN; END$$");
+    try expect("SELECT rv()", "");
+    try run("CREATE FUNCTION rset(x text) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN NEXT x; RETURN NEXT '7'; RETURN NEXT 1.5; END$$");
+    try expect("SELECT * FROM rset('5')", "5;7;2");
+    try rejects("SELECT * FROM rset('x')", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rsetb(x boolean) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN NEXT x; END$$");
+    try rejects("SELECT * FROM rsetb(true)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rsete() RETURNS SETOF mood LANGUAGE plpgsql AS $$BEGIN RETURN NEXT 'ok'::text; END$$");
+    try expect("SELECT * FROM rsete()", "ok");
+    try run("CREATE FUNCTION rout(x text, OUT a int, OUT b mood) LANGUAGE plpgsql AS $$BEGIN a := x; b := x || ''; END$$");
+    try rejects("SELECT * FROM rout('5')", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rout2(x boolean, OUT a int) LANGUAGE plpgsql AS $$BEGIN a := x; END$$");
+    try rejects("SELECT rout2(true)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rout3(OUT a int, OUT b text) RETURNS SETOF record LANGUAGE plpgsql AS $$BEGIN a := '4'; b := 5; RETURN NEXT; END$$");
+    try expect("SELECT * FROM rout3()", "4|5");
+    try run("CREATE FUNCTION rif(x int) RETURNS text LANGUAGE plpgsql AS $$BEGIN IF x THEN RETURN 'yes'; END IF; RETURN 'no'; END$$");
+    try expect("SELECT rif(1), rif(0)", "yes|no");
+    try run("CREATE FUNCTION rif2(x text) RETURNS text LANGUAGE plpgsql AS $$BEGIN IF x THEN RETURN 'yes'; END IF; RETURN 'no'; END$$");
+    try expect("SELECT rif2('t'), rif2('off')", "yes|no");
+    try rejects("SELECT rif2('maybe')", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rwhile(x int) RETURNS int LANGUAGE plpgsql AS $$BEGIN WHILE x LOOP x := x - 1; END LOOP; RETURN x; END$$");
+    try rejects("SELECT rwhile(3)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION rassign(x boolean) RETURNS int LANGUAGE plpgsql AS $$DECLARE v int; BEGIN v := x; RETURN v; END$$");
+    try rejects("SELECT rassign(true)", error.InvalidTextRepresentation);
+    try run("CREATE FUNCTION tn(x numeric(10,2), y varchar(3)) RETURNS numeric(10,2) LANGUAGE SQL AS $$SELECT x$$");
+    try expect("SELECT tn(1.234, 'abcdef')", "1.234");
+    try expect("SELECT pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname = 'tn'", "x numeric, y character varying|numeric");
+    try run("CREATE FUNCTION tv(y varchar(3)) RETURNS varchar(3) LANGUAGE SQL AS $$SELECT y$$");
+    try expect("SELECT tv('abcdef')", "abcdef");
+    try run("CREATE FUNCTION tp(y varchar(3)) RETURNS text LANGUAGE plpgsql AS $$BEGIN y := y || 'zzzz'; RETURN y; END$$");
+    try expect("SELECT tp('abcdef')", "abcdefzzzz");
+    try run("CREATE FUNCTION tq(OUT y varchar(3)) LANGUAGE plpgsql AS $$BEGIN y := 'abcdef'; END$$");
+    try expect("SELECT tq()", "abcdef");
+    try run("CREATE FUNCTION tr() RETURNS SETOF numeric(4,1) LANGUAGE plpgsql AS $$BEGIN RETURN NEXT 1.234; END$$");
+    try expect("SELECT * FROM tr()", "1.234");
+    try run("CREATE FUNCTION ts() RETURNS TABLE(a varchar(2)) LANGUAGE plpgsql AS $$BEGIN a := 'abcd'; RETURN NEXT; END$$");
+    try expect("SELECT * FROM ts()", "abcd");
+    try sameState(&.{ routine_probe });
+}
+
+// ---- CALL targets ----------------------------------------------------------
+
+/// CALL in PL/pgSQL (native PostgreSQL 18.7): an OUT / INOUT argument must
+/// be a variable (in any parentheses) of exactly the parameter's type, or
+/// it is 42601 (make_callstmt_target); a CONSTANT one is 22005. Plain SQL
+/// CALL converts its arguments; VARIADIC elements expand.
+fn callTargets() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+    try run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    try run("CREATE PROCEDURE pd(INOUT y posint) LANGUAGE plpgsql AS $$BEGIN y := y + 1; END$$");
+    try run("CREATE PROCEDURE pi(INOUT y int) LANGUAGE plpgsql AS $$BEGIN y := y + 1; END$$");
+    try run("CREATE PROCEDURE pt(INOUT y text) LANGUAGE plpgsql AS $$BEGIN y := y || '!'; END$$");
+    try run("CREATE PROCEDURE pm(INOUT y mood) LANGUAGE plpgsql AS $$BEGIN y := 'happy'; END$$");
+    try run("CREATE PROCEDURE po(x int, OUT y posint) LANGUAGE plpgsql AS $$BEGIN y := x; END$$");
+    try run("CREATE PROCEDURE pn(x int, INOUT posint) LANGUAGE plpgsql AS $$BEGIN NULL; END$$");
+    try run("CREATE PROCEDURE pin(INOUT a int, INOUT b posint) LANGUAGE plpgsql AS $$BEGIN a := a + 1; b := b + 1; END$$");
+    try rejects("DO $$DECLARE v int := 5; BEGIN CALL pd(v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try run("DO $$DECLARE v posint := 5; BEGIN CALL pd(v); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v posint := 5; BEGIN CALL pi(v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try rejects("DO $$DECLARE v smallint := 5; BEGIN CALL pi(v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try rejects("DO $$DECLARE v bigint := 5; BEGIN CALL pi(v); RAISE NOTICE '%', v; END$$", error.UndefinedFunction);
+    try run("DO $$DECLARE v int := 5; BEGIN CALL pi(v); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v varchar := 'a'; BEGIN CALL pt(v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try rejects("DO $$DECLARE v varchar(3) := 'a'; BEGIN CALL pt(v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try run("DO $$DECLARE v text := 'a'; BEGIN CALL pt(v); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v text := 'ok'; BEGIN CALL pm(v); RAISE NOTICE '%', v; END$$", error.UndefinedFunction);
+    try run("DO $$DECLARE v mood := 'ok'; BEGIN CALL pm(v); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v int; BEGIN CALL po(3, v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try run("DO $$DECLARE v posint; BEGIN CALL po(3, v); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v int := 1; BEGIN CALL pn(1, v); RAISE NOTICE '%', v; END$$", error.Syntax);
+    try rejects("DO $$DECLARE a int := 1; b int := 2; BEGIN CALL pin(a, b); RAISE NOTICE '% %', a, b; END$$", error.Syntax);
+    try run("DO $$DECLARE a int := 1; b posint := 2; BEGIN CALL pin(b => b, a => a); RAISE NOTICE '% %', a, b; END$$");
+    try rejects("DO $$DECLARE a int := 1; b int := 2; BEGIN CALL pin(b => b, a => a); RAISE NOTICE '% %', a, b; END$$", error.Syntax);
+    try rejects("DO $$BEGIN CALL pd(5); END$$", error.Syntax);
+    try rejects("DO $$DECLARE v int := 5; BEGIN CALL pd(v + 1); END$$", error.Syntax);
+    try rejects("DO $$DECLARE v int := 5; BEGIN CALL pd((v)); END$$", error.Syntax);
+    try run("DO $$DECLARE v int := 5; BEGIN CALL pi((v)); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$DECLARE v CONSTANT int := 5; BEGIN CALL pi(v); END$$", error.ErrorInAssignment);
+    try run("CREATE FUNCTION fcall() RETURNS int LANGUAGE plpgsql AS $$DECLARE v int := 5; BEGIN CALL pd(v); RETURN v; END$$");
+    try rejects("SELECT fcall()", error.Syntax);
+    try expect("CALL pd(1)", "2");
+    try rejects("CALL pd(0)", error.CheckViolation);
+    try expect("CALL pd('2')", "3");
+    try rejects("CALL pd(2::bigint)", error.UndefinedFunction);
+    try rejects("CALL pd(2.5)", error.UndefinedFunction);
+    try expect("CALL pd(NULL)", "NULL");
+    try expect("CALL pi(2::smallint)", "3");
+    try expect("CALL pi(2::posint)", "3");
+    try expect("CALL pm('ok')", "happy");
+    try rejects("CALL pm('ok'::text)", error.UndefinedFunction);
+    try expect("CALL po(3, NULL)", "3");
+    try expect("CALL po(3, 7)", "3");
+    try rejects("CALL po(0, NULL)", error.CheckViolation);
+    try expect("CALL pin(1, 2)", "2|3");
+    try expect("CALL pn(1, 4)", "4");
+    try run("DO $$DECLARE v int := 5; BEGIN CALL pi(((v))); RAISE NOTICE '%', v; END$$");
+    try rejects("DO $$BEGIN CALL po(1, NULL); END$$", error.Syntax);
+    try rejects("DO $$DECLARE v int := 1; BEGIN CALL pd(x => v); END$$", error.UndefinedFunction);
+    try rejects("DO $$DECLARE v int := 1; BEGIN CALL pd(y => v); END$$", error.Syntax);
+    try run("CREATE PROCEDURE pv(INOUT y int, VARIADIC z int[]) LANGUAGE plpgsql AS $$BEGIN y := y + 1; END$$");
+    try run("DO $$DECLARE v int := 1; BEGIN CALL pv(v, 1, 2); RAISE NOTICE '%', v; END$$");
+    try run("DO $$DECLARE v posint := 3; BEGIN CALL pd(v); IF v <> 4 THEN RAISE EXCEPTION 'got %', v; END IF; END$$");
+    try run("DO $$DECLARE v mood := 'sad'; BEGIN CALL pm(v); IF v <> 'happy' THEN RAISE EXCEPTION 'got %', v; END IF; END$$");
+    try expect("CALL pv(1, 1, 2)", "2");
+    try rejects("CALL pv(1)", error.UndefinedFunction);
+    try expect("CALL pv(1, VARIADIC ARRAY[5])", "2");
+    try run("CREATE PROCEDURE pve(INOUT n int, VARIADIC ms mood[]) LANGUAGE plpgsql AS $$BEGIN n := array_length(ms, 1); END$$");
+    try expect("CALL pve(0, 'ok', 'sad')", "2");
+    try rejects("CALL pve(0, 'ok', 'bad')", error.InvalidTextRepresentation);
+    try run("CREATE PROCEDURE pvd(INOUT n int, VARIADIC ps posint[]) LANGUAGE plpgsql AS $$BEGIN n := array_length(ps, 1); END$$");
+    try expect("CALL pvd(0, 1, 2, 3)", "3");
+    try rejects("CALL pvd(0, 1, 0)", error.CheckViolation);
+    try run("DO $$DECLARE v int := 0; BEGIN CALL pvd(v, 4, 5); IF v <> 2 THEN RAISE EXCEPTION 'got %', v; END IF; END$$");
+    try sameState(&.{ routine_probe });
+}
+
+// ---- regprocedure ----------------------------------------------------------
+
+/// regprocedure / regproc input and to_regprocedure (native PostgreSQL
+/// 18.7): signature texts name domains, enums, composite and row types and
+/// their arrays, schema-qualified or through the search path; 22P02, 42602,
+/// 42704, 3F000, 42883 and 42725 where native raises them, NULL from
+/// to_regprocedure; output is format_procedure's.
+fn regprocedure() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+    try run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    try run("CREATE TYPE pt AS (x int, y int)");
+    try run("CREATE TABLE tr (a int, b text)");
+    try run("CREATE SCHEMA s");
+    try run("CREATE DOMAIN s.sd AS text");
+    try run("CREATE FUNCTION f(x posint) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try run("CREATE FUNCTION f(x int) RETURNS int LANGUAGE SQL AS $$SELECT 2$$");
+    try run("CREATE FUNCTION g(m mood, p pt) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try run("CREATE FUNCTION h(r tr, ms mood[], ps posint[]) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try run("CREATE FUNCTION s.k(x s.sd) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try expect("SELECT 'f(posint)'::regprocedure, 'f(int)'::regprocedure, 'f(integer)'::regprocedure::oid = 'f(posint)'::regprocedure::oid", "f(posint)|f(integer)|f");
+    try expect("SELECT 'g(mood, pt)'::regprocedure, 'g(public.mood,public.pt)'::regprocedure", "g(mood,pt)|g(mood,pt)");
+    try expect("SELECT 'h(tr, mood[], posint[])'::regprocedure, 'h(tr,_mood,_posint)'::regprocedure", "h(tr,mood[],posint[])|h(tr,mood[],posint[])");
+    try expect("SELECT 's.k(s.sd)'::regprocedure", "s.k(s.sd)");
+    try rejects("SELECT 'k(s.sd)'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 's.k(sd)'::regprocedure", error.UndefinedObject);
+    try rejects("SELECT 'nosuch(pt[])'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'f(nosuch)'::regprocedure", error.UndefinedObject);
+    try rejects("SELECT 'f(text)'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'nosuch(int)'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'f(posint'::regprocedure", error.InvalidTextRepresentation);
+    try rejects("SELECT 'f'::regprocedure", error.InvalidTextRepresentation);
+    try rejects("SELECT 'f'::regproc", error.AmbiguousFunction);
+    try expect("SELECT 'g'::regproc, 'g'::regproc::regprocedure", "g|g(mood,pt)");
+    try expect("SELECT 's.k'::regproc", "s.k");
+    try rejects("SELECT 'nosuchfn'::regproc", error.UndefinedFunction);
+    try expect("SELECT to_regprocedure('f(posint)'), to_regprocedure('f(nosuch)'), to_regprocedure('nosuch(int)'), to_regprocedure('f(text)')", "f(posint)|NULL|NULL|NULL");
+    try expect("SELECT to_regproc('f'), to_regproc('g'), to_regproc('nosuch')", "NULL|g|NULL");
+    try expect("SELECT to_regprocedure('f(posint')", "NULL");
+    try expect("SELECT to_regprocedure('s.k(s.sd)'), to_regprocedure('x.k(s.sd)'), to_regprocedure('k(x.sd)')", "s.k(s.sd)|NULL|NULL");
+    try rejects("SELECT 'x.k(s.sd)'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'k(x.sd)'::regprocedure", error.UndefinedSchema);
+    try expect("SELECT 'f(posint)'::regprocedure::oid = (SELECT oid FROM pg_proc WHERE proname = 'f' AND proargtypes[0] = 'posint'::regtype)", "t");
+    try expect("SELECT oid::regprocedure FROM pg_proc WHERE proname IN ('f', 'g', 'h', 'u') ORDER BY 1::text", "f(posint);f(integer);g(mood,pt);h(tr,mood[],posint[])");
+    try expect("SELECT has_function_privilege('h(tr, mood[], posint[])', 'EXECUTE')", "t");
+    try expect("SELECT 'f( posint )'::regprocedure, 'F(POSINT)'::regprocedure", "f(posint)|f(posint)");
+    try expect("SELECT '\"f\"(\"posint\")'::regprocedure", "f(posint)");
+    try rejects("SELECT 'nosuch(_pt)'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'nosuch(tr[])'::regprocedure", error.UndefinedFunction);
+    try rejects("SELECT 'nosuch(zz[])'::regprocedure", error.UndefinedObject);
+    try expect("SELECT to_regprocedure('nosuch(pt[])'), to_regprocedure('f(posint, int)')", "NULL|NULL");
+    try expect("SELECT 'f(posint)'::regprocedure::regproc, 'f(posint)'::regprocedure::oid::regprocedure", "public.f|f(posint)");
+    try expect("SELECT 0::regprocedure, '-'::regprocedure, 99999::regprocedure", "-|-|99999");
+    try expect("SELECT 'int4pl(int, int)'::regprocedure, 'pg_catalog.int4pl(integer,integer)'::regprocedure", "int4pl(integer,integer)|int4pl(integer,integer)");
+    try expect("SELECT 'f(posint)'::regprocedure = 'f(posint)'::regprocedure::oid", "t");
+    try expect("SELECT pg_typeof('f(posint)'::regprocedure), pg_typeof(to_regprocedure('f(posint)'))", "regprocedure|regprocedure");
+    try rejects("SELECT 'f(posint)'::regprocedure::text, 'f(numeric(10,2))'::regprocedure", error.UndefinedFunction);
+    try sameState(&.{ routine_probe });
+}
+
+// ---- regprocedure and the search path --------------------------------------
+
+/// regproc / regprocedure output qualifies a routine the search path
+/// does not find first (native PostgreSQL 18.7).
+fn regprocedurePath() !void {
+    reset();
+    try run("CREATE DOMAIN posint AS INT CHECK (VALUE > 0)");
+    try run("CREATE SCHEMA s");
+    try run("CREATE FUNCTION f(x posint) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try run("CREATE FUNCTION s.f(x int) RETURNS int LANGUAGE SQL AS $$SELECT 1$$");
+    try rejects("SELECT 'f(posint)'::regproc", error.UndefinedFunction);
+    try expect("SELECT to_regproc('f(posint)')", "NULL");
+    try expect("SELECT 'f'::regproc, 's.f'::regproc, 's.f'::regproc::regprocedure", "f|s.f|s.f(integer)");
+    try expect("SELECT 's.f(int)'::regprocedure, 's.f(int)'::regprocedure::regproc", "s.f(integer)|s.f");
+    try sessionStatement("SET search_path = s, public");
+    try expect("SELECT 'f(posint)'::regprocedure, 'f(int)'::regprocedure, 'public.f(posint)'::regprocedure::regproc", "f(posint)|f(integer)|public.f");
+    try expect("SELECT 'f(public.posint)'::regprocedure", "f(posint)");
+    try sessionStatement("RESET search_path");
+    try rejects("SELECT 'nosuch(posint, posint)'::regprocedure", error.UndefinedFunction);
+    try expect("SELECT to_regprocedure(NULL), to_regprocedure(''), to_regprocedure('()')", "NULL|NULL|NULL");
+    try rejects("SELECT '()'::regprocedure", error.InvalidName);
+    try rejects("SELECT ''::regprocedure", error.InvalidTextRepresentation);
+    try sameState(&.{ routine_probe });
+}
+
 // ---- concurrent DDL on a domain or enum type ---------------------------------
 
 /// A statement in an open transaction.
@@ -932,6 +1209,50 @@ fn wireContracts() !void {
     try check(std.mem.indexOf(u8, try frame(enum_cascaded, 'N'), "Mdrop cascades to 2 other objects\x00Ddrop cascades to function fm(mood[])\ndrop cascades to function up(mood)\x00") != null);
 }
 
+/// Messages and RowDescription of the routine leftovers (native PostgreSQL
+/// 18.7): CALL targets (make_callstmt_target), regprocedure input errors
+/// and the regprocedure type on the wire.
+fn wireLeftovers() !void {
+    var connection: Store.Connection = .{ .store = &store, .id = 2 };
+    var wire_session: Session = .{};
+    const startup = "\x00\x00\x00\x15\x00\x03\x00\x00user\x00ramsql\x00\x00";
+    const initiated = try wire_session.handle(&connection, startup, &output);
+    try check(initiated.consumed == startup.len and wire_session.startup);
+    for ([_][]const u8{
+        "CREATE DOMAIN lp AS INT CHECK (VALUE > 0)",
+        "CREATE PROCEDURE lpd(INOUT y lp) LANGUAGE plpgsql AS $$BEGIN y := y + 1; END$$",
+        "CREATE PROCEDURE lpn(x int, INOUT lp) LANGUAGE plpgsql AS $$BEGIN NULL; END$$",
+        "CREATE PROCEDURE lpi(INOUT y int) LANGUAGE plpgsql AS $$BEGIN y := y + 1; END$$",
+        "CREATE FUNCTION lf(x lp) RETURNS int LANGUAGE SQL AS $$SELECT 1$$",
+    }) |command| _ = try frame(try wireQuery(&wire_session, &connection, command), 'C');
+    const named = try frame(try wireQuery(&wire_session, &connection, "DO $$DECLARE v int := 5; BEGIN CALL lpd(v); END$$"), 'E');
+    try check(std.mem.indexOf(u8, named, "C42601\x00Mprocedure parameter \"y\" is an output parameter but corresponding argument is not writable\x00") != null);
+    const positional = try frame(try wireQuery(&wire_session, &connection, "DO $$DECLARE v int := 1; BEGIN CALL lpn(1, v); END$$"), 'E');
+    try check(std.mem.indexOf(u8, positional, "C42601\x00Mprocedure parameter 2 is an output parameter but corresponding argument is not writable\x00") != null);
+    const constant = try frame(try wireQuery(&wire_session, &connection, "DO $$DECLARE v CONSTANT int := 5; BEGIN CALL lpi(v); END$$"), 'E');
+    try check(std.mem.indexOf(u8, constant, "C22005\x00Mvariable \"v\" is declared CONSTANT\x00") != null);
+    const selected = try wireQuery(&wire_session, &connection, "SELECT 'lf(lp)'::regprocedure, to_regprocedure('lf(lp)'), 'lf'::regproc");
+    const description = try frame(selected, 'T');
+    try check(std.mem.eql(i64, &(try field(description, 0)), &.{ 2202, 4, -1 }));
+    try check(std.mem.eql(i64, &(try field(description, 1)), &.{ 2202, 4, -1 }));
+    try check(std.mem.eql(i64, &(try field(description, 2)), &.{ 24, 4, -1 }));
+    try check(std.mem.eql(u8, try frame(selected, 'D'), "\x00\x03\x00\x00\x00\x06lf(lp)\x00\x00\x00\x06lf(lp)\x00\x00\x00\x02lf"));
+    const errors = [_]struct { []const u8, []const u8 }{
+        .{ "SELECT 'lf(text)'::regprocedure", "C42883\x00Mfunction \"lf(text)\" does not exist\x00" },
+        .{ "SELECT 'lf(nosuch)'::regprocedure", "C42704\x00Mtype \"nosuch\" does not exist\x00" },
+        .{ "SELECT 'lf(x.y)'::regprocedure", "C3F000\x00Mschema \"x\" does not exist\x00" },
+        .{ "SELECT 'lf'::regprocedure", "C22P02\x00Mexpected a left parenthesis\x00" },
+        .{ "SELECT 'lf(lp'::regprocedure", "C22P02\x00Mexpected a right parenthesis\x00" },
+        .{ "SELECT '()'::regprocedure", "C42602\x00Minvalid name syntax\x00" },
+        .{ "SELECT 'x.lf(lp)'::regprocedure", "C42883\x00Mfunction \"x.lf(lp)\" does not exist\x00" },
+    };
+    for (errors) |entry| {
+        const reply = try frame(try wireQuery(&wire_session, &connection, entry[0]), 'E');
+        if (std.mem.indexOf(u8, reply, entry[1]) == null) std.debug.print("{s}: {s}\n", .{ entry[0], reply });
+        try check(std.mem.indexOf(u8, reply, entry[1]) != null);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "signatures", .run = &signatures },
@@ -943,7 +1264,12 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "signature texts", .run = &grants },
         .{ .name = "concurrency", .run = &concurrency },
         .{ .name = "crafted records", .run = &craftedRecords },
+        .{ .name = "returns", .run = &returns },
+        .{ .name = "call targets", .run = &callTargets },
+        .{ .name = "regprocedure", .run = &regprocedure },
+        .{ .name = "regprocedure path", .run = &regprocedurePath },
         .{ .name = "wire", .run = &wireContracts },
+        .{ .name = "wire leftovers", .run = &wireLeftovers },
     };
     for (sections) |section| {
         section.run() catch |err| {

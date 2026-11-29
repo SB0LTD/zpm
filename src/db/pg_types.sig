@@ -25,7 +25,14 @@
 
 const std = @import("std");
 
-pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType };
+pub const Error = error{ BufferTooSmall, ProtocolViolation, InvalidBinaryRepresentation, CharacterNotInRepertoire, UnsupportedBinaryType, DatetimeFieldOverflow, NumericCapacity, InternalError };
+
+/// IS_VALID_TIMESTAMP: 4714-11-24 BC .. 294276 AD, or +-infinity.
+fn validTimestamp(us: i64) Error!i64 {
+    if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return us;
+    if (us < -211813488000000000 or us >= 9223371331200000000) return error.DatetimeFieldOverflow;
+    return us;
+}
 
 fn put(out: []u8, at: *usize, bytes: []const u8) Error!void {
     if (bytes.len > out.len - at.*) return error.BufferTooSmall;
@@ -78,8 +85,11 @@ pub fn Types(comptime Result: type) type {
 
         pub fn sendText(cell: *const Cell, session: *const Session, out: []u8) Error!usize {
             if (comptime @hasDecl(Io.Text, "indirect")) {
+                // Out-of-line values (value-heap lane) format straight into
+                // the output: jsonb renders and bytea hex-encodes there.
                 if ((cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
-                    (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()))
+                    (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
+                    (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()))
                     return (Io.format(cell, false, session, out) catch return error.BufferTooSmall).len;
             }
             var buffer: [Io.format_bytes]u8 = undefined;
@@ -256,8 +266,9 @@ pub fn Types(comptime Result: type) type {
                 // regtypesend is oidsend.
                 .regtype, .regproc => |value| try putInt(u32, out, &at, value),
                 .pg_internal_char => |value| try put(out, &at, &.{value}),
-                // tsvectorsend / tsquerysend binary forms are not provided.
-                .tsvector, .tsquery => return error.UnsupportedBinaryType,
+                // tsvectorsend / tsquerysend (B11 wave 7, U-37).
+                .tsvector => |*value| at += try Io.TextSearch.vectorSend(value.slice(), out[at..]),
+                .tsquery => |*value| at += try Io.TextSearch.querySend(value.slice(), out[at..]),
                 .point => |value| {
                     try putInt(u64, out, &at, @bitCast(value.x));
                     try putInt(u64, out, &at, @bitCast(value.y));
@@ -521,6 +532,18 @@ pub fn Types(comptime Result: type) type {
             return Io.RangeText.construct(Io.typeOfData(data_type), &lower, &upper, &flag_text) catch error.ProtocolViolation;
         }
 
+        /// tsvectorrecv / tsqueryrecv (B11 wave 7, U-37): the canonical text.
+        noinline fn receiveTextSearch(bytes: []const u8, data_type: DataType) Error!Cell {
+            const TS = Io.TextSearch;
+            var text: TS.Out = .{};
+            if (data_type == .tsvector) try TS.vectorReceive(bytes, &text) else try TS.queryReceive(bytes, &text);
+            var value: Io.Text = .{};
+            if (text.len > value.bytes.len) return error.ProtocolViolation;
+            @memcpy(value.bytes[0..text.len], text.slice());
+            value.len = text.len;
+            return if (data_type == .tsvector) .{ .tsvector = value } else .{ .tsquery = value };
+        }
+
         fn decodeBinary(bytes: []const u8, data_type: DataType) Error!Cell {
             if (Io.elementData(data_type) != null) return decodeArray(bytes, data_type);
             if (Io.rangeSubtype(Io.typeOfData(data_type)) != null) return decodeRange(bytes, data_type);
@@ -563,7 +586,7 @@ pub fn Types(comptime Result: type) type {
                     if (bytes.len != 4) return error.ProtocolViolation;
                     return .{ .regtype = getInt(u32, bytes) };
                 },
-                .tsvector, .tsquery => return error.UnsupportedBinaryType,
+                .tsvector, .tsquery => return receiveTextSearch(bytes, data_type),
                 .xml => {
                     var text: Io.Text = .{};
                     if (bytes.len > text.bytes.len) return error.ProtocolViolation;
@@ -601,8 +624,8 @@ pub fn Types(comptime Result: type) type {
                 .real => .{ .float4 = @bitCast(getInt(u32, bytes)) },
                 .double => .{ .float8 = @bitCast(getInt(u64, bytes)) },
                 .date => .{ .date = getInt(i32, bytes) },
-                .timestamp => .{ .timestamp = getInt(i64, bytes) },
-                .timestamptz => .{ .timestamptz = getInt(i64, bytes) },
+                .timestamp => .{ .timestamp = try validTimestamp(getInt(i64, bytes)) },
+                .timestamptz => .{ .timestamptz = try validTimestamp(getInt(i64, bytes)) },
                 .interval => .{ .interval = .{ .us = getInt(i64, bytes[0..8]), .days = getInt(i32, bytes[8..12]), .months = getInt(i32, bytes[12..16]) } },
                 .uuid => .{ .uuid = bytes[0..16].* },
                 .money => .{ .money = getInt(i64, bytes) },
@@ -625,17 +648,21 @@ pub fn Types(comptime Result: type) type {
                     const weight = getInt(i16, bytes[2..4]);
                     const sign = getInt(u16, bytes[4..6]);
                     const dscale = getInt(u16, bytes[6..8]);
-                    if (bytes.len != 8 + ndigits * 2 or ndigits > 40) return error.ProtocolViolation;
+                    if (bytes.len != 8 + ndigits * 2) return error.ProtocolViolation;
+                    // numeric_recv's own errors are 22P03; a valid value past
+                    // this server's numeric_digits is 54000, not a protocol
+                    // violation (B12 wave 7, RB-32).
                     switch (sign) {
                         0xc000 => break :blk Cell{ .numeric = .{ .special = .nan } },
                         0xd000 => break :blk Cell{ .numeric = .{ .special = .pinf } },
                         0xf000 => break :blk Cell{ .numeric = .{ .special = .ninf } },
                         0, 0x4000 => {},
-                        else => return error.ProtocolViolation,
+                        else => return error.InvalidBinaryRepresentation,
                     }
+                    if (ndigits > 40) return error.NumericCapacity;
                     var groups: [40]u16 = undefined;
                     for (0..ndigits) |index| groups[index] = getInt(u16, bytes[8 + index * 2 ..][0..2]);
-                    const value = N.fromBase10000(groups[0..ndigits], weight, sign == 0x4000, dscale) catch return error.ProtocolViolation;
+                    const value = N.fromBase10000(groups[0..ndigits], weight, sign == 0x4000, dscale) catch |err| return if (err == error.NumericCapacity) error.NumericCapacity else error.InvalidBinaryRepresentation;
                     break :blk Cell{ .numeric = value };
                 },
                 .jsonb => blk: {

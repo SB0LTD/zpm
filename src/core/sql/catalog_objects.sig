@@ -122,6 +122,10 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// A user collation (pg_collation row): oid, namespace (`target`),
     /// owner, name, flags and locale segments (collation.sig).
     collation = 111,
+    // Functions lane (B11 wave 7): kind 107 matches the lane's range.
+    /// An installed extension (pg_extension row): oid, schema (`target`),
+    /// owner, name (the extension's), `flags` its version ordinal.
+    extension = 107,
     _ };
 
 /// Kind numbers of the domains lane (B11 wave 6).
@@ -718,6 +722,18 @@ pub const Comment = struct {
 };
 
 pub const Named = struct { name: Ident = .{}, if_not_exists: bool = false };
+
+/// CREATE EXTENSION [IF NOT EXISTS] name [WITH] [SCHEMA s] [VERSION v]
+/// [CASCADE] (B11 wave 7, functions lane).
+pub const CreateExtension = struct {
+    name: Ident = .{},
+    if_not_exists: bool = false,
+    schema: ?Ident = null,
+    /// VERSION as a string or as a name.
+    version: ?lexer.Quoted = null,
+    version_name: ?Ident = null,
+    cascade: bool = false,
+};
 pub const Drop = struct { names: [list_capacity]Ident = @splat(.{}), count: usize = 0, if_exists: bool = false, cascade: bool = false };
 
 pub const Server = struct {
@@ -877,7 +893,7 @@ pub const Statement = union(enum) {
     create_statistics: Statistics,
     alter_statistics: AlterStatistics,
     drop_statistics: DropTypes,
-    create_extension: Named,
+    create_extension: CreateExtension,
     create_domain: CreateDomain,
     drop_domain: DropTypes,
     alter_domain: AlterDomain,
@@ -891,6 +907,8 @@ pub const Statement = union(enum) {
     reassign_owned: Owned,
     /// B11 wave 6 (records lane).
     alter_type: AlterType,
+    /// B11 wave 7 (functions lane).
+    drop_extension: Drop,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -935,9 +953,19 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         if (dialect == .postgres and try p.take("statistics")) return .{ .create_statistics = try p.statistics() };
         if (p.word("subscription")) return error.UnsupportedStatement;
         if (try p.take("extension")) {
-            var out: Named = .{ .if_not_exists = try p.ifNotExists() };
+            var out: CreateExtension = .{ .if_not_exists = try p.ifNotExists() };
             out.name = try p.ident();
-            if (!p.atEnd()) return error.UnsupportedStatement;
+            _ = try p.take("with");
+            while (!p.atEnd()) {
+                if (try p.take("schema")) {
+                    out.schema = try p.ident();
+                } else if (try p.take("version")) {
+                    if (p.current.kind == .string) out.version = try p.string() else out.version_name = try p.ident();
+                } else if (try p.take("cascade")) {
+                    out.cascade = true;
+                } else return error.Syntax;
+            }
+            try p.finish();
             return .{ .create_extension = out };
         }
         return null;
@@ -1023,7 +1051,8 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         }
         if (try p.take("server")) return .{ .drop_server = try p.dropList() };
         if (try p.take("publication")) return .{ .drop_publication = try p.dropList() };
-        if (p.word("extension") or p.word("subscription")) return error.UnsupportedStatement;
+        if (try p.take("extension")) return .{ .drop_extension = try p.dropList() };
+        if (p.word("subscription")) return error.UnsupportedStatement;
         return null;
     }
     if (try p.take("grant")) return .{ .grant = try p.grant(false, dialect == .postgres, false) };
@@ -2328,12 +2357,12 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint;
+        kind == .domain_constraint or kind == .extension;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation;
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation or kind == .extension;
 }
 
 fn scoped(kind: Kind) bool {
@@ -2399,6 +2428,8 @@ pub fn Objects(comptime config: types.Config) type {
 
             pub fn oidWidth(self: *const Object) u32 {
                 if (self.kind == .composite_type) return 3;
+                // An extension's member objects (B11 wave 7).
+                if (self.kind == .extension) return @import("extensions.sig").oid_block;
                 if (self.kind == .enum_type and self.enum_version != 1) return self.enum_width;
                 if (userType(self.kind)) return 2 + @as(u32, self.enum_label_count);
                 if (defaultAcl(self.kind)) return @intFromBool(self.oid != 0);
@@ -2487,6 +2518,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint => a.oid == b.oid and a.target == b.target,
+                .extension => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -2584,6 +2616,27 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn allocate(self: *Self, horizon: u64) Error!usize {
             for (&self.items, 0..) |*o, index| if (!o.used) return index;
             _ = self.vacuum(horizon);
+            for (&self.items, 0..) |*o, index| if (!o.used) return index;
+            return error.TableCapacity;
+        }
+
+        /// Catalog object versions no snapshot point can see (capacity
+        /// lane, RB-21): one long snapshot keeps only what it can read.
+        pub fn vacuumIntervals(self: *Self, horizon: storage.Horizon) usize {
+            var freed: usize = 0;
+            for (&self.items) |*o| if (o.used and o.xmax.epoch != 0 and o.xmax_csn != 0 and o.xmin_csn != 0 and
+                !horizon.sees(o.xmin_csn, o.xmax_csn))
+            {
+                o.* = .{};
+                freed += 1;
+            };
+            return freed;
+        }
+
+        /// A free entry, reclaiming versions no snapshot point sees first.
+        pub fn allocateAt(self: *Self, horizon: storage.Horizon) Error!usize {
+            for (&self.items, 0..) |*o, index| if (!o.used) return index;
+            _ = self.vacuumIntervals(horizon);
             for (&self.items, 0..) |*o, index| if (!o.used) return index;
             return error.TableCapacity;
         }
@@ -2999,7 +3052,8 @@ pub fn Objects(comptime config: types.Config) type {
         fn decodeKind(cursor: Cursor) Error!Kind {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
-                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind);
+                raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
+                raw == @intFromEnum(Kind.extension);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3021,6 +3075,8 @@ pub fn Objects(comptime config: types.Config) type {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                // B11 wave 7 (functions lane): oid, schema.
+                .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -3083,6 +3139,9 @@ pub fn Objects(comptime config: types.Config) type {
             const check_ok = if (o.flags & policy_check != 0) o.split != o.text_len else o.split == o.text_len;
             const valid = switch (o.kind) {
                 .role => has_name and o.owner == 0 and o.flags & ~role_attributes == 0 and o.role_count == 0 and o.text_len == 0,
+                // A known built-in extension and its version ordinal.
+                .extension => has_name and o.owner != 0 and o.role_count == 0 and o.text_len == 0 and o.split == 0 and o.grant_flags == 0 and
+                    @import("extensions.sig").known(o.name.slice(), o.flags),
                 .member => !has_name and o.owner != 0 and
                     (o.flags == 0 or (o.flags & member_configured != 0 and o.flags & ~(member_configured | member_inherit | member_set) == 0)) and
                     o.grant_flags <= member_admin and o.role_count == 0 and o.text_len == 0 and o.target != o.grantee and
@@ -3237,6 +3296,8 @@ pub fn Objects(comptime config: types.Config) type {
             const parent = o.oid >= first_oid;
             if (parent and o.text_len != 1) return false;
             if (!parent and (o.text_len != 0 or o.flags == 0)) return false;
+            // A grantee row's OID is its objtype byte (replayed bytes: RB-10).
+            if (!parent and o.oid > 0xff) return false;
             const objtype: u8 = if (parent) o.text[0] else @intCast(o.oid);
             if (!defaultObjtype(objtype)) return false;
             if (objtype == 'n' and o.sub != 0) return false;

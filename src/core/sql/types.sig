@@ -14,6 +14,7 @@ const range_module = @import("range.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
 const jsonpath_module = @import("jsonpath.sig");
+const text_search = @import("text_search.sig");
 
 pub const Config = struct {
     /// Caller supplies row/version/index buffers and query reference workspace.
@@ -84,6 +85,13 @@ pub const Config = struct {
     /// 64); RAMSQL sets 4096. Exceeding it is WriteSetCapacity (53200) with
     /// the statement rolled back.
     tx_writes: usize = 0,
+    /// Write sets are a caller-bound runtime budget (capacity lane, B12
+    /// wave 7): Database.bindWriteSets carves `entries` per transaction slot
+    /// from caller memory (writeSetBytes counts it), so a server sizes them
+    /// from its startup options instead of tx_writes. Until bound every
+    /// write is WriteSetCapacity (53200). tx_writes still sizes replay's
+    /// large-object page overlay.
+    external_write_sets: bool = false,
     /// Statement-scoped expression node pool inside Database.workspace.
     expr_nodes: usize = 512,
     /// Maximum parser nesting depth.
@@ -178,27 +186,47 @@ pub const Config = struct {
     /// Tx-session lane (session.sig). Every limit below is SessionCapacity
     /// (54000) when exceeded, with nothing changed.
     /// Declared parameters of one SQL prepared statement (PREPARE).
-    statement_parameters: usize = 16,
-    /// SQL prepared statements per session and the text bytes of each.
-    prepared_statements: usize = 8,
-    prepared_bytes: usize = 1024,
+    statement_parameters: usize = 100,
+    /// SQL prepared statements per session and the text bytes of each
+    /// (LIM-21, B12 wave 7 wire lane: the protocol's default frame), and
+    /// the bytes all of one session's texts share.
+    prepared_statements: usize = 64,
+    prepared_bytes: usize = 65536,
+    prepared_text_bytes: usize = 65536,
     /// Open cursors of all sessions, and the materialized rows they share
     /// (inline in the Database; 0 selects result_rows).
     cursors: usize = 4,
     cursor_rows: usize = 64,
+    /// Cursor rows, their rowids and value bytes are a caller-bound runtime
+    /// budget (capacity lane, B12 wave 7, LIM-14): Database.bindCursorMemory
+    /// carves them (cursorBytes counts them), so a server sizes the shared
+    /// cursor pool from its startup options instead of cursor_rows. Until
+    /// bound every DECLARE is SessionCapacity (54000).
+    external_cursors: bool = false,
     /// Placeholder (`prefix.name`) settings per session, and the bytes of
     /// an engine setting name or value (search_path, placeholders).
-    custom_settings: usize = 4,
+    custom_settings: usize = 32,
     setting_bytes: usize = 64,
+    /// Bytes of one session's placeholder and no-op parameter names and
+    /// values (LIM-19, B12 wave 7 wire lane; JWT claims GUCs): shared by
+    /// its saved settings, reclaimed between transactions.
+    setting_text_bytes: usize = 8192,
+    /// Bytes of search_path's text (LIM-19).
+    search_path_bytes: usize = 512,
     /// Savepoint levels of one transaction that can change engine
     /// settings (each keeps the level's starting values).
     setting_snapshots: usize = 4,
-    /// Schemas the search path resolves (ddl-dml, wave 4): existing schemas
-    /// of search_path beyond this many are not searched.
+    /// Schemas the search path resolves (ddl-dml, wave 4). The resolver
+    /// holds at least `schemas + 1` (every user schema and public), so every
+    /// existing schema search_path lists is searched (B12 wave 7, LIM-40).
     search_path_schemas: usize = 8,
     /// Elements of one CREATE SCHEMA statement (ddl-alter, wave 5; more
     /// is 54000).
     schema_elements: usize = 16,
+    /// Objects one DROP statement names (B12 wave 7, ddl-compat; more is
+    /// 54001), and the bytes of one item's DROP command.
+    drop_list_items: usize = 64,
+    drop_item_bytes: usize = 2048,
     /// Relations a CREATE VIEW names unqualified that resolve outside
     /// public: the stored text qualifies them (ddl-alter; more is 54000).
     view_qualifiers: usize = 16,
@@ -213,6 +241,16 @@ pub const Config = struct {
     notify_payload_bytes: usize = 256,
     /// Advisory-lock keys held or awaited at once (all sessions).
     advisory_locks: usize = 32,
+    /// Fair shares of the database-wide pools (capacity lane, B12 wave 7,
+    /// RB-15): row locks (per transaction), advisory locks and cursors
+    /// with their rows (per session). Once no more than pool / this many
+    /// entries are free, a holder that already has that many gets the
+    /// pool's capacity error (53200 row locks, 54000 advisory locks and
+    /// cursors) instead of taking the rest, so one client cannot deny the
+    /// others. A single client still reaches about (1 - 1/N) of a pool.
+    /// 0 (the default for embedded, single-client callers) disables the
+    /// reserve; RAMSQL serves many clients and sets 4.
+    pool_reserve_divisor: usize = 0,
     /// SERIALIZABLE transaction records (active, and committed ones that
     /// overlap an active one); 0 selects 2 x transactions.
     serializable_transactions: usize = 0,
@@ -311,6 +349,12 @@ pub const Config = struct {
     /// statement fails.
     index_key_ops: usize = 16,
     index_key_expressions: usize = 2,
+    /// Out-of-line values (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
+    /// the largest single text, json, jsonb or bytea value a caller may
+    /// allow through Database.bindValueMemory (PostgreSQL's 1 GB). Text
+    /// longer than text_bytes lives out of line; without bound value memory
+    /// it stays TextCapacity (54000) as before.
+    max_value_bytes: usize = 1 << 30,
 };
 
 pub fn workRows(comptime config: Config) usize {
@@ -678,6 +722,16 @@ pub const Error = error{
     /// SQLSTATE 42P11: a statement that cannot be opened as a cursor (an
     /// INSERT / UPDATE / DELETE without RETURNING; B11 wave 6).
     InvalidCursorDefinition,
+    /// SQLSTATE XX000: a value the change-log replay decoder would reject
+    /// or read back differently; the statement fails instead of writing an
+    /// unreplayable record (B12 wave 7, safety lane, RB-02).
+    UnreplayableValue,
+    /// SQLSTATE 42P19: an ill-formed WITH RECURSIVE query (parse_cte.c's
+    /// checkWellFormedRecursion; B12 wave 7, RB-26).
+    InvalidRecursion,
+    /// SQLSTATE 53200: the value heap holds no room for an out-of-line value
+    /// after collection (B12 wave 7, value-heap lane).
+    ValueHeapCapacity,
 };
 
 /// Caller-owned execution accounting and interrupt polling. This is independent
@@ -1069,7 +1123,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1445,6 +1499,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         record_oid => return "record",
         record_array_oid => return "record[]",
         4089 => return "regnamespace",
+        2202 => return "regprocedure",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1457,6 +1512,7 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         1013 => return "oidvector[]",
         2210 => return "regclass[]",
         4090 => return "regnamespace[]",
+        2207 => return "regprocedure[]",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1480,6 +1536,7 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "regclass")) return 2205;
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
     if (keyword(input, "regnamespace")) return 4089;
+    if (keyword(input, "regprocedure")) return 2202;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1514,7 +1571,13 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 6 (records lane).
     alter_type,
     // B11 wave 6 (domains lane).
-    alter_domain };
+    alter_domain,
+    // B12 wave 7 (wire lane): DISCARD ALL / TEMP / PLANS / SEQUENCES.
+    discard_all, discard_temp, discard_plans, discard_sequences,
+    // B12 wave 7 (ddl-compat lane): REINDEX, CLUSTER, CHECKPOINT.
+    reindex, cluster, checkpoint,
+    // B11 wave 7 (functions lane).
+    drop_extension };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -1628,6 +1691,36 @@ pub fn Values(comptime config: Config) type {
                 // xml: wide SQL/XML results (B11 wave 5 xml lane).
                 .text, .array, .bpchar, .xml => |*text| if (text.indirect()) text.slice() else null,
                 else => null,
+            };
+        }
+
+        /// The bytes of any out-of-line (indirect) text-like value: the
+        /// value heap, statement scratch or a result's value bytes hold them.
+        pub fn outOfLine(value: *const Cell) ?[]const u8 {
+            switch (value.*) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    if (payload.indirect()) return payload.slice();
+                },
+            }
+            return null;
+        }
+
+        /// `value` with its payload bytes at `bytes` (same kind and length).
+        pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
+            var out = value.*;
+            switch (out) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    payload.* = Text.fromValueBytes(bytes);
+                },
+            }
+            return out;
+        }
+
+        /// Kinds a table stores out of line (value tag 51 carries them).
+        pub fn storableOutOfLine(value: *const Cell) bool {
+            return switch (value.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                else => false,
             };
         }
 
@@ -1868,10 +1961,9 @@ pub fn Values(comptime config: Config) type {
                 // regtype sorts with oid's operators (binary coercible).
                 .regtype => |value| order(u32, value, right.regtype),
                 .regproc => |value| order(u32, value, right.regproc),
-                // No ordering operators are offered (42883); the canonical
-                // text keeps internal order and equality consistent.
-                .tsvector => |*value| bytesOrder(value.slice(), right.tsvector.slice()),
-                .tsquery => |*value| bytesOrder(value.slice(), right.tsquery.slice()),
+                // tsvector_cmp and tsquery_cmp (B11 wave 7, U-30).
+                .tsvector => |*value| text_search.compareVectors(value.slice(), right.tsvector.slice()),
+                .tsquery => |*value| text_search.TextSearch(config.text_bytes, config.expr_depth).compareQueries(value.slice(), right.tsquery.slice()),
                 .pg_internal_char => |value| order(u8, value, right.pg_internal_char),
             };
         }
@@ -1919,9 +2011,15 @@ pub fn Values(comptime config: Config) type {
             switch (value.*) {
                 .integer => |integer| return wordHash(@bitCast(integer), tag),
                 .pg_internal_char => |byte| return wordHash(byte, tag),
-                .text, .bytea, .xml, .tsvector, .tsquery => |*text| {
+                .text, .bytea, .xml, .tsvector => |*text| {
                     mix(&code, tag);
                     for (text.slice()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                // tsquery equality ignores operand weights and prefixes.
+                .tsquery => |*text| {
+                    mix(&code, tag);
+                    var bytes: text_search.QueryKeyBytes = .{ .text = text.slice() };
+                    while (bytes.next()) |byte| code = (code ^ byte) *% 1099511628211;
                 },
                 .boolean => |boolean| return wordHash(@intFromBool(boolean), tag),
                 .float4 => |float| return wordHash(@bitCast(normalFloat(@floatCast(float))), tag),
@@ -2010,8 +2108,15 @@ pub fn Values(comptime config: Config) type {
 
         /// Stored-value checks: NOT NULL, exact type tag and integer ranges.
         pub fn validate(column: *const Column, value: *const Cell) Error!void {
-            // User-table values and WAL own all their bytes inline.
+            // Values outside the value heap's ownership own their bytes inline.
             if (largeBytes(value) != null) return error.TextCapacity;
+            return validateValue(column, value);
+        }
+
+        /// validate() for a value that may be out of line (a table row the
+        /// Database moves into its value heap before storing it).
+        pub fn validateValue(column: *const Column, value: *const Cell) Error!void {
+            if (outOfLine(value) != null and !storableOutOfLine(value)) return error.TextCapacity;
             if (value.* == .null_value) {
                 if (column.not_null) return error.NotNullViolation;
                 return;

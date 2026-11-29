@@ -1363,6 +1363,20 @@ OID through binary encode and WAL replay. Ambiguous and missing names return
 NULL through `to_regproc` and raise errors in strict casts. Routine
 dependency tracking in stored expressions and `regprocedure` remain open.
 
+B12 wave 7: regprocin reads its text as PostgreSQL 18.7 does
+(`src/core/sql/qualified_names.sig`). `-` and digits are an OID as oidin
+reads them (a leading 0 is octal; `invalid input syntax for type oid`
+22P02, `value "x" is out of range for type oid` 22003). Names follow
+stringToQualifiedNameList (`invalid name syntax` 42602; whitespace, `\v`
+and `\f` around dots; quoted names keep case and may be empty; 63-byte
+truncation) and DeconstructQualifiedName (`improper qualified name (too
+many dotted names)` 42601, `cross-database references are not
+implemented` 0A000 for a catalog other than the current database; both
+raised by `to_regproc` too). Strict input reports `function "x" does not
+exist` (42883) and `more than one function named "x"` (42725) with the
+input text and the literal's position; `to_regproc` returns NULL for
+those, for bad syntax and for bad OIDs. `contract-sql-catalog` checks it.
+
 RAMSQL `459011f` with ZPM `b4415a17` passed access-method and handler
 comparisons on PostgreSQL 16 and 18. Both lanes verified bound routine
 names and binary OIDs through an overloaded name, and passed stock plain

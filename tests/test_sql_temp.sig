@@ -19,7 +19,7 @@ const std = @import("std");
 const sql = @import("sql");
 const pg = @import("postgres");
 const config: sql.Config = .{ .tables = 48, .columns = 8, .rows_per_table = 64, .name_bytes = 63, .text_bytes = 256,
-    .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 2048, .work_rows = 256, .result_rows = 128,
+    .nulls_first_ascending = false, .integer_bits = 32, .expr_nodes = 2048, .work_rows = 512, .result_rows = 128,
     .relations = 8, .subqueries = 32, .ctes = 8, .schemas = 8, .transactions = 4, .predicates = 32, .sequences = 16,
     .routines = 8, .triggers = 8, .rules = 4, .catalog_objects = 64, .cursors = 4, .cursor_rows = 64, .tx_writes = 512,
     .temp_relations = 24, .temp_sessions = 3 };

@@ -1,0 +1,496 @@
+//! Value-heap contracts (B12 wave 7; docs/SQL_VALUE_HEAP.md): text, varchar,
+//! json, jsonb and bytea values longer than Config.text_bytes are stored out
+//! of line in the bounded value heap and returned end to end (INSERT,
+//! SELECT, UPDATE, DELETE, indexes), logged as value tag 51 and replayed
+//! exactly, reclaimed by mark and sweep with version garbage collection,
+//! and bounded by clean errors (54000 per value, 53200 heap exhausted).
+//! Without bound value memory a long value stays TextCapacity (54000) as
+//! before. Expected texts follow PostgreSQL 18.7 output (checked on the
+//! native oracle, database w7_valueheap). The assertion counter proves
+//! this suite ran.
+const std = @import("std");
+const sql = @import("sql");
+const VH = sql.value_heap;
+
+const config: sql.Config = .{ .tables = 6, .columns = 6, .rows_per_table = 64, .text_bytes = 32, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .result_rows = 64, .work_rows = 256, .expr_nodes = 1024, .tx_writes = 256 };
+const DB = sql.Database(config);
+
+var assertions: usize = 0;
+var db: DB = .{};
+var replica: DB = .{};
+var plain: DB = .{};
+var copy: DB = .{};
+var scratch: DB.ReplayScratch = .{};
+var result: DB.Result = .{};
+
+var heap_bytes: [8 << 20]u8 align(16) = undefined;
+var value_scratch: [8 << 20]u8 align(16) = undefined;
+var replica_heap: [8 << 20]u8 align(16) = undefined;
+var replica_scratch: [4 << 20]u8 align(16) = undefined;
+var copy_heap: [8 << 20]u8 align(16) = undefined;
+var copy_scratch: [1 << 20]u8 align(16) = undefined;
+var result_values: [4 << 20]u8 = undefined;
+var record: [4 << 20]u8 = undefined;
+var statement: [4 << 20]u8 = undefined;
+var document: [2 << 20]u8 = undefined;
+var rendered: [4 << 20]u8 = undefined;
+var unit_heap: [4096]u8 align(16) = undefined;
+
+fn check(ok: bool, src: std.builtin.SourceLocation) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("value-heap contract failed at assertion {d} (line {d})\n", .{ assertions, src.line });
+        return error.ValueHeapContractFailed;
+    }
+}
+
+fn expectError(expected: anyerror, actual: anytype, src: std.builtin.SourceLocation) !void {
+    if (actual) |_| {
+        std.debug.print("expected {s}, got success (line {d})\n", .{ @errorName(expected), src.line });
+        return error.ValueHeapContractFailed;
+    } else |err| {
+        if (err != expected) std.debug.print("expected {s}, got {s} (line {d})\n", .{ @errorName(expected), @errorName(err), src.line });
+        try check(err == expected, src);
+    }
+}
+
+fn run(target: *DB, source: []const u8) !void {
+    target.execute(source, &result) catch |err| {
+        std.debug.print("statement failed with {s}: {s}\n", .{ @errorName(err), source[0..@min(source.len, 200)] });
+        return err;
+    };
+}
+
+var record_used: usize = 0;
+
+/// Executes on the primary with a change record and replays it.
+fn logged(source: []const u8) !void {
+    var used: usize = 0;
+    db.executeChanges(source, &result, &record, &used, null, null) catch |err| {
+        std.debug.print("logged statement failed with {s}: {s}\n", .{ @errorName(err), source[0..@min(source.len, 200)] });
+        return err;
+    };
+    record_used = used;
+    if (used != 0) replica.applyChangeRecord(record[0..used], &scratch) catch |err| {
+        std.debug.print("replay failed with {s}: {s}\n", .{ @errorName(err), source[0..@min(source.len, 200)] });
+        return err;
+    };
+}
+
+/// The text output of a result cell.
+fn text(cell: *const DB.Cell) ![]const u8 {
+    return DB.Io.format(cell, false, &DB.Result.default_session.*, &rendered);
+}
+
+fn integer(target: *DB, source: []const u8) !i64 {
+    try run(target, source);
+    try check(result.row_count == 1 and result.rows[0].cells[0] == .integer, @src());
+    return result.rows[0].cells[0].integer;
+}
+
+/// `count` bytes of a repeating pattern.
+fn pattern(out: []u8, seed: u8) []const u8 {
+    for (out, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast((index * 7 + seed) % 26));
+    return out;
+}
+
+fn heapUnits() !void {
+    var heap: VH.Heap = .{};
+    try check(!heap.enabled(), @src());
+    try expectError(error.InvalidParameterValue, heap.bind(unit_heap[1..], 1024), @src());
+    try heap.bind(&unit_heap, 1024);
+    try check(heap.enabled() and !heap.holdsValues(), @src());
+    // Bump allocation, then a full heap.
+    const a = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    const b = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    const c = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    try check(heap.alloc(2000) == null, @src());
+    try check(heap.alloc(1025) == null, @src());
+    try check(heap.contains(a.ptr) and heap.contains(c.ptr) and !heap.contains(unit_heap[0..].ptr), @src());
+    @memset(a, 'a');
+    @memset(b, 'b');
+    @memset(c, 'c');
+    // Blocks of the current epoch survive a sweep even when unmarked.
+    heap.sweep();
+    try check(heap.stats().used_blocks == 3, @src());
+    // A later epoch: only marked blocks survive; neighbours coalesce.
+    heap.advance();
+    heap.mark(b);
+    heap.sweep();
+    try check(heap.stats().used_blocks == 1 and b[999] == 'b', @src());
+    // Bump allocation first (the freed tail), then the free lists.
+    const d = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    try check(@intFromPtr(d.ptr) == @intFromPtr(c.ptr), @src());
+    _ = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    const reused = heap.alloc(1000) orelse return error.ValueHeapContractFailed;
+    try check(@intFromPtr(reused.ptr) == @intFromPtr(a.ptr), @src());
+    try check(heap.alloc(16) == null, @src());
+    // The free tail returned to the bump region.
+    heap.advance();
+    heap.sweep();
+    try check(heap.stats().used_blocks == 0 and heap.stats().high == 0, @src());
+    // A reservation is contiguous and carved without failing.
+    try check(heap.reserve(VH.unitsFor(600).? + VH.unitsFor(700).?), @src());
+    const e = heap.takeReserved(600) orelse return error.ValueHeapContractFailed;
+    const f = heap.takeReserved(700) orelse return error.ValueHeapContractFailed;
+    try check(heap.takeReserved(1) == null, @src());
+    try check(@intFromPtr(f.ptr) > @intFromPtr(e.ptr), @src());
+    heap.release();
+    try check(heap.stats().used_blocks == 2, @src());
+    // A reservation larger than the heap fails cleanly.
+    try check(!heap.reserve(1 << 20), @src());
+}
+
+fn unboundDatabase() !void {
+    // Without value memory: a long literal is TextCapacity, as before.
+    try run(&plain, "CREATE TABLE t (id INT PRIMARY KEY, body TEXT)");
+    var long: [64]u8 = undefined;
+    const source = try std.fmt.bufPrint(&statement, "INSERT INTO t VALUES (1, '{s}')", .{pattern(&long, 1)});
+    try expectError(error.TextCapacity, plain.execute(source, &result), @src());
+    try run(&plain, "INSERT INTO t VALUES (2, 'short')");
+    try check(try integer(&plain, "SELECT count(*) FROM t") == 1, @src());
+}
+
+fn storedText() !void {
+    try logged("CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, note VARCHAR(5000), data JSONB, raw BYTEA, js JSON)");
+    // A raw literal (points into the statement text until stored).
+    var long: [3000]u8 = undefined;
+    const body = pattern(&long, 3);
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, body, note) VALUES (1, '{s}', '{s}')", .{ body, body[0..1000] }));
+    try run(&db, "SELECT body, note, length(body), length(note) FROM docs WHERE id = 1");
+    try check(result.row_count == 1, @src());
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), body), @src());
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), body[0..1000]), @src());
+    try check(result.rows[0].cells[2].integer == 3000 and result.rows[0].cells[3].integer == 1000, @src());
+    try check(db.valueHeapStats().used_blocks == 2, @src());
+    // Doubled quotes and E'' escapes decode into statement scratch.
+    var quoted: [2200]u8 = undefined;
+    @memset(&quoted, 'q');
+    for (0..100) |index| {
+        quoted[index * 20] = '\'';
+        quoted[index * 20 + 1] = '\'';
+    }
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, body) VALUES (2, '{s}'), (3, E'{s}\\n')", .{ &quoted, body[0..500] }));
+    try run(&db, "SELECT length(body), position('''' in body), substr(body, 20, 3) FROM docs WHERE id = 2");
+    try check(result.rows[0].cells[0].integer == 2100 and result.rows[0].cells[1].integer == 1, @src());
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[2]), "'qq"), @src());
+    try run(&db, "SELECT length(body), right(body, 1) = chr(10) FROM docs WHERE id = 3");
+    try check(result.rows[0].cells[0].integer == 501 and result.rows[0].cells[1].boolean, @src());
+    // Comparisons, LIKE and equality against a long literal.
+    try check(try integer(&db, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE body = '{s}'", .{body})) == 1, @src());
+    try check(try integer(&db, "SELECT count(*) FROM docs WHERE body LIKE 'dkry%'") == 2, @src());
+    try check(try integer(&db, "SELECT count(*) FROM docs WHERE body > note") == 1, @src());
+    // varchar(n) checks the length of an out-of-line value (22001).
+    var too_long: [5001]u8 = undefined;
+    try expectError(error.StringDataRightTruncation, db.execute(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, note) VALUES (9, '{s}')", .{pattern(&too_long, 5)}), &result), @src());
+    // UPDATE of another column shares the stored value (no new block).
+    const before = db.valueHeapStats().used_blocks;
+    try logged("UPDATE docs SET note = 'short' WHERE id = 1");
+    try check(db.valueHeapStats().used_blocks == before, @src());
+    try run(&db, "SELECT body FROM docs WHERE id = 1");
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), body), @src());
+    // UPDATE of the long column stores the new value.
+    try logged("UPDATE docs SET body = body || 'xyz' WHERE id = 3");
+    try run(&db, "SELECT length(body), right(body, 4) FROM docs WHERE id = 3");
+    try check(result.rows[0].cells[0].integer == 504, @src());
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "\nxyz"), @src());
+}
+
+/// A canonical (PostgreSQL output form) JSON document of about `target`
+/// bytes: {"items": [{"id": 0, "name": "item-0..."}, ...], "total": N}.
+fn jsonDocument(out: []u8, target: usize) ![]const u8 {
+    var at: usize = 0;
+    const head = "{\"items\": [";
+    @memcpy(out[0..head.len], head);
+    at = head.len;
+    var index: usize = 0;
+    while (at < target) : (index += 1) {
+        const item = try std.fmt.bufPrint(out[at..], "{s}{{\"id\": {d}, \"name\": \"item-{d}-abcdefghijklmnopqrstuvwxyz\"}}", .{ if (index == 0) "" else ", ", index, index });
+        at += item.len;
+    }
+    const tail = try std.fmt.bufPrint(out[at..], "], \"total\": {d}}}", .{index});
+    at += tail.len;
+    return out[0..at];
+}
+
+fn storedJson() !void {
+    // A 1 MB jsonb document round-trips exactly (canonical output form).
+    const doc = try jsonDocument(&document, 1_000_000);
+    try check(doc.len > 1_000_000, @src());
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, data, js) VALUES (10, '{s}', '{s}')", .{ doc, doc }));
+    for ([_]*DB{ &db, &replica }) |target| {
+        try run(target, "SELECT data, js, jsonb_typeof(data), data->'total', data #>> '{items,5,name}' FROM docs WHERE id = 10");
+        try check(result.row_count == 1, @src());
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), doc), @src());
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), doc), @src());
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[2]), "object"), @src());
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[4]), "item-5-abcdefghijklmnopqrstuvwxyz"), @src());
+        try check(try integer(target, "SELECT count(*) FROM docs WHERE data @> '{\"items\": [{\"id\": 17}]}'") == 1, @src());
+    }
+}
+
+fn storedBytea() !void {
+    // A bytea literal of 40000 hex digits is 20000 bytes out of line.
+    var raw: [20000]u8 = undefined;
+    for (&raw, 0..) |*byte, index| byte.* = @truncate(index * 31 + 7);
+    var hex: [40002]u8 = undefined;
+    hex[0] = '\\';
+    hex[1] = 'x';
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |byte, index| {
+        hex[2 + index * 2] = digits[byte >> 4];
+        hex[3 + index * 2] = digits[byte & 15];
+    }
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, raw) VALUES (20, '{s}')", .{&hex}));
+    for ([_]*DB{ &db, &replica }) |target| {
+        // (length(bytea) is not an engine function yet; the outputs show the bytes.)
+        try run(target, "SELECT raw, raw || '\\x0102'::bytea, raw || ''::bytea = raw FROM docs WHERE id = 20");
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), &hex), @src());
+        const longer = try text(&result.rows[0].cells[1]);
+        try check(longer.len == hex.len + 4 and std.mem.eql(u8, longer[0..hex.len], &hex) and std.mem.eql(u8, longer[hex.len..], "0102"), @src());
+        try check(result.rows[0].cells[2].boolean, @src());
+    }
+    try check(try integer(&db, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE raw = '{s}'::bytea", .{&hex})) == 20, @src());
+}
+
+fn indexes() !void {
+    var long: [3000]u8 = undefined;
+    const body = pattern(&long, 3);
+    // A hash index over out-of-line text; a prefix expression index.
+    try logged("CREATE INDEX docs_body_hash ON docs USING hash (body)");
+    try logged("CREATE INDEX docs_body_prefix ON docs (left(body, 16))");
+    for ([_]*DB{ &db, &replica }) |target| {
+        try check(try integer(target, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE body = '{s}'", .{body})) == 1, @src());
+        try check(try integer(target, "SELECT count(*) FROM docs WHERE left(body, 16) = 'dkryfmtahovcjqxe'") == 2, @src());
+    }
+    // An ordered index entry over btree's 2704-byte limit is 54000, as on
+    // PostgreSQL for this incompressible 3200-byte value (PostgreSQL also
+    // accepts long keys that pglz compresses; keys here are uncompressed).
+    var random: [3200]u8 = undefined;
+    var seed: u32 = 12345;
+    for (&random) |*byte| {
+        seed = (seed *% 1103515245 +% 12345) & 0x7fffffff;
+        byte.* = 'a' + @as(u8, @intCast((seed >> 16) % 26));
+    }
+    try logged(try std.fmt.bufPrint(&statement, "INSERT INTO docs (id, body) VALUES (60, '{s}')", .{&random}));
+    try check(try integer(&db, "SELECT length(body) FROM docs WHERE id = 60") == 3200, @src());
+    try expectError(error.IndexCapacity, db.execute("CREATE INDEX docs_body_btree ON docs (body)", &result), @src());
+    try logged("DELETE FROM docs WHERE id = 60");
+    try logged("INSERT INTO docs (id, body) VALUES (30, repeat('k', 50))");
+    try check(try integer(&db, "SELECT id FROM docs WHERE body = repeat('k', 50)") == 30, @src());
+}
+
+fn computed() !void {
+    // repeat, ||, upper, string_agg, json_agg and ->> build out of line.
+    try check(try integer(&db, "SELECT length(repeat('ab', 300000))") == 600000, @src());
+    try check(try integer(&db, "SELECT length(upper(repeat('ab', 1000)) || lower('XY'))") == 2002, @src());
+    try run(&db, "SELECT right(upper(repeat('ab', 1000)), 3), left(replace(repeat('ab', 1000), 'b', 'cd'), 5), length(lpad('x', 5000, 'yz'))");
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), "BAB"), @src());
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "acdac"), @src());
+    try check(result.rows[0].cells[2].integer == 5000, @src());
+    try logged("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)");
+    var at: usize = 0;
+    at += (try std.fmt.bufPrint(statement[at..], "INSERT INTO items VALUES ", .{})).len;
+    for (0..60) |index| at += (try std.fmt.bufPrint(statement[at..], "{s}({d}, 'name-{d}-abcdefghijklmnopqrstuvwxyz')", .{ if (index == 0) "" else ", ", index, index })).len;
+    try logged(statement[0..at]);
+    try run(&db, "SELECT length(string_agg(name, ',' ORDER BY id)), length(json_agg(name ORDER BY id)::text), jsonb_array_length(jsonb_agg(name)), string_agg(name, ',' ORDER BY id) FROM items");
+    try check(result.rows[0].cells[0].integer > 2000 and result.rows[0].cells[1].integer > 2000 and result.rows[0].cells[2].integer == 60, @src());
+    try check(std.mem.startsWith(u8, try text(&result.rows[0].cells[3]), "name-0-abcdefghijklmnopqrstuvwxyz,name-1-"), @src());
+    // A computed value is stored out of line like a literal.
+    try logged("INSERT INTO docs (id, body, data) SELECT 40, string_agg(name, ';' ORDER BY id), jsonb_agg(name ORDER BY id) FROM items");
+    for ([_]*DB{ &db, &replica }) |target| {
+        try run(target, "SELECT length(body), data->>59, jsonb_array_length(data) FROM docs WHERE id = 40");
+        try check(result.rows[0].cells[0].integer > 2000, @src());
+        try check(std.mem.eql(u8, try text(&result.rows[0].cells[1]), "name-59-abcdefghijklmnopqrstuvwxyz"), @src());
+        try check(result.rows[0].cells[2].integer == 60, @src());
+    }
+    // One value beyond the bound per-value limit (2 MB here) is 54000.
+    try expectError(error.ProgramLimitExceeded, db.execute("SELECT repeat('x', 3000000)", &result), @src());
+    try run(&db, "SELECT 1");
+}
+
+fn reclamation() !void {
+    // Insert and delete far more than the heap holds: collections reclaim.
+    try logged("CREATE TABLE churn (id INT PRIMARY KEY, v TEXT)");
+    const before = db.valueHeapStats().collections;
+    for (0..80) |round| {
+        try logged(try std.fmt.bufPrint(&statement, "INSERT INTO churn VALUES ({d}, repeat('{c}', 200000))", .{ round, @as(u8, 'a' + @as(u8, @intCast(round % 26))) }));
+        try logged(try std.fmt.bufPrint(&statement, "DELETE FROM churn WHERE id = {d}", .{round}));
+    }
+    try check(db.valueHeapStats().collections > before, @src());
+    try check(try integer(&db, "SELECT count(*) FROM churn") == 0, @src());
+    // Live data beyond the heap is 53200; the statement rolls back.
+    var inserted: usize = 0;
+    while (inserted < 100) : (inserted += 1) {
+        db.execute(try std.fmt.bufPrint(&statement, "INSERT INTO churn VALUES ({d}, repeat('z', 1000000))", .{1000 + inserted}), &result) catch |err| {
+            try check(err == error.ValueHeapCapacity, @src());
+            break;
+        };
+    }
+    try check(inserted > 2 and inserted < 9, @src());
+    try check(try integer(&db, "SELECT count(*) FROM churn") == @as(i64, @intCast(inserted)), @src());
+    try run(&db, "DELETE FROM churn");
+    try run(&db, "INSERT INTO churn VALUES (1, repeat('y', 1000000))");
+    try check(try integer(&db, "SELECT length(v) FROM churn WHERE id = 1") == 1000000, @src());
+    try run(&db, "DELETE FROM churn");
+    // Earlier documents survived every collection.
+    try run(&db, "SELECT data FROM docs WHERE id = 10");
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), try jsonDocument(&document, 1_000_000)), @src());
+}
+
+var fresh: DB = .{};
+var fresh_heap: [4 << 20]u8 align(16) = undefined;
+var side: DB = .{};
+var side_heap: [1 << 20]u8 align(16) = undefined;
+var side_scratch: [1 << 20]u8 align(16) = undefined;
+var create_record: [8192]u8 = undefined;
+var create_used: usize = 0;
+var crafted: [64 << 10]u8 = undefined;
+
+fn changeRecords() !void {
+    // Small values keep their value tags: no tag 51 for an inline value.
+    try logged("INSERT INTO docs (id, body) VALUES (50, 'short')");
+    try check(std.mem.indexOf(u8, record[0..record_used], &[_]u8{ 51, 3 }) == null, @src());
+    // A primary of its own, so the records name only its table.
+    try side.bindValueMemory(&side_heap, &side_scratch, 1 << 20);
+    var used: usize = 0;
+    try side.executeChanges("CREATE TABLE t (id INT PRIMARY KEY, body TEXT)", &result, &create_record, &used, null, null);
+    create_used = used;
+    used = 0;
+    var long: [5000]u8 = undefined;
+    try side.executeChanges(try std.fmt.bufPrint(&statement, "INSERT INTO t VALUES (51, '{s}')", .{pattern(&long, 9)}), &result, &crafted, &used, null, null);
+    const crafted_len = used;
+    const marker = std.mem.indexOf(u8, crafted[0..crafted_len], &[_]u8{ 51, 3, 0x88, 0x13, 0, 0 }) orelse return error.ValueHeapContractFailed;
+    // A database without value memory refuses the record (capacity).
+    try fresh.applyChangeRecord(create_record[0..create_used], &scratch);
+    try expectError(error.ChangeRecordConflict, fresh.applyChangeRecord(crafted[0..crafted_len], &scratch), @src());
+    try fresh.bindValueMemory(&fresh_heap, &.{}, 1 << 20);
+    // Malformed tag-51 values are InvalidChangeRecord before anything applies.
+    crafted[marker + 1] = 99;
+    try expectError(error.InvalidChangeRecord, fresh.applyChangeRecord(crafted[0..crafted_len], &scratch), @src());
+    crafted[marker + 1] = 3;
+    crafted[marker + 5] = 0x7f;
+    try expectError(error.InvalidChangeRecord, fresh.applyChangeRecord(crafted[0..crafted_len], &scratch), @src());
+    crafted[marker + 5] = 0;
+    crafted[marker + 1] = 11;
+    try expectError(error.InvalidChangeRecord, fresh.applyChangeRecord(crafted[0..crafted_len], &scratch), @src());
+    crafted[marker + 1] = 3;
+    try check(fresh.valueHeapStats().used_blocks == 0, @src());
+    try fresh.applyChangeRecord(crafted[0..crafted_len], &scratch);
+    try check(try integer(&fresh, "SELECT length(body) FROM t WHERE id = 51") == 5000, @src());
+    try check(fresh.valueHeapStats().used_blocks == 1, @src());
+}
+
+var copy_result: DB.Result = .{};
+var tiny: [256]u8 = undefined;
+
+fn copiesAndResults() !void {
+    // A logical copy owns its values in its own heap.
+    try copy.bindValueMemory(&copy_heap, &copy_scratch, 2 << 20);
+    try copy.copyFromInto(&db);
+    try run(&db, "UPDATE docs SET body = 'replaced' WHERE id = 1");
+    db.collectValues();
+    var long: [3000]u8 = undefined;
+    try check(try integer(&copy, try std.fmt.bufPrint(&statement, "SELECT id FROM docs WHERE body = '{s}'", .{pattern(&long, 3)})) == 1, @src());
+    try check(copy.valueHeapStats().used_blocks > 0, @src());
+    // A result whose value bytes cannot hold a value is 54000.
+    copy_result.bindValueMemory(&tiny);
+    try expectError(error.WorkspaceCapacity, copy.execute("SELECT body FROM docs WHERE id = 2", &copy_result), @src());
+    try copy.execute("SELECT id FROM docs WHERE id = 2", &copy_result);
+    try check(copy_result.rows[0].cells[0].integer == 2, @src());
+    // Rebinding while values live is refused.
+    try expectError(error.InvalidParameterValue, db.bindValueMemory(&heap_bytes, &value_scratch, 1 << 20), @src());
+}
+
+const Image = struct {
+    bytes: [4 << 20]u8 = undefined,
+    used: usize = 0,
+
+    pub fn appendAll(self: *Image, bytes: []const u8) !void {
+        if (bytes.len > self.bytes.len - self.used) return error.ImageFixtureCapacity;
+        @memcpy(self.bytes[self.used..][0..bytes.len], bytes);
+        self.used += bytes.len;
+    }
+
+    pub fn length(self: *const Image) !u64 {
+        return self.used;
+    }
+
+    pub fn readAt(self: *const Image, offset: u64, bytes: []u8) !usize {
+        if (offset >= self.used) return 0;
+        const start: usize = @intCast(offset);
+        const count = @min(bytes.len, self.used - start);
+        @memcpy(bytes[0..count], self.bytes[start..][0..count]);
+        return count;
+    }
+};
+
+var image: Image = .{};
+var restored: DB = .{};
+var restored_heap: [8 << 20]u8 align(16) = undefined;
+
+fn checkpointImage() !void {
+    // A checkpoint image carries tag-51 values and restores them exactly
+    // (images hold tables without secondary indexes: the side primary).
+    var hex: [4000]u8 = undefined;
+    for (&hex, 0..) |*digit, index| digit.* = "0123456789abcdef"[(index * 7) % 16];
+    const doc = try jsonDocument(&document, 300_000);
+    try side.execute("CREATE TABLE img (id INT PRIMARY KEY, data JSONB, raw BYTEA)", &result);
+    try side.execute(try std.fmt.bufPrint(&statement, "INSERT INTO img VALUES (1, '{s}', '\\x{s}')", .{ doc, &hex }), &result);
+    try DB.BaseSnapshot.write(&side, &image, &record);
+    try restored.bindValueMemory(&restored_heap, &.{}, 2 << 20);
+    try DB.BaseSnapshot.restore(&restored, &image, side.csn, &record, &scratch);
+    try run(&restored, "SELECT data, raw FROM img WHERE id = 1");
+    try check(std.mem.eql(u8, try text(&result.rows[0].cells[0]), doc), @src());
+    try check(std.mem.eql(u8, (try text(&result.rows[0].cells[1]))[2..], &hex), @src());
+    try check(try integer(&restored, "SELECT length(body) FROM t WHERE id = 51") == 5000, @src());
+    try check(restored.valueHeapStats().used_blocks == 3, @src());
+}
+
+var reader: DB.ReadContext = .{};
+var reader_scratch: [1 << 20]u8 align(16) = undefined;
+var reader_result: DB.Result = .{};
+var reader_values: [1 << 20]u8 = undefined;
+
+/// Detached reads (ReadContext) build computed out-of-line values in their
+/// own statement value region once bound, as statements do (B12 wave 7
+/// integration); stored values read back through the database's heap.
+fn detachedReads() !void {
+    try run(&db, "CREATE TABLE dr (id INT PRIMARY KEY, t TEXT)");
+    try run(&db, "INSERT INTO dr VALUES (1, repeat('d', 1000))");
+    reader_result.bindValueMemory(&reader_values);
+    try reader.prepare(&db, "SELECT length(t) FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    try check(reader_result.row_count == 1 and reader_result.rows[0].cells[0].integer == 1000, @src());
+    reader.bindValueMemory(&reader_scratch, 1 << 20);
+    try reader.prepare(&db, "SELECT length(t || 'a'), upper(t) = repeat('D', 1000) FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    try check(reader_result.rows[0].cells[0].integer == 1001 and reader_result.rows[0].cells[1].boolean, @src());
+    try reader.prepare(&db, "SELECT t || 'a' FROM dr", .{ .csn = db.csn });
+    try reader.run(&reader_result);
+    const long = try text(&reader_result.rows[0].cells[0]);
+    try check(long.len == 1001 and long[1000] == 'a', @src());
+    // A second run reuses the region from its start.
+    try reader.run(&reader_result);
+    try check((try text(&reader_result.rows[0].cells[0])).len == 1001, @src());
+    try run(&db, "DROP TABLE dr");
+}
+
+pub fn main() !void {
+    try heapUnits();
+    try unboundDatabase();
+    try db.bindValueMemory(&heap_bytes, &value_scratch, 2 << 20);
+    try replica.bindValueMemory(&replica_heap, &replica_scratch, 2 << 20);
+    result.bindValueMemory(&result_values);
+    try storedText();
+    try storedJson();
+    try storedBytea();
+    try indexes();
+    try computed();
+    try reclamation();
+    try changeRecords();
+    try copiesAndResults();
+    try checkpointImage();
+    try detachedReads();
+    std.debug.print("value-heap contract: {d} assertions passed\n", .{assertions});
+}

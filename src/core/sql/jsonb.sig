@@ -20,8 +20,18 @@
 //! n u8, n coefficient bytes}, 4 string {len u16, bytes}, 5 array {count u16,
 //! size u16, elements}, 6 object {count u16, size u16, (key string body,
 //! value)*}. `size` counts the bytes after the header.
+//!
+//! Wide forms (B12 wave 7, value-heap lane: documents over 64 KiB live out
+//! of line): a string of 0xffff or more bytes has len 0xffff followed by its
+//! u32 length; a container whose body exceeds 0xfffe bytes has count and
+//! size 0xffff followed by count u32 and size u32. Narrow values keep their
+//! bytes, so each value has exactly one encoding and older documents (at most
+//! 65535 bytes in all) never contain the 0xffff markers. Object keys stay
+//! u16 (a longer key is 54000).
+const std = @import("std");
 const types = @import("types.sig");
 const numeric = @import("numeric.sig");
+const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 
 pub const Tag = enum(u8) { null_value = 0, false_value = 1, true_value = 2, number = 3, string = 4, array = 5, object = 6 };
@@ -35,13 +45,84 @@ fn put16(bytes: []u8, value: usize) void {
     bytes[1] = @truncate(value >> 8);
 }
 
+fn get32(bytes: []const u8) usize {
+    return get16(bytes) | (get16(bytes[2..]) << 16);
+}
+
+fn put32(bytes: []u8, value: usize) void {
+    put16(bytes, value & 0xffff);
+    put16(bytes[2..], (value >> 16) & 0xffff);
+}
+
+/// The 16-bit length marking a wide string or container.
+const wide_mark: usize = 0xffff;
+
+/// Largest narrow container body; longer ones use the wide header.
+const narrow_size: usize = 0xfffe;
+
+pub const StringHeader = struct { len: usize, body: usize };
+
+/// A string's length and the offset of its bytes.
+pub fn stringHeader(bytes: []const u8, at: usize) StringHeader {
+    const short = get16(bytes[at + 1 ..]);
+    if (short != wide_mark) return .{ .len = short, .body = at + 3 };
+    return .{ .len = get32(bytes[at + 3 ..]), .body = at + 7 };
+}
+
+pub const ContainerHeader = struct { count: usize, size: usize, body: usize };
+
+/// A container's member count, body size and body offset.
+pub fn containerHeader(bytes: []const u8, at: usize) ContainerHeader {
+    const size = get16(bytes[at + 3 ..]);
+    if (size != wide_mark) return .{ .count = get16(bytes[at + 1 ..]), .size = size, .body = at + 5 };
+    return .{ .count = get32(bytes[at + 5 ..]), .size = get32(bytes[at + 9 ..]), .body = at + 13 };
+}
+
+/// Finishes a string whose 2-byte length slot is at `slot` and whose bytes
+/// run to the end of `data[0..len.*]`, widening it in place when needed.
+fn closeString(data: []u8, len: *usize, slot: usize) error{TextCapacity}!void {
+    const length = len.* - slot - 2;
+    if (length < wide_mark) return put16(data[slot..], length);
+    if (data.len - len.* < 4) return error.TextCapacity;
+    const body = data[slot + 2 .. len.*];
+    std.mem.copyBackwards(u8, data[slot + 6 ..][0..body.len], body);
+    put16(data[slot..], wide_mark);
+    put32(data[slot + 2 ..], length);
+    len.* += 4;
+}
+
+/// Finishes the container whose 5-byte header is at `header`, widening it
+/// in place when its body exceeds a narrow size.
+fn closeContainer(data: []u8, len: *usize, header: usize, count: usize) error{TextCapacity}!void {
+    const size = len.* - header - 5;
+    if (size <= narrow_size) {
+        put16(data[header + 1 ..], count);
+        put16(data[header + 3 ..], size);
+        return;
+    }
+    if (data.len - len.* < 8) return error.TextCapacity;
+    const body = data[header + 5 .. len.*];
+    std.mem.copyBackwards(u8, data[header + 13 ..][0..body.len], body);
+    put16(data[header + 1 ..], wide_mark);
+    put16(data[header + 3 ..], wide_mark);
+    put32(data[header + 5 ..], count);
+    put32(data[header + 9 ..], size);
+    len.* += 8;
+}
+
 /// Total encoded size of the value starting at `at`.
 pub fn sizeAt(bytes: []const u8, at: usize) usize {
     return switch (@as(Tag, @enumFromInt(bytes[at]))) {
         .null_value, .false_value, .true_value => 1,
         .number => 6 + bytes[at + 5],
-        .string => 3 + get16(bytes[at + 1 ..]),
-        .array, .object => 5 + get16(bytes[at + 3 ..]),
+        .string => blk: {
+            const header = stringHeader(bytes, at);
+            break :blk header.body - at + header.len;
+        },
+        .array, .object => blk: {
+            const header = containerHeader(bytes, at);
+            break :blk header.body - at + header.size;
+        },
     };
 }
 
@@ -72,15 +153,24 @@ fn validAt(bytes: []const u8, at: usize, limit: usize, depth: usize, digits: usi
         },
         .string => {
             if (limit - at < 3) return null;
-            const end = at + 3 + get16(bytes[at + 1 ..]);
-            return if (end <= limit) end else null;
+            const wide = get16(bytes[at + 1 ..]) == wide_mark;
+            if (wide and limit - at < 7) return null;
+            const header = stringHeader(bytes, at);
+            // One encoding per value: a wide length is never narrow.
+            if (wide and header.len < wide_mark) return null;
+            if (header.len > limit - header.body) return null;
+            return header.body + header.len;
         },
         .array, .object => {
             if (depth == 0 or limit - at < 5) return null;
             const object = bytes[at] == @intFromEnum(Tag.object);
-            const end = at + 5 + get16(bytes[at + 3 ..]);
-            if (end > limit) return null;
-            var position = at + 5;
+            const wide = get16(bytes[at + 3 ..]) == wide_mark;
+            if (wide and (limit - at < 13 or get16(bytes[at + 1 ..]) != wide_mark)) return null;
+            const header = containerHeader(bytes, at);
+            if (wide and header.size <= narrow_size) return null;
+            if (header.size > limit - header.body) return null;
+            const end = header.body + header.size;
+            var position = header.body;
             var count: usize = 0;
             var previous: ?[]const u8 = null;
             while (position < end) : (count += 1) {
@@ -95,7 +185,7 @@ fn validAt(bytes: []const u8, at: usize, limit: usize, depth: usize, digits: usi
                 }
                 position = validAt(bytes, position, end, depth - 1, digits) orelse return null;
             }
-            if (position != end or count != get16(bytes[at + 1 ..])) return null;
+            if (position != end or count != header.count) return null;
             return end;
         },
     }
@@ -115,11 +205,12 @@ pub fn numberAt(bytes: []const u8, at: usize) numeric.Numeric {
 }
 
 pub fn stringAt(bytes: []const u8, at: usize) []const u8 {
-    return bytes[at + 3 ..][0..get16(bytes[at + 1 ..])];
+    const header = stringHeader(bytes, at);
+    return bytes[header.body..][0..header.len];
 }
 
 pub fn countAt(bytes: []const u8, at: usize) usize {
-    return get16(bytes[at + 1 ..]);
+    return containerHeader(bytes, at).count;
 }
 
 /// Iterates container members (array elements, or object key/value pairs).
@@ -130,7 +221,8 @@ pub const Members = struct {
     object: bool,
 
     pub fn init(bytes: []const u8, container: usize) Members {
-        return .{ .bytes = bytes, .at = container + 5, .end = container + 5 + get16(bytes[container + 3 ..]), .object = bytes[container] == @intFromEnum(Tag.object) };
+        const header = containerHeader(bytes, container);
+        return .{ .bytes = bytes, .at = header.body, .end = header.body + header.size, .object = bytes[container] == @intFromEnum(Tag.object) };
     }
 
     pub const Member = struct { key: []const u8 = "", value: usize };
@@ -160,10 +252,22 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         pub const Buffer = struct {
             bytes: [capacity]u8 = undefined,
             len: usize = 0,
+            /// Caller memory replacing `bytes` (value-heap lane: documents
+            /// longer than the inline capacity); read through data().
+            wide: []u8 = &.{},
+
+            pub fn data(self: *Buffer) []u8 {
+                return if (self.wide.len != 0) self.wide else &self.bytes;
+            }
+
+            pub fn written(self: *const Buffer) []const u8 {
+                return if (self.wide.len != 0) self.wide[0..self.len] else self.bytes[0..self.len];
+            }
 
             pub fn reserve(self: *Buffer, count: usize) Error![]u8 {
-                if (count > capacity - self.len) return error.TextCapacity;
-                const out = self.bytes[self.len..][0..count];
+                const store = self.data();
+                if (count > store.len - self.len) return error.TextCapacity;
+                const out = store[self.len..][0..count];
                 self.len += count;
                 return out;
             }
@@ -233,6 +337,11 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
 
             /// String body after the opening quote; writes {len u16, bytes}.
             fn string(self: *Parser, jsonb: bool) Error!void {
+                return self.stringOf(jsonb, false);
+            }
+
+            /// A string value (wide when long) or an object key (u16 only).
+            fn stringOf(self: *Parser, jsonb: bool, key: bool) Error!void {
                 var header: usize = 0;
                 if (self.out) |out| {
                     header = out.len;
@@ -284,8 +393,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                     if (self.out) |out| try out.byte(decoded);
                 }
                 if (self.out) |out| {
-                    const length = out.len - header - 2;
-                    put16(out.bytes[header..], length);
+                    if (key and out.len - header - 2 >= wide_mark) return error.TextCapacity;
+                    try closeString(out.data(), &out.len, header);
                 }
             }
 
@@ -319,6 +428,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             }
 
             fn parseValue(self: *Parser, jsonb: bool) Error!void {
+                try stack_guard.check();
                 if (self.control) |control| try control.checkpoint();
                 self.skip();
                 switch (self.peek()) {
@@ -343,7 +453,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                                 self.skip();
                                 if (self.peek() != '"') return error.InvalidTextRepresentation;
                                 self.at += 1;
-                                try self.string(jsonb);
+                                try self.stringOf(jsonb, true);
                                 self.skip();
                                 if (self.peek() != ':') return error.InvalidTextRepresentation;
                                 self.at += 1;
@@ -359,11 +469,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                             self.at += 1;
                             break;
                         }
-                        if (self.out) |out| {
-                            if (count > 65535) return error.TextCapacity;
-                            put16(out.bytes[header + 1 ..], count);
-                            put16(out.bytes[header + 3 ..], out.len - header - 5);
-                        }
+                        if (self.out) |out| try closeContainer(out.data(), &out.len, header, count);
                         self.depth -= 1;
                     },
                     '"' => {
@@ -460,17 +566,42 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             parser.skip();
             if (parser.at != text.len) return error.InvalidTextRepresentation;
             out.len = 0;
-            try canonical(raw.bytes[0..raw.len], out, control);
+            var keys: [capacity / 3 + 1]u32 = undefined;
+            try canonical(raw.written(), out, &keys, control);
         }
 
-        fn offsetLess(bytes: []const u8, a: u16, b: u16, control: ?*types.ExecutionControl) Error!bool {
+        /// parseControlled into caller memory (value-heap lane): the raw
+        /// document, its key pool and the canonical result share `region`;
+        /// the result ends at the region's start. Returns its length, or
+        /// TextCapacity when the region is too small.
+        pub fn parseWide(text: []const u8, region: []u8, control: ?*types.ExecutionControl) Error!usize {
+            var raw: Buffer = .{ .wide = region };
+            var parser: Parser = .{ .text = text, .out = &raw, .control = control };
+            try parser.parseValue(true);
+            parser.skip();
+            if (parser.at != text.len) return error.InvalidTextRepresentation;
+            if (raw.len > 0xffff_fff0) return error.TextCapacity;
+            // A key of an object member takes at least 3 raw bytes.
+            const key_start = std.mem.alignForward(usize, @intFromPtr(region.ptr) + raw.len, 4) - @intFromPtr(region.ptr);
+            const key_count = raw.len / 3 + 1;
+            if (key_start > region.len or key_count > (region.len - key_start) / 4) return error.TextCapacity;
+            const keys: []u32 = @alignCast(std.mem.bytesAsSlice(u32, region[key_start..][0 .. key_count * 4]));
+            const out_start = key_start + key_count * 4;
+            if (out_start >= region.len) return error.TextCapacity;
+            var out: Buffer = .{ .wide = region[out_start..] };
+            try canonical(region[0..raw.len], &out, keys, control);
+            std.mem.copyForwards(u8, region[0..out.len], region[out_start..][0..out.len]);
+            return out.len;
+        }
+
+        fn offsetLess(bytes: []const u8, a: u32, b: u32, control: ?*types.ExecutionControl) Error!bool {
             if (control) |c| try c.checkpoint();
             const order = keyOrder(keyAt(bytes, a), keyAt(bytes, b));
             // The input offset breaks duplicate-key ties: the last input wins.
             return order < 0 or (order == 0 and a < b);
         }
 
-        fn siftKeys(bytes: []const u8, keys: []u16, start: usize, control: ?*types.ExecutionControl) Error!void {
+        fn siftKeys(bytes: []const u8, keys: []u32, start: usize, control: ?*types.ExecutionControl) Error!void {
             var root = start;
             while (root < keys.len / 2) {
                 var child = root * 2 + 1;
@@ -481,7 +612,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             }
         }
 
-        fn sortKeys(bytes: []const u8, keys: []u16, control: ?*types.ExecutionControl) Error!void {
+        fn sortKeys(bytes: []const u8, keys: []u32, control: ?*types.ExecutionControl) Error!void {
             var root = keys.len / 2;
             while (root != 0) { root -= 1; try siftKeys(bytes, keys, root, control); }
             var end = keys.len;
@@ -495,7 +626,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         /// Iterative DFS uses one key pool for the whole document, rather than
         /// capacity-sized arrays in every recursive frame. Heapsort bounds the
         /// sorting work even for reverse-ordered or duplicate-heavy objects.
-        fn canonical(bytes: []const u8, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
+        fn canonical(bytes: []const u8, out: *Buffer, keys: []u32, control: ?*types.ExecutionControl) Error!void {
             const Frame = struct {
                 members: Members,
                 header: usize,
@@ -505,7 +636,6 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 count: usize = 0,
             };
             var frames: [depth_limit + 1]Frame = undefined;
-            var keys: [capacity / 3 + 1]u16 = undefined;
             var key_top: usize = 0;
             var depth: usize = 0;
             var pending: ?usize = 0;
@@ -519,8 +649,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                     } else {
                         if (depth >= depth_limit) return error.StatementTooComplex;
                         const header = out.len;
-                        _ = try out.reserve(5);
-                        out.bytes[header] = bytes[at];
+                        (try out.reserve(5))[0] = bytes[at];
                         var frame: Frame = .{ .members = Members.init(bytes, at), .header = header, .base = key_top };
                         if (tag == .object) {
                             var members = frame.members;
@@ -556,8 +685,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                         frame.count += 1;
                     }
                     if (pending != null) break;
-                    put16(out.bytes[frame.header + 1 ..], frame.count);
-                    put16(out.bytes[frame.header + 3 ..], out.len - frame.header - 5);
+                    try closeContainer(out.data(), &out.len, frame.header, frame.count);
                     key_top = frame.base;
                     depth -= 1;
                 }
@@ -683,6 +811,149 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             var position: i64 = 0;
             while (members.next()) |member| : (position += 1) if (position == wanted) return member.value;
             return null;
+        }
+
+        /// jsonb_extract_path(jsonb, VARIADIC text[]) (B11 wave 7, functions
+        /// lane): the value at the evaluated path steps; null when a step
+        /// is NULL or the path is absent. No steps select the root.
+        pub fn pathSteps(bytes: []const u8, steps: []const ?[]const u8) ?usize {
+            var at: usize = 0;
+            for (steps) |maybe| {
+                const step = maybe orelse return null;
+                at = switch (@as(Tag, @enumFromInt(bytes[at]))) {
+                    .object => subField(bytes, at, step) orelse return null,
+                    .array => subElement(bytes, at, step) orelse return null,
+                    else => return null,
+                };
+            }
+            return at;
+        }
+
+        /// json_extract_path[_text](json, VARIADIC text[]) (B11 wave 7,
+        /// functions lane): as extractJsonControlled's path selector over
+        /// evaluated steps; false for SQL NULL (a NULL step, an absent
+        /// member, or JSON null requested as text).
+        pub fn extractJsonSteps(text: []const u8, steps: []const ?[]const u8, as_text: bool, out: *Buffer, control: ?*types.ExecutionControl) Error!bool {
+            var span = try rawDocument(text, control);
+            for (steps) |maybe| {
+                const step = maybe orelse return false;
+                span = if (text[span.start] == '{') (try rawField(text, span, step, control)) orelse return false
+                    else if (text[span.start] == '[') (try rawElement(text, span, pathIndex(step) orelse return false, control)) orelse return false
+                    else return false;
+            }
+            out.len = 0;
+            if (as_text and text[span.start] == 'n') return false;
+            if (as_text and text[span.start] == '"') {
+                var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
+                try parser.string(true);
+                const length = out.len - 2;
+                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                out.len = length;
+            } else try out.append(text[span.start..span.end]);
+            return true;
+        }
+
+        /// JSON-text container iteration (B11 wave 7, functions lane:
+        /// json_array_elements, json_each, json_object_keys, ...): a
+        /// validated document's array elements or object members as raw
+        /// spans of the original text; object keys are decoded into `key`
+        /// (valid until the next call).
+        pub const RawIterator = struct {
+            parser: Parser,
+            object: bool,
+            done: bool = false,
+            started: bool = false,
+            key: Buffer = .{},
+
+            pub const Root = enum { array, object, scalar };
+            pub const Item = struct { key: []const u8 = "", start: usize, end: usize };
+
+            /// Validates `text` (22P02) and starts at its root container.
+            pub fn init(text: []const u8, control: ?*types.ExecutionControl, root: *Root) Error!RawIterator {
+                const span = try rawDocument(text, control);
+                const c = text[span.start];
+                root.* = if (c == '[') .array else if (c == '{') .object else .scalar;
+                return .{ .parser = .{ .text = text, .at = span.start + 1, .out = null, .control = control }, .object = c == '{', .done = root.* == .scalar };
+            }
+
+            pub fn next(self: *RawIterator) Error!?Item {
+                if (self.done) return null;
+                const p = &self.parser;
+                p.skip();
+                if (self.started) {
+                    if (p.peek() != ',') {
+                        self.done = true;
+                        return null;
+                    }
+                    p.at += 1;
+                    p.skip();
+                } else {
+                    self.started = true;
+                    if (p.peek() == (if (self.object) @as(u8, '}') else ']')) {
+                        self.done = true;
+                        return null;
+                    }
+                }
+                var key: []const u8 = "";
+                if (self.object) {
+                    p.at += 1;
+                    self.key.len = 0;
+                    p.out = &self.key;
+                    try p.string(true);
+                    p.out = null;
+                    key = self.key.bytes[2..self.key.len];
+                    p.skip();
+                    p.at += 1;
+                    p.skip();
+                }
+                const start = p.at;
+                try p.parseValue(true);
+                return .{ .key = key, .start = start, .end = p.at };
+            }
+        };
+
+        /// The text of a raw JSON value as the *_text functions give it: a
+        /// string unescaped, null false (SQL NULL), anything else as is.
+        pub fn rawText(text: []const u8, start: usize, end: usize, out: *Buffer, control: ?*types.ExecutionControl) Error!bool {
+            out.len = 0;
+            if (text[start] == 'n') return false;
+            if (text[start] == '"') {
+                var parser: Parser = .{ .text = text, .at = start + 1, .out = out, .control = control };
+                try parser.string(true);
+                const length = out.len - 2;
+                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                out.len = length;
+                return true;
+            }
+            try out.append(text[start..end]);
+            return true;
+        }
+
+        /// A raw JSON value parsed into JSONB (populate into a jsonb column).
+        pub fn rawToJsonb(text: []const u8, start: usize, end: usize, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
+            return parseControlled(text[start..end], out, control);
+        }
+
+        /// json_array_length over JSON text (B11 wave 7, functions lane):
+        /// 22023 for an object or a scalar (`scalar` tells which).
+        pub fn jsonArrayLength(text: []const u8, control: ?*types.ExecutionControl, scalar_root: *bool) Error!?i64 {
+            const span = try rawDocument(text, control);
+            if (text[span.start] != '[') {
+                scalar_root.* = text[span.start] != '{';
+                return null;
+            }
+            var scan: Parser = .{ .text = text, .at = span.start + 1, .out = null, .control = control };
+            var count: i64 = 0;
+            scan.skip();
+            while (scan.peek() != ']') {
+                try scan.parseValue(true);
+                count += 1;
+                scan.skip();
+                if (scan.peek() == ']') break;
+                scan.at += 1;
+                scan.skip();
+            }
+            return count;
         }
 
         /// #> over a '{a,b,...}' text-array literal; null when absent.
@@ -1170,10 +1441,11 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
 
         /// One JSONB scalar or string encoding for builders.
         pub fn writeString(out: *Buffer, value: []const u8) Error!void {
-            if (value.len > 0xffff) return error.TextCapacity;
-            const header = try out.reserve(3);
+            const wide = value.len >= wide_mark;
+            const header = try out.reserve(if (wide) 7 else 3);
             header[0] = @intFromEnum(Tag.string);
-            put16(header[1..], value.len);
+            put16(header[1..], if (wide) wide_mark else value.len);
+            if (wide) put32(header[3..], value.len);
             try out.append(value);
         }
 
@@ -1186,9 +1458,7 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         }
 
         pub fn endContainer(out: *Buffer, header: usize, count: usize) Error!void {
-            if (count > 0xffff or out.len - header - 5 > 0xffff) return error.TextCapacity;
-            put16(out.bytes[header + 1 ..], count);
-            put16(out.bytes[header + 3 ..], out.len - header - 5);
+            return closeContainer(out.data(), &out.len, header, count);
         }
 
         /// An object key (inside an object being built).
@@ -1201,7 +1471,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
         /// Sorts and deduplicates the objects of a built value (canonical form).
         pub fn canonicalize(raw: []const u8, out: *Buffer, control: ?*types.ExecutionControl) Error!void {
             out.len = 0;
-            try canonical(raw, out, control);
+            var keys: [capacity / 3 + 1]u32 = undefined;
+            try canonical(raw, out, &keys, control);
         }
 
         /// strtoint of a jsonb_set/#- array path element: leading

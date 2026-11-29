@@ -760,16 +760,10 @@ fn perSlot() !void {
     try mirror.bindMemoryFor(&mirror_region, budgets(DB, 16, 32), refs_count);
     try slicedRun("CREATE TABLE a (id INT PRIMARY KEY, g INT, v INT, w INT)");
     try slicedRun("INSERT INTO a VALUES (1, 1, 1, 1), (2, 1, 2, 2), (3, 2, 3, 3)");
-    // CREATE INDEX copies the table into the first free slot (1), which has
-    // no index storage: 54000, nothing changed, no OID used.
-    const oids = sliced.oid_counter;
+    // CREATE INDEX copies the table into the smallest free slot whose index
+    // storage fits (B12 wave 7, PERF-13): slot 1 has no index runs, so the
+    // copy lands in slot 2 (three runs) instead of failing on slot 1.
     var result: DB.Result = .{};
-    try check(sliced.execute("CREATE INDEX a_g ON a (g)", &result) == error.IndexCapacity);
-    try check(sliced.oid_counter == oids);
-    try same(try query(&sliced, "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'a'"), "1");
-    try clean(&sliced);
-    // With slot 1 taken, the copy lands in slot 2 (three runs).
-    try slicedRun("CREATE TABLE f (id INT PRIMARY KEY)");
     try slicedRun("CREATE INDEX a_g ON a (g)");
     _ = sliced.vacuum();
     try check(sliced.tables[2].live and sliced.tables[2].index_count == 1 and !sliced.tables[0].live);
@@ -788,8 +782,12 @@ fn perSlot() !void {
     for ([_][]const u8{ "a_g", "a_v", "a_w" }) |name| try indexAgrees(&sliced, "a", name, &.{ 0, 1, 2, 3 });
     try same(try query(&mirror, "SELECT indexname FROM pg_indexes WHERE tablename = 'a' ORDER BY indexname"), "a_g;a_pkey;a_v");
     try indexAgrees(&mirror, "a", "a_v", &.{ 0, 1, 2, 3 });
-    // Every definition slot is in use: 54000.
+    // No free slot holds four index runs: 54000, nothing changed, no OID used.
+    const oids = sliced.oid_counter;
     try check(sliced.execute("CREATE INDEX a_id ON a (id)", &result) == error.IndexCapacity);
+    try check(sliced.oid_counter == oids);
+    try same(try query(&sliced, "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'a'"), "4");
+    try clean(&sliced);
     // copyFromInto into tables without index storage: refused before any change.
     try empty.bindStorage(unindexed.backings(.{ 0, 0, 0, 0 }), &unindexed.refs);
     if (empty.copyFromInto(&sliced)) |_| return error.SmallCopyAccepted else |err| try check(err == error.WorkspaceCapacity);

@@ -25,6 +25,7 @@
 //! capacity, dead versions are reclaimed and live slots are compacted; moved
 //! slots get a fresh generation, so a stale RowRef never resolves.
 const types = @import("types.sig");
+const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const mem = @import("std").mem;
@@ -83,6 +84,29 @@ pub const Snapshot = struct {
 
 /// Every committed version, nothing uncommitted.
 pub const committed_view: Snapshot = .{ .csn = 0xffffffffffffffff };
+
+/// The snapshots live readers can still read at (capacity lane, B12 wave 7,
+/// RB-13): their commit sequence numbers, ascending and distinct. A
+/// committed dead version lived over [creation, deletion) and is visible to
+/// a snapshot `s` exactly when creation <= s < deletion, so it can be
+/// reclaimed once no point falls in that interval, not only once it died
+/// before the oldest snapshot. One long REPEATABLE READ snapshot (pg_dump)
+/// then keeps the versions it can see, and a hot row's later versions stay
+/// reclaimable, so writers keep working.
+pub const Horizon = struct {
+    points: []const u64,
+
+    /// Some point sees a version that lived over [creation, deletion).
+    pub fn sees(self: Horizon, creation: u64, deletion: u64) bool {
+        var low: usize = 0;
+        var high: usize = self.points.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.points[middle] < creation) low = middle + 1 else high = middle;
+        }
+        return low < self.points.len and self.points[low] < deletion;
+    }
+};
 
 pub fn Storage(comptime config: types.Config) type {
     const V = types.Values(config);
@@ -619,6 +643,18 @@ pub fn Storage(comptime config: types.Config) type {
             /// them by value. Derived from `expressions` by the engine
             /// whenever a definition is installed; never logged.
             program: KeyPrograms.Program = .{},
+            /// Access method (B11 wave 7, functions lane): 0 btree (hash per
+            /// `hash`), else an index_catalog.Method whose definition is
+            /// catalog-only (no entries; never planned).
+            method: u8 = 0,
+            /// Non-default operator class per key element
+            /// (index_catalog.Opclass; 0: the type's default).
+            opclasses: [config.columns]u8 = @splat(0),
+
+            /// A catalog-only index (gin, gist, brin, spgist).
+            pub fn catalogOnly(self: *const Index) bool {
+                return self.method != 0;
+            }
 
             pub fn keyColumns(self: *const Index) []const u8 {
                 return self.keys[0..self.key_count];
@@ -728,6 +764,12 @@ pub fn Storage(comptime config: types.Config) type {
             row_generation: u32 = 0,
             row_high: usize = 0,
             row_used: usize = 0,
+            /// Freed row slots below row_high (PERF-12): slot + 1 of the
+            /// most recently freed, 0 when none. A free slot's `rowid`
+            /// links to the next. Slots are reused only once the directory
+            /// is full with fewer than 1/8 of them free (reusesFreeSlot), so
+            /// ordinary inserts still append.
+            row_free: u32 = 0,
             version_high: usize = 0,
             version_used: usize = 0,
             version_free: u32 = 0,
@@ -1080,7 +1122,8 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether index `which` has entries (a hash or a tree); others are
         /// scanned over the version arena.
         pub fn hasIndexHash(table: *const Table, which: usize) bool {
-            return which < activeHashCount(table);
+            // A catalog-only index (B11 wave 7) holds no entries.
+            return which < activeHashCount(table) and !table.indexes[which].catalogOnly();
         }
 
         /// Whether index `which` is an ordered index with a tree.
@@ -1120,6 +1163,7 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return;
             for (0..activeHashCount(table)) |which| {
+                if (table.indexes[which].catalogOnly()) continue;
                 if (!table.indexes[which].hash) {
                     treeInsert(table, which, version);
                     continue;
@@ -1156,6 +1200,7 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return;
             for (0..activeHashCount(table)) |which| {
+                if (table.indexes[which].catalogOnly()) continue;
                 if (!table.indexes[which].hash) {
                     treeDelete(table, which, version);
                     continue;
@@ -1259,7 +1304,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// as PostgreSQL's index build does). A dead version's error orders
         /// as NULL; no snapshot reads it.
         pub fn keysAdmit(table: *const Table, index: *const Index) Error!void {
-            if (index.hash) return;
+            if (index.hash or index.catalogOnly()) return;
             var row_scratch: VersionRowScratch = undefined;
             for (0..table.version_high) |version| {
                 const entry = &table.versions[version];
@@ -1291,7 +1336,7 @@ pub fn Storage(comptime config: types.Config) type {
         pub fn admitVersion(table: *const Table, cells: []const V.Cell) Error!void {
             if (comptime !index_storage) return;
             for (table.indexes[0..table.index_count]) |*index| {
-                if (index.hash) continue;
+                if (index.hash or index.catalogOnly()) continue;
                 if (try keyBytes(index, cells) > config.index_key_bytes) return error.IndexCapacity;
             }
         }
@@ -1407,6 +1452,8 @@ pub fn Storage(comptime config: types.Config) type {
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return .free;
             const index = &table.indexes[which];
+            // A partial unique index (B11 wave 7, functions lane).
+            if (index.program.has_predicate) return partialUniqueCheck(table, which, cells, own_slot, snap, control);
             if (index.ordersExpressions()) return expressionUniqueCheck(table, which, cells, own_slot, snap, control);
             if (!index.nulls_not_distinct) for (index.keyColumns()) |column| {
                 if (column != expression_key and cells[column] == .null_value) return .free;
@@ -1436,6 +1483,51 @@ pub fn Storage(comptime config: types.Config) type {
                 const version = &table.versions[entry];
                 if (version.rowSlot() == own_slot) continue;
                 if (!sameColumns(index.keyColumns(), borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                if (classify(version, entry, snap, &waiting)) |state| return state;
+            }
+            return if (waiting) |slot| .{ .wait = slot } else .free;
+        }
+
+        /// UNIQUE check of a partial index (B11 wave 7, functions lane): a
+        /// row outside the predicate conflicts with none; candidates are
+        /// the rows with an equal key that are inside it.
+        noinline fn partialUniqueCheck(table: *const Table, which: usize, cells: *const [config.columns]V.Cell, own_slot: u32, snap: Snapshot, control: ?*types.ExecutionControl) Error!KeyState {
+            var row_scratch: VersionRowScratch = undefined;
+            const index = &table.indexes[which];
+            if (!try KeyPrograms.predicateHolds(&index.program, cells)) return .free;
+            var values: [KeyPrograms.element_capacity]V.Cell = undefined;
+            _ = try expressionValues(index, cells, &values);
+            if (!index.nulls_not_distinct) {
+                var ordinal: usize = 0;
+                for (index.keyColumns()) |column| {
+                    if (column == expression_key) {
+                        if (index.ordersExpressions() and values[ordinal] == .null_value) return .free;
+                        ordinal += 1;
+                    } else if (cells[column] == .null_value) return .free;
+                }
+            }
+            var waiting: ?u16 = null;
+            if (hasIndexHash(table, which) and !index.hash) {
+                var span: Span = undefined;
+                keySpan(index, cells, &values, &span);
+                var scan = indexScan(table, which, &span, false);
+                while (scanNext(table, which, &scan)) |entry| {
+                    if (control) |accounting| try accounting.checkpoint();
+                    const version = &table.versions[entry];
+                    if (version.rowSlot() == own_slot) continue;
+                    const row = borrowVersionRow(table, entry, &row_scratch);
+                    if (!sameKey(index, row, cells, &values)) continue;
+                    if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
+                    if (classify(version, entry, snap, &waiting)) |state| return state;
+                }
+                return if (waiting) |slot| .{ .wait = slot } else .free;
+            }
+            for (table.versions[0..table.version_high], 0..) |*version, entry| {
+                if (control) |accounting| try accounting.checkpoint();
+                if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
+                const row = borrowVersionRow(table, entry, &row_scratch);
+                if (!sameKey(index, row, cells, &values)) continue;
+                if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -1518,6 +1610,13 @@ pub fn Storage(comptime config: types.Config) type {
         /// Whether an update changed any key element of index `index`
         /// (expression elements by their values, B11 wave 6).
         pub fn indexKeyChanged(index: *const Index, old: *const [config.columns]V.Cell, new: *const [config.columns]V.Cell) bool {
+            // A row entering a partial index's predicate is checked again
+            // (B11 wave 7, functions lane).
+            if (index.program.has_predicate) {
+                const before = KeyPrograms.predicateHolds(&index.program, old[0..]) catch return true;
+                const after = KeyPrograms.predicateHolds(&index.program, new[0..]) catch return true;
+                if (before != after) return true;
+            }
             var ordinal: usize = 0;
             for (index.keyColumns()) |column| {
                 if (column == expression_key) {
@@ -2296,6 +2395,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_generation = source.row_generation;
             destination.row_high = source.row_high;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -2320,6 +2420,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_generation = source.row_generation;
             destination.row_high = source.row_high;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -2530,6 +2631,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_high = 0;
             table.seqscan_hint.slot = 0;
             table.row_used = 0;
+            table.row_free = 0;
             table.version_high = 0;
             table.version_used = 0;
             table.version_free = 0;
@@ -2574,6 +2676,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.row_high = source.row_high;
             destination.seqscan_hint.slot = 0;
             destination.row_used = source.row_used;
+            destination.row_free = source.row_free;
             destination.version_high = source.version_high;
             destination.version_used = source.version_used;
             destination.version_free = source.version_free;
@@ -2869,6 +2972,34 @@ pub fn Storage(comptime config: types.Config) type {
                 return scratch;
             };
             return &rowAtVersion(table, version)[column];
+        }
+
+        /// Marks the out-of-line values of every version slot in use
+        /// (value-heap lane, B12 wave 7): committed, pending and dead
+        /// versions alike until reclamation frees them. Integral banks
+        /// hold no out-of-line value.
+        pub fn markValues(table: *const Table, heap: *value_heap.Heap) void {
+            if (!heap.holdsValues()) return;
+            // Cells the table keeps beside its versions: per-column order
+            // proofs and GROUP BY synopsis keys.
+            for (&table.column_order) |*proof| if (V.outOfLine(&proof.last)) |bytes| heap.mark(bytes);
+            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+                for (rollup.groups[0..rollup.used]) |*group| if (V.outOfLine(&group.key)) |bytes| heap.mark(bytes);
+            };
+            if (comptime integral_enabled) if (integralBank(table)) return;
+            for (0..table.version_high) |index| {
+                if (table.versions[index].rowLink() == 0) continue;
+                for (rowAtVersion(table, index)) |*cell| if (V.outOfLine(cell)) |bytes| heap.mark(bytes);
+            }
+        }
+
+        /// Moves the out-of-line values a table keeps beside its versions
+        /// (order proofs, synopsis keys) with `move` (copyFromInto).
+        pub fn moveKeptValues(table: *Table, context: anytype, comptime move: fn (@TypeOf(context), *V.Cell) types.Error!void) types.Error!void {
+            for (&table.column_order) |*proof| try move(context, &proof.last);
+            if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
+                for (rollup.groups[0..rollup.used]) |*group| try move(context, &group.key);
+            };
         }
 
         /// Logical values in storage column order, excluding dense padding.
@@ -3259,8 +3390,13 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn allocRow(table: *Table, rowid: u64) u32 {
-            const slot: u32 = @intCast(table.row_high);
-            table.row_high += 1;
+            var slot: u32 = @intCast(table.row_high);
+            if (table.row_high == table.rows.len and table.row_free != 0) {
+                // A full directory reuses the most recently freed slot.
+                slot = table.row_free - 1;
+                const next = table.rows[slot].rowid;
+                table.row_free = if (next <= table.rows.len) @intCast(next) else 0;
+            } else table.row_high += 1;
             table.row_used += 1;
             table.row_generation +%= 1;
             table.rows[slot] = .{ .rowid = rowid, .generation = table.row_generation, .newest = 0 };
@@ -3275,6 +3411,8 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_generation +%= 1;
             table.rows[slot].generation = table.row_generation;
             table.row_used -= 1;
+            table.rows[slot].rowid = table.row_free;
+            table.row_free = slot + 1;
         }
 
         /// Unlink, unindex and free one version; frees its row if empty.
@@ -3309,6 +3447,63 @@ pub fn Storage(comptime config: types.Config) type {
                 freed += 1;
             }
             return freed;
+        }
+
+        /// Reclamation case 2 by snapshot intervals (capacity lane, RB-13):
+        /// a committed dead version no snapshot point can see.
+        pub fn vacuumIntervals(table: *Table, horizon: Horizon, first: usize, end: usize) usize {
+            var freed: usize = 0;
+            for (first..end) |index| {
+                const version = &table.versions[index];
+                if (version.rowLink() == 0) continue;
+                const deletion_csn = version.deletionCsn();
+                const creation_csn = version.creationCsn();
+                if (deletion_csn == 0 or creation_csn == 0 or horizon.sees(creation_csn, deletion_csn)) continue;
+                reclaimVersion(table, @intCast(index));
+                freed += 1;
+            }
+            return freed;
+        }
+
+        /// A committed dead version no snapshot point can see.
+        pub fn reclaimableAt(table: *const Table, version: u32, horizon: Horizon) bool {
+            const entry = &table.versions[version];
+            if (entry.rowLink() == 0) return false;
+            const deletion_csn = entry.deletionCsn();
+            const creation_csn = entry.creationCsn();
+            return deletion_csn != 0 and creation_csn != 0 and !horizon.sees(creation_csn, deletion_csn);
+        }
+
+        /// ensureVersions without reclamation: `count` new versions fit.
+        pub fn versionsFit(table: *const Table, count: usize) bool {
+            return freeVersions(table) >= count and indexRoom(table, count);
+        }
+
+        /// ensureVersions reclaiming by snapshot intervals.
+        pub fn ensureVersionsAt(table: *Table, count: usize, horizon: Horizon) Error!void {
+            if (versionsFit(table, count)) return;
+            _ = vacuumIntervals(table, horizon, 0, table.version_high);
+            if (freeVersions(table) < count) return error.VersionCapacity;
+            if (!indexRoom(table, count)) return error.IndexCapacity;
+        }
+
+        /// ensureRowSlot reclaiming by snapshot intervals.
+        pub fn ensureRowSlotAt(table: *Table, horizon: Horizon) Error!void {
+            if (table.row_high < table.rows.len) return;
+            if (table.row_used == table.rows.len) _ = vacuumIntervals(table, horizon, 0, table.version_high);
+            if (table.row_used == table.rows.len) return error.RowCapacity;
+            if (reusesFreeSlot(table)) return;
+            compact(table);
+        }
+
+        /// A full directory compacts once at least 1/8 of its slots are
+        /// free: compaction is stable (physical order and the order proofs
+        /// survive a batch delete followed by appends) and costs at most
+        /// about eight row moves per later insert. With fewer free slots it
+        /// reuses one in O(1) (PERF-12), which near-full churn needs; a reused
+        /// slot below row_high leaves the order proofs unordered.
+        fn reusesFreeSlot(table: *const Table) bool {
+            return table.row_free != 0 and (table.rows.len - table.row_used) * 8 < table.rows.len;
         }
 
         fn compact(table: *Table) void {
@@ -3346,6 +3541,7 @@ pub fn Storage(comptime config: types.Config) type {
                 write += 1;
             }
             table.row_high = write;
+            table.row_free = 0;
             if (maintain_projection) {
                 table.scan_high = write;
                 rebuildPresence(table);
@@ -3362,11 +3558,13 @@ pub fn Storage(comptime config: types.Config) type {
             if (!indexRoom(table, count)) return error.IndexCapacity;
         }
 
-        /// On-demand reclamation and compaction so one new row slot fits.
+        /// On-demand reclamation so one new row slot fits: a full directory
+        /// compacts or reuses a freed slot (reusesFreeSlot).
         pub fn ensureRowSlot(table: *Table, horizon: u64) Error!void {
             if (table.row_high < table.rows.len) return;
             if (table.row_used == table.rows.len) _ = vacuum(table, horizon);
             if (table.row_used == table.rows.len) return error.RowCapacity;
+            if (reusesFreeSlot(table)) return;
             compact(table);
         }
 

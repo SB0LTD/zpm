@@ -39,6 +39,24 @@ pub const Interval = struct {
     us: i64 = 0,
 };
 
+/// PostgreSQL 17's infinite intervals (INTERVAL_NOBEGIN / INTERVAL_NOEND):
+/// every field at its minimum or maximum (B12 wave 7, RB-32). Input of
+/// exactly those fields reads as infinity, as PostgreSQL's does.
+pub const interval_no_begin: Interval = .{ .months = -2147483648, .days = -2147483648, .us = timestamp_no_begin };
+pub const interval_no_end: Interval = .{ .months = 2147483647, .days = 2147483647, .us = timestamp_no_end };
+
+pub fn intervalNoBegin(value: Interval) bool {
+    return value.months == interval_no_begin.months and value.days == interval_no_begin.days and value.us == interval_no_begin.us;
+}
+
+pub fn intervalNoEnd(value: Interval) bool {
+    return value.months == interval_no_end.months and value.days == interval_no_end.days and value.us == interval_no_end.us;
+}
+
+pub fn finiteInterval(value: Interval) bool {
+    return !intervalNoBegin(value) and !intervalNoEnd(value);
+}
+
 /// A session time zone. `offset` is seconds EAST of UTC (fixed zones).
 pub const Zone = struct {
     kind: enum(u8) { utc, fixed, posix, tzif } = .utc,
@@ -548,9 +566,181 @@ fn xsdZone(out: *Out, tz_west: i32) void {
     }
 }
 
+/// IntervalStyle (U-05, wave 7 wire lane): EncodeInterval's four styles.
+pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, iso_8601 };
+
+/// interval_out under `style` (EncodeInterval).
+pub fn formatIntervalStyle(value: Interval, style: IntervalStyle, buffer: []u8) []const u8 {
+    return switch (style) {
+        .postgres => formatInterval(value, buffer),
+        .postgres_verbose => formatIntervalVerbose(value, buffer),
+        .sql_standard => formatIntervalSqlStandard(value, buffer),
+        .iso_8601 => formatIntervalIso(value, buffer),
+    };
+}
+
+/// interval2itm: every time field carries the sign of the time part.
+const IntervalFields = struct { year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64, fsec: i64 };
+
+fn intervalFields(value: Interval) IntervalFields {
+    const time = value.us;
+    return .{
+        .year = @divTrunc(@as(i64, value.months), 12),
+        .mon = @rem(@as(i64, value.months), 12),
+        .mday = value.days,
+        .hour = @divTrunc(time, usecs_per_hour),
+        .min = @divTrunc(@rem(time, usecs_per_hour), usecs_per_minute),
+        .sec = @divTrunc(@rem(time, usecs_per_minute), usecs_per_second),
+        .fsec = @rem(time, usecs_per_second),
+    };
+}
+
+/// AppendSeconds: |sec| (two digits when `fill`), then |fsec| without
+/// trailing zeros.
+fn appendSeconds(out: *Out, sec: i64, fsec: i64, fill: bool) void {
+    out.number(@abs(sec), if (fill) 2 else 1);
+    if (fsec == 0) return;
+    out.byte('.');
+    var digits: [6]u8 = undefined;
+    var rest: u64 = @abs(fsec);
+    var index: usize = 6;
+    while (index > 0) {
+        index -= 1;
+        digits[index] = @intCast('0' + rest % 10);
+        rest /= 10;
+    }
+    var length: usize = 6;
+    while (length > 0 and digits[length - 1] == '0') length -= 1;
+    out.text(digits[0..length]);
+}
+
+/// IntervalStyle iso_8601: P..Y..M..DT..H..M..S.
+fn formatIntervalIso(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    const f = intervalFields(value);
+    if (f.year == 0 and f.mon == 0 and f.mday == 0 and f.hour == 0 and f.min == 0 and f.sec == 0 and f.fsec == 0) {
+        out.text("PT0S");
+        return out.slice();
+    }
+    out.byte('P');
+    const date_parts = [_]struct { value: i64, unit: u8 }{ .{ .value = f.year, .unit = 'Y' }, .{ .value = f.mon, .unit = 'M' }, .{ .value = f.mday, .unit = 'D' } };
+    for (date_parts) |part| if (part.value != 0) {
+        out.signed(part.value);
+        out.byte(part.unit);
+    };
+    if (f.hour != 0 or f.min != 0 or f.sec != 0 or f.fsec != 0) out.byte('T');
+    const time_parts = [_]struct { value: i64, unit: u8 }{ .{ .value = f.hour, .unit = 'H' }, .{ .value = f.min, .unit = 'M' } };
+    for (time_parts) |part| if (part.value != 0) {
+        out.signed(part.value);
+        out.byte(part.unit);
+    };
+    if (f.sec != 0 or f.fsec != 0) {
+        if (f.sec < 0 or f.fsec < 0) out.byte('-');
+        appendSeconds(&out, f.sec, f.fsec, false);
+        out.byte('S');
+    }
+    return out.slice();
+}
+
+/// IntervalStyle sql_standard: a year-month or day-time literal, or
+/// explicitly signed fields when the value mixes them or signs.
+fn formatIntervalSqlStandard(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    var f = intervalFields(value);
+    const has_negative = f.year < 0 or f.mon < 0 or f.mday < 0 or f.hour < 0 or f.min < 0 or f.sec < 0 or f.fsec < 0;
+    const has_positive = f.year > 0 or f.mon > 0 or f.mday > 0 or f.hour > 0 or f.min > 0 or f.sec > 0 or f.fsec > 0;
+    const has_year_month = f.year != 0 or f.mon != 0;
+    const has_day_time = f.mday != 0 or f.hour != 0 or f.min != 0 or f.sec != 0 or f.fsec != 0;
+    const standard = !(has_negative and has_positive) and !(has_year_month and has_day_time);
+    if (has_negative and standard) {
+        out.byte('-');
+        f = .{ .year = -f.year, .mon = -f.mon, .mday = -f.mday, .hour = -f.hour, .min = -f.min, .sec = -f.sec, .fsec = -f.fsec };
+    }
+    if (!has_negative and !has_positive) {
+        out.byte('0');
+    } else if (!standard) {
+        out.byte(if (f.year < 0 or f.mon < 0) '-' else '+');
+        out.number(@abs(f.year), 1);
+        out.byte('-');
+        out.number(@abs(f.mon), 1);
+        out.byte(' ');
+        out.byte(if (f.mday < 0) '-' else '+');
+        out.number(@abs(f.mday), 1);
+        out.byte(' ');
+        out.byte(if (f.hour < 0 or f.min < 0 or f.sec < 0 or f.fsec < 0) '-' else '+');
+        out.number(@abs(f.hour), 1);
+        out.byte(':');
+        out.number(@abs(f.min), 2);
+        out.byte(':');
+        appendSeconds(&out, f.sec, f.fsec, true);
+    } else if (has_year_month) {
+        out.signed(f.year);
+        out.byte('-');
+        out.signed(f.mon);
+    } else {
+        if (f.mday != 0) {
+            out.signed(f.mday);
+            out.byte(' ');
+        }
+        out.signed(f.hour);
+        out.byte(':');
+        out.number(@abs(f.min), 2);
+        out.byte(':');
+        appendSeconds(&out, f.sec, f.fsec, true);
+    }
+    return out.slice();
+}
+
+/// IntervalStyle postgres_verbose: `@ 1 year 2 mons ... ago`.
+fn formatIntervalVerbose(value: Interval, buffer: []u8) []const u8 {
+    var out: Out = .{ .bytes = buffer };
+    const f = intervalFields(value);
+    var is_zero = true;
+    var is_before = false;
+    out.byte('@');
+    const parts = [_]struct { value: i64, unit: []const u8 }{
+        .{ .value = f.year, .unit = "year" }, .{ .value = f.mon, .unit = "mon" }, .{ .value = f.mday, .unit = "day" },
+        .{ .value = f.hour, .unit = "hour" }, .{ .value = f.min, .unit = "min" },
+    };
+    for (parts) |part| {
+        if (part.value == 0) continue;
+        var shown = part.value;
+        // The first nonzero field decides "ago"; later ones print relative to it.
+        if (is_zero) {
+            is_before = shown < 0;
+            shown = if (shown < 0) -shown else shown;
+        } else if (is_before) shown = -shown;
+        out.byte(' ');
+        out.signed(shown);
+        out.byte(' ');
+        out.text(part.unit);
+        if (shown != 1) out.byte('s');
+        is_zero = false;
+    }
+    if (f.sec != 0 or f.fsec != 0) {
+        out.byte(' ');
+        if (f.sec < 0 or (f.sec == 0 and f.fsec < 0)) {
+            if (is_zero) {
+                is_before = true;
+            } else if (!is_before) out.byte('-');
+        } else if (is_before) out.byte('-');
+        appendSeconds(&out, f.sec, f.fsec, false);
+        out.text(" sec");
+        if (@abs(f.sec) != 1 or f.fsec != 0) out.byte('s');
+        is_zero = false;
+    }
+    if (is_zero) out.text(" 0");
+    if (is_before) out.text(" ago");
+    return out.slice();
+}
+
 /// IntervalStyle postgres (EncodeInterval).
 pub fn formatInterval(value: Interval, buffer: []u8) []const u8 {
     var out: Out = .{ .bytes = buffer };
+    if (!finiteInterval(value)) {
+        out.text(if (intervalNoBegin(value)) "-infinity" else "infinity");
+        return out.slice();
+    }
     var is_zero = true;
     var is_before = false;
     const year: i64 = @divTrunc(@as(i64, value.months), 12);
@@ -605,12 +795,21 @@ pub fn parseInterval(input: []const u8) Error!Interval {
 /// interval_in(text, typmod): the typmod's range decides a bare number's
 /// unit, then AdjustIntervalForTypmod applies.
 pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
+    // DecodeInterval's special words (a typmod does not apply to them).
+    var start: usize = 0;
+    var end = input.len;
+    while (start < end and (input[start] == ' ' or (input[start] >= 9 and input[start] <= 13))) start += 1;
+    while (end > start and (input[end - 1] == ' ' or (input[end - 1] >= 9 and input[end - 1] <= 13))) end -= 1;
+    const word = input[start..end];
+    if (types.keyword(word, "infinity") or types.keyword(word, "+infinity")) return interval_no_end;
+    if (types.keyword(word, "-infinity")) return interval_no_begin;
     const value = try interval_text.parse(input, typmod);
     return .{ .months = value.months, .days = value.days, .us = value.us };
 }
 
 /// AdjustIntervalForTypmod (INTERVAL fields / precision).
 pub fn adjustInterval(value: Interval, typmod: i32) Error!Interval {
+    if (!finiteInterval(value)) return value;
     var out: interval_text.Value = .{ .months = value.months, .days = value.days, .us = value.us };
     try interval_text.adjust(&out, typmod);
     return .{ .months = out.months, .days = out.days, .us = out.us };
@@ -629,16 +828,40 @@ pub fn compareInterval(a: Interval, b: Interval) i8 {
 }
 
 pub fn negateInterval(value: Interval) Error!Interval {
+    if (intervalNoBegin(value)) return interval_no_end;
+    if (intervalNoEnd(value)) return interval_no_begin;
     if (value.months == -2147483648 or value.days == -2147483648 or value.us == timestamp_no_begin) return error.DatetimeFieldOverflow;
-    return .{ .months = -value.months, .days = -value.days, .us = -value.us };
+    const negated: Interval = .{ .months = -value.months, .days = -value.days, .us = -value.us };
+    if (!finiteInterval(negated)) return error.DatetimeFieldOverflow;
+    return negated;
 }
 
+/// interval_pl: an infinity absorbs a finite interval; opposite
+/// infinities are 22008; a finite sum that lands on a sentinel too.
 pub fn addIntervals(a: Interval, b: Interval) Error!Interval {
+    if (!finiteInterval(a)) {
+        if (!finiteInterval(b) and intervalNoBegin(a) != intervalNoBegin(b)) return error.DatetimeFieldOverflow;
+        return a;
+    }
+    if (!finiteInterval(b)) return b;
     const months = @addWithOverflow(a.months, b.months);
     const days = @addWithOverflow(a.days, b.days);
     const us = @addWithOverflow(a.us, b.us);
     if (months[1] != 0 or days[1] != 0 or us[1] != 0) return error.DatetimeFieldOverflow;
-    return .{ .months = months[0], .days = days[0], .us = us[0] };
+    const sum: Interval = .{ .months = months[0], .days = days[0], .us = us[0] };
+    if (!finiteInterval(sum)) return error.DatetimeFieldOverflow;
+    return sum;
+}
+
+/// timestamp_pl_interval with an infinite interval: the infinite
+/// timestamp of its sign; an opposite infinite timestamp is 22008.
+fn infiniteShift(us: i64, span: Interval) Error!i64 {
+    const end = intervalNoEnd(span);
+    if (!finiteTimestamp(us)) {
+        if ((us == timestamp_no_end) != end) return error.DatetimeFieldOverflow;
+        return us;
+    }
+    return if (end) timestamp_no_end else timestamp_no_begin;
 }
 
 /// Adds months (clamping the day) and days to a local timestamp.
@@ -660,6 +883,7 @@ fn addCalendar(local: i64, months: i32, days: i32) Error!i64 {
 }
 
 pub fn timestampPlus(us: i64, span: Interval) Error!i64 {
+    if (!finiteInterval(span)) return infiniteShift(us, span);
     if (!finiteTimestamp(us)) return us;
     var value = try addCalendar(us, span.months, span.days);
     value = try checkedAdd(value, span.us);
@@ -669,6 +893,7 @@ pub fn timestampPlus(us: i64, span: Interval) Error!i64 {
 
 /// timestamptz + interval: months and days in local time of `zone`.
 pub fn timestamptzPlus(us: i64, span: Interval, zone: *const Zone) Error!i64 {
+    if (!finiteInterval(span)) return infiniteShift(us, span);
     if (!finiteTimestamp(us)) return us;
     var value = us;
     if (span.months != 0 or span.days != 0) {
@@ -682,7 +907,13 @@ pub fn timestamptzPlus(us: i64, span: Interval, zone: *const Zone) Error!i64 {
 
 /// timestamp - timestamp, then justify_hours.
 pub fn timestampDifference(a: i64, b: i64) Error!Interval {
-    if (!finiteTimestamp(a) or !finiteTimestamp(b)) return error.DatetimeFieldOverflow;
+    // timestamp_mi: an infinite operand gives an infinite interval; equal
+    // infinities are 22008.
+    if (!finiteTimestamp(a)) {
+        if (a == b) return error.DatetimeFieldOverflow;
+        return if (a == timestamp_no_end) interval_no_end else interval_no_begin;
+    }
+    if (!finiteTimestamp(b)) return if (b == timestamp_no_end) interval_no_begin else interval_no_end;
     const difference = @subWithOverflow(a, b);
     if (difference[1] != 0) return error.DatetimeFieldOverflow;
     var time = difference[0];

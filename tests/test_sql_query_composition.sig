@@ -369,7 +369,10 @@ fn limitExpressions() !void {
     try rejects("SELECT id FROM tdd_a OFFSET (SELECT -1)", error.InvalidRowCountInResultOffset);
     try rejects("SELECT id FROM tdd_a LIMIT id", error.InvalidColumnReference);
     try rejects("SELECT id FROM tdd_a LIMIT COUNT(*)", error.GroupingError);
-    try rejects("SELECT id FROM tdd_a LIMIT 1.5", error.TypeMismatch);
+    // A numeric LIMIT rounds half away from zero, as native 18.7 coerces it
+    // to bigint (B12 wave 7, safety lane, RB-33).
+    try expect("SELECT id FROM tdd_a ORDER BY id LIMIT 1.5", "1;2");
+    try expect("SELECT id FROM tdd_a ORDER BY id LIMIT 2.5", "1;2;3");
     try rejects("SELECT id FROM tdd_a LIMIT true", error.TypeMismatch);
     try rejects("SELECT id FROM tdd_a LIMIT 'x'", error.InvalidTextRepresentation);
     try rejects("SELECT id FROM tdd_a LIMIT 1/0", error.DivisionByZero);
@@ -663,7 +666,8 @@ fn recursiveSearch() !void {
     try rejects("WITH RECURSIVE t(n) AS (SELECT 1.5 UNION ALL SELECT n+1 FROM t WHERE n<3) SEARCH DEPTH FIRST BY n SET o SELECT 1", error.UnsupportedStatement);
     try rejects("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) SEARCH WIDTH FIRST BY n SET o SELECT 1", error.Syntax);
     try rejects("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) CYCLE n SET c USING SELECT 1", error.Syntax);
-    try rejects("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT MAX(n)+1 FROM t) CYCLE n SET c USING p SELECT 1", error.UnsupportedStatement);
+    // An aggregate in the recursive term is 42P19, as native (safety lane, RB-26).
+    try rejects("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT MAX(n)+1 FROM t) CYCLE n SET c USING p SELECT 1", error.InvalidRecursion);
     // Budgets: an acyclic infinite recursion exhausts the workspace, a
     // deep depth-first key its text capacity (both 54000).
     try rejects("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t) CYCLE n SET c USING p SELECT COUNT(*) FROM t", error.WorkspaceCapacity);

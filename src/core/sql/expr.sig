@@ -13,12 +13,14 @@ const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
 const ast = @import("ast.sig");
 const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
 const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const datetime_format = @import("datetime_format.sig");
 const float_text = @import("float_text.sig");
 const bytea_module = @import("bytea.sig");
+const functions_builtin = @import("functions_builtin.sig");
 const builtins = @import("functions_eval.sig");
 const stats = @import("aggregates_stat.sig");
 const array_eval = @import("array_eval.sig");
@@ -364,6 +366,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// A user function call through the session's routine hook; every
         /// argument is evaluated once, left to right.
         fn routineCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            try stack_guard.check();
             const hook = ctx.session.routines orelse return error.UnsupportedStatement;
             var args: [config.routine_args]V.Cell = undefined;
             var count: usize = 0;
@@ -494,7 +497,11 @@ pub fn Eval(comptime config: types.Config) type {
                 fn f(out: *[64]u8, position: *usize, value: i64) void {
                     var digits: [24]u8 = undefined;
                     var index: usize = digits.len;
-                    var magnitude: u64 = @intCast(@max(value, 0));
+                    if (value < 0) {
+                        out[position.*] = '-';
+                        position.* += 1;
+                    }
+                    var magnitude: u64 = @abs(value);
                     while (true) {
                         index -= 1;
                         digits[index] = @intCast('0' + magnitude % 10);
@@ -508,9 +515,10 @@ pub fn Eval(comptime config: types.Config) type {
                 .numeric => if (typmod >= 4) {
                     const packed_value = typmod - 4;
                     append(&buffer, &at, "numeric(");
-                    number(&buffer, &at, packed_value >> 16);
+                    number(&buffer, &at, (packed_value >> 16) & 0xffff);
                     append(&buffer, &at, ",");
-                    number(&buffer, &at, packed_value & 0xffff);
+                    // An 11-bit signed scale (B12 wave 7, RB-25).
+                    number(&buffer, &at, ((packed_value & 0x7ff) ^ 1024) - 1024);
                     append(&buffer, &at, ")");
                     return textCell(buffer[0..at]);
                 },
@@ -728,6 +736,21 @@ pub fn Eval(comptime config: types.Config) type {
                         }
                     }
                     return digitsCell(first.integer);
+                },
+                .to_regprocedure, .regprocedure_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.procedure_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regprocedure_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regprocedure_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.procedure_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
                 },
                 .regnamespace_out => {
                     if (first.integer == 0) return textCell("-");
@@ -989,6 +1012,16 @@ pub fn Eval(comptime config: types.Config) type {
                     const reply = try hook.call(hook.ptr, .backend_pid, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
                 },
+                .pg_cancel_backend, .pg_terminate_backend => {
+                    if (args[0] == .null_value or (count == 2 and args[1] == .null_value)) return .null_value;
+                    // PostgreSQL: "timeout" must not be negative (22003).
+                    if (count == 2 and args[1].integer < 0) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("\"timeout\" must not be negative", .{});
+                        return error.NumericValueOutOfRange;
+                    }
+                    const reply = try hook.call(hook.ptr, if (n.func == .pg_cancel_backend) .cancel_backend else .terminate_backend, "", "", args[0].integer, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
                 .pg_my_temp_schema => {
                     const reply = try hook.call(hook.ptr, .my_temp_schema, "", "", 0, 0, 0, &out.bytes);
                     return .{ .integer = reply.integer };
@@ -1053,9 +1086,33 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         pub fn literalText(source: []const u8, quoted: lexer.Quoted) V.Text {
+            // A literal longer than a cell (value-heap lane) is a view of
+            // its statement text: its value when it is raw, else its raw
+            // bytes, which only diagnostics read (literalValue decodes it).
+            if (quoted.len > config.text_bytes) return V.Text.fromValueBytes(source[quoted.start..quoted.end]);
             var text: V.Text = .{ .len = quoted.len };
             lexer.decodeQuoted(source, quoted, &text.bytes);
             return text;
+        }
+
+        /// Whether a literal is longer than a cell (value-heap lane).
+        pub fn longLiteral(quoted: lexer.Quoted) bool {
+            return quoted.len > config.text_bytes;
+        }
+
+        /// A literal's value. One longer than a cell is out of line: raw
+        /// bytes (no doubled quote, escape or continuation) point into the
+        /// statement text, others are decoded into the statement value
+        /// region (value-heap lane).
+        pub fn literalValue(ctx: *const Context, quoted: lexer.Quoted) Error!V.Text {
+            if (quoted.len <= config.text_bytes) return literalText(ctx.source, quoted);
+            if (quoted.end - quoted.start == quoted.len) return V.Text.fromValueBytes(ctx.source[quoted.start..quoted.end]);
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            if (available.len < quoted.len) return error.WorkspaceCapacity;
+            lexer.decodeQuoted(ctx.source, quoted, available[0..quoted.len]);
+            region.used += quoted.len;
+            return V.Text.fromValueBytes(available[0..quoted.len]);
         }
 
         pub fn appendCell(text: *V.Text, cell: *const V.Cell, verbose: bool, session: *const Session) Error!void {
@@ -1515,18 +1572,36 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .timestamptz = us };
         }
 
-        fn jsonResult(bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
+        fn jsonResult(ctx: *const Context, bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
             const position = at orelse return .null_value;
             if (as_text) {
                 var text: V.Text = .{};
                 var out: J.Text = .{ .bytes = &text.bytes };
-                if (!try J.renderText(bytes, position, &out)) return .null_value;
-                text.len = out.len;
-                return .{ .text = text };
+                if (J.renderText(bytes, position, &out)) |present| {
+                    if (!present) return .null_value;
+                    text.len = out.len;
+                    return .{ .text = text };
+                } else |err| if (err != error.TextCapacity) return err;
+                return jsonTextOutOfLine(ctx, bytes, position);
             }
+            // A sub-document longer than a cell is out of line (value-heap lane).
+            const size = @import("jsonb.sig").sizeAt(bytes, position);
+            if (size > config.text_bytes) return .{ .jsonb = try Io.textIn(bytes[position..][0..size], ctx.session) };
             var text: V.Text = .{};
             text.len = J.copyValue(bytes, position, &text.bytes).len;
             return .{ .jsonb = text };
+        }
+
+        /// ->> / #>> text longer than a cell (value-heap lane).
+        noinline fn jsonTextOutOfLine(ctx: *const Context, bytes: []const u8, position: usize) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            var out: J.Text = .{ .bytes = region.available() };
+            const present = J.renderText(bytes, position, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (!present) return .null_value;
+            if (out.len > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (out.len <= config.text_bytes) return textCell(out.bytes[0..out.len]);
+            region.used += out.len;
+            return .{ .text = V.Text.fromValueBytes(out.bytes[0..out.len]) };
         }
 
         // Keep the wide operator and function temporaries out of scalar reads.
@@ -1592,14 +1667,16 @@ pub fn Eval(comptime config: types.Config) type {
                         return .{ .jsonb = value };
                     }
                     if (n.ty == .bytea) {
+                        if (left.bytea.len + right.bytea.len > config.text_bytes) return concatOutOfLine(ctx, &left, &right, true);
                         var bytes: V.Text = .{};
                         bytes.len = try bytea_module.concat(left.bytea.slice(), right.bytea.slice(), &bytes.bytes);
                         return .{ .bytea = bytes };
                     }
+                    if (V.outOfLine(&left) != null or V.outOfLine(&right) != null) return concatOutOfLine(ctx, &left, &right, false);
                     var text: V.Text = .{};
                     // anytextcat/textanycat cast booleans to 'true'/'false' (measured on PG18).
-                    try appendCell(&text, &left, true, ctx.session);
-                    try appendCell(&text, &right, true, ctx.session);
+                    appendCell(&text, &left, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
+                    appendCell(&text, &right, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
                     return .{ .text = text };
                 },
                 .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
@@ -1626,7 +1703,7 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     const bytes = left.jsonb.slice();
                     const at = if (right == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
-                    return jsonResult(bytes, at, n.op == .arrow_text);
+                    return jsonResult(ctx, bytes, at, n.op == .arrow_text);
                 },
                 .path, .path_text => {
                     const left = try eval(ctx, n.a);
@@ -1641,7 +1718,7 @@ pub fn Eval(comptime config: types.Config) type {
                         return .{ .text = value };
                     }
                     const bytes = left.jsonb.slice();
-                    return jsonResult(bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
+                    return jsonResult(ctx, bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
                 },
                 else => unreachable,
             }
@@ -1677,6 +1754,42 @@ pub fn Eval(comptime config: types.Config) type {
                 return .{ .text = V.Text.fromValueBytes(available[0..used]) };
             }) orelse return first;
             return textCell(buffer[0..length]);
+        }
+
+        /// `||` whose result outgrows a cell (value-heap lane): the text
+        /// outputs (or bytea bytes) of both operands, out of line in the
+        /// statement value region.
+        noinline fn concatOutOfLine(ctx: *const Context, left: *const V.Cell, right: *const V.Cell, bytes: bool) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            var used: usize = 0;
+            // Operand bytes live below the region's used mark: never in `available`.
+            for ([_]*const V.Cell{ left, right }) |cell| {
+                if (bytes) {
+                    const part = cell.bytea.slice();
+                    if (part.len > available.len - used) return error.WorkspaceCapacity;
+                    @memcpy(available[used..][0..part.len], part);
+                    used += part.len;
+                } else {
+                    const part = Io.format(cell, true, ctx.session, available[used..]) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                    used += part.len;
+                }
+            }
+            if (used > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (used <= config.text_bytes) {
+                var text: V.Text = .{ .len = used };
+                @memcpy(text.bytes[0..used], available[0..used]);
+                return if (bytes) .{ .bytea = text } else .{ .text = text };
+            }
+            region.used += used;
+            const text = V.Text.fromValueBytes(available[0..used]);
+            return if (bytes) .{ .bytea = text } else .{ .text = text };
+        }
+
+        /// The longest out-of-line value a statement may build.
+        fn outOfLineLimit(session: *const Session) usize {
+            if (session.max_value_bytes == 0) return config.max_value_bytes;
+            return @min(config.max_value_bytes, session.max_value_bytes);
         }
 
         /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
@@ -1878,7 +1991,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
-                .to_regnamespace, .regnamespace_in, .regnamespace_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
@@ -2006,10 +2119,12 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray => return error.UnsupportedStatement,
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .json_set_call => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
+                // B11 wave 7 (functions lane): md5, encode, format, random, ...
+                .builtin_immutable, .builtin_stable, .builtin_volatile => return functions_builtin.Eval(config, @This()).call(ctx, n),
                 .is_json => {
                     // ExecEvalJsonIsPredicate: invalid text is false; jsonb
                     // keys are always unique.
@@ -2039,7 +2154,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .boolean = holds != (n.integer & 8 != 0) };
                 },
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => return range_eval.RangeEval(config, @This()).call(ctx, n),
-                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema => return sessionFunction(ctx, n),
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend => return sessionFunction(ctx, n),
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => return sessionFunction(ctx, n),
                 .xmlparse, .xmlserialize, .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => {
                     const argument = try eval(ctx, n.b);
@@ -2133,6 +2248,7 @@ pub fn Eval(comptime config: types.Config) type {
         // Thin dispatch keeps common values, arithmetic and routine calls
         // out of unrelated wide-cell branches, including in Debug builds.
         pub fn eval(ctx: *const Context, id: u16) Error!V.Cell {
+            try stack_guard.check();
             try ctx.session.checkpoint();
             const n = node(ctx, id);
             return switch (n.kind) {
@@ -2160,9 +2276,57 @@ pub fn Eval(comptime config: types.Config) type {
                     .routine_param => return routineValue(ctx, n),
                     .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
                     .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
-                    else => return evalFunction(ctx, n),
-
+                    else => {},
             }
+            // Functions evaluated outside evalFunction (other modules and the
+            // catalog, session, sequence and text-search helpers) are called
+            // from here through one call site, not through evalFunction:
+            // their arguments recurse through eval and their hooks run below
+            // it, and Debug gives evalFunction a slot for the result of every
+            // call in its arms (about 77 KiB), which would sit between two
+            // stack checks past stack_guard's Debug margin (RB-01). One call
+            // site keeps this frame small too. evalFunction keeps the same
+            // arms, so its switch stays total.
+            const evaluate: *const fn (*const Context, *const ast.Node) Error!V.Cell = switch (n.func) {
+                .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+                .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
+                .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
+                .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
+                .make_timestamp, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
+                .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
+                .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,
+                .array_reverse, .array_sort, .array_sample, .array_shuffle, .string_to_array, .array_width_bucket, .array_set => &array_eval.ArrayEval(config, @This()).call,
+                .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call,
+                .multirange_constructor, .multirange_of, .range_merge, .mr_call => &types_ext_eval.TypesExt(config, @This()).call,
+                .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => &types_ext_eval.TypesExt(config, @This()).xmlCall,
+                .xml_call => &xml_eval.XmlEval(config, @This()).call,
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match,
+                .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op,
+                .jsonb_path_exists_op, .jsonb_path_match_op => &json_eval.JsonEval(config, @This()).call,
+                .json_query_function => &json_eval.JsonEval(config, @This()).queryFunction,
+                .json_constructor => &json_eval.JsonEval(config, @This()).constructor,
+                .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => &regex_eval.RegexEval(config, @This()).call,
+                .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => &range_eval.RangeEval(config, @This()).call,
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
+                .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
+                .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
+                .mysql_date_add => &mysqlDateAdd,
+                .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => &functionCatalogValue,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
+                .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => &privilegeInquiry,
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => &jsonBuild,
+                else => &evalFunction,
+            };
+            return evaluate(ctx, n);
         }
 
         /// A bound row constructor's record (B11 wave 5, composite lane):
@@ -2207,7 +2371,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .null_literal, .bool_literal, .int_literal => unreachable,
                 .text_literal => {
                     if(n.ty==.date and n.date_bound) return .{.date=@intCast(n.integer)};
-                    const text = literalText(ctx.source, n.text);
+                    const text = try literalValue(ctx, n.text);
                     return switch (n.ty) {
                         .unknown, .text => .{ .text = text },
                         else => Io.parse(n.ty, n.typmod, text.slice(), ctx.session) catch |err| return literalInputFailure(ctx, err, n.ty, &text),

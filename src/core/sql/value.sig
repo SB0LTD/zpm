@@ -34,6 +34,8 @@ const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
+const qualified_names = @import("qualified_names.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -79,11 +81,16 @@ pub const Session = struct {
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
     extra_float_digits: i8 = 1,
+    /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
+    interval_style: temporal.IntervalStyle = .postgres,
     mysql_keep_zero: bool = false,
     mysql_last_insert_id: u64 = 0,
     control: ?*types.ExecutionControl = null,
     /// Caller-backed bytes for catalog values and their text casts.
     value_bytes: ?*types.ValueBytes = null,
+    /// The longest out-of-line value a statement may build (value-heap
+    /// lane, B12 wave 7); 0 leaves Config.max_value_bytes.
+    max_value_bytes: usize = 0,
     /// Values of $1..$n while an EXECUTEd SQL prepared statement runs
     /// ([Config.statement_parameters]Cell of the Database; tx-session lane).
     params: ?*const anyopaque = null,
@@ -115,6 +122,19 @@ pub const Session = struct {
     /// Domain coercion (domains lane, B11 wave 6; set by the Database for
     /// each statement); null rejects version-2 domains (0A000).
     domains: ?*const DomainHook = null,
+    /// B11 wave 7 (functions lane). The operating system's cryptographic
+    /// random source (gen_random_uuid, uuidv7, gen_random_bytes, gen_salt,
+    /// and the first seed of random()): fills every byte and returns true,
+    /// or false when no strong random value is available (XX000 "could not
+    /// generate random values", as PostgreSQL without a strong source).
+    /// Set by the Store from its embedder (RAMSQL: the entropy package).
+    entropy: ?*const fn (out: []u8) bool = null,
+    /// Suspends the calling thread for about `microseconds` (pg_sleep);
+    /// null makes pg_sleep wait on `clock` instead.
+    sleep: ?*const fn (microseconds: u64) void = null,
+    /// The session's pg_prng state (random, setseed; set by the Database
+    /// for each statement); null rejects them (0A000).
+    prng: ?*@import("pg_prng.sig").State = null,
 
     pub fn checkpoint(self: *const Session) Error!void {
         if (self.control) |control| try control.checkpoint();
@@ -212,6 +232,9 @@ pub const SequenceHook = struct {
     partition_ancestors: ?*const fn (ptr: *anyopaque, oid: u32, out: []u32) Error!usize = null,
     namespace_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     namespace_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// regprocedurein / to_regprocedure and regprocedureout (B11 wave 6).
+    procedure_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
+    procedure_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     routine_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     routine_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// SQL/XML table mapping (B11 wave 5 xml lane): runs `query` nested in
@@ -235,7 +258,15 @@ pub const SequenceHook = struct {
     /// has_*_privilege / pg_has_role (privileges lane): null is SQL NULL
     /// (an OID naming nothing).
     privilege: ?*const fn (ptr: *anyopaque, request: *const PrivilegeRequest) Error!?bool = null,
+    /// pg_get_sequence_data (PostgreSQL 18, sequence_data.sig): the state
+    /// of sequence `oid`, null when it reads as NULLs (no such visible
+    /// sequence, no SELECT on it, another session's temporary sequence).
+    sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
 };
+
+/// A sequence's current state as `SELECT last_value, is_called FROM seq`
+/// reads it (pg_get_sequence_data).
+pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
@@ -261,21 +292,41 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     collation_name,
     // The session's temporary schema OID and whether `x` is another
     // session's temporary schema (B11 wave 5, F531).
-    my_temp_schema, other_temp_schema };
+    my_temp_schema, other_temp_schema,
+    // pg_cancel_backend / pg_terminate_backend of pid `x` (B12 wave 7).
+    cancel_backend, terminate_backend,
+    // B11 wave 7 (functions lane): the running transaction's id
+    // (txid_current, pg_current_xact_id; flags 1: only when already
+    // assigned, else null_value).
+    xact_id };
 
+/// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
+/// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
+/// other text a routine name through the catalog hook.
 pub fn routineOid(session: *const Session, input: []const u8, strict: bool) Error!?u32 {
-    if (types.same(input, "-")) return 0;
-    if (input.len != 0) {
-        const digits_only = for (input) |byte| {
-            if (!types.digit(byte)) break false;
-        } else true;
-        if (digits_only) return @as(?u32, @import("std").fmt.parseInt(u32, input, 10) catch return error.NumericValueOutOfRange);
+    switch (qualified_names.dashOrOid(input)) {
+        .oid => |oid| return oid,
+        .invalid => {
+            if (!strict) return null;
+            return oidInputFailure(session, error.InvalidTextRepresentation, input);
+        },
+        .out_of_range => {
+            if (!strict) return null;
+            return oidInputFailure(session, error.NumericValueOutOfRange, input);
+        },
+        .name => {},
     }
     if (session.sequences) |hook| {
         if (hook.routine_lookup) |lookup| return lookup(hook.ptr, input, strict);
     }
     if (strict) return error.UndefinedFunction;
     return null;
+}
+
+/// oidin's message for a reg* text of digits it rejects (messages lane).
+pub noinline fn oidInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+    if (session.report) |report| messages.describeInput(report, err, .oid, input);
+    return err;
 }
 
 /// Advisory call flags: 1 shared, 2 transaction-level, 4 two int4 keys;
@@ -607,8 +658,10 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // ordinary comparison operators here.
     if (a == .point or b == .point or a == .box or b == .box) return null;
     if (a == .void or b == .void) return null;
-    // xml and jsonpath have no comparison operators; tsvector/tsquery have none here.
-    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor or a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery) return null;
+    // xml and jsonpath have no comparison operators; tsvector and tsquery
+    // compare only with their own type.
+    if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
         return if (characterType(other)) .text else null;
@@ -749,7 +802,7 @@ pub fn Io(comptime config: types.Config) type {
                 .date => |value| temporal.formatDate(value, buffer),
                 .timestamp => |value| temporal.formatTimestamp(value, null, buffer),
                 .timestamptz => |value| temporal.formatTimestamp(value, &session.zone, buffer),
-                .interval => |value| temporal.formatInterval(value, buffer),
+                .interval => |value| temporal.formatIntervalStyle(value, session.interval_style, buffer),
                 .jsonb => |*value| blk: {
                     var out: J.Text = .{ .bytes = buffer };
                     try J.render(value.slice(), 0, &out);
@@ -762,7 +815,7 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, value.slice()),
                 .uuid => |*value| uuid.format(value, buffer),
-                .bytea => |*value| bytea.format(value.slice(), buffer),
+                .bytea => |*value| if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
                 .time => |value| time_of_day.format(value, buffer),
                 .timetz => |value| time_of_day.formatTz(value, buffer),
                 .bits => |*value| value.format(buffer),
@@ -891,6 +944,7 @@ pub fn Io(comptime config: types.Config) type {
         /// unquoted into it and parsed from there with the rest of it, so
         /// the recursion (at most record_depth levels) keeps no buffer.
         fn parseRecordIn(input: []const u8, oid: u32, layout: []const u8, session: *const Session, scratch: []u8, level: usize) Error!V.Cell {
+            try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
@@ -1068,6 +1122,9 @@ pub fn Io(comptime config: types.Config) type {
             if (cell.* == .null_value) return .null_value;
             if (cell.* == .text) return cell.*;
             if (comptime config.text_bytes >= @sizeOf(usize)) {
+                // Out-of-line jsonb and bytea render out of line too (value-heap lane).
+                if ((cell.* == .jsonb or cell.* == .bytea) and V.outOfLine(cell) != null and spillRegion(session) != null)
+                    return .{ .text = try renderIn(cell, verbose, session) };
                 if (V.largeBytes(cell) != null or (aclArray(cell) and session.value_bytes != null)) {
                     const arena = session.value_bytes orelse return error.TextCapacity;
                     const rendered = try format(cell, verbose, session, arena.available());
@@ -1107,6 +1164,87 @@ pub fn Io(comptime config: types.Config) type {
             var text: V.Text = .{};
             try appendBytes(&text, buffer.bytes[0..buffer.len]);
             return .{ .jsonb = text };
+        }
+
+        /// jsonb_in with the statement value region (value-heap lane): a
+        /// canonical document longer than a cell is out of line there.
+        pub fn jsonbCellIn(source: []const u8, session: *const Session) Error!V.Cell {
+            if (jsonbCellControlled(source, session.control)) |cell| return cell else |err| {
+                if (err != error.TextCapacity) return err;
+            }
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const available = region.available();
+            const used = J.parseWide(source, available, session.control) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (used > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            if (used <= config.text_bytes) {
+                var text: V.Text = .{};
+                try appendBytes(&text, available[0..used]);
+                return .{ .jsonb = text };
+            }
+            region.used += used;
+            return .{ .jsonb = V.Text.fromValueBytes(available[0..used]) };
+        }
+
+        /// The statement value region when values may go out of line (value
+        /// memory is bound, value-heap lane); null keeps the inline-only
+        /// behaviour (TextCapacity beyond a cell).
+        pub fn spillRegion(session: *const Session) ?*types.ValueBytes {
+            if (session.max_value_bytes == 0) return null;
+            return session.value_bytes;
+        }
+
+        /// The longest out-of-line value a statement may build.
+        pub fn outOfLineLimit(session: *const Session) usize {
+            if (session.max_value_bytes == 0) return config.max_value_bytes;
+            return @min(config.max_value_bytes, session.max_value_bytes);
+        }
+
+        /// `bytes` as a cell's Text: inline, else copied out of line into the
+        /// statement value region (value-heap lane), else TextCapacity.
+        pub fn textIn(bytes: []const u8, session: *const Session) Error!V.Text {
+            var text: V.Text = .{};
+            if (bytes.len <= config.text_bytes) {
+                try appendBytes(&text, bytes);
+                return text;
+            }
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            if (bytes.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            // A value the region already holds is not copied again.
+            const base = @intFromPtr(region.bytes.ptr);
+            const at = @intFromPtr(bytes.ptr);
+            if (region.bytes.len != 0 and at >= base and at - base + bytes.len <= region.used) return V.Text.fromValueBytes(bytes);
+            return V.Text.fromValueBytes(try region.copy(bytes));
+        }
+
+        /// bytea_in with the statement value region (value-heap lane).
+        fn byteaIn(input: []const u8, session: *const Session) Error!V.Cell {
+            var bytes: V.Text = .{};
+            if (bytea.parse(input, &bytes.bytes)) |len| {
+                bytes.len = len;
+                return .{ .bytea = bytes };
+            } else |err| if (err != error.TextCapacity) return err;
+            if (comptime config.text_bytes < @sizeOf(usize)) return error.TextCapacity;
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const available = region.available();
+            const len = bytea.parse(input, available) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            region.used += len;
+            return .{ .bytea = V.Text.fromValueBytes(available[0..len]) };
+        }
+
+        /// A cell's text output out of line in the statement value region
+        /// (value-heap lane: jsonb, bytea and text longer than a cell).
+        fn renderIn(cell: *const V.Cell, verbose: bool, session: *const Session) Error!V.Text {
+            const region = spillRegion(session) orelse return error.TextCapacity;
+            const rendered = format(cell, verbose, session, region.available()) catch |err|
+                return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (rendered.len <= config.text_bytes) return V.Text.fromValueBytes(rendered);
+            if (rendered.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+            region.used += rendered.len;
+            return V.Text.fromValueBytes(rendered);
         }
 
         /// Input function of `ty` (typmod applied).
@@ -1154,7 +1292,7 @@ pub fn Io(comptime config: types.Config) type {
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
                     if (ty == .json) try J.validateJsonControlled(input, session.control);
-                    break :blk try textCell(input);
+                    break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
                 .numeric => .{ .numeric = try N.parse(input) },
@@ -1165,17 +1303,15 @@ pub fn Io(comptime config: types.Config) type {
                 .timestamp => .{ .timestamp = try temporal.parseTimestamp(input, .timestamp, &session.zone, session.resolver) },
                 .timestamptz => .{ .timestamptz = try temporal.parseTimestamp(input, .timestamptz, &session.zone, session.resolver) },
                 .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
-                .jsonb => try jsonbCellControlled(input, session.control),
+                .jsonb => try jsonbCellIn(input, session),
                 .varchar, .bpchar => {
                     try character.validateText(input);
-                    return characterCell(input, ty, typmod, .implicit);
+                    // An out-of-line input owns its bytes first (value-heap lane).
+                    const owned = if (input.len > config.text_bytes) (try textIn(input, session)).slice() else input;
+                    return characterCell(owned, ty, typmod, .implicit);
                 },
                 .uuid => .{ .uuid = try uuid.parse(input) },
-                .bytea => blk: {
-                    var bytes: V.Text = .{};
-                    bytes.len = try bytea.parse(input, &bytes.bytes);
-                    break :blk .{ .bytea = bytes };
-                },
+                .bytea => try byteaIn(input, session),
                 .time, .timetz => try parseTime(ty, input, session),
                 .bit, .varbit => .{ .bits = try V.BitString.parse(input) },
                 .money => .{ .money = try money.parse(input) },
@@ -1310,6 +1446,11 @@ pub fn Io(comptime config: types.Config) type {
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
         fn characterCell(bytes: []const u8, ty: Type, typmod: i32, mode: character.Mode) Error!V.Cell {
             const shape = if (ty == .bpchar) try character.bpchar(bytes, typmod, mode) else try character.varchar(bytes, typmod, mode);
+            // An out-of-line value that fits as it is stays out of line (value-heap lane).
+            if (bytes.len > config.text_bytes and shape.pad == 0 and shape.keep == bytes.len) {
+                const text = V.Text.fromValueBytes(bytes);
+                return if (ty == .bpchar) .{ .bpchar = text } else .{ .text = text };
+            }
             if (shape.pad > config.text_bytes or shape.keep > config.text_bytes - shape.pad) return error.TextCapacity;
             var text: V.Text = .{ .len = shape.keep + shape.pad };
             @memcpy(text.bytes[0..shape.keep], bytes[0..shape.keep]);
@@ -1419,6 +1560,12 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
+        noinline fn infiniteTimeFailure(session: *const Session, subtract: bool) Error {
+            const report = session.report orelse return error.DatetimeFieldOverflow;
+            _ = report.begin(error.DatetimeFieldOverflow).message("{s}", .{if (subtract) "cannot subtract infinite interval from time" else "cannot add infinite interval to time"});
+            return error.DatetimeFieldOverflow;
+        }
+
         /// int84 / int42 ...: `smallint out of range` and its kin for the
         /// client (messages lane; off the cast's own frame).
         noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
@@ -1427,6 +1574,8 @@ pub fn Io(comptime config: types.Config) type {
                 .int2 => "smallint out of range",
                 .int4 => "integer out of range",
                 .int8 => "bigint out of range",
+                // int8 -> oid (oid(int8)): oidin's range message.
+                .oid => "OID out of range",
                 else => return err,
             };
             _ = report.begin(err).message("{s}", .{text});
@@ -1544,7 +1693,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
-                    .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else try checkedInteger(value, .oid) },
+                    .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
                     .text => |*value| try parse(.oid, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -1613,13 +1762,14 @@ pub fn Io(comptime config: types.Config) type {
                         break :blk cell;
                     },
                     .jsonb => blk: {
+                        if (V.outOfLine(&cell) != null) break :blk V.Cell{ .text = try renderIn(&cell, true, session) };
                         var buffer: [format_bytes]u8 = undefined;
                         break :blk try textCell(try format(&cell, true, session, &buffer));
                     },
                     else => return error.CannotCoerce,
                 },
                 .jsonb => switch (cell) {
-                    .text => |*value| try jsonbCellControlled(value.slice(), session.control),
+                    .text => |*value| try jsonbCellIn(value.slice(), session),
                     .jsonb => cell,
                     else => return error.CannotCoerce,
                 },
@@ -1679,7 +1829,8 @@ pub fn Io(comptime config: types.Config) type {
                     // timestamp_time / timestamptz_time: infinity is NULL.
                     .timestamp => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(value) } else @as(V.Cell, .null_value),
                     .timestamptz => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(temporal.toLocal(&session.zone, value)) } else @as(V.Cell, .null_value),
-                    .interval => |value| V.Cell{ .time = time_of_day.fromInterval(value) },
+                    // interval_time: "cannot convert infinite interval to time".
+                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else return error.DatetimeFieldOverflow,
                     .text => |*value| try parse(.time, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -1816,7 +1967,7 @@ pub fn Io(comptime config: types.Config) type {
         /// + - * / % over same-typed numeric operands (the binder casts
         /// both sides to the operator's type) and the datetime operators.
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
-            if (try timeArithmetic(op, left, right)) |cell| return cell;
+            if (try timeArithmetic(op, left, right, session)) |cell| return cell;
             if (try moneyArithmetic(op, left, right)) |cell| return cell;
             if (try lsnArithmetic(op, left, right)) |cell| return cell;
             if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
@@ -1894,7 +2045,12 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// time - time, time +- interval, time + date and the TIMETZ forms.
-        fn timeArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
+        fn timeArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, session: *const Session) Error!?V.Cell {
+            // time_pl_interval / time_mi_interval: no infinite interval
+            // (B12 wave 7, RB-32).
+            const span: ?temporal.Interval = if (right.* == .interval) right.interval else if (left.* == .interval) left.interval else null;
+            if (span) |value| if (!temporal.finiteInterval(value) and (left.* == .time or left.* == .timetz or right.* == .time or right.* == .timetz))
+                return infiniteTimeFailure(session, op == .sub);
             switch (left.*) {
                 .time => |a| switch (right.*) {
                     .time => |b| if (op == .sub) return .{ .interval = .{ .us = a - b } },
@@ -2031,13 +2187,20 @@ pub fn Io(comptime config: types.Config) type {
 
         fn atZoneResolved(cell: *const V.Cell, zone: *const temporal.Zone, session: *const Session) Error!V.Cell {
             return switch (cell.*) {
-                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(zone, value) else value },
-                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(zone, value) else value },
+                // timestamptz_zone / timestamp_zone: a finite result must be
+                // a valid timestamp (22008, B12 wave 7, RB-02).
+                .timestamptz => |value| .{ .timestamp = if (temporal.finiteTimestamp(value)) try validShift(temporal.toLocal(zone, value)) else value },
+                .timestamp => |value| .{ .timestamptz = if (temporal.finiteTimestamp(value)) try validShift(try temporal.toUtc(zone, value)) else value },
                 // timetz_zone: the zone's offset now (transaction start).
                 .time => |value| timetzAt(.{ .us = value, .zone = try sessionZoneWest(&session.zone, session, value) }, try zoneWestNow(zone, session)),
                 .timetz => |value| timetzAt(value, try zoneWestNow(zone, session)),
                 else => error.UndefinedFunction,
             };
+        }
+
+        fn validShift(us: i64) Error!i64 {
+            if (!temporal.validTimestamp(us)) return error.DatetimeFieldOverflow;
+            return us;
         }
 
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
@@ -2078,8 +2241,10 @@ pub fn Io(comptime config: types.Config) type {
 
         /// timetz moved to the zone `west` seconds west of UTC.
         fn timetzAt(value: time_of_day.TimeTz, west: i64) Error!V.Cell {
-            // The displacement is shown as at most two hour digits.
-            if (west <= -100 * 3600 or west >= 100 * 3600) return error.DatetimeFieldOverflow;
+            // timetz_zone / timetz_izone keep any displacement (the output
+            // widens past two hour digits); it must fit the int zone field
+            // (B12 wave 7, RB-02: change-record replay accepts it too).
+            if (west < -2147483648 or west > 2147483647) return error.DatetimeFieldOverflow;
             var us = value.us + (@as(i64, value.zone) - west) * temporal.usecs_per_second;
             us = @mod(us, temporal.usecs_per_day);
             return .{ .timetz = .{ .us = us, .zone = @intCast(west) } };

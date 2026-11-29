@@ -41,6 +41,10 @@ const DB = struct {
     pub fn transactionStatus(self: *@This()) u8 {
         return self.status;
     }
+    /// Parse analysis of untyped parameters (U-02) by the engine's binder.
+    pub fn describeParameters(self: *@This(), source: []const u8, oids: []u32, scratch: []u8, result: *Result) !void {
+        return self.raw.describeParameters(null, source, oids, scratch, result);
+    }
 };
 const Session = pg.Session(DB);
 var assertions: usize = 0;
@@ -132,6 +136,13 @@ fn tagsAfterNotices(bytes: []const u8, wanted: []const u8) !void {
         position += 1;
     }
     try check(position == wanted.len);
+}
+/// `state` of the first ErrorResponse after the leading authentication frames.
+fn stateAfterAuth(bytes: []const u8, wanted: []const u8) !void {
+    var at: usize = 0;
+    while (at + 5 <= bytes.len and bytes[at] == 'R') at += 1 + std.mem.readInt(u32, bytes[at + 1 ..][0..4], .big);
+    try check(at < bytes.len);
+    return state(bytes[at..], wanted);
 }
 fn state(bytes: []const u8, wanted: []const u8) !void {
     var f: Frames = .{ .bytes = bytes };
@@ -380,11 +391,13 @@ fn internalCharWire() !void {
     const examples = [_]struct { format: u16, input: []const u8, output: []const u8 }{
         .{ .format = 0, .input = "", .output = "" },
         .{ .format = 0, .input = "abc", .output = "a" },
-        .{ .format = 0, .input = "a\x00\xff", .output = "a" },
         .{ .format = 0, .input = "é", .output = "\\303" },
         .{ .format = 1, .input = "\x00", .output = "\x00" },
         .{ .format = 1, .input = "\xff", .output = "\xff" },
     };
+    // Text values are client text: NUL and invalid UTF-8 are 22021 (RB-16).
+    try state(try bind(&session, &db, "", "internal_char", &.{"a\x00\xff"}, 0, 0), "22021");
+    try sync(&session, &db);
     for (examples) |example| {
         try tags(try bind(&session, &db, "", "internal_char", &.{example.input}, example.format, example.format), "2");
         const bytes = try execute(&session, &db, "", 0);
@@ -601,7 +614,7 @@ fn parameterLexicalRegions() !void {
     };
     for (sources) |source| {
         try tags(try parse(&s, &db, "", source, &.{23}), "1");
-        try check(s.statements[0].count == 1);
+        try check(s.statementSlots()[0].count == 1);
         try tags(try bind(&s, &db, "", "", &.{"7"}, 0, 0), "2");
         const bound=try portalText(&s);
         try check(std.mem.indexOf(u8,bound,"/*")!=null or std.mem.indexOf(u8,bound,"--")!=null);
@@ -645,19 +658,18 @@ fn parameterLexicalRegions() !void {
     try sync(&s,&db);
     // OID-0 inference must skip an entire nested comment, including FROM and values.
     try tags(try parse(&s,&db,"","/* FROM missing $32 */ UPDATE lex SET v=$1 WHERE a$2=$2",&.{}),"1");
-    try check(s.statements[0].oids[0]==23 and s.statements[0].oids[1]==23);
+    try check(s.statementOids(&s.statementSlots()[0])[0]==23 and s.statementOids(&s.statementSlots()[0])[1]==23);
     try tags(try bind(&s,&db,"","",&.{"-5","7"},0,0),"2");
     try commandText(try execute(&s,&db,"",0),"UPDATE 1");
     try sync(&s,&db);
     try tags(try query(&s,&db,"SELECT v FROM lex"),"TDCZ");
     try check(s.result.rows[0].cells[0].integer == -5);
-    // Lexical failure cannot replace the previous valid unnamed statement.
+    // exec_parse_message drops the unnamed statement before parsing: after
+    // a lexical failure there is none (native 18.7: 26000).
     try tags(try parse(&s,&db,"","SELECT $1::int",&.{23}),"1");
     try state(try parse(&s,&db,"","SELECT /* unterminated $1",&.{}),"42601");
     try sync(&s,&db);
-    try tags(try bind(&s,&db,"","",&.{"9"},0,0),"2");
-    try tags(try execute(&s,&db,"",0),"DC");
-    try check(s.result.rows[0].cells[0].integer==9);
+    try state(try bind(&s,&db,"","",&.{"9"},0,0),"26000");
     try sync(&s,&db);
 }
 fn parameterConstantSelect() !void {
@@ -681,7 +693,10 @@ fn inference() !void {
     _ = try query(&s, &db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, ok BOOLEAN)");
     try tags(try parse(&s, &db, "insert", "INSERT INTO t (body,id,ok) VALUES ($1,$2,$3)", &.{}), "1");
     try tags(try describe(&s, &db, 'S', "insert"), "tn");
-    try check(s.statements[0].oids[0] == 25 and s.statements[0].oids[1] == 23 and s.statements[0].oids[2] == 16);
+    const insert_oids = s.statementOids(for (s.statementSlots()) |*statement_value| {
+        if (statement_value.live and equal(statement_value.name.slice(), "insert")) break statement_value;
+    } else return error.MissingStatement);
+    try check(insert_oids[0] == 25 and insert_oids[1] == 23 and insert_oids[2] == 16);
     try tags(try bind(&s, &db, "", "insert", &.{ "123", "7", "true" }, 0, 0), "2");
     try tags(try execute(&s, &db, "", 0), "C");
     try sync(&s, &db);
@@ -711,7 +726,7 @@ fn inference() !void {
 }
 /// The unnamed portal's SQL after Bind: the statement with parameters spliced.
 fn portalText(s: *Session) ![]const u8 {
-    for (&s.portals) |*p| if (p.live and p.name.len == 0) return p.sql[0..p.len];
+    for (s.portalSlots()) |*p| if (p.live and p.name.len == 0) return s.portalSource(p);
     return error.MissingPortal;
 }
 /// Parse, Bind and Execute `source` as the unnamed statement; check its tag.
@@ -890,8 +905,8 @@ fn splicedParameterValues() !void {
     try tags(try execute(&s, &db, "", 0), "DC");
     try check(s.result.rows[0].cells[0] == .null_value);
     try sync(&s, &db);
-    // R7: parentheses push a near-limit template past sql_capacity. Bind
-    // fails cleanly with 54000.
+    // R7: parentheses push a near-limit template past the old 64 KiB
+    // portal buffer; the session heap (U-03) holds it now.
     const head = "SELECT $1";
     @memcpy(capacity_template[0..head.len], head);
     var at: usize = head.len;
@@ -906,7 +921,8 @@ fn splicedParameterValues() !void {
     const oids: [32]u32 = @splat(20);
     try tags(try parse(&s, &db, "", &capacity_template, &oids), "1");
     const minimum_values: [32]?[]const u8 = @splat("\x80\x00\x00\x00\x00\x00\x00\x00");
-    try state(try bind(&s, &db, "", "", &minimum_values, 1, 0), "54000");
+    try tags(try bind(&s, &db, "", "", &minimum_values, 1, 0), "2");
+    try check((try portalText(&s)).len > capacity_template.len);
     try sync(&s, &db);
 }
 /// A negative bound LIMIT or OFFSET is spliced as `(-1)` (NET-01) and still
@@ -969,7 +985,7 @@ fn statementLifecycle() !void {
     try tags(try parse(&s, &db, "a", "SELECT * FROM t", &.{}), "1");
     try tags(try parse(&s, &db, "b", "SELECT * FROM t", &.{}), "1");
     try tags(try query(&s, &db, "DEALLOCATE PREPARE ALL;"), "CZ");
-    for (s.statements) |statement| try check(!statement.live);
+    for (s.statementSlots()) |statement| try check(!statement.live);
     try state(try query(&s, &db, "DEALLOCATE absent"), "26000");
     try tags(try parse(&s, &db, "c", "SELECT * FROM t", &.{}), "1");
     try state(try query(&s, &db, "DEALLOCATE c; DROP TABLE t"), "42601");
@@ -1011,7 +1027,9 @@ fn malformed() !void {
     try state(try bind(&s, &db, "", "p", &.{"1; DROP TABLE t"}, 0, 0), "42804");
     try sync(&s, &db);
     try tags(try bind(&s, &db, "", "p", &.{"1"}, 0, 0), "2");
-    try state(try execute(&s, &db, "", 0xffffffff), "08P01");
+    // pq_getmsgint reads max_rows as signed: -1 fetches every row (RB-30).
+    const every = try execute(&s, &db, "", 0xffffffff);
+    try check(every.len != 0 and every[0] != 'E');
     try sync(&s, &db);
     try tags(try query(&s, &db, "SELECT * FROM t"), "TCZ");
     var invalid: [5]u8 = .{ 'Q', 0, 0, 0, 3 };
@@ -1098,11 +1116,16 @@ const RoutedDB = struct {
         var params = request.parameters();
         while (try params.next()) |param| {
             if (equal(param.key, "application_name") and equal(param.value, "registry")) self.expected_option = true;
+            if (equal(param.key, "application_name") and equal(param.value, "refused")) return error.InvalidSettingValue;
         }
     }
 };
 
 fn routedStartup(database: ?[]const u8, duplicate: bool) Packet {
+    return routedStartupNamed(database, duplicate, "registry");
+}
+
+fn routedStartupNamed(database: ?[]const u8, duplicate: bool, application: []const u8) Packet {
     var packet = Packet.init(0);
     packet.len = 4;
     packet.number32(196608);
@@ -1117,7 +1140,7 @@ fn routedStartup(database: ?[]const u8, duplicate: bool) Packet {
         }
     }
     packet.string("application_name");
-    packet.string("registry");
+    packet.string(application);
     packet.byte(0);
     put32(packet.bytes[0..4], @intCast(packet.len));
     return packet;
@@ -1175,6 +1198,25 @@ fn routedStartupContracts() !void {
     const accepted = try trusted.handle(&db, startup_packet.bytes[0..startup_packet.len], &output);
     try check(!accepted.close and db.calls == 1 and db.method == .trusted and db.default_database and db.expected_option);
     try tags(output[0..accepted.written], "RSSSSSSSKZ");
+
+    // A refused startup setting follows AuthenticationOk (after SASLFinal
+    // under SCRAM), as PostgreSQL applies startup options in InitPostgres.
+    var refused_db: RoutedDB = .{};
+    var refused_trusted: RoutedSession = .{};
+    const refused_packet = routedStartupNamed(null, false, "refused");
+    const refused = try refused_trusted.handle(&refused_db, refused_packet.bytes[0..refused_packet.len], &output);
+    try check(refused.close);
+    try tags(output[0..refused.written], "RE");
+    try stateAfterAuth(output[0..refused.written], "22023");
+    var refused_scram: RoutedSession = .{};
+    try refused_scram.configureAuthentication(&verifier, scram_nonce);
+    const refused_scram_packet = routedStartupNamed("beta", false, "refused");
+    _ = try refused_scram.handle(&refused_db, refused_scram_packet.bytes[0..refused_scram_packet.len], &output);
+    try authFirst(&refused_scram, &refused_db);
+    const refused_final = try refused_scram.handle(&refused_db, proof.slice(), &output);
+    try check(refused_final.close);
+    try tags(output[0..refused_final.written], "RRE");
+    try stateAfterAuth(output[0..refused_final.written], "22023");
 
     var invalid_startup: RoutedSession = .{};
     const duplicate = routedStartup("beta", true);
@@ -1855,7 +1897,7 @@ fn storeContracts() !void {
     var sb: StoreSession = .{};
     sa.configureBackendKey(7, 0xdeadbeef);
     const ready = try storeStartup(&sa, &a, "-c statement_timeout=1500");
-    const startup_parameters = parameterStatus(ready, "TimeZone", "UTC") and parameterStatus(ready, "DateStyle", "ISO, MDY") and parameterStatus(ready, "IntervalStyle", "postgres") and parameterStatus(ready, "server_version", "16.0");
+    const startup_parameters = parameterStatus(ready, "TimeZone", "UTC") and parameterStatus(ready, "DateStyle", "ISO, MDY") and parameterStatus(ready, "IntervalStyle", "postgres") and parameterStatus(ready, "server_version", "18.7");
     var frames: Frames = .{ .bytes = ready };
     var saw_key = false;
     while (try frames.next()) |f| if (f.tag == 'K') {
@@ -1941,9 +1983,11 @@ fn storeContracts() !void {
     portal_bind.number16(0);
     portal_bind.number16(0);
     _ = try storeSend(&sa, &a, &portal_bind);
-    try check(sa.portals[0].live or sa.portals[1].live);
+    var late_live = false;
+    for (sa.portalSlots()) |*p| late_live = late_live or (p.live and equal(p.name.slice(), "late"));
+    try check(late_live);
     try commandTag(try storeQuery(&sa, &a, "ROLLBACK TO SAVEPOINT s"), "ROLLBACK");
-    for (&sa.portals) |*p| try check(!(p.live and equal(p.name.bytes[0..p.name.len], "late")));
+    for (sa.portalSlots()) |*p| try check(!(p.live and equal(p.name.bytes[0..p.name.len], "late")));
     // The row lock is gone: b's re-delivered Execute completes.
     try check(b.wakeReady());
     const resumed = try storeSend(&sb, &b, &execute_packet);
@@ -2005,7 +2049,8 @@ fn vacuumContracts() !void {
     try state(try storeQuery(&session, &connection, "VACUUM upkeep.fact"), "25001");
     try commandTag(try storeQuery(&session, &connection, "ROLLBACK"), "ROLLBACK");
     try state(try storeQuery(&session, &connection, "VACUUM upkeep.missing"), "42P01");
-    try state(try storeQuery(&session, &connection, "VACUUM (FULL) upkeep.fact"), "0A000");
+    // VACUUM's option list (B12 wave 7, ddl-compat).
+    try commandTag(try storeQuery(&session, &connection, "VACUUM (FULL) upkeep.fact"), "VACUUM");
 
     try commandTag(try storeQuery(&session, &connection, "INSERT INTO upkeep.fact VALUES(2,100),(3,NULL)"), "INSERT 0 2");
     try commandTag(try storeQuery(&session, &connection, "DELETE FROM upkeep.fact WHERE id=3"), "DELETE 1");
@@ -2103,14 +2148,14 @@ fn detachedCandidates() !void {
 
 fn initializedProtocolPrefixes() !void {
     var db:DB=.{};var session:Session=.{};try startup(&session,&db);
-    for(&session.statements) |*statement| @memset(&statement.sql,0xa5);
-    for(&session.portals) |*portal_value| {@memset(&portal_value.sql,0x5a);@memset(&portal_value.formats,0xffff);}
+    @memset(session.heapBytes(),0xa5);
+    for(session.portalSlots()) |*portal_value| @memset(&portal_value.formats,0xffff);
     try tags(try parse(&session,&db,"p","SELECT $1::int AS answer",&.{23}),"1");
     for(0..32) |i| {
         var number:[24]u8=undefined;const value=try std.fmt.bufPrint(&number,"{d}",.{i});
         const format:u16=@intCast(i%2);
         try tags(try bind(&session,&db,"","p",&.{value},0,format),"2");
-        try check(!session.portals[0].complete and session.portals[0].row==0 and session.portals[0].affected==0);
+        try check(!session.portalSlots()[0].complete and session.portalSlots()[0].row==0 and session.portalSlots()[0].affected==0);
         try tags(try execute(&session,&db,"",0),"DC");
         try check(session.result.row_count==1 and session.result.rows[0].cells[0].integer==i);
     }
@@ -2122,11 +2167,11 @@ fn initializedProtocolPrefixes() !void {
     try tags(try bind(&session,&db,"","",&.{},0,0),"2");
     try tags(try execute(&session,&db,"",0),"DC");
     try check(session.result.rows[0].cells[0].integer==2);
-    const length=session.portals[0].len;var saved:[128]u8=undefined;
-    @memcpy(saved[0..length],session.portals[0].sql[0..length]);
+    const length=session.portalSlots()[0].len;var saved:[128]u8=undefined;
+    @memcpy(saved[0..length],session.portalSource(&session.portalSlots()[0]));
     var invalid=Packet.init('B');invalid.string("");invalid.string("p");invalid.number16(1);invalid.number16(2);
     try state(try send(&session,&db,&invalid),"08P01");
-    try check(session.portals[0].len==length and equal(session.portals[0].sql[0..length],saved[0..length]));
+    try check(session.portalSlots()[0].len==length and equal(session.portalSource(&session.portalSlots()[0]),saved[0..length]));
     try sync(&session,&db);
 }
 

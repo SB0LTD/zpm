@@ -102,13 +102,20 @@ checked against native PostgreSQL 18.7.
   every change.
 - Compaction moves rows to lower slots in order, so the slot tie-break
   stays valid without a rebuild.
+- A full row directory compacts once at least 1/8 of its slots are free,
+  which costs at most about eight row moves per later insert and keeps
+  physical order (and the column order proofs) across a batch delete
+  followed by appends. With fewer free slots it reuses a freed slot from a
+  free list in O(1), so near-full churn does not compact on every insert;
+  a reused slot below the high-water mark makes the order proofs unordered.
 
 ### Planner and executor
 
 - Single-table SELECT (`B.Select.index`, chosen in the binder): leading
   key elements fixed by `= constant` or `IS NULL`, then on the next element
   a range (`<`, `<=`, `>`, `>=`, BETWEEN, `IS NOT NULL`) or an IN list (up
-  to 16 values, walked in index order, duplicates once). Bounds are
+  to 16 values walked in index order, duplicates once; longer lists walk
+  each value in list order and then drop repeated rows, B12 wave 7). Bounds are
   literals, parameters and casts, arithmetic and immutable built-in calls
   over them; the column side may be a value-preserving cast (integer
   widening, varchar/text). The whole WHERE is re-checked on every

@@ -14,6 +14,7 @@
 //! inclusive lower bound before an exclusive one and an exclusive upper
 //! bound before an inclusive one).
 const types = @import("types.sig");
+const temporal = @import("temporal.sig");
 const Error = types.Error;
 const DataType = types.DataType;
 
@@ -135,14 +136,21 @@ pub fn Ranges(comptime V: type) type {
         }
 
         /// The discrete successor of a bound value (int4pl/int8pl/date + 1).
+        /// daterange_canonical: a date past the last valid one is 22008
+        /// "date out of range" (B12 wave 7, RB-02).
         fn successor(subtype: DataType, value: *const Cell) Error!Cell {
             return switch (subtype) {
                 .integer32 => if (value.integer >= 2147483647) error.IntegerOverflow else Cell{ .integer = value.integer + 1 },
                 .integer => if (value.integer == 9223372036854775807) error.IntegerOverflow else Cell{ .integer = value.integer + 1 },
-                // daterange_canonical leaves infinite dates alone.
-                .date => if (value.date == 2147483647 or value.date == -2147483648) value.* else Cell{ .date = value.date + 1 },
+                .date => if (!temporal.validDate(@as(i64, value.date) + 1)) error.DatetimeFieldOverflow else Cell{ .date = value.date + 1 },
                 else => value.*,
             };
+        }
+
+        /// daterange_canonical leaves the infinite dates (and their
+        /// inclusive flags) alone (B12 wave 7, RB-06).
+        fn canonicalBound(subtype: DataType, bound: *const Bound) bool {
+            return !bound.infinite and !(subtype == .date and !temporal.finiteDate(bound.value.date));
         }
 
         /// make_range: 22000 when the lower bound is above the upper one;
@@ -163,15 +171,20 @@ pub fn Ranges(comptime V: type) type {
             }
             if (empty) return .{ .subtype = subtype, .empty = true };
             if (discrete(subtype)) {
-                if (!lower.infinite and !lower.inclusive) {
+                if (canonicalBound(subtype, &lower) and !lower.inclusive) {
                     lower.value = try successor(subtype, &lower.value);
                     lower.inclusive = true;
                 }
-                if (!upper.infinite and upper.inclusive) {
+                if (canonicalBound(subtype, &upper) and upper.inclusive) {
                     upper.value = try successor(subtype, &upper.value);
                     upper.inclusive = false;
                 }
-                if (!lower.infinite and !upper.infinite and V.compare(&lower.value, &upper.value) >= 0) return .{ .subtype = subtype, .empty = true };
+                // range_serialize: equal bounds make a range only when both
+                // are inclusive ([infinity,infinity]).
+                if (!lower.infinite and !upper.infinite) {
+                    const order = V.compare(&lower.value, &upper.value);
+                    if (order > 0 or (order == 0 and !(lower.inclusive and upper.inclusive))) return .{ .subtype = subtype, .empty = true };
+                }
             }
             return .{ .subtype = subtype, .lower = lower, .upper = upper };
         }

@@ -203,7 +203,14 @@ pub fn main() !void {
     try same("SELECT v FROM facts WHERE id=2");
     try check(left.rows[0].cells[0].integer == 2);
     for (0..4) |index| try change(try std.fmt.bufPrint(&buffer, "DELETE FROM facts WHERE id={d}", .{index}));
+    // Fewer than 1/8 of the slots free: the insert reuses a freed slot in
+    // O(1) (B12 wave 7, PERF-12) and scans stay exact.
     try change("INSERT INTO facts VALUES (130,1,10,3,DATE '2026-01-01')");
+    try check(lean.tables[0].row_high == 128);
+    try queries();
+    // With 1/8 of them free the directory compacts and the projection restarts.
+    for (4..20) |index| try change(try std.fmt.bufPrint(&buffer, "DELETE FROM facts WHERE id={d}", .{index}));
+    try change("INSERT INTO facts VALUES (131,2,11,4,DATE '2025-01-01')");
     try check(lean.tables[0].row_high < 128 and lean.tables[0].scan_high == 0);
     try queries();
 

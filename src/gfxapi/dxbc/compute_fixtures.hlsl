@@ -148,3 +148,15 @@ void cs_gather(uint3 id : SV_DispatchThreadID)
     cs_gather_out[(id.y * 4 + id.x) * 2] = cs_gather_tex.GatherRed(cs_gather_smp, uv);
     cs_gather_out[(id.y * 4 + id.x) * 2 + 1] = cs_gather_tex.GatherGreen(cs_gather_smp, uv, int2(-1, 0));
 }
+
+// A typed UAV's size (GetDimensions of a RWTexture2D: resinfo of a UAV)
+// into each of its texels, with the thread's place.
+RWTexture2D<float4> cs_dims_dst : register(u0);
+
+[numthreads(8, 8, 1)]
+void cs_dims(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    cs_dims_dst.GetDimensions(w, h);
+    cs_dims_dst[id.xy] = float4(w, h, id.x, id.y);
+}

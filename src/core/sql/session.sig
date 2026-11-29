@@ -52,6 +52,34 @@ pub fn Sessions(comptime config: types.Config) type {
         pub const Row = V.Row;
         pub const cursor_row_capacity = cursor_rows;
 
+        fn spanText(text: []const u8, span: Span) []const u8 {
+            if (span.start > text.len or span.len > text.len - span.start) return "";
+            return text[span.start..][0..span.len];
+        }
+
+        /// search_path (LIM-19: longer than other setting texts).
+        pub const PathText = struct {
+            bytes: [config.search_path_bytes]u8 = @splat(0),
+            len: u16 = 0,
+
+            pub fn slice(self: *const PathText) []const u8 {
+                return self.bytes[0..self.len];
+            }
+
+            pub fn set(self: *PathText, text: []const u8) Error!void {
+                if (text.len > config.search_path_bytes) return error.SessionCapacity;
+                @memcpy(self.bytes[0..text.len], text);
+                self.len = @intCast(text.len);
+            }
+
+            fn literal(comptime text: []const u8) PathText {
+                var out: PathText = .{};
+                for (text, 0..) |byte, index| out.bytes[index] = byte;
+                out.len = text.len;
+                return out;
+            }
+        };
+
         /// A bounded setting name or value.
         pub const SettingText = struct {
             bytes: [config.setting_bytes]u8 = @splat(0),
@@ -75,7 +103,13 @@ pub fn Sessions(comptime config: types.Config) type {
             }
         };
 
-        pub const Custom = struct { used: bool = false, name: SettingText = .{}, value: SettingText = .{} };
+        /// Bytes in State.custom_text (LIM-19): spans are copied with the
+        /// Values that hold them; the bytes are only appended, so every
+        /// saved copy stays valid until compactCustom.
+        pub const Span = struct { start: u32 = 0, len: u32 = 0 };
+        /// A placeholder (`prefix.name`) or an accepted PostgreSQL
+        /// parameter without behaviour here (U-16): name and value text.
+        pub const Custom = struct { used: bool = false, name: Span = .{}, value: Span = .{} };
 
         /// The engine settings of a session.
         pub const Values = struct {
@@ -88,7 +122,7 @@ pub fn Sessions(comptime config: types.Config) type {
             quote_all_identifiers: bool = false,
             restricted_relation_kinds: RelationKinds = .{},
             restriction_text: SettingText = .{},
-            search_path: SettingText = SettingText.literal("\"$user\", public"),
+            search_path: PathText = PathText.literal("\"$user\", public"),
             /// default_text_search_config, canonical (wave 4 text-json).
             text_search_config: SettingText = SettingText.literal("pg_catalog.english"),
             /// createrole_self_grant (PostgreSQL 16+, privileges lane): the
@@ -143,9 +177,9 @@ pub fn Sessions(comptime config: types.Config) type {
                 return text.len;
             }
 
-            pub fn findCustom(self: *const Values, name: []const u8) ?usize {
+            pub fn findCustom(self: *const Values, text: []const u8, name: []const u8) ?usize {
                 for (&self.custom, 0..) |*entry, index| {
-                    if (entry.used and sameInsensitive(entry.name.slice(), name)) return index;
+                    if (entry.used and sameInsensitive(spanText(text, entry.name), name)) return index;
                 }
                 return null;
             }
@@ -155,18 +189,15 @@ pub fn Sessions(comptime config: types.Config) type {
         /// before the first change made at that level; guc.c's stack).
         const Saved = struct { level: usize = 0, values: Values = .{}, base: Values = .{} };
 
+        /// A SQL prepared statement: its text is in State.prepared_text
+        /// (LIM-21, wave 7 wire lane).
         pub const Prepared = struct {
             used: bool = false,
             name: Name = .{},
-            text: [config.prepared_bytes]u8 = undefined,
-            len: usize = 0,
+            text: Span = .{},
             count: usize = 0,
             types: [config.statement_parameters]types.Type = undefined,
             typmods: [config.statement_parameters]i32 = undefined,
-
-            pub fn source(self: *const Prepared) []const u8 {
-                return self.text[0..self.len];
-            }
         };
 
         pub const ListenKind = enum(u8) { listen, unlisten, unlisten_all };
@@ -206,9 +237,126 @@ pub fn Sessions(comptime config: types.Config) type {
             /// PL/pgSQL portals named "<unnamed portal N>" so far (B11 wave
             /// 6; PostgreSQL's per-backend CreateNewPortal counter).
             unnamed_portals: u32 = 0,
+            /// Custom setting names and values (LIM-19), shared by every
+            /// Values copy through spans; reclaimed outside transactions.
+            custom_text: [config.setting_text_bytes]u8 = undefined,
+            custom_used: u32 = 0,
+            /// SQL prepared statements' texts (LIM-21).
+            prepared_text: [config.prepared_text_bytes]u8 = undefined,
+            prepared_used: u32 = 0,
+            /// tx_start (and base) were taken for the open transaction:
+            /// a transaction that changes no setting copies none (lazy).
+            tx_snapshot: bool = false,
+            /// random() / random(min, max) / random_normal() / setseed()
+            /// state (B11 wave 7, functions lane): PostgreSQL's per-backend
+            /// pg_prng state, seeded from the entropy hook on first use.
+            prng: @import("pg_prng.sig").State = .{},
+
+            pub fn customName(self: *const State, entry: *const Custom) []const u8 {
+                return spanText(&self.custom_text, entry.name);
+            }
+
+            pub fn customValue(self: *const State, entry: *const Custom) []const u8 {
+                return spanText(&self.custom_text, entry.value);
+            }
+
+            /// `bytes` in the custom text; outside a transaction a full
+            /// arena is compacted first. SessionCapacity (54000) when even
+            /// that cannot hold them.
+            pub fn appendCustom(self: *State, bytes: []const u8) Error!Span {
+                if (bytes.len > config.setting_text_bytes - self.custom_used) {
+                    if (self.tx_epoch == 0) self.compactCustom();
+                    if (bytes.len > config.setting_text_bytes - self.custom_used) return error.SessionCapacity;
+                }
+                const start = self.custom_used;
+                @memcpy(self.custom_text[start..][0..bytes.len], bytes);
+                self.custom_used += @intCast(bytes.len);
+                return .{ .start = start, .len = @intCast(bytes.len) };
+            }
+
+            /// Slides the texts `values`, `base` and `startup` use to the
+            /// front, in their order (no transaction holds other copies).
+            fn compactCustom(self: *State) void {
+                const lists = [_]*Values{ &self.values, &self.base, &self.startup };
+                var write: u32 = 0;
+                var done_below: u32 = 0;
+                var first = true;
+                while (true) {
+                    // The lowest span start not yet moved.
+                    var lowest: ?u32 = null;
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        for ([_]Span{ entry.name, entry.value }) |span| {
+                            if (span.len == 0 or (!first and span.start <= done_below)) continue;
+                            if (lowest == null or span.start < lowest.?) lowest = span.start;
+                        }
+                    };
+                    const start = lowest orelse break;
+                    var length: u32 = 0;
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        if (entry.name.len != 0 and entry.name.start == start) length = @max(length, entry.name.len);
+                        if (entry.value.len != 0 and entry.value.start == start) length = @max(length, entry.value.len);
+                    };
+                    std.mem.copyForwards(u8, self.custom_text[write..][0..length], self.custom_text[start..][0..length]);
+                    for (lists) |list| for (&list.custom) |*entry| {
+                        if (!entry.used) continue;
+                        if (entry.name.len != 0 and entry.name.start == start) entry.name.start = write;
+                        if (entry.value.len != 0 and entry.value.start == start) entry.value.start = write;
+                    };
+                    done_below = start;
+                    first = false;
+                    write += length;
+                }
+                self.custom_used = write;
+            }
+
+            /// Before the open transaction's first setting change: keep the
+            /// values ROLLBACK restores (beginTransaction no longer copies).
+            pub fn touch(self: *State) void {
+                if (self.tx_epoch == 0 or self.tx_snapshot) return;
+                self.tx_start = self.values;
+                self.base = self.values;
+                self.tx_snapshot = true;
+            }
 
             pub fn sessionUser(self: *const State) u32 {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
+            }
+
+            pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
+                return spanText(&self.prepared_text, entry.text);
+            }
+
+            /// Room for `bytes` in prepared_text (compacting the texts of
+            /// live statements first when needed); SessionCapacity beyond.
+            pub fn appendPrepared(self: *State, bytes: []const u8) Error!Span {
+                if (bytes.len > config.prepared_text_bytes - self.prepared_used) {
+                    // Slide live texts down in their order (PREPARE is not
+                    // transactional: no other copy refers to them).
+                    var write: u32 = 0;
+                    var floor: u32 = 0;
+                    var first = true;
+                    while (true) {
+                        var next: ?*Prepared = null;
+                        for (&self.prepared) |*entry| {
+                            if (!entry.used or entry.text.len == 0 or (!first and entry.text.start <= floor)) continue;
+                            if (next == null or entry.text.start < next.?.text.start) next = entry;
+                        }
+                        const entry = next orelse break;
+                        floor = entry.text.start;
+                        first = false;
+                        std.mem.copyForwards(u8, self.prepared_text[write..][0..entry.text.len], self.prepared_text[entry.text.start..][0..entry.text.len]);
+                        entry.text.start = write;
+                        write += entry.text.len;
+                    }
+                    self.prepared_used = write;
+                    if (bytes.len > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
+                }
+                const start = self.prepared_used;
+                @memcpy(self.prepared_text[start..][0..bytes.len], bytes);
+                self.prepared_used += @intCast(bytes.len);
+                return .{ .start = start, .len = @intCast(bytes.len) };
             }
 
             pub fn findPrepared(self: *const State, name: []const u8) ?usize {
@@ -218,10 +366,10 @@ pub fn Sessions(comptime config: types.Config) type {
                 return null;
             }
 
-            /// Transaction start: settings snapshot, empty savepoint stack.
+            /// Transaction start: empty savepoint stack; the settings
+            /// snapshot is taken by the first change (touch).
             pub fn beginTransaction(self: *State, epoch: u32) void {
-                self.tx_start = self.values;
-                self.base = self.values;
+                self.tx_snapshot = false;
                 self.level = 0;
                 self.saved_len = 0;
                 self.tx_epoch = epoch;
@@ -229,17 +377,23 @@ pub fn Sessions(comptime config: types.Config) type {
             }
 
             pub fn endTransaction(self: *State, committed: bool) void {
-                self.values = if (committed) self.base else self.tx_start;
-                self.base = self.values;
+                if (self.tx_snapshot) {
+                    self.values = if (committed) self.base else self.tx_start;
+                    self.base = self.values;
+                }
+                self.tx_snapshot = false;
                 self.level = 0;
                 self.saved_len = 0;
                 self.tx_epoch = 0;
                 self.listen_action_count = 0;
+                // Old copies are gone: reclaim custom text past half.
+                if (self.custom_used > config.setting_text_bytes / 2) self.compactCustom();
             }
 
             /// Before changing settings inside a savepoint: keep the level's
             /// starting values once (SessionCapacity when the stack is full).
             pub fn preserve(self: *State) Error!void {
+                self.touch();
                 if (self.tx_epoch == 0 or self.level == 0) return;
                 if (self.saved_len != 0 and self.saved[self.saved_len - 1].level == self.level) return;
                 if (self.saved_len == config.setting_snapshots) return error.SessionCapacity;
@@ -297,7 +451,7 @@ pub fn Sessions(comptime config: types.Config) type {
             pub fn failScope(self: *State) void {
                 if (self.level > 0) {
                     self.restoreFrom(self.level);
-                } else {
+                } else if (self.tx_snapshot) {
                     self.values = self.tx_start;
                     self.base = self.tx_start;
                 }
@@ -370,19 +524,32 @@ pub fn Sessions(comptime config: types.Config) type {
             pinned: bool = false,
         };
 
+        /// Out-of-cell value bytes of the cursor pool (the same area with
+        /// Config.external_cursors, whose rows are bound at run time).
+        pub const cursor_value_bytes = types.catalogValueBytes(config) / 2;
+        const external = config.external_cursors;
         pub const Cursors = struct {
             slots: [config.cursors]Cursor = @splat(.{}),
-            rows: [cursor_rows]Row = undefined,
+            rows: if (external) []Row else [cursor_rows]Row = if (external) &.{} else undefined,
             /// Source rowid of each row of a simply updatable cursor.
-            rowids: [cursor_rows]u64 = undefined,
+            rowids: if (external) []u64 else [cursor_rows]u64 = if (external) &.{} else undefined,
             used_rows: usize = 0,
-            value_backing: [types.catalogValueBytes(config) / 2]u8 = undefined,
+            value_backing: if (external) []u8 else [cursor_value_bytes]u8 = if (external) &.{} else undefined,
             value_used: usize = 0,
             /// The next PL/pgSQL open's sequence number (B11 wave 6).
             next_sequence: u64 = 1,
+            /// One past the highest open slot (B12 wave 7, per-statement
+            /// cost): every used slot lies below it, so the per-transaction
+            /// and per-statement scans cover open cursors, not the pool.
+            slot_end: usize = 0,
+
+            /// Slot `index` (from free()) now holds an open cursor.
+            pub fn occupy(self: *Cursors, index: usize) void {
+                self.slot_end = @max(self.slot_end, index + 1);
+            }
 
             pub fn find(self: *const Cursors, session: u64, name: []const u8) ?usize {
-                for (&self.slots, 0..) |*cursor, index| {
+                for (self.slots[0..self.slot_end], 0..) |*cursor, index| {
                     if (cursor.used and cursor.session == session and types.same(cursor.name.slice(), name)) return index;
                 }
                 return null;
@@ -402,6 +569,7 @@ pub fn Sessions(comptime config: types.Config) type {
                 const value_base = cursor.value_base;
                 const value_len = cursor.value_len;
                 cursor.* = .{};
+                while (self.slot_end != 0 and !self.slots[self.slot_end - 1].used) self.slot_end -= 1;
                 if (count == 0) return;
                 var at = base;
                 while (at + count < self.used_rows) : (at += 1) {
@@ -414,14 +582,14 @@ pub fn Sessions(comptime config: types.Config) type {
                     std.mem.copyForwards(u8, self.value_backing[value_base .. value_base + tail.len], tail);
                     self.value_used -= value_len;
                 }
-                for (&self.slots) |*other| if (other.used and other.base > base) {
+                for (self.slots[0..self.slot_end]) |*other| if (other.used and other.base > base) {
                     other.base -= count;
                     if (other.value_len == 0 or value_len == 0) continue;
                     for (self.rows[other.base..][0..other.count]) |*row| {
                         for (row.cells[0..other.column_count]) |*cell| {
-                            if (V.largeBytes(cell)) |bytes| {
-                                const offset = @intFromPtr(bytes.ptr) - @intFromPtr(&self.value_backing);
-                                cell.* = V.largeCell(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
+                            if (V.outOfLine(cell)) |bytes| {
+                                const offset = @intFromPtr(bytes.ptr) - @intFromPtr(self.value_backing[0..].ptr);
+                                cell.* = V.relocated(cell, self.value_backing[offset - value_len ..][0..bytes.len]);
                             }
                         }
                     }
@@ -430,13 +598,18 @@ pub fn Sessions(comptime config: types.Config) type {
             }
 
             pub fn closeSession(self: *Cursors, session: u64) void {
-                for (0..config.cursors) |index| if (self.slots[index].used and self.slots[index].session == session) self.close(index);
+                // close() may lower slot_end past freed trailing slots.
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
+                    if (self.slots[index].used and self.slots[index].session == session) self.close(index);
+                }
             }
 
             /// Transaction end: non-held cursors close; on abort so does
             /// every cursor declared in it.
             pub fn endTransaction(self: *Cursors, slot: u16, epoch: u32, committed: bool) void {
-                for (0..config.cursors) |index| {
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
                     const cursor = &self.slots[index];
                     if (!cursor.used or cursor.committed or cursor.slot != slot or cursor.epoch != epoch) continue;
                     if (committed and cursor.hold) cursor.committed = true else self.close(index);
@@ -446,15 +619,42 @@ pub fn Sessions(comptime config: types.Config) type {
             /// ROLLBACK TO / a failed scope: cursors this transaction
             /// declared at savepoint depth >= `min_depth` are dropped.
             pub fn rollbackTo(self: *Cursors, slot: u16, epoch: u32, min_depth: usize) void {
-                for (0..config.cursors) |index| {
+                var index: usize = 0;
+                while (index < self.slot_end) : (index += 1) {
                     const cursor = &self.slots[index];
                     if (cursor.used and !cursor.committed and cursor.slot == slot and cursor.epoch == epoch and cursor.depth >= min_depth) self.close(index);
                 }
             }
 
+            /// Fair share of the cursor slots and rows (Config.
+            /// pool_reserve_divisor, RB-15): once few are free, a session
+            /// that already holds its share opens no more.
+            pub fn admit(self: *const Cursors, session: u64, rows: usize) bool {
+                if (config.pool_reserve_divisor == 0) return true;
+                const slot_reserve = @max(1, config.cursors / config.pool_reserve_divisor);
+                const row_reserve = @max(1, cursor_rows / config.pool_reserve_divisor);
+                var free_slots: usize = 0;
+                var held_slots: usize = 0;
+                var held_rows: usize = 0;
+                for (&self.slots) |*cursor| {
+                    if (!cursor.used) {
+                        free_slots += 1;
+                    } else if (cursor.session == session) {
+                        held_slots += 1;
+                        held_rows += cursor.count;
+                    }
+                }
+                if (free_slots <= slot_reserve and held_slots >= slot_reserve) return false;
+                const capacity = self.rows.len;
+                const row_reserve_now = if (external) @max(1, capacity / config.pool_reserve_divisor) else row_reserve;
+                const free_rows = capacity - @min(self.used_rows, capacity);
+                if (rows > free_rows) return false;
+                return free_rows - rows >= row_reserve_now or held_rows + rows <= row_reserve_now;
+            }
+
             pub fn openCount(self: *const Cursors) usize {
                 var count: usize = 0;
-                for (&self.slots) |*cursor| if (cursor.used) {
+                for (self.slots[0..self.slot_end]) |*cursor| if (cursor.used) {
                     count += 1;
                 };
                 return count;
@@ -555,11 +755,21 @@ pub fn Sessions(comptime config: types.Config) type {
             head: u64 = 0,
             pending: [config.notify_pending]PendingNote = @splat(.{}),
             pending_seq: u64 = 0,
+            /// One past the highest used pending entry (B12 wave 7,
+            /// per-statement cost): every commit and failed statement scans
+            /// the pending NOTIFYs, which are almost always none, so scans
+            /// stop here instead of at Config.notify_pending.
+            pending_end: usize = 0,
+            /// One past the highest listener slot taken (B12 wave 7): a
+            /// listener holds every channel name it listens on, so the
+            /// listener lookup each commit makes scans the slots taken,
+            /// not Config.listeners of them.
+            listener_end: usize = 0,
             listeners: [config.listeners]Listener = @splat(.{}),
 
             pub fn tail(self: *const Notify) u64 {
                 var out = self.head;
-                for (&self.listeners) |*listener| if (listener.used) {
+                for (self.listeners[0..self.listener_end]) |*listener| if (listener.used) {
                     out = @min(out, listener.position);
                 };
                 return out;
@@ -567,7 +777,7 @@ pub fn Sessions(comptime config: types.Config) type {
 
             pub fn pendingCount(self: *const Notify) usize {
                 var count: usize = 0;
-                for (&self.pending) |*entry| if (entry.used) {
+                for (self.pending[0..self.pending_end]) |*entry| if (entry.used) {
                     count += 1;
                 };
                 return count;
@@ -580,13 +790,14 @@ pub fn Sessions(comptime config: types.Config) type {
                 // PostgreSQL: the payload must be shorter than 8000 bytes.
                 if (payload.len >= 8000) return error.InvalidParameterValue;
                 if (payload.len > config.notify_payload_bytes) return error.SessionCapacity;
-                for (&self.pending) |*entry| {
+                for (self.pending[0..self.pending_end]) |*entry| {
                     if (entry.used and entry.slot == slot and entry.epoch == epoch and types.same(entry.note.channel.slice(), channel) and types.same(entry.note.payloadSlice(), payload)) return;
                 }
                 const used = self.pendingCount();
                 const unread = self.head - self.tail();
                 if (unread + used + 1 > config.notify_queue) return error.SessionCapacity;
-                for (&self.pending) |*entry| if (!entry.used) {
+                for (&self.pending, 0..) |*entry, index| if (!entry.used) {
+                    self.pending_end = @max(self.pending_end, index + 1);
                     self.pending_seq += 1;
                     entry.* = .{ .used = true, .slot = slot, .epoch = epoch, .depth = depth, .cid = cid, .seq = self.pending_seq };
                     @memcpy(entry.note.channel.bytes[0..channel.len], channel);
@@ -602,9 +813,10 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Commit: appends the transaction's entries in NOTIFY order
             /// (space was reserved when each was queued).
             pub fn publish(self: *Notify, slot: u16, epoch: u32) void {
+                defer self.trimPending();
                 while (true) {
                     var best: ?usize = null;
-                    for (&self.pending, 0..) |*entry, index| {
+                    for (self.pending[0..self.pending_end], 0..) |*entry, index| {
                         if (!entry.used or entry.slot != slot or entry.epoch != epoch) continue;
                         if (best == null or entry.seq < self.pending[best.?].seq) best = index;
                     }
@@ -621,7 +833,8 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Abort (all), a rolled-back savepoint (depth > `depth`) or a
             /// failed statement (command id `cid`).
             pub fn discard(self: *Notify, slot: u16, epoch: u32, min_depth: usize, cid: ?u32) void {
-                for (&self.pending) |*entry| {
+                defer self.trimPending();
+                for (self.pending[0..self.pending_end]) |*entry| {
                     if (!entry.used or entry.slot != slot or entry.epoch != epoch) continue;
                     if (cid) |statement| {
                         if (entry.cid == statement) entry.used = false;
@@ -629,8 +842,13 @@ pub fn Sessions(comptime config: types.Config) type {
                 }
             }
 
+            /// Lowers pending_end past freed trailing entries.
+            fn trimPending(self: *Notify) void {
+                while (self.pending_end != 0 and !self.pending[self.pending_end - 1].used) self.pending_end -= 1;
+            }
+
             pub fn findListener(self: *const Notify, session: u64) ?usize {
-                for (&self.listeners, 0..) |*listener, index| if (listener.used and listener.session == session) return index;
+                for (self.listeners[0..self.listener_end], 0..) |*listener, index| if (listener.used and listener.session == session) return index;
                 return null;
             }
 
@@ -644,6 +862,7 @@ pub fn Sessions(comptime config: types.Config) type {
                             const index = existing orelse blk: {
                                 for (&self.listeners, 0..) |*listener, candidate| if (!listener.used) {
                                     listener.* = .{ .used = true, .session = state.id, .position = self.head };
+                                    self.listener_end = @max(self.listener_end, candidate + 1);
                                     break :blk candidate;
                                 };
                                 continue; // capacity was checked when LISTEN ran

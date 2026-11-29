@@ -198,6 +198,21 @@ fn setField(field: *i64, value: i64) Error!void {
     field.* = value;
 }
 
+/// Y,YYY: sscanf's two ints, `millennia * 1000 + years` in int32
+/// arithmetic (pg_mul_s32_overflow / pg_add_s32_overflow): 22008 beyond
+/// it (B12 wave 7, RB-05).
+fn yearsOfYyyy(thousands: anytype, rest: anytype) Error!i64 {
+    const int32_min: i64 = -2147483648;
+    const int32_max: i64 = 2147483647;
+    if (thousands.overflow or rest.overflow) return error.DatetimeFieldOverflow;
+    if (thousands.value < int32_min or thousands.value > int32_max or rest.value < int32_min or rest.value > int32_max) return error.DatetimeFieldOverflow;
+    const millennia = thousands.value * 1000;
+    if (millennia < int32_min or millennia > int32_max) return error.DatetimeFieldOverflow;
+    const years = millennia + rest.value;
+    if (years < int32_min or years > int32_max) return error.DatetimeFieldOverflow;
+    return years;
+}
+
 /// strtol from `at`: leading space, optional sign, decimal digits.
 fn strtol(input: []const u8, at: usize, limit: usize) struct { value: i64, end: usize, overflow: bool } {
     var p = at;
@@ -348,7 +363,7 @@ fn fromChar(input: []const u8, template: []const u8, out: *Fields, control: Cont
                 if (thousands.end == s or thousands.end >= input.len or input[thousands.end] != ',') return error.InvalidDatetimeFormat;
                 const rest = strtol(input, thousands.end + 1, @min(input.len, thousands.end + 4));
                 if (rest.end == thousands.end + 1) return error.InvalidDatetimeFormat;
-                try setField(&out.year, thousands.value * 1000 + rest.value);
+                try setField(&out.year, try yearsOfYyyy(thousands, rest));
                 out.yysz = 4;
                 s = rest.end;
                 skipTh(input, &s, node);
@@ -622,7 +637,7 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
                         if (thousands.end == s or thousands.end >= input.len or input[thousands.end] != ',') return error.InvalidDatetimeFormat;
                         const rest = strtol(input, thousands.end + 1, @min(input.len, thousands.end + 4));
                         if (rest.end == thousands.end + 1) return error.InvalidDatetimeFormat;
-                        try setField(&out.year, thousands.value * 1000 + rest.value);
+                        try setField(&out.year, try yearsOfYyyy(thousands, rest));
                         out.yysz = 4;
                         s = rest.end;
                     },
@@ -842,9 +857,13 @@ pub fn toDate(parsed: Parsed) Error!i32 {
 pub fn toLocalTimestamp(parsed: Parsed) Error!i64 {
     const days: i64 = try toDate(parsed);
     const time = ((parsed.hour * 60 + parsed.minute) * 60 + parsed.second) * temporal.usecs_per_second + parsed.usec;
-    const total = days * temporal.usecs_per_day + time;
-    if (!temporal.validTimestamp(total)) return error.DatetimeFieldOverflow;
-    return total;
+    // A date past 294276 overflows the microsecond count: tm2timestamp's
+    // 22008, checked before the multiply (B12 wave 7, RB-10).
+    const day_us = @mulWithOverflow(days, temporal.usecs_per_day);
+    if (day_us[1] != 0) return error.DatetimeFieldOverflow;
+    const total = @addWithOverflow(day_us[0], time);
+    if (total[1] != 0 or !temporal.validTimestamp(total[0])) return error.DatetimeFieldOverflow;
+    return total[0];
 }
 
 // ---- number templates ---------------------------------------------------

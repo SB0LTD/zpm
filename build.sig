@@ -137,6 +137,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-pg-table-visibility", "tests/test_pg_table_visibility.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-pg-query-boundaries", "tests/test_pg_query_boundaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-external", "tests/test_sql_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7 capacity lane: runtime write sets, snapshot-interval
+    // reclamation, per-session pool quotas and Config capacities.
+    _ = try addContract(ctx, test_sql, "contract-sql-capacity", "tests/test_sql_capacity.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-split-versions", "tests/test_sql_split_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-integral-versions", "tests/test_sql_integral_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-compact-version-stamps", "tests/test_sql_compact_version_stamps.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -161,6 +164,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("numeric", "src/core/sql/numeric.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-functions-core", "tests/test_sql_functions_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7 functions lane: built-ins, JSON set-returning functions,
+    // extensions, index kinds and full-text ranking.
+    _ = try addContract(ctx, test_sql, "contract-sql-functions", "tests/test_sql_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-integer-square-root", "tests/test_integer_square_root.sig", &.{});
     _ = try addContract(ctx, test_sql, "contract-sql-square-root", "tests/test_sql_square_root.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-planner-demand", "tests/test_sql_planner_demand.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -188,6 +194,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-alter", "tests/test_sql_ddl_alter.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 (collations lane): CREATE / ALTER / DROP COLLATION, COLLATE
     // and collation derivation, checked against native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-collations", "tests/test_sql_collations.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -220,6 +228,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_packed_large = try ctx.addStep("test-packed-integer-100m", "Qualify 100M real packed values, with and without NULLs", &noopStep);
     _ = try addContract(ctx, test_packed_large, "contract-packed-integer-100m", "tests/test_packed_integer_100m.sig", &.{importEntry("packed_integer", "src/core/packed_integer.sig"), importEntry("page_region", "src/platform/page_region.sig")});
     _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
+    // B12 wave 7 (safety lane): stack depth, replayable values, single
+    // evaluation, sequence CACHE and the audit's wrong-result findings.
+    _ = try addContract(ctx, test_sql, "contract-sql-safety", "tests/test_sql_safety.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
     _ = try ctx.addModule("resource_budget", "src/core/resource_budget.sig");
     const test_resources = try ctx.addStep("test-resource-budget", "Execute machine-budget arithmetic and owned grant contracts", &noopStep);
     try ctx.addDependency(test_all, test_resources);
@@ -269,6 +280,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("page_region", "src/platform/page_region.sig"),
         });
     }
+    // Server lane (B12 wave 7): group commit, row-lock capacity, detached
+    // session-function routing, gate yield and durable-log torn tails.
+    _ = try addContract(ctx, test_db, "contract-sql-server", "tests/test_sql_server.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("durable_log", "src/db/durable_log.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-tx-session", "tests/test_sql_tx_session.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
@@ -349,9 +366,30 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // B12 wave 7 wire lane: drivers and poolers over the PostgreSQL wire.
+    _ = try addContract(ctx, test_sql, "contract-sql-wire", "tests/test_sql_wire.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // pg_get_sequence_data (PostgreSQL 18; pg_dump 18's sequence query) and
+    // client_encoding's unsupported-conversion error, against native 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequence-data", "tests/test_sql_sequence_data.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-features", "tests/test_sql_features.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B12 wave 7 executor lane: hash joins, hashed IN, subquery memos and
+    // index lists equal the nested loop and native PostgreSQL 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-executor", "tests/test_sql_executor.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
+    // equals `.{}` for the database, store, read context and sessions.
+    _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+        importEntry("mysql", "src/db/mysql.sig"),     importEntry("tds", "src/db/tds.sig"),
     });
     _ = try ctx.addModule("resource_observation", "src/core/resource_observation.sig");
     const machine_resources=try ctx.addModule("machine_resources", "src/platform/machine_resources.sig");

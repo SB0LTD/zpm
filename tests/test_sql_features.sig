@@ -401,7 +401,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "B128.routine_language_sql", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "B128.routine_language_sql", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL IMMUTABLE AS 'SELECT x * 2'", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "CREATE FUNCTION g(x INT) RETURNS INT LANGUAGE SQL RETURN x + 1", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "CREATE FUNCTION h(x INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC SELECT x * 3; END", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
@@ -729,7 +729,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1|3"} },
 } },
-.{ .id = "E081-05.update_column_priv", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E081-05.update_column_priv", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -740,7 +740,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1|5"} },
 } },
-.{ .id = "E081-06.references_priv", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E081-06.references_priv", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "GRANT CREATE ON SCHEMA public TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -753,7 +753,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM information_schema.table_constraints WHERE table_name = 'c' AND constraint_type = 'FOREIGN KEY'", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "E081-07.references_column_priv", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E081-07.references_column_priv", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "GRANT CREATE ON SCHEMA public TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY, k INT UNIQUE)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -764,7 +764,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_name FROM information_schema.tables WHERE table_name IN ('c1', 'c2')", .head = "T:table_name/19/64/-1;C:SELECT 1;Z:I", .rows = &.{"c2"} },
 } },
-.{ .id = "E081-08.grant_option", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E081-08.grant_option", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_a", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE ROLE w4f_b", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -779,7 +779,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT grantee, privilege_type, is_grantable FROM information_schema.table_privileges WHERE table_name = 't' AND grantee LIKE 'w4f%' ORDER BY grantee", .head = "T:grantee/19/64/-1,privilege_type/1043/-1/-1,is_grantable/1043/-1/7;C:SELECT 2;Z:I", .rows = &.{"w4f_a|SELECT|YES", "w4f_b|SELECT|NO"} },
 } },
-.{ .id = "E081-09.usage_priv", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E081-09.usage_priv", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -916,7 +916,7 @@ const probes = [_]Probe{
     .{ .source = "FETCH NEXT FROM c", .head = "T:x/23/4/-1;C:FETCH 0;Z:T", .rows = &.{} },
     .{ .source = "COMMIT", .head = "C:COMMIT;Z:I", .rows = &.{} },
 } },
-.{ .id = "E121-06.positioned_update", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E121-06.positioned_update", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 0), (2, 0)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "BEGIN", .head = "C:BEGIN;Z:T", .rows = &.{} },
@@ -926,7 +926,7 @@ const probes = [_]Probe{
     .{ .source = "COMMIT", .head = "C:COMMIT;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1|0", "2|9"} },
 } },
-.{ .id = "E121-07.positioned_delete", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E121-07.positioned_delete", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2), (3)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
     .{ .source = "BEGIN", .head = "C:BEGIN;Z:T", .rows = &.{} },
@@ -936,7 +936,7 @@ const probes = [_]Probe{
     .{ .source = "COMMIT", .head = "C:COMMIT;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t", .head = "T:a/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "3"} },
 } },
-.{ .id = "E121-08.close", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E121-08.close", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "BEGIN", .head = "C:BEGIN;Z:T", .rows = &.{} },
     .{ .source = "DECLARE c CURSOR FOR SELECT 1", .head = "C:DECLARE CURSOR;Z:T", .rows = &.{} },
     .{ .source = "CLOSE c", .head = "C:CLOSE CURSOR;Z:T", .rows = &.{} },
@@ -1092,7 +1092,7 @@ const probes = [_]Probe{
     .{ .source = "COMMIT", .head = "C:COMMIT;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
 } },
-.{ .id = "E153.updatable_subquery", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "E153.updatable_subquery", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE u(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
@@ -1116,36 +1116,36 @@ const probes = [_]Probe{
     .{ .source = "SELECT missing_column FROM t", .head = "E:42703;Z:I", .rows = &.{} },
     .{ .source = "SELEC 1", .head = "E:42601;Z:I", .rows = &.{} },
 } },
-.{ .id = "F021-01.columns", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-01.columns", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT NOT NULL, b VARCHAR(10) DEFAULT 'x', c NUMERIC(5,2))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT column_name, ordinal_position, is_nullable, data_type, character_maximum_length, numeric_precision, numeric_scale, column_default FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1,ordinal_position/23/4/-1,is_nullable/1043/-1/7,data_type/1043/-1/-1,character_maximum_length/23/4/-1,numeric_precision/23/4/-1,numeric_scale/23/4/-1,column_default/1043/-1/-1;C:SELECT 3;Z:I", .rows = &.{"a|1|NO|integer|\x5cN|32|0|\x5cN", "b|2|YES|character varying|10|\x5cN|\x5cN|'x'::character varying", "c|3|YES|numeric|\x5cN|5|2|\x5cN"} },
 } },
-.{ .id = "F021-01.identity_columns", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-01.identity_columns", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(id INT GENERATED ALWAYS AS IDENTITY, g INT GENERATED ALWAYS AS (id * 2) STORED)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT column_name, is_identity, identity_generation, is_generated, generation_expression FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1,is_identity/1043/-1/7,identity_generation/1043/-1/-1,is_generated/1043/-1/-1,generation_expression/1043/-1/-1;C:SELECT 2;Z:I", .rows = &.{"id|YES|ALWAYS|NEVER|\x5cN", "g|NO|\x5cN|ALWAYS|(id * 2)"} },
 } },
-.{ .id = "F021-02.tables", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-02.tables", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE VIEW v AS SELECT a FROM t", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_catalog = current_database(), table_schema, table_name, table_type, is_insertable_into FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name", .head = "T:?column?/16/1/-1,table_schema/19/64/-1,table_name/19/64/-1,table_type/1043/-1/-1,is_insertable_into/1043/-1/7;C:SELECT 2;Z:I", .rows = &.{"t|public|t|BASE TABLE|YES", "t|public|v|VIEW|YES"} },
 } },
-.{ .id = "F021-03.views", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-03.views", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = 'public'", .head = "T:table_name/19/64/-1,check_option/1043/-1/-1,is_updatable/1043/-1/7,is_insertable_into/1043/-1/7;C:SELECT 1;Z:I", .rows = &.{"v|CASCADED|YES|YES"} },
 } },
-.{ .id = "F021-04.table_constraints", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-04.table_constraints", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY, u INT UNIQUE, c INT CONSTRAINT c_pos CHECK (c > 0))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE f(x INT CONSTRAINT f_fk REFERENCES p)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_name, constraint_type, is_deferrable, initially_deferred FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type <> 'CHECK' ORDER BY table_name, constraint_type", .head = "T:table_name/19/64/-1,constraint_type/1043/-1/-1,is_deferrable/1043/-1/7,initially_deferred/1043/-1/7;C:SELECT 3;Z:I", .rows = &.{"f|FOREIGN KEY|NO|NO", "p|PRIMARY KEY|NO|NO", "p|UNIQUE|NO|NO"} },
     .{ .source = "SELECT constraint_name FROM information_schema.table_constraints WHERE constraint_name IN ('c_pos', 'f_fk') ORDER BY 1", .head = "T:constraint_name/19/64/-1;C:SELECT 2;Z:I", .rows = &.{"c_pos", "f_fk"} },
 } },
-.{ .id = "F021-05.referential_constraints", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-05.referential_constraints", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE f(x INT CONSTRAINT f_fk REFERENCES p ON DELETE CASCADE)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints", .head = "T:constraint_name/19/64/-1,unique_constraint_name/19/64/-1,match_option/1043/-1/-1,update_rule/1043/-1/-1,delete_rule/1043/-1/-1;C:SELECT 1;Z:I", .rows = &.{"f_fk|p_pkey|NONE|NO ACTION|CASCADE"} },
 } },
-.{ .id = "F021-06.check_constraints", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F021-06.check_constraints", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT CONSTRAINT a_pos CHECK (a > 0))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_name = 'a_pos'", .head = "T:constraint_name/19/64/-1,check_clause/1043/-1/-1;C:SELECT 1;Z:I", .rows = &.{"a_pos|(a > 0)"} },
 } },
@@ -1223,7 +1223,7 @@ const probes = [_]Probe{
     .{ .source = "DROP SCHEMA s", .head = "E:2BP01;Z:I", .rows = &.{} },
     .{ .source = "DROP SCHEMA s CASCADE", .head = "C:DROP SCHEMA;Z:I", .rows = &.{} },
 } },
-.{ .id = "F033.drop_column", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F033.drop_column", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b INT, c INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 2, 3)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "ALTER TABLE t DROP COLUMN b", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
@@ -1235,7 +1235,7 @@ const probes = [_]Probe{
     .{ .source = "ALTER TABLE t DROP COLUMN c CASCADE", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT * FROM t", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F034.extended_revoke", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F034.extended_revoke", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -1251,7 +1251,7 @@ const probes = [_]Probe{
     .{ .source = "UPDATE t SET a = 2", .head = "E:42501;Z:I", .rows = &.{} },
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
 } },
-.{ .id = "F035.revoke_cascade", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F035.revoke_cascade", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_a", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE ROLE w4f_b", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -1276,7 +1276,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM t", .head = "E:42501;Z:I", .rows = &.{} },
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
 } },
-.{ .id = "F037.grant_option_for", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F037.grant_option_for", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_a", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE ROLE w4f_b", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -1386,16 +1386,16 @@ const probes = [_]Probe{
     .{ .source = "SELECT CAST('2024-02-03' AS DATE), CAST(DATE '2024-02-03' AS VARCHAR(20)), CAST('12:00:01' AS TIME), CAST(TIMESTAMP '2024-01-01 10:00' AS TEXT), CAST(TIMESTAMP '2024-01-01 10:00' AS DATE)", .head = "T:date/1082/4/-1,varchar/1043/-1/24,time/1083/8/-1,text/25/-1/-1,date/1082/4/-1;C:SELECT 1;Z:I", .rows = &.{"2024-02-03|2024-02-03|12:00:01|2024-01-01 10:00:00|2024-01-01"} },
     .{ .source = "SELECT CAST('2024-13-01' AS DATE)", .head = "E:22008;Z:I", .rows = &.{} },
 } },
-.{ .id = "F051-06.current_date", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F051-06.current_date", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT CURRENT_DATE = CURRENT_DATE, pg_typeof(CURRENT_DATE), CURRENT_DATE > DATE '2020-01-01'", .head = "T:?column?/16/1/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|date|t"} },
 } },
-.{ .id = "F051-07.localtime", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F051-07.localtime", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT pg_typeof(LOCALTIME), pg_typeof(LOCALTIME(0)), LOCALTIME = LOCALTIME", .head = "T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"time without time zone|time without time zone|t"} },
 } },
-.{ .id = "F051-08.localtimestamp", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F051-08.localtimestamp", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT pg_typeof(LOCALTIMESTAMP), pg_typeof(LOCALTIMESTAMP(2)), LOCALTIMESTAMP = LOCALTIMESTAMP, LOCALTIMESTAMP > TIMESTAMP '2020-01-01'", .head = "T:pg_typeof/2206/4/-1,pg_typeof/2206/4/-1,?column?/16/1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"timestamp without time zone|timestamp without time zone|t|t"} },
 } },
-.{ .id = "F052.intervals", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F052.intervals", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT INTERVAL '1 day', INTERVAL '2 hours 30 minutes', INTERVAL '1' YEAR, INTERVAL '1-2' YEAR TO MONTH, INTERVAL '3 4:05:06' DAY TO SECOND", .head = "T:interval/1186/16/-1,interval/1186/16/-1,interval/1186/16/327679,interval/1186/16/458751,interval/1186/16/470351871;C:SELECT 1;Z:I", .rows = &.{"1 day|02:30:00|1 year|1 year 2 mons|3 days 04:05:06"} },
     .{ .source = "SELECT DATE '2024-01-31' + INTERVAL '1 month', TIMESTAMP '2024-01-01 10:00' - INTERVAL '90 minutes', TIME '10:00' + INTERVAL '3 hours'", .head = "T:?column?/1114/8/-1,?column?/1114/8/-1,?column?/1083/8/-1;C:SELECT 1;Z:I", .rows = &.{"2024-02-29 00:00:00|2024-01-01 08:30:00|13:00:00"} },
     .{ .source = "SELECT TIMESTAMP '2024-03-01' - TIMESTAMP '2024-02-28 12:00', INTERVAL '1 day' * 3, INTERVAL '1 hour' / 2, EXTRACT(YEAR FROM DATE '2024-05-06'), EXTRACT(MINUTE FROM INTERVAL '1:23:45')", .head = "T:?column?/1186/16/-1,?column?/1186/16/-1,?column?/1186/16/-1,extract/1700/-1/-1,extract/1700/-1/-1;C:SELECT 1;Z:I", .rows = &.{"1 day 12:00:00|3 days|00:30:00|2024|23"} },
@@ -1555,7 +1555,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t DEFAULT VALUES", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b, c FROM t", .head = "T:a/23/4/-1,b/25/-1/-1,c/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1|x|\x5cN", "1|x|\x5cN"} },
 } },
-.{ .id = "F231.privilege_tables", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F231.privilege_tables", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "GRANT SELECT ON t TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
@@ -1566,7 +1566,7 @@ const probes = [_]Probe{
     .{ .source = "GRANT USAGE ON DOMAIN d TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
     .{ .source = "SELECT grantee, object_name, object_type, privilege_type FROM information_schema.usage_privileges WHERE grantee = 'w4f_r'", .head = "T:grantee/19/64/-1,object_name/19/64/-1,object_type/1043/-1/-1,privilege_type/1043/-1/-1;C:SELECT 1;Z:I", .rows = &.{"w4f_r|d|DOMAIN|USAGE"} },
 } },
-.{ .id = "F251.domains", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F251.domains", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE DOMAIN pos AS INT CHECK (VALUE > 0)", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE DOMAIN code AS VARCHAR(3) NOT NULL DEFAULT 'abc'", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a pos, b code)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -1600,7 +1600,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1, 1), (1, 2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "SELECT CASE a WHEN b THEN 'eq' ELSE 'ne' END FROM t ORDER BY b", .head = "T:case/25/-1/-1;C:SELECT 2;Z:I", .rows = &.{"eq", "ne"} },
 } },
-.{ .id = "F271.compound_literals", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F271.compound_literals", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT 'abc'\x0a'def' AS x, 'a'\x0a  'b'\x0a  'c' AS y", .head = "T:x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"abcdef|abc"} },
 } },
 .{ .id = "F281.like_enhancements", .ordered = false, .closed = true, .statements = &.{
@@ -1647,7 +1647,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO b VALUES (2), (2), (NULL)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
     .{ .source = "SELECT v FROM a INTERSECT ALL SELECT v FROM b", .head = "T:v/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"\x5cN", "2", "2"} },
 } },
-.{ .id = "F311-01.create_schema", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F311-01.create_schema", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE SCHEMA IF NOT EXISTS s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE SCHEMA s", .head = "E:42P06;Z:I", .rows = &.{} },
@@ -1669,7 +1669,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM s.v", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"4"} },
     .{ .source = "SELECT * FROM v", .head = "E:42P01;Z:I", .rows = &.{} },
 } },
-.{ .id = "F311-04.check_option", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F311-04.check_option", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO v VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -1677,7 +1677,7 @@ const probes = [_]Probe{
     .{ .source = "UPDATE v SET a = -5", .head = "E:44000;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F311-05.schema_grant", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F311-05.schema_grant", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -1720,7 +1720,7 @@ const probes = [_]Probe{
     .{ .source = "RESET SESSION AUTHORIZATION", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT current_user = session_user, current_user = 'w4f_u'", .head = "T:?column?/16/1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|f"} },
 } },
-.{ .id = "F341.usage_tables", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F341.usage_tables", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE DOMAIN d AS INT", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY, x d)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE c(pid INT CONSTRAINT c_fk REFERENCES p)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -1749,7 +1749,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1, -1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t ORDER BY b", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"1|-1", "5|1", "\x5cN|2"} },
 } },
-.{ .id = "F382.alter_type", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F382.alter_type", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, '10'), (2, '20')", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "ALTER TABLE t ALTER COLUMN a TYPE BIGINT", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
@@ -1793,7 +1793,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t(id, v) VALUES (101, 2)", .head = "E:428C9;Z:I", .rows = &.{} },
     .{ .source = "SELECT id, v FROM t", .head = "T:id/23/4/-1,v/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"100|1"} },
 } },
-.{ .id = "F387.alter_column", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F387.alter_column", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b VARCHAR(5))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN b TYPE VARCHAR(10)", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t(b) VALUES ('abcdefgh')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -1817,14 +1817,14 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO c VALUES (1, 9)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM c", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
 } },
-.{ .id = "F391.long_identifiers", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F391.long_identifiers", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk(c123456789012345678901234567890123456789012345678901234567890123 INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT c123456789012345678901234567890123456789012345678901234567890123 FROM abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk", .head = "T:c12345678901234567890123456789012345678901234567890123456789012/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
     .{ .source = "SELECT length(table_name) FROM information_schema.tables WHERE table_schema = 'public'", .head = "T:length/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"63"} },
     .{ .source = "SELECT 1 AS abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", .head = "T:abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F392.unicode_identifiers", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F392.unicode_identifiers", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE U&\x22d\x5c0061t\x5c+000061\x22(U&\x22\x5c00e9\x22 INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO data VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT \x22\xc3\xa9\x22 FROM U&\x22d!0061ta\x22 UESCAPE '!'", .head = "T:\xc3\xa9/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
@@ -1852,7 +1852,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT k, x, y FROM a JOIN b USING (k)", .head = "T:k/1007/-1/-1,x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"{1\x5c,2}|a|c"} },
     .{ .source = "SELECT * FROM a NATURAL JOIN b", .head = "T:k/1007/-1/-1,x/25/-1/-1,y/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"{1\x5c,2}|a|c"} },
 } },
-.{ .id = "F404.join_using_alias", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F404.join_using_alias", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE a(id INT, x TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE b(id INT, y TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO a VALUES (1, 'a'), (2, 'b')", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
@@ -1885,7 +1885,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT x, y FROM a CROSS JOIN b", .head = "T:x/23/4/-1,y/25/-1/-1;C:SELECT 4;Z:I", .rows = &.{"1|p", "1|q", "2|p", "2|q"} },
     .{ .source = "SELECT count(*) FROM a CROSS JOIN b CROSS JOIN a AS c", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"8"} },
 } },
-.{ .id = "F411.time_zone", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F411.time_zone", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT TIMESTAMP WITH TIME ZONE '2024-01-01 12:00:00+02', TIMESTAMPTZ '2024-07-01 00:00:00 UTC', TIME WITH TIME ZONE '10:00:00+05:30'", .head = "T:timestamptz/1184/8/-1,timestamptz/1184/8/-1,timetz/1266/12/-1;C:SELECT 1;Z:I", .rows = &.{"2024-01-01 10:00:00+00|2024-07-01 00:00:00+00|10:00:00+05:30"} },
     .{ .source = "SELECT TIMESTAMP '2024-01-01 12:00' AT TIME ZONE 'UTC', TIMESTAMPTZ '2024-01-01 12:00+00' AT TIME ZONE '+03:00', TIMESTAMPTZ '2024-01-01 12:00+00' AT LOCAL", .head = "T:timezone/1184/8/-1,timezone/1114/8/-1,timezone/1114/8/-1;C:SELECT 1;Z:I", .rows = &.{"2024-01-01 12:00:00+00|2024-01-01 09:00:00|2024-01-01 12:00:00"} },
     .{ .source = "SET TIME ZONE '-05:00'", .head = "C:SET;Z:I", .rows = &.{} },
@@ -1894,7 +1894,7 @@ const probes = [_]Probe{
     .{ .source = "SHOW TimeZone", .head = "T:TimeZone/25/-1/-1;C:SHOW;Z:I", .rows = &.{"UTC"} },
     .{ .source = "SELECT EXTRACT(TIMEZONE_HOUR FROM TIMESTAMPTZ '2024-01-01 00:00+00')", .head = "T:extract/1700/-1/-1;C:SELECT 1;Z:I", .rows = &.{"0"} },
 } },
-.{ .id = "F421.national_character", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F421.national_character", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a NCHAR(3), b NATIONAL CHARACTER VARYING(5), c NCHAR VARYING(4), d NATIONAL CHAR(2))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (N'ab', N'xyz', 'pq', 'z')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b, c, d, pg_typeof(a), pg_typeof(b) FROM t", .head = "T:a/1042/-1/7,b/1043/-1/9,c/1043/-1/8,d/1042/-1/6,pg_typeof/2206/4/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"ab |xyz|pq|z |character|character varying"} },
@@ -1988,7 +1988,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT sum(a.x + b.y), max(a.x * b.y) FROM a JOIN b ON a.id = b.id", .head = "T:sum/20/8/-1,max/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"33|40"} },
     .{ .source = "SELECT a.id, (SELECT sum(a.x + b.y) FROM b) FROM a ORDER BY a.id", .head = "T:id/23/4/-1,sum/20/8/-1;C:SELECT 2;Z:I", .rows = &.{"1|23", "2|43"} },
 } },
-.{ .id = "F471.scalar_subquery", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F471.scalar_subquery", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "SELECT (SELECT max(a) FROM t), (SELECT a FROM t WHERE a > 5), (SELECT count(*) FROM t) + 1", .head = "T:max/23/4/-1,a/23/4/-1,?column?/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"2|\x5cN|3"} },
@@ -2003,7 +2003,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT count(*) FROM t WHERE (a, b) IS NULL", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
     .{ .source = "SELECT count(*) FROM t WHERE (a, b) IS NOT NULL", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F491.constraint_management", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F491.constraint_management", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT CONSTRAINT a_pos CHECK (a > 0), b INT CONSTRAINT b_nn NOT NULL, CONSTRAINT t_pk PRIMARY KEY (a))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (-1, 1)", .head = "E:23514;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, NULL)", .head = "E:23502;Z:I", .rows = &.{} },
@@ -2026,20 +2026,20 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO c VALUES (5)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM c", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F501-01.sql_features", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F501-01.sql_features", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'sql_features' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1;C:SELECT 7;Z:I", .rows = &.{"feature_id", "feature_name", "sub_feature_id", "sub_feature_name", "is_supported", "is_verified_by", "comments"} },
     .{ .source = "SELECT count(*) > 0 FROM information_schema.sql_features WHERE feature_id = 'E011'", .head = "T:?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t"} },
 } },
-.{ .id = "F501-02.sql_sizing", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F501-02.sql_sizing", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'sql_sizing' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1;C:SELECT 4;Z:I", .rows = &.{"sizing_id", "sizing_name", "supported_value", "comments"} },
     .{ .source = "SELECT count(*) > 0 FROM information_schema.sql_sizing", .head = "T:?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t"} },
 } },
-.{ .id = "F502.documentation_tables", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F502.documentation_tables", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'sql_implementation_info' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1;C:SELECT 5;Z:I", .rows = &.{"implementation_info_id", "implementation_info_name", "integer_value", "character_value", "comments"} },
     .{ .source = "SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'sql_parts' ORDER BY ordinal_position", .head = "T:column_name/19/64/-1;C:SELECT 5;Z:I", .rows = &.{"feature_id", "feature_name", "is_supported", "is_verified_by", "comments"} },
     .{ .source = "SELECT count(*) > 0 FROM information_schema.sql_parts", .head = "T:?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t"} },
 } },
-.{ .id = "F531.temporary_tables", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F531.temporary_tables", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TEMPORARY TABLE tt(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TEMP TABLE tc(a INT) ON COMMIT DELETE ROWS", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO tt VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -2079,7 +2079,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT d.c1 FROM (SELECT a, b FROM t) AS d(c1, c2) ORDER BY 1", .head = "T:c1/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "3"} },
     .{ .source = "SELECT count(*) FROM (SELECT a FROM t) AS d1, (SELECT b FROM t) AS d2", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"4"} },
 } },
-.{ .id = "F641.row_constructors", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F641.row_constructors", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT ROW(1, 2) = ROW(1, 2), (1, 2) < (1, 3), (1, 'a') <> (1, 'b'), ROW(1, NULL) = ROW(1, 2), (2, 1) > (1, 9)", .head = "T:?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|t|t|\x5cN|t"} },
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 1), (1, 2), (2, 1)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
@@ -2088,7 +2088,7 @@ const probes = [_]Probe{
     .{ .source = "UPDATE t SET (a, b) = (b, a) WHERE a = 1 AND b = 2", .head = "C:UPDATE 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t ORDER BY a, b", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"1|1", "2|1", "2|1"} },
 } },
-.{ .id = "F651.catalog_qualifier", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F651.catalog_qualifier", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO w4_features_probe.public.t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM w4_features_probe.public.t", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
@@ -2103,13 +2103,13 @@ const probes = [_]Probe{
     .{ .source = "SELECT * FROM (VALUES (1), (2)) AS v(n)", .head = "T:n/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "2"} },
     .{ .source = "SELECT column1, column2 FROM (VALUES (1, 'a')) v", .head = "T:column1/23/4/-1,column2/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"1|a"} },
 } },
-.{ .id = "F672.retrospective_check", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F672.retrospective_check", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(d DATE CHECK (d <= CURRENT_DATE))", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (DATE '2000-01-01')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (DATE '9999-01-01')", .head = "E:23514;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM t", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "F690.collation", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F690.collation", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT 'a' < 'B' COLLATE \x22C\x22, 'a' < 'B' COLLATE \x22POSIX\x22, 'abc' COLLATE \x22C\x22 = 'abc'", .head = "T:?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"f|f|t"} },
     .{ .source = "CREATE TABLE t(s TEXT COLLATE \x22C\x22)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('b'), ('B'), ('a')", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
@@ -2117,7 +2117,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT s FROM t ORDER BY s COLLATE \x22C\x22 DESC", .head = "T:s/25/-1/-1;C:SELECT 3;Z:I", .rows = &.{"b", "a", "B"} },
     .{ .source = "SELECT collation_name FROM information_schema.columns WHERE table_name = 't'", .head = "T:collation_name/19/64/-1;C:SELECT 1;Z:I", .rows = &.{"C"} },
 } },
-.{ .id = "F692.extended_collation", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F692.extended_collation", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE COLLATION mycoll (provider = libc, locale = 'C')", .head = "C:CREATE COLLATION;Z:I", .rows = &.{} },
     .{ .source = "CREATE DOMAIN dc AS TEXT COLLATE \x22C\x22", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a dc, b TEXT COLLATE mycoll)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -2143,7 +2143,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT id FROM c3", .head = "T:id/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"0"} },
     .{ .source = "UPDATE p SET id = 20 WHERE id = 2", .head = "E:23001;Z:I", .rows = &.{} },
 } },
-.{ .id = "F711.alter_domain", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F711.alter_domain", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE DOMAIN d AS INT", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a d)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (-1), (NULL)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
@@ -2161,7 +2161,7 @@ const probes = [_]Probe{
     .{ .source = "ALTER DOMAIN d DROP DEFAULT", .head = "C:ALTER DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t ORDER BY a", .head = "T:a/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"-2", "5"} },
 } },
-.{ .id = "F731.insert_column_privileges", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F731.insert_column_privileges", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "GRANT INSERT (a) ON t TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
@@ -2172,7 +2172,7 @@ const probes = [_]Probe{
     .{ .source = "RESET ROLE", .head = "C:RESET;Z:I", .rows = &.{} },
     .{ .source = "SELECT a, b FROM t", .head = "T:a/23/4/-1,b/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"1|\x5cN"} },
 } },
-.{ .id = "F751.view_check_enhancements", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F751.view_check_enhancements", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE VIEW v1 AS SELECT a FROM t WHERE a > 0", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
     .{ .source = "CREATE VIEW v2 AS SELECT a FROM v1 WHERE a < 10 WITH LOCAL CHECK OPTION", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
@@ -2184,7 +2184,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM t ORDER BY a", .head = "T:a/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"-5", "5"} },
     .{ .source = "SELECT table_name, check_option FROM information_schema.views WHERE table_name IN ('v2', 'v3') ORDER BY 1", .head = "T:table_name/19/64/-1,check_option/1043/-1/-1;C:SELECT 2;Z:I", .rows = &.{"v2|LOCAL", "v3|CASCADED"} },
 } },
-.{ .id = "F761.session_management", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F761.session_management", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SHOW default_transaction_read_only", .head = "T:default_transaction_read_only/25/-1/-1;C:SHOW;Z:I", .rows = &.{"on"} },
     .{ .source = "CREATE TABLE t(a INT)", .head = "E:25006;Z:I", .rows = &.{} },
@@ -2198,16 +2198,16 @@ const probes = [_]Probe{
     .{ .source = "SET TIME ZONE INTERVAL '+02:00' HOUR TO MINUTE", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SHOW TimeZone", .head = "T:TimeZone/25/-1/-1;C:SHOW;Z:I", .rows = &.{"<+02>-02"} },
 } },
-.{ .id = "F762.current_catalog", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F762.current_catalog", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT CURRENT_CATALOG, current_database() = CURRENT_CATALOG, pg_typeof(CURRENT_CATALOG)", .head = "T:current_catalog/19/64/-1,?column?/16/1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"w4_features_probe|t|name"} },
 } },
-.{ .id = "F763.current_schema", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F763.current_schema", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT CURRENT_SCHEMA, current_schema(), pg_typeof(CURRENT_SCHEMA)", .head = "T:current_schema/19/64/-1,current_schema/19/64/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"public|public|name"} },
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "SET search_path TO s, public", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SELECT CURRENT_SCHEMA", .head = "T:current_schema/19/64/-1;C:SELECT 1;Z:I", .rows = &.{"s"} },
 } },
-.{ .id = "F781.self_reference", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F781.self_reference", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t SELECT a + 10 FROM t", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
@@ -2246,11 +2246,11 @@ const probes = [_]Probe{
     .{ .source = "CREATE VIEW v AS SELECT a FROM t ORDER BY a DESC", .head = "C:CREATE VIEW;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM v", .head = "T:a/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"3", "2", "1"} },
 } },
-.{ .id = "F855.nested_order_by", .ordered = true, .closed = false, .statements = &.{
+.{ .id = "F855.nested_order_by", .ordered = true, .closed = true, .statements = &.{
     .{ .source = "(SELECT 2 AS x ORDER BY 1) UNION ALL (SELECT 1 ORDER BY 1)", .head = "T:x/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"2", "1"} },
     .{ .source = "SELECT x FROM ((SELECT 3 AS x UNION SELECT 1 ORDER BY x LIMIT 1) UNION ALL SELECT 5) s ORDER BY x", .head = "T:x/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "5"} },
 } },
-.{ .id = "F856.nested_fetch_first", .ordered = true, .closed = false, .statements = &.{
+.{ .id = "F856.nested_fetch_first", .ordered = true, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2), (3), (4)", .head = "C:INSERT 0 4;Z:I", .rows = &.{} },
     .{ .source = "(SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS ONLY) UNION ALL (SELECT a FROM t ORDER BY a DESC FETCH FIRST 1 ROW ONLY)", .head = "T:a/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"1", "2", "4"} },
@@ -2295,7 +2295,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM t WHERE a IN (SELECT a FROM t ORDER BY a OFFSET 3 ROWS)", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"4"} },
     .{ .source = "SELECT count(*) FROM (SELECT a FROM t ORDER BY a OFFSET 1) s", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"3"} },
 } },
-.{ .id = "F863.nested_offset", .ordered = true, .closed = false, .statements = &.{
+.{ .id = "F863.nested_offset", .ordered = true, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2), (3), (4)", .head = "C:INSERT 0 4;Z:I", .rows = &.{} },
     .{ .source = "(SELECT a FROM t ORDER BY a OFFSET 3) UNION ALL (SELECT a FROM t ORDER BY a DESC OFFSET 3)", .head = "T:a/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"4", "1"} },
@@ -2327,11 +2327,11 @@ const probes = [_]Probe{
     .{ .source = "SELECT g FROM t GROUP BY g ORDER BY count(*) DESC, g", .head = "T:g/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"2", "1", "3"} },
     .{ .source = "SELECT g, max(v) AS m FROM t GROUP BY g ORDER BY m", .head = "T:g/23/4/-1,m/23/4/-1;C:SELECT 3;Z:I", .rows = &.{"3|1", "2|6", "1|10"} },
 } },
-.{ .id = "F869.implementation_info", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "F869.implementation_info", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT implementation_info_name FROM information_schema.sql_implementation_info WHERE implementation_info_id IN ('17', '18') ORDER BY implementation_info_id", .head = "T:implementation_info_name/1043/-1/-1;C:SELECT 2;Z:I", .rows = &.{"DBMS NAME", "DBMS VERSION"} },
     .{ .source = "SELECT count(*) > 0 FROM information_schema.sql_implementation_info", .head = "T:?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t"} },
 } },
-.{ .id = "S071.sql_paths", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "S071.sql_paths", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s1", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE SCHEMA s2", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE FUNCTION s1.f() RETURNS TEXT LANGUAGE SQL AS $$SELECT 's1'$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
@@ -2353,7 +2353,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT ARRAY[1, 2] = ARRAY[1, 2], ARRAY[1, 2] < ARRAY[1, 3], pg_typeof(ARRAY[1, 2])", .head = "T:?column?/16/1/-1,?column?/16/1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"t|t|integer[]"} },
     .{ .source = "SELECT (ARRAY[1, 2, 3])[5], (ARRAY[1, 2, 3])[0]", .head = "T:array/23/4/-1,array/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"\x5cN|\x5cN"} },
 } },
-.{ .id = "S092.arrays_udt", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "S092.arrays_udt", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE DOMAIN pos AS INT CHECK (VALUE > 0)", .head = "C:CREATE DOMAIN;Z:I", .rows = &.{} },
     .{ .source = "CREATE TYPE mood AS ENUM ('sad', 'happy')", .head = "C:CREATE TYPE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a pos[], m mood[])", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -2415,7 +2415,7 @@ const probes = [_]Probe{
     .{ .source = "CREATE FUNCTION words() RETURNS TEXT[] LANGUAGE plpgsql AS $$BEGIN RETURN ARRAY['x', 'y']; END$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT pair(1, 2), (pair(1, 2))[2], words(), pg_typeof(words())", .head = "T:pair/1007/-1/-1,pair/23/4/-1,words/1009/-1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"{1\x5c,2}|2|{x\x5c,y}|text[]"} },
 } },
-.{ .id = "S211.user_cast", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "S211.user_cast", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TYPE pt AS (x INT, y INT)", .head = "C:CREATE TYPE;Z:I", .rows = &.{} },
     .{ .source = "CREATE FUNCTION pt_text(p pt) RETURNS TEXT LANGUAGE SQL AS $$SELECT p.x || ':' || p.y$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "CREATE CAST (pt AS TEXT) WITH FUNCTION pt_text(pt)", .head = "C:CREATE CAST;Z:I", .rows = &.{} },
@@ -2498,7 +2498,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4) SELECT sum(i) FROM n)", .head = "T:sum/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"10"} },
     .{ .source = "SELECT x FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i * 2 FROM n WHERE i < 8) SELECT max(i) AS x FROM n) s", .head = "T:x/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"8"} },
 } },
-.{ .id = "T133.cycle_marks", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T133.cycle_marks", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE g(a INT, b INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO g VALUES (1, 2), (2, 3), (3, 1)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
     .{ .source = "WITH RECURSIVE w(a, b) AS (SELECT a, b FROM g WHERE a = 1 UNION ALL SELECT g.a, g.b FROM g JOIN w ON g.a = w.b) CYCLE a SET looped TO 'Y' DEFAULT 'N' USING path SELECT a, b, looped FROM w", .head = "T:a/23/4/-1,b/23/4/-1,looped/25/-1/-1;C:SELECT 4;Z:I", .rows = &.{"1|2|N", "2|3|N", "3|1|N", "1|2|Y"} },
@@ -2577,7 +2577,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t(v) VALUES (4)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT id, v FROM t ORDER BY v", .head = "T:id/23/4/-1,v/23/4/-1;C:SELECT 4;Z:I", .rows = &.{"1|1", "2|2", "1|3", "50|4"} },
 } },
-.{ .id = "T191.restrict", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T191.restrict", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE p(id INT PRIMARY KEY)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE c(pid INT REFERENCES p ON DELETE RESTRICT ON UPDATE RESTRICT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO p VALUES (1), (2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
@@ -2598,7 +2598,7 @@ const probes = [_]Probe{
     .{ .source = "CREATE TABLE bad(pid DATE REFERENCES p)", .head = "E:42804;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM c", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "T212.statement_triggers", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T212.statement_triggers", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE log(n INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE FUNCTION count_rows() RETURNS TRIGGER LANGUAGE plpgsql AS $$BEGIN INSERT INTO log SELECT count(*) FROM newrows; RETURN NULL; END$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
@@ -2644,7 +2644,7 @@ const probes = [_]Probe{
     .{ .source = "UPDATE t SET a = 7 WHERE a = 5", .head = "C:UPDATE 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT v FROM log ORDER BY v", .head = "T:v/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"7", "15"} },
 } },
-.{ .id = "T217.trigger_privilege", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T217.trigger_privilege", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "GRANT CREATE ON SCHEMA public TO w4f_r", .head = "C:GRANT;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
@@ -2670,7 +2670,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM t", .head = "T:a/23/4/-1;C:SELECT 1;Z:T", .rows = &.{"1"} },
     .{ .source = "ROLLBACK", .head = "C:ROLLBACK;Z:I", .rows = &.{} },
 } },
-.{ .id = "T261.chained", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T261.chained", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "BEGIN ISOLATION LEVEL REPEATABLE READ", .head = "C:BEGIN;Z:T", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1)", .head = "C:INSERT 0 1;Z:T", .rows = &.{} },
@@ -2706,7 +2706,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT a FROM t ORDER BY a", .head = "T:a/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "4"} },
     .{ .source = "SAVEPOINT outside", .head = "E:25P01;Z:I", .rows = &.{} },
 } },
-.{ .id = "T281.column_select_privilege", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T281.column_select_privilege", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE t(a INT, secret INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 99)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -2769,16 +2769,16 @@ const probes = [_]Probe{
     .{ .source = "SELECT sgn(-1), sgn(1), r(2)", .head = "T:sgn/25/-1/-1,sgn/25/-1/-1,r/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"neg|nonneg|6"} },
     .{ .source = "CALL early(0)", .head = "T:x/23/4/-1;C:CALL;Z:I", .rows = &.{"1"} },
 } },
-.{ .id = "T321-06.routines_view", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T321-06.routines_view", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION f1(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x'", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "CREATE PROCEDURE p1() LANGUAGE SQL AS 'SELECT 1'", .head = "C:CREATE PROCEDURE;Z:I", .rows = &.{} },
     .{ .source = "SELECT routine_name, routine_type, data_type, external_language FROM information_schema.routines WHERE routine_schema = 'public' ORDER BY routine_name", .head = "T:routine_name/19/64/-1,routine_type/1043/-1/-1,data_type/1043/-1/-1,external_language/1043/-1/-1;C:SELECT 2;Z:I", .rows = &.{"f1|FUNCTION|integer|SQL", "p1|PROCEDURE|\x5cN|SQL"} },
 } },
-.{ .id = "T321-07.parameters_view", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T321-07.parameters_view", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION f1(a INT, INOUT b TEXT, OUT c DATE) LANGUAGE SQL AS $$SELECT b, CURRENT_DATE$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT ordinal_position, parameter_mode, parameter_name, data_type FROM information_schema.parameters WHERE specific_schema = 'public' ORDER BY ordinal_position", .head = "T:ordinal_position/23/4/-1,parameter_mode/1043/-1/-1,parameter_name/19/64/-1,data_type/1043/-1/-1;C:SELECT 3;Z:I", .rows = &.{"1|IN|a|integer", "2|INOUT|b|text", "3|OUT|c|date"} },
 } },
-.{ .id = "T323.external_security", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T323.external_security", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_r", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE secret(v INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO secret VALUES (42)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -2816,7 +2816,7 @@ const probes = [_]Probe{
     .{ .source = "DROP ROLE w4f_reader", .head = "E:2BP01;Z:I", .rows = &.{} },
     .{ .source = "SELECT rolname FROM pg_roles WHERE rolname LIKE 'w4f%' ORDER BY 1", .head = "T:rolname/19/64/-1;C:SELECT 2;Z:I", .rows = &.{"w4f_reader", "w4f_u"} },
 } },
-.{ .id = "T332.extended_roles", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T332.extended_roles", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE ROLE w4f_a", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE ROLE w4f_b", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
     .{ .source = "CREATE ROLE w4f_c", .head = "C:CREATE ROLE;Z:I", .rows = &.{} },
@@ -2982,12 +2982,12 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1), (1), (2), (3), (3)", .head = "C:INSERT 0 5;Z:I", .rows = &.{} },
     .{ .source = "SELECT v, sum(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY v GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE GROUP) FROM t", .head = "T:v/23/4/-1,sum/20/8/-1,count/20/8/-1;C:SELECT 5;Z:I", .rows = &.{"1|2|1", "1|2|1", "2|4|2", "3|8|0", "3|8|0"} },
 } },
-.{ .id = "T621.numeric_functions", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T621.numeric_functions", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT ln(1), exp(0), power(2, 10), power(2.0, 0.5), sqrt(16), floor(-1.5), ceiling(1.2), ceil(-1.2), width_bucket(5.5, 0, 10, 4), round(2.567, 2), trunc(-2.7)", .head = "T:ln/701/8/-1,exp/701/8/-1,power/701/8/-1,power/1700/-1/-1,sqrt/701/8/-1,floor/1700/-1/-1,ceiling/1700/-1/-1,ceil/1700/-1/-1,width_bucket/23/4/-1,round/1700/-1/-1,trunc/1700/-1/-1;C:SELECT 1;Z:I", .rows = &.{"0|1|1024|1.4142135623730950|4|-2|2|-1|3|2.57|-2"} },
     .{ .source = "SELECT sqrt(-1)", .head = "E:2201F;Z:I", .rows = &.{} },
     .{ .source = "SELECT ln(0)", .head = "E:2201E;Z:I", .rows = &.{} },
 } },
-.{ .id = "T622.trig", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T622.trig", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT round(sin(0)::numeric, 6), round(cos(0)::numeric, 6), round(tan(pi() / 4)::numeric, 6), round(asin(1)::numeric, 6), round(acos(1)::numeric, 6), round(atan(1)::numeric, 6), round(sinh(0)::numeric, 6), round(cosh(0)::numeric, 6), round(tanh(0)::numeric, 6), round(atan2(1, 1)::numeric, 6), round(sind(30)::numeric, 6)", .head = "T:round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1,round/1700/-1/-1;C:SELECT 1;Z:I", .rows = &.{"0.000000|1.000000|1.000000|1.570796|0.000000|0.785398|0.000000|1.000000|0.000000|0.785398|0.500000"} },
 } },
 .{ .id = "T623.general_log", .ordered = false, .closed = true, .statements = &.{
@@ -2997,7 +2997,7 @@ const probes = [_]Probe{
 .{ .id = "T624.common_log", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT log10(1000), log(100), log10(0.01), pg_typeof(log10(10))", .head = "T:log10/701/8/-1,log/701/8/-1,log10/1700/-1/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"3|2|-2.0000000000000000|double precision"} },
 } },
-.{ .id = "T626.any_value", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T626.any_value", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(g INT, v INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 5), (1, 5), (2, 7)", .head = "C:INSERT 0 3;Z:I", .rows = &.{} },
     .{ .source = "SELECT g, any_value(v) FROM t GROUP BY g", .head = "T:g/23/4/-1,any_value/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"2|7", "1|5"} },
@@ -3014,7 +3014,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1), (2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "SELECT a FROM t WHERE a IN (2)", .head = "T:a/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"2"} },
 } },
-.{ .id = "T651.schema_statements_sql_routines", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T651.schema_statements_sql_routines", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION mk() RETURNS VOID LANGUAGE SQL AS $$CREATE TABLE made(a INT)$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT mk()", .head = "T:mk/2278/4/-1;C:SELECT 1;Z:I", .rows = &.{"\x5cN"} },
     .{ .source = "INSERT INTO made VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -3023,7 +3023,7 @@ const probes = [_]Probe{
     .{ .source = "CALL drop_it()", .head = "C:CALL;Z:I", .rows = &.{} },
     .{ .source = "SELECT count(*) FROM information_schema.tables WHERE table_name = 'made'", .head = "T:count/20/8/-1;C:SELECT 1;Z:I", .rows = &.{"0"} },
 } },
-.{ .id = "T653.schema_statements_external", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T653.schema_statements_external", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION mk(n TEXT) RETURNS VOID LANGUAGE plpgsql AS $$BEGIN EXECUTE 'CREATE TABLE ' || quote_ident(n) || '(a INT)'; CREATE TABLE fixed(b INT); END$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT mk('dyn')", .head = "T:mk/2278/4/-1;C:SELECT 1;Z:I", .rows = &.{""} },
     .{ .source = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1", .head = "T:table_name/19/64/-1;C:SELECT 2;Z:I", .rows = &.{"dyn", "fixed"} },
@@ -3033,10 +3033,10 @@ const probes = [_]Probe{
     .{ .source = "CREATE FUNCTION is_odd(n INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$BEGIN IF n = 0 THEN RETURN false; END IF; RETURN is_even(n - 1); END$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT is_even(4), is_odd(4), is_even(7)", .head = "T:is_even/16/1/-1,is_odd/16/1/-1,is_even/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|f|f"} },
 } },
-.{ .id = "T661.non_decimal_literals", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T661.non_decimal_literals", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT 0x1F, 0o17, 0b101, 0XFF, -0x10, pg_typeof(0x7FFFFFFF), pg_typeof(0x80000000)", .head = "T:?column?/23/4/-1,?column?/23/4/-1,?column?/23/4/-1,?column?/23/4/-1,?column?/23/4/-1,pg_typeof/2206/4/-1,pg_typeof/2206/4/-1;C:SELECT 1;Z:I", .rows = &.{"31|15|5|255|-16|integer|bigint"} },
 } },
-.{ .id = "T662.underscores", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T662.underscores", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT 1_000_000, 0x_FF, 1_000.000_1, 1_2e1_0", .head = "T:?column?/23/4/-1,?column?/23/4/-1,?column?/1700/-1/-1,?column?/1700/-1/-1;C:SELECT 1;Z:I", .rows = &.{"1000000|255|1000.0001|120000000000"} },
     .{ .source = "SELECT 1__0", .head = "E:42601;Z:I", .rows = &.{} },
 } },
@@ -3095,7 +3095,7 @@ const probes = [_]Probe{
 .{ .id = "T826.on_error_expressions", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT JSON_VALUE(jsonb '{}', '$.a' DEFAULT 'none' ON EMPTY), JSON_VALUE(jsonb '{\x22a\x22: \x22x\x22}', '$.a' RETURNING INT DEFAULT -1 ON ERROR), JSON_VALUE(jsonb '{}', '$.a' RETURNING INT DEFAULT 2 + 3 ON EMPTY)", .head = "T:json_value/25/-1/-1,json_value/23/4/-1,json_value/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"none|-1|5"} },
 } },
-.{ .id = "T827.json_table_nested", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T827.json_table_nested", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM JSON_TABLE(jsonb '{\x22a\x22: [1, 2], \x22b\x22: [\x22x\x22]}', '$' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (a INT PATH '$'), NESTED PATH '$.b[*]' COLUMNS (b TEXT PATH '$'))) jt", .head = "T:a/23/4/-1,b/25/-1/-1;C:SELECT 3;Z:I", .rows = &.{"1|\x5cN", "2|\x5cN", "\x5cN|x"} },
 } },
 .{ .id = "T828.json_query", .ordered = false, .closed = true, .statements = &.{
@@ -3147,7 +3147,7 @@ const probes = [_]Probe{
 .{ .id = "T866.boolean_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x22true\x22', '$.boolean()'), jsonb_path_query_first('0', '$.boolean()'), jsonb_path_query_first('\x22no\x22', '$.boolean()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"true|false|false"} },
 } },
-.{ .id = "T867.date_method", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T867.date_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x222024-02-29\x22', '$.date()'), jsonb_path_query_first('\x222024-02-29\x22', '$.date().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x222024-02-29\x22|\x22date\x22"} },
     .{ .source = "SELECT jsonb_path_query_first('\x22not a date\x22', '$.date()')", .head = "E:22031;Z:I", .rows = &.{} },
 } },
@@ -3168,22 +3168,22 @@ const probes = [_]Probe{
 .{ .id = "T872.string_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('12.5', '$.string()'), jsonb_path_query_first('true', '$.string()'), jsonb_path_query_first('\x22x\x22', '$.string().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x2212.5\x22|\x22true\x22|\x22string\x22"} },
 } },
-.{ .id = "T873.time_method", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T873.time_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x2210:20:30\x22', '$.time()'), jsonb_path_query_first('\x2210:20:30\x22', '$.time().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x2210:20:30\x22|\x22time without time zone\x22"} },
 } },
-.{ .id = "T874.time_tz_method", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T874.time_tz_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x2210:20:30+02\x22', '$.time_tz()'), jsonb_path_query_first('\x2210:20:30+02\x22', '$.time_tz().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x2210:20:30+02:00\x22|\x22time with time zone\x22"} },
 } },
-.{ .id = "T875.time_precision", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T875.time_precision", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x2210:20:30.123456\x22', '$.time(2)'), jsonb_path_query_first('\x2210:20:30.5+01\x22', '$.time_tz(0)')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x2210:20:30.12\x22|\x2210:20:31+01:00\x22"} },
 } },
-.{ .id = "T876.timestamp_method", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T876.timestamp_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x222024-01-02 03:04:05\x22', '$.timestamp()'), jsonb_path_query_first('\x222024-01-02T03:04:05\x22', '$.timestamp().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x222024-01-02T03:04:05\x22|\x22timestamp without time zone\x22"} },
 } },
-.{ .id = "T877.timestamp_tz_method", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T877.timestamp_tz_method", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x222024-01-02 03:04:05+00\x22', '$.timestamp_tz()'), jsonb_path_query_first('\x222024-01-02 03:04:05-05\x22', '$.timestamp_tz().type()')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x222024-01-02T03:04:05+00:00\x22|\x22timestamp with time zone\x22"} },
 } },
-.{ .id = "T878.timestamp_precision", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "T878.timestamp_precision", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT jsonb_path_query_first('\x222024-01-02 03:04:05.6789\x22', '$.timestamp(1)'), jsonb_path_query_first('\x222024-01-02 03:04:05.6789+00\x22', '$.timestamp_tz(3)')", .head = "T:jsonb_path_query_first/3802/-1/-1,jsonb_path_query_first/3802/-1/-1;C:SELECT 1;Z:I", .rows = &.{"\x222024-01-02T03:04:05.7\x22|\x222024-01-02T03:04:05.679+00:00\x22"} },
 } },
 .{ .id = "T879.json_equality", .ordered = false, .closed = true, .statements = &.{
@@ -3212,14 +3212,14 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (ARRAY['<a/>'::xml])", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT xs[1] FROM t", .head = "T:xs/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<a\x5c/>"} },
 } },
-.{ .id = "X014.xml_attributes", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X014.xml_attributes", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TYPE doc AS (id INT, body XML)", .head = "C:CREATE TYPE;Z:I", .rows = &.{} },
     .{ .source = "SELECT (ROW(1, '<p/>')::doc).body", .head = "T:body/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<p\x5c/>"} },
     .{ .source = "CREATE TABLE t(d doc)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (ROW(2, '<q/>'))", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT (d).body FROM t", .head = "T:body/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<q\x5c/>"} },
 } },
-.{ .id = "X016.persistent_xml", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X016.persistent_xml", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(id INT, x XML)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, XMLPARSE(DOCUMENT '<root><a>1</a></root>'))", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT id, x FROM t", .head = "T:id/23/4/-1,x/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"1|<root><a>1<\x5c/a><\x5c/root>"} },
@@ -3237,7 +3237,7 @@ const probes = [_]Probe{
     .{ .source = "INSERT INTO t VALUES (1, 'n')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT XMLFOREST(id, name) FROM t", .head = "T:xmlforest/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<id>1<\x5c/id><name>n<\x5c/name>"} },
 } },
-.{ .id = "X034.xmlagg", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X034.xmlagg", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(v TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('a'), ('b')", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "SELECT XMLAGG(XMLELEMENT(NAME v, v) ORDER BY v) FROM t", .head = "T:xmlagg/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<v>a<\x5c/v><v>b<\x5c/v>"} },
@@ -3259,112 +3259,112 @@ const probes = [_]Probe{
 .{ .id = "X038.xmltext", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT XMLTEXT('a < b & c'), XMLTEXT(NULL)", .head = "T:xmltext/142/-1/-1,xmltext/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"a &lt\x5c; b &amp\x5c; c|\x5cN"} },
 } },
-.{ .id = "X040.table_mapping", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X040.table_mapping", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, 'x')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a  <b>x<\x5c/b>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
     .{ .source = "SELECT query_to_xml('SELECT a FROM t', false, false, '')", .head = "T:query_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<table xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/table>\x5cx0a"} },
 } },
-.{ .id = "X041.table_mapping_null_absent", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X041.table_mapping_null_absent", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, NULL)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X042.table_mapping_null_nil", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X042.table_mapping_null_nil", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1, NULL)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', true, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a  <b xsi:nil=\x22true\x22\x5c/>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X043.table_mapping_forest", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X043.table_mapping_forest", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1), (2)", .head = "C:INSERT 0 2;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, true, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a  <a>2<\x5c/a>\x5cx0a<\x5c/t>\x5cx0a\x5cx0a"} },
 } },
-.{ .id = "X044.table_mapping_element", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X044.table_mapping_element", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X045.table_mapping_namespace", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X045.table_mapping_namespace", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, 'urn:example')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22 xmlns=\x22urn:example\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X046.table_mapping_data", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X046.table_mapping_data", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(d DATE, n NUMERIC(4,1), b BOOLEAN)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('2024-01-02', 1.5, true)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <d>2024-01-02<\x5c/d>\x5cx0a  <n>1.5<\x5c/n>\x5cx0a  <b>true<\x5c/b>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X047.table_mapping_metadata", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X047.table_mapping_metadata", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xmlschema('t', false, false, '')", .head = "T:table_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<xsd:schema\x5cx0a    xmlns:xsd=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema\x22>\x5cx0a\x5cx0a<xsd:simpleType name=\x22INTEGER\x22>\x5cx0a  <xsd:restriction base=\x22xsd:int\x22>\x5cx0a    <xsd:maxInclusive value=\x222147483647\x22\x5c/>\x5cx0a    <xsd:minInclusive value=\x22-2147483648\x22\x5c/>\x5cx0a  <\x5c/xsd:restriction>\x5cx0a<\x5c/xsd:simpleType>\x5cx0a\x5cx0a<xsd:complexType name=\x22RowType.w4_features_probe.public.t\x22>\x5cx0a  <xsd:sequence>\x5cx0a    <xsd:element name=\x22a\x22 type=\x22INTEGER\x22 minOccurs=\x220\x22><\x5c/xsd:element>\x5cx0a  <\x5c/xsd:sequence>\x5cx0a<\x5c/xsd:complexType>\x5cx0a\x5cx0a<xsd:complexType name=\x22TableType.w4_features_probe.public.t\x22>\x5cx0a  <xsd:sequence>\x5cx0a    <xsd:element name=\x22row\x22 type=\x22RowType.w4_features_probe.public.t\x22 minOccurs=\x220\x22 maxOccurs=\x22unbounded\x22\x5c/>\x5cx0a  <\x5c/xsd:sequence>\x5cx0a<\x5c/xsd:complexType>\x5cx0a\x5cx0a<xsd:element name=\x22t\x22 type=\x22TableType.w4_features_probe.public.t\x22\x5c/>\x5cx0a\x5cx0a<\x5c/xsd:schema>"} },
 } },
-.{ .id = "X048.table_mapping_base64", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X048.table_mapping_base64", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(b BYTEA)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('\x5cx0102ff')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SET xmlbinary = base64", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <b>AQL\x5c/<\x5c/b>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X049.table_mapping_hex", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X049.table_mapping_hex", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(b BYTEA)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('\x5cx0102ff')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SET xmlbinary = hex", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('t', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<t xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <b>0102FF<\x5c/b>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a"} },
 } },
-.{ .id = "X050.advanced_mapping", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X050.advanced_mapping", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X051.advanced_null_absent", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X051.advanced_null_absent", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES (1, NULL)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X052.advanced_null_nil", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X052.advanced_null_nil", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT, b TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES (1, NULL)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', true, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a  <b xsi:nil=\x22true\x22\x5c/>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X053.advanced_forest", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X053.advanced_forest", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, true, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/t>\x5cx0a\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X054.advanced_element", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X054.advanced_element", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES (1)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <a>1<\x5c/a>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X055.advanced_namespace", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X055.advanced_namespace", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, 'urn:x')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22 xmlns=\x22urn:x\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X056.advanced_data", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X056.advanced_data", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(ts TIMESTAMP, f REAL)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES ('2024-01-02 03:04:05', 1.5)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <ts>2024-01-02T03:04:05<\x5c/ts>\x5cx0a  <f>1.5<\x5c/f>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X057.advanced_metadata", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X057.advanced_metadata", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(a INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xmlschema('s', false, false, '')", .head = "T:schema_to_xmlschema/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<xsd:schema\x5cx0a    xmlns:xsd=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema\x22>\x5cx0a\x5cx0a<xsd:simpleType name=\x22INTEGER\x22>\x5cx0a  <xsd:restriction base=\x22xsd:int\x22>\x5cx0a    <xsd:maxInclusive value=\x222147483647\x22\x5c/>\x5cx0a    <xsd:minInclusive value=\x22-2147483648\x22\x5c/>\x5cx0a  <\x5c/xsd:restriction>\x5cx0a<\x5c/xsd:simpleType>\x5cx0a\x5cx0a<xsd:complexType name=\x22SchemaType.w4_features_probe.s\x22>\x5cx0a  <xsd:all>\x5cx0a    <xsd:element name=\x22t\x22 type=\x22TableType.w4_features_probe.s.t\x22\x5c/>\x5cx0a  <\x5c/xsd:all>\x5cx0a<\x5c/xsd:complexType>\x5cx0a\x5cx0a<xsd:element name=\x22s\x22 type=\x22SchemaType.w4_features_probe.s\x22\x5c/>\x5cx0a\x5cx0a<\x5c/xsd:schema>"} },
 } },
-.{ .id = "X058.advanced_base64", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X058.advanced_base64", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(b BYTEA)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES ('\x5cxdead')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SET xmlbinary = base64", .head = "C:SET;Z:I", .rows = &.{} },
     .{ .source = "SELECT schema_to_xml('s', false, false, '')", .head = "T:schema_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<s xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<t>\x5cx0a\x5cx0a<row>\x5cx0a  <b>3q0=<\x5c/b>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/t>\x5cx0a\x5cx0a<\x5c/s>\x5cx0a"} },
 } },
-.{ .id = "X059.advanced_hex", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X059.advanced_hex", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE SCHEMA s", .head = "C:CREATE SCHEMA;Z:I", .rows = &.{} },
     .{ .source = "CREATE TABLE s.t(b BYTEA)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO s.t VALUES ('\x5cxdead')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
@@ -3379,7 +3379,7 @@ const probes = [_]Probe{
     .{ .source = "SELECT XMLPARSE(DOCUMENT '<?xml version=\x221.0\x22?><r/>'), XMLPARSE(DOCUMENT '<r><c/></r>')", .head = "T:xmlparse/142/-1/-1,xmlparse/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<r\x5c/>|<r><c\x5c/><\x5c/r>"} },
     .{ .source = "SELECT XMLPARSE(DOCUMENT '<a/><b/>')", .head = "E:2200M;Z:I", .rows = &.{} },
 } },
-.{ .id = "X069.xmlserialize_indent", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X069.xmlserialize_indent", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT XMLSERIALIZE(DOCUMENT '<a><b>1</b></a>' AS TEXT INDENT), XMLSERIALIZE(CONTENT '<a><b/></a>' AS TEXT NO INDENT)", .head = "T:xmlserialize/25/-1/-1,xmlserialize/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<a>\x5cx0a  <b>1<\x5c/b>\x5cx0a<\x5c/a>|<a><b\x5c/><\x5c/a>"} },
 } },
 .{ .id = "X070.xmlserialize_content", .ordered = false, .closed = true, .statements = &.{
@@ -3392,41 +3392,41 @@ const probes = [_]Probe{
 .{ .id = "X072.xmlserialize", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT XMLSERIALIZE(CONTENT XMLELEMENT(NAME e, 1) AS CHARACTER VARYING(30))", .head = "T:xmlserialize/1043/-1/34;C:SELECT 1;Z:I", .rows = &.{"<e>1<\x5c/e>"} },
 } },
-.{ .id = "X090.document_predicate", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X090.document_predicate", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT '<a/>'::xml IS DOCUMENT, 'x<a/>'::xml IS DOCUMENT, '<a/>'::xml IS NOT DOCUMENT, NULL::xml IS DOCUMENT", .head = "T:?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1,?column?/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t|f|f|\x5cN"} },
 } },
 .{ .id = "X120.xml_params_sql_routines", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION wrap(x XML) RETURNS XML LANGUAGE SQL AS $$SELECT XMLELEMENT(NAME w, x)$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT wrap('<i/>')", .head = "T:wrap/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<w><i\x5c/><\x5c/w>"} },
 } },
-.{ .id = "X121.xml_params_external", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X121.xml_params_external", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE FUNCTION root_name(x XML) RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RETURN (xpath('name(/*)', x))[1]::text; END$$", .head = "C:CREATE FUNCTION;Z:I", .rows = &.{} },
     .{ .source = "SELECT root_name('<abc/>')", .head = "T:root_name/25/-1/-1;C:SELECT 1;Z:I", .rows = &.{"abc"} },
 } },
-.{ .id = "X221.passing_by_value", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X221.passing_by_value", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM XMLTABLE('/r/i' PASSING BY VALUE '<r><i>1</i><i>2</i></r>' COLUMNS v INT PATH '.')", .head = "T:v/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "2"} },
     .{ .source = "SELECT XMLEXISTS('/r' PASSING BY VALUE '<r/>')", .head = "T:xmlexists/16/1/-1;C:SELECT 1;Z:I", .rows = &.{"t"} },
 } },
-.{ .id = "X301.xmltable_columns", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X301.xmltable_columns", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM XMLTABLE('/rows/row' PASSING '<rows><row a=\x221\x22><b>x</b></row><row a=\x222\x22><b>y</b></row></rows>' COLUMNS a INT PATH '@a', b TEXT PATH 'b')", .head = "T:a/23/4/-1,b/25/-1/-1;C:SELECT 2;Z:I", .rows = &.{"1|x", "2|y"} },
 } },
-.{ .id = "X302.xmltable_ordinality", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X302.xmltable_ordinality", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i>p</i><i>q</i></r>' COLUMNS n FOR ORDINALITY, v TEXT PATH '.')", .head = "T:n/23/4/-1,v/25/-1/-1;C:SELECT 2;Z:I", .rows = &.{"1|p", "2|q"} },
 } },
-.{ .id = "X303.xmltable_default", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X303.xmltable_default", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i v=\x221\x22/><i/></r>' COLUMNS v INT PATH '@v' DEFAULT 0)", .head = "T:v/23/4/-1;C:SELECT 2;Z:I", .rows = &.{"1", "0"} },
 } },
-.{ .id = "X304.xmltable_context", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X304.xmltable_context", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "SELECT * FROM XMLTABLE('i' PASSING '<i>9</i>' COLUMNS v INT PATH '.')", .head = "T:v/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"9"} },
     .{ .source = "SELECT * FROM XMLTABLE('/i' PASSING '<i>8</i>' COLUMNS v INT PATH '.')", .head = "T:v/23/4/-1;C:SELECT 1;Z:I", .rows = &.{"8"} },
 } },
-.{ .id = "X400.name_mapping", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X400.name_mapping", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE \x22a b\x22(\x22c:d\x22 INT, \x22_x\x22 INT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO \x22a b\x22 VALUES (1, 2)", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "SELECT table_to_xml('\x22a b\x22', false, false, '')", .head = "T:table_to_xml/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<a_x0020_b xmlns:xsi=\x22http:\x5c/\x5c/www.w3.org\x5c/2001\x5c/XMLSchema-instance\x22>\x5cx0a\x5cx0a<row>\x5cx0a  <c_x003A_d>1<\x5c/c_x003A_d>\x5cx0a  <_x005F_x>2<\x5c/_x005F_x>\x5cx0a<\x5c/row>\x5cx0a\x5cx0a<\x5c/a_x0020_b>\x5cx0a"} },
     .{ .source = "SELECT XMLELEMENT(NAME \x22x y\x22, 1)", .head = "T:xmlelement/142/-1/-1;C:SELECT 1;Z:I", .rows = &.{"<x_x0020_y>1<\x5c/x_x0020_y>"} },
 } },
-.{ .id = "X410.alter_xml_type", .ordered = false, .closed = false, .statements = &.{
+.{ .id = "X410.alter_xml_type", .ordered = false, .closed = true, .statements = &.{
     .{ .source = "CREATE TABLE t(x TEXT)", .head = "C:CREATE TABLE;Z:I", .rows = &.{} },
     .{ .source = "INSERT INTO t VALUES ('<a/>')", .head = "C:INSERT 0 1;Z:I", .rows = &.{} },
     .{ .source = "ALTER TABLE t ALTER COLUMN x TYPE XML USING x::xml", .head = "C:ALTER TABLE;Z:I", .rows = &.{} },

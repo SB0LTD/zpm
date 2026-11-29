@@ -222,6 +222,23 @@ sequences. currval/lastval state is per session (`SequenceSession`, set by
 the caller; Store.Connection owns one). The value hook
 (`value.Session.sequences`) also serves regclass lookups.
 
+`pg_get_sequence_data(regclass)` (PostgreSQL 18, `sql/sequence_data.sig`;
+pg_proc 6427, OUT `last_value bigint`, OUT `is_called boolean`) returns the
+sequence's current `last_value` and `is_called`, as `SELECT ... FROM seq`
+reads them, through the hook's `sequence_data`. pg_dump 18 reads every
+sequence with it in one query (`FROM pg_sequence,
+pg_get_sequence_data(seqrelid)`). It works in FROM (implicitly LATERAL, the
+two columns, aliases, ORDINALITY), as a record in a select list (`(5,t)`)
+and with field selection. As in PostgreSQL 18.7 the result is a record of
+NULLs, not an error, for an OID that names no visible sequence (a table,
+view, index, catalog or nothing), without SELECT on the sequence (USAGE
+alone is not enough; ownership and pg_read_all_data are) and for another
+session's temporary sequence; a NULL argument is NULL. One difference: the
+call takes no lock, so it does not wait for another transaction's
+uncommitted ALTER SEQUENCE (PostgreSQL blocks on it) and returns the state
+from before that ALTER. `contract-sql-sequence-data` checks every case
+against native 18.7.
+
 ### COPY (P03, design §4.7, §5.17)
 
 `COPY t [(columns)] FROM STDIN` and `COPY {t [(columns)] | (query)} TO
@@ -395,8 +412,11 @@ else is bound into statement-scoped plans (`Config.subqueries` query blocks,
   (`RowCapacity` beyond).
 
 WHERE keeps a row only when its predicate is TRUE. A top-level `pk = constant`
-conjunct (any constant expression) uses the primary-key index. At most
-`Config.predicates` leaf predicates may appear in one WHERE (`PredicateCapacity`).
+conjunct (any constant expression, statement parameter or routine variable)
+uses the primary-key index; `pk IN (list)` looks each value up through it.
+WHERE, ON and policy conditions take any number of leaf predicates:
+`Config.predicates` only sizes the compact scan filters, and conditions with
+more leaves use general evaluation (B12 wave 7).
 ORDER BY takes up to `columns` keys: expressions, output positions (out of
 range is `InvalidColumnReference`, 42P10) or output names, each with ASC/DESC and
 NULLS FIRST/LAST, then LIMIT. Sorting is a stable merge sort; with NULL first

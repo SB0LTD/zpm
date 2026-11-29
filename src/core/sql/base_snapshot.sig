@@ -208,11 +208,11 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                     if (item.live and item.stamp.visible(snap) and !db.temporaryRoutineObject(routineClass(class.op), slot)) { image.routines[index] += 1; };
             }
             // RSBASE10 has no layout for user casts (B11 wave 5).
-            for (&db.objects.casts) |*item| {
+            for (db.objects.casts[0..db.objects.casts_end]) |*item| {
                 if (item.live and item.stamp.visible(snap)) return error.SnapshotUnsupportedState;
             }
             // Nor for routines naming composite types.
-            for (&db.objects.routines) |*item| {
+            for (db.objects.routines[0..db.objects.routines_end]) |*item| {
                 if (!item.live or !item.stamp.visible(snap)) continue;
                 if (RC.userTypeOid(item.return_oid)) return error.SnapshotUnsupportedState;
                 for (item.arg_oids[0..item.arg_count]) |oid| if (RC.userTypeOid(oid)) return error.SnapshotUnsupportedState;
@@ -220,7 +220,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             }
             // RSBASE10 has no layout for parameter modes, defaults, set
             // results, SECURITY DEFINER or SET clauses (B11 wave 4).
-            for (&db.objects.routines) |*item| {
+            for (db.objects.routines[0..db.objects.routines_end]) |*item| {
                 if (item.live and item.stamp.visible(snap) and item.extended()) return error.SnapshotUnsupportedState;
             }
             if (image.hasObjects() and image.counts[1] == 0 and !image.hasLargeDefaults() and !image.hasBuiltinAcls() and !image.hasRoutineDefaults() and !image.hasRoutines()) return error.SnapshotUnsupportedState;
@@ -470,7 +470,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             var header: [header_size]u8 = undefined;
             try readExact(file, 0, &header, length);
             const csn = std.mem.readInt(u64, header[8..16], .little);
-            if (csn == 0 or csn != expected_csn) return error.InvalidSnapshotImage;
+            // The last csn cannot be followed by a WAL record (RB-10).
+            if (csn == 0 or csn == std.math.maxInt(u64) or csn != expected_csn) return error.InvalidSnapshotImage;
 
             var offset: u64 = header_size;
             var sequence_count: u32 = 0;

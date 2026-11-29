@@ -132,13 +132,35 @@ pub fn Locks(comptime config: types.Config) type {
             holders: [config.share_holders]AdvisoryHolder = undefined,
         };
 
+        /// Holders per row lock: every transaction slot may share a row
+        /// (PostgreSQL's multixact has no holder cap). FK checks take KEY
+        /// SHARE on the parent row for each concurrent child writer (LIM-05).
+        pub const row_holders: usize = @max(config.share_holders, @min(config.transactions, 255));
+
         pub const RowLock = struct {
             used: bool = false,
             table: u8 = 0,
             rowid: u64 = 0,
             count: u8 = 0,
-            holders: [config.share_holders]Holder = undefined,
+            holders: [row_holders]Holder = undefined,
         };
+
+        /// Open-addressed (linear probing, backward-shift deletion) index of
+        /// the used row-lock entries by (table, rowid): lookups and grants
+        /// no longer scan the whole table (LIM-05).
+        const row_buckets: usize = if (config.row_locks == 0) 1 else ceilPow2(config.row_locks * 2);
+        const empty_bucket: u16 = 0xffff;
+
+        fn ceilPow2(value: usize) usize {
+            var result: usize = 1;
+            while (result < value) result <<= 1;
+            return result;
+        }
+
+        fn rowBucket(table: usize, rowid: u64) usize {
+            const mixed = (rowid ^ (@as(u64, @intCast(table)) << 56)) *% 0x9e3779b97f4a7c15;
+            return @intCast((mixed >> 32) & (row_buckets - 1));
+        }
 
         /// `upgrade` records an in-place upgrade of a row lock (`prior` is
         /// the strength before it); `advisory` one transaction-level
@@ -152,6 +174,13 @@ pub fn Locks(comptime config: types.Config) type {
         modes: [config.tables][config.transactions]u8 = @splat(@splat(0)),
         access_exclusive_count: usize = 0,
         rows: [config.row_locks]RowLock = @splat(.{}),
+        shadow_share: [config.tables][words]u64 = @splat(@splat(0)),
+        row_index: [row_buckets]u16 = @splat(empty_bucket),
+        /// Entries below row_high have been used; released ones are reused
+        /// from the free stack first.
+        row_high: u16 = 0,
+        row_free: [config.row_locks]u16 = undefined,
+        row_free_len: u16 = 0,
         advisory: [config.advisory_locks]Advisory = @splat(.{}),
 
         fn tableConflict(requested: TableMode, held: u8) bool {
@@ -172,6 +201,28 @@ pub fn Locks(comptime config: types.Config) type {
                 if (other == slot) continue;
                 if (tableConflict(mode, self.modes[table][other])) out.add(other);
             }
+            // Only ACCESS EXCLUSIVE conflicts with ACCESS SHARE.
+            if (mode == .access_exclusive) for (self.shadow_share[table], 0..) |word, index| {
+                var bits = word;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const other = index * 64 + @ctz(bits);
+                    if (other != slot and other < config.transactions) out.add(other);
+                }
+            };
+        }
+
+        /// PERF-05: a READ COMMITTED read inside a transaction block that runs
+        /// on a detached read context takes its ACCESS SHARE lock here: one bit
+        /// per (table, transaction), set atomically by concurrent readers under
+        /// the caller's shared gate, cleared when the transaction releases its
+        /// locks (exclusive owner). DDL waits for it like a held lock.
+        pub fn markShadowShare(self: *Self, table: usize, slot: usize) void {
+            _ = @atomicRmw(u64, &self.shadow_share[table][slot / 64], .Or, @as(u64, 1) << @intCast(slot % 64), .monotonic);
+        }
+
+        pub fn clearShadowShare(self: *Self, slot: usize) void {
+            const mask = ~(@as(u64, 1) << @intCast(slot % 64));
+            for (&self.shadow_share) |*table_words| table_words[slot / 64] &= mask;
         }
 
         /// Records the mode; returns false when it was already held.
@@ -188,10 +239,75 @@ pub fn Locks(comptime config: types.Config) type {
         }
 
         pub fn findRow(self: *const Self, table: usize, rowid: u64) ?usize {
-            for (&self.rows, 0..) |*entry, index| {
+            if (comptime config.row_locks == 0) return null;
+            var bucket = rowBucket(table, rowid);
+            while (true) : (bucket = (bucket + 1) & (row_buckets - 1)) {
+                const index = self.row_index[bucket];
+                if (index == empty_bucket) return null;
+                const entry = &self.rows[index];
                 if (entry.used and entry.table == table and entry.rowid == rowid) return index;
             }
-            return null;
+        }
+
+        /// Unused row-lock entries.
+        pub fn rowEntriesFree(self: *const Self) usize {
+            return @as(usize, self.row_free_len) + (config.row_locks - self.row_high);
+        }
+
+        /// `slot` can take a new row lock on (table, rowid): the entry exists,
+        /// or a free one is left after the fair-share reserve (RB-15).
+        pub fn rowEntryAvailable(self: *const Self, table: usize, rowid: u64, slot: usize) bool {
+            if (self.findRow(table, rowid) != null) return true;
+            const free = self.rowEntriesFree();
+            if (free == 0) return false;
+            return !(free <= row_reserve and self.rowsHeld(slot) >= row_reserve);
+        }
+
+        /// Every other transaction holding any row lock: a requester that
+        /// finds the row-lock table full waits for one of them to end
+        /// instead of failing (LIM-05). Empty: only `slot` holds entries.
+        pub fn rowEntryOwners(self: *const Self, slot: usize, out: *Set) void {
+            for (self.rows[0..self.row_high]) |*entry| {
+                if (!entry.used) continue;
+                for (entry.holders[0..entry.count]) |holder| if (holder.slot != slot) out.add(holder.slot);
+            }
+        }
+
+        fn claimRow(self: *Self, table: usize, rowid: u64) ?usize {
+            const index: usize = if (self.row_free_len != 0) blk: {
+                self.row_free_len -= 1;
+                break :blk self.row_free[self.row_free_len];
+            } else if (self.row_high < config.row_locks) blk: {
+                self.row_high += 1;
+                break :blk self.row_high - 1;
+            } else return null;
+            self.rows[index] = .{ .used = true, .table = @intCast(table), .rowid = rowid };
+            var bucket = rowBucket(table, rowid);
+            while (self.row_index[bucket] != empty_bucket) bucket = (bucket + 1) & (row_buckets - 1);
+            self.row_index[bucket] = @intCast(index);
+            return index;
+        }
+
+        fn unclaimRow(self: *Self, index: usize) void {
+            const entry = &self.rows[index];
+            var bucket = rowBucket(entry.table, entry.rowid);
+            while (self.row_index[bucket] != index) bucket = (bucket + 1) & (row_buckets - 1);
+            // Backward-shift deletion keeps every probe chain unbroken.
+            var hole = bucket;
+            var next = (hole + 1) & (row_buckets - 1);
+            while (self.row_index[next] != empty_bucket) : (next = (next + 1) & (row_buckets - 1)) {
+                const moved = &self.rows[self.row_index[next]];
+                const home = rowBucket(moved.table, moved.rowid);
+                // It stays when its home lies cyclically in (hole, next].
+                const stays = if (hole <= next) (home > hole and home <= next) else (home > hole or home <= next);
+                if (stays) continue;
+                self.row_index[hole] = self.row_index[next];
+                hole = next;
+            }
+            self.row_index[hole] = empty_bucket;
+            entry.used = false;
+            self.row_free[self.row_free_len] = @intCast(index);
+            self.row_free_len += 1;
         }
 
         fn rowConflict(requested: RowMode, held: RowMode) bool {
@@ -234,11 +350,11 @@ pub fn Locks(comptime config: types.Config) type {
         pub fn grantRow(self: *Self, table: usize, rowid: u64, slot: usize, mode: RowMode) Error!?Entry {
             if (self.holdsRow(table, rowid, slot, mode)) return null;
             const index = self.findRow(table, rowid) orelse blk: {
-                for (&self.rows, 0..) |*entry, candidate| if (!entry.used) {
-                    entry.* = .{ .used = true, .table = @intCast(table), .rowid = rowid };
-                    break :blk candidate;
-                };
-                return error.LockCapacity;
+                const free = self.rowEntriesFree();
+                if (free == 0) return error.LockCapacity;
+                // Fair share (RB-15): the last entries stay for small holders.
+                if (free <= row_reserve and self.rowsHeld(slot) >= row_reserve) return error.LockCapacity;
+                break :blk self.claimRow(table, rowid) orelse return error.LockCapacity;
             };
             const entry = &self.rows[index];
             for (entry.holders[0..entry.count]) |*holder| if (holder.slot == slot) {
@@ -246,10 +362,39 @@ pub fn Locks(comptime config: types.Config) type {
                 holder.mode = mode;
                 return .{ .kind = .upgrade, .table = @intCast(table), .mode = @intFromEnum(mode), .index = @intCast(index), .prior = @intFromEnum(prior) };
             };
-            if (entry.count == config.share_holders) return error.LockCapacity;
+            if (entry.count == row_holders) return error.LockCapacity;
             entry.holders[entry.count] = .{ .slot = @intCast(slot), .mode = mode };
             entry.count += 1;
             return .{ .kind = .row, .table = @intCast(table), .mode = @intFromEnum(mode), .index = @intCast(index) };
+        }
+
+        /// Fair share (Config.pool_reserve_divisor, RB-15): row-lock entries
+        /// kept for transactions holding fewer than this many.
+        pub const row_reserve: usize = if (config.pool_reserve_divisor == 0) 0 else @max(1, config.row_locks / config.pool_reserve_divisor);
+        pub const advisory_reserve: usize = if (config.pool_reserve_divisor == 0) 0 else @max(1, config.advisory_locks / config.pool_reserve_divisor);
+
+        /// Row-lock entries `slot` holds.
+        pub fn rowsHeld(self: *const Self, slot: usize) usize {
+            var count: usize = 0;
+            for (&self.rows) |*entry| if (entry.used) {
+                for (entry.holders[0..entry.count]) |holder| if (holder.slot == slot) {
+                    count += 1;
+                    break;
+                };
+            };
+            return count;
+        }
+
+        /// Advisory keys `session` holds (session- or transaction-level).
+        pub fn advisoryHeld(self: *const Self, session: u64) usize {
+            var count: usize = 0;
+            for (&self.advisory) |*entry| if (entry.used) {
+                for (entry.holders[0..entry.count]) |holder| if (holder.session == session) {
+                    count += 1;
+                    break;
+                };
+            };
+            return count;
         }
 
         /// Undoes an in-place upgrade: the holder has its prior strength.
@@ -276,7 +421,7 @@ pub fn Locks(comptime config: types.Config) type {
                     break;
                 }
             }
-            if (entry.count == 0) entry.used = false;
+            if (entry.count == 0) self.unclaimRow(index);
         }
 
         /// Releases one lock-list entry.
@@ -321,11 +466,16 @@ pub fn Locks(comptime config: types.Config) type {
         /// Returns the table index (for a transaction-level lock-list entry).
         pub fn grantAdvisory(self: *Self, key: AdvisoryKey, session: u64, slot: u16, xact: bool, exclusive: bool) Error!usize {
             const index = self.findAdvisory(key) orelse blk: {
+                var free: usize = 0;
+                var chosen: ?usize = null;
                 for (&self.advisory, 0..) |*entry, candidate| if (!entry.used) {
-                    entry.* = .{ .used = true, .key = key };
-                    break :blk candidate;
+                    free += 1;
+                    if (chosen == null) chosen = candidate;
                 };
-                return error.SessionCapacity;
+                const candidate = chosen orelse return error.SessionCapacity;
+                if (free <= advisory_reserve and self.advisoryHeld(session) >= advisory_reserve) return error.SessionCapacity;
+                self.advisory[candidate] = .{ .used = true, .key = key };
+                break :blk candidate;
             };
             const entry = &self.advisory[index];
             for (entry.holders[0..entry.count]) |*holder| {
