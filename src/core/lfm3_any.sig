@@ -978,6 +978,11 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             return @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(ns));
         }
 
+        /// fetchProbe's launches of its smallest probe in one run: each
+        /// after the one before, and apart (ns, the run's GPU time).
+        pub const CHAIN = 32;
+        pub const LaunchChain = struct { dependent_ns: u64 = 0, apart_ns: u64 = 0 };
+
         /// The probes fetchProbe times: (instructions of work, straight).
         pub const FETCH_PROBES = [_]struct { n: u32, loop: bool }{
             .{ .n = 64, .loop = false },
@@ -994,7 +999,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// compiled; also the same probe twice in one run, the second's
         /// code fetched again or not. False: no timestamps, or a probe did
         /// not build or run.
-        pub fn fetchProbe(self: *Self, ns: *[FETCH_PROBES.len]u64, sizes: *[FETCH_PROBES.len]u32, twice_ns: *u64) bool {
+        pub fn fetchProbe(self: *Self, ns: *[FETCH_PROBES.len]u64, sizes: *[FETCH_PROBES.len]u32, twice_ns: *u64, chain: *LaunchChain) bool {
             const s = kir.Storage{ .insts = &self.work.insts, .tys = &self.work.tys };
             const out = self.dev.alloc(256, .device) catch return false;
             defer self.dev.free(out);
@@ -1014,6 +1019,26 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                     best = @min(best, t);
                 }
                 ns[i] = best;
+                // (the smallest: CHAIN launches of it in a run, each after
+                // the one before (one output: a barrier between each), and
+                // apart (an output each: none): a launch's floor)
+                if (i == 0) {
+                    const many = self.dev.alloc(CHAIN * 256, .device) catch return false;
+                    defer self.dev.free(many);
+                    for ([_]bool{ true, false }) |dependent| {
+                        var l = List{ .work = self.work };
+                        l.what = .{ .kernel = "fetch probe" };
+                        for (0..CHAIN) |c| {
+                            var o = many;
+                            if (!dependent) o.gpu += c * 256;
+                            o.bytes = 16;
+                            o.cpu = &.{};
+                            l.add(&prog.?, .{ 1, 1, 1 }, &.{o}, &.{}) catch return false;
+                        }
+                        self.runNow(&l) catch return false;
+                        if (dependent) chain.dependent_ns = self.dev.lastRunNs() else chain.apart_ns = self.dev.lastRunNs();
+                    }
+                }
                 // (the 4096 straight one twice in a run: a barrier between,
                 // as two dependent launches)
                 if (pr.n == 4096 and !pr.loop) {
