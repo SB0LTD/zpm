@@ -7,14 +7,14 @@
 //! must return exactly the rows, in the order, of the same statement with
 //! lanes off, with helper lanes run serially in both orders and on a real
 //! pool, ascending and descending, before and after deletes, and EXPLAIN
-//! must report the filter scan (no Sort node) while lanes ran.
+//! ANALYZE must report the filter scan (no Sort node) while lanes ran.
 const std = @import("std");
 const sql = @import("sql");
 const lanes_module = @import("lane_pool");
 
 const config: sql.Config = .{
     .external_storage = true, .external_workspace = true, .external_results = true,
-    .tables = 8, .columns = 4, .rows_per_table = 2, .text_bytes = 64, .name_bytes = 32,
+    .tables = 8, .columns = 4, .rows_per_table = 2, .text_bytes = 128, .name_bytes = 32,
     .integer_bits = 32, .work_rows = 32768, .result_rows = 8192, .tx_writes = 16384,
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
@@ -29,7 +29,7 @@ var db: Db = .{};
 var results: [4]Db.Result = @splat(.{});
 var result_memory: [4][8 << 20]u8 align(64) = undefined;
 var workspace: [96 << 20]u8 align(64) = undefined;
-var storage: [400 << 20]u8 align(64) = undefined;
+var storage: [640 << 20]u8 align(64) = undefined;
 var pool: Pool = .{};
 var assertions: usize = 0;
 var lane_runs: usize = 0;
@@ -104,10 +104,11 @@ fn inOrder(result: *const Db.Result, descending: bool) !void {
     }
 }
 
-/// EXPLAIN's top node is the filter scan: the statement sorted nothing.
+/// The statement as it actually ran (EXPLAIN ANALYZE): its top node is the
+/// filter scan, so it sorted nothing ("Sort" otherwise).
 fn explainsFilterScan(source: []const u8) !void {
     var text: [512]u8 = undefined;
-    try run(try std.fmt.bufPrint(&text, "EXPLAIN (FORMAT JSON) {s}", .{source}), 3);
+    try run(try std.fmt.bufPrint(&text, "EXPLAIN (ANALYZE, FORMAT JSON) {s}", .{source}), 3);
     try check(results[3].row_count == 1);
     var buffer: [Db.Io.format_bytes]u8 = undefined;
     const plan = try Db.Io.format(&results[3].rows[0].cells[0], false, &db.session, &buffer);
