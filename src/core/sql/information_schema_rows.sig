@@ -733,7 +733,8 @@ pub fn Rows(comptime config: types.Config) type {
                     // Temporary schemas (F531): the bootstrap superuser's;
                     // a session may always use its own.
                     for (&self.db.temp_spaces) |*space| {
-                        if (!self.db.temporarySchemaListed(space) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
+                        const Database = @typeInfo(Db).pointer.child;
+                        if (!Database.tempNamespaceVisible(space, self.snap) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
                         try self.schemaRow(space.slice(), CO.bootstrap_role);
                     }
                 }
@@ -1053,11 +1054,11 @@ pub fn Rows(comptime config: types.Config) type {
                                 // A NOT NULL domain makes the column NOT NULL.
                                 .not_null = notNullColumn(table, index, primary) or (domain != null and domain.?.domain.not_null),
                                 .collation_oid = column.collation,
-                                .default = if (kind == .default) self.db.columnExpressionText(self.pool, table, column) else .null_value,
+                                .default = if (kind == .default) try self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .identity = identity,
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
-                                .generated = if (kind == .generated) self.db.columnExpressionText(self.pool, table, column) else .null_value,
+                                .generated = if (kind == .generated) try self.db.columnExpressionText(self.pool, table, column) else .null_value,
                                 .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
                             });
                         }

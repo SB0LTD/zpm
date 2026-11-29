@@ -1,5 +1,40 @@
 # SQL conformance TDD checkpoint
 
+## Merged-wave integration regressions — 28 November 2026
+
+RamSQL's first wave-5/6 qualification of ZPM `4a78bff9` found two real
+integration failures: the strict PostgreSQL inventory was 105/106 because a
+rolled-back TEMP transaction left `pg_temp_1` listed, and both PG16 and PG18
+durable lanes could not restore RamSQL's public SERIAL defaults under stock
+`pg_dump`'s empty search path. Neither comparator nor archive fixture is relaxed.
+
+The namespace fix builds on merged PR #369. Namespace creation now attaches to
+the executing transaction's epoch and write watermark, rather than parse
+analysis or only a savepoint depth. Statement failure, savepoint rollback and
+failed durable publication undo the claim after undoing its objects. Successful
+commit publishes it after the store's durability hook. Catalog and regnamespace
+reads hide uncommitted claims from other snapshots; parse-only reservations
+remain private. Existing committed namespaces survive later rollback and
+disconnect. A pending-claim counter avoids scanning temporary namespaces on the
+ordinary commit/abort path. The original `claimRollback` tests remain enabled.
+
+`contract-sql-temp` adds parse-only, failed CREATE, cross-session visibility,
+savepoint-before/after-creation, committed-session cleanup and injected
+`StorageFailure` regressions. `contract-sql-catalog` checks SERIAL/BIGSERIAL
+`pg_get_expr` and information_schema defaults with normal/empty search paths and
+`quote_all_identifiers`. Stored sequence defaults use the existing catalog text
+writer and caller-owned buffers. The output identifies an existing supported
+sequence; it does not fabricate catalog objects or add a SQL dependency parser.
+
+The additional expectations were observed on native PostgreSQL 18.3; see
+[the recorded observations](research/catalog-qualification-20261128/README.md).
+Fresh stock PG16/18 plain/custom archives in both directions, strict inventory,
+native matrix and dbMeter CI are required before qualification or merge. Local
+contracts alone do not close those gates. Full result streaming remains open:
+the original 10K-row dbMeter fetch-all query returns 54000 WorkspaceCapacity at
+the normal 4096-workspace/2048-result-row benchmark profile. No complete SQL or
+all-workload performance claim follows from these fixes.
+
 ## SQL/XML (lane B11 wave 5, xml) — 28 November 2026
 
 Branch `w5/xml` replaces libxml2 with pure Sig and closes the open SQL/XML

@@ -323,6 +323,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                 }
             }
             tx.write_len = start;
+            if (comptime @hasDecl(@TypeOf(db.*), "abortTemporaryNamespaces"))
+                db.abortTemporaryNamespaces(slot, start);
             releaseLocks(db, slot, lock_start);
         }
 

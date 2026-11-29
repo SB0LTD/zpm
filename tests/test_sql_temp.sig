@@ -1293,7 +1293,75 @@ fn temporaryRowTypes() !void {
     try journalLacks(&.{"trow"});
 }
 
+fn namespaceRollback() !void {
+    try reset();
+    // Parse analysis must not publish a schema before execution.
+    try conns[0].describe("CREATE TEMP TABLE ns_described(id INT)", &result);
+    try steps(&.{
+        .{ 0, "SELECT pg_my_temp_schema()", "T:pg_my_temp_schema;0 C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "SELECT to_regnamespace('pg_temp') IS NULL,to_regnamespace('pg_temp_1') IS NULL", "T:?column?,?column?;t|t C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "SAVEPOINT bad_ns", "C:SAVEPOINT" },
+        .{ 0, "CREATE TEMP TABLE ns_bad(id INT,id INT)", "E:42701" },
+        .{ 0, "ROLLBACK TO bad_ns", "C:ROLLBACK" },
+        .{ 0, "SELECT pg_my_temp_schema()", "T:pg_my_temp_schema;0 C:SELECT 1" },
+        .{ 0, "COMMIT", "C:COMMIT" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TEMP TABLE ns_aborted(id INT)", "C:CREATE TABLE" },
+        .{ 0, "SELECT pg_my_temp_schema()<>0", "T:?column?;t C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 1, "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "ROLLBACK", "C:ROLLBACK" },
+        .{ 0, "SELECT pg_my_temp_schema()", "T:pg_my_temp_schema;0 C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "SAVEPOINT before_ns", "C:SAVEPOINT" },
+        .{ 0, "CREATE TEMP TABLE ns_savepoint(id INT)", "C:CREATE TABLE" },
+        .{ 0, "ROLLBACK TO before_ns", "C:ROLLBACK" },
+        .{ 0, "SELECT pg_my_temp_schema()", "T:pg_my_temp_schema;0 C:SELECT 1" },
+        .{ 0, "COMMIT", "C:COMMIT" },
+        .{ 1, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;0 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TEMP TABLE ns_kept(id INT)", "C:CREATE TABLE" },
+        .{ 0, "SAVEPOINT after_ns", "C:SAVEPOINT" },
+        .{ 0, "CREATE TEMP TABLE ns_later(id INT)", "C:CREATE TABLE" },
+        .{ 0, "ROLLBACK TO after_ns", "C:ROLLBACK" },
+        .{ 0, "SELECT pg_my_temp_schema()<>0", "T:?column?;t C:SELECT 1" },
+        .{ 0, "COMMIT", "C:COMMIT" },
+        .{ 1, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;1 C:SELECT 1" },
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TEMP TABLE ns_old_schema(id INT)", "C:CREATE TABLE" },
+        .{ 0, "ROLLBACK", "C:ROLLBACK" },
+        .{ 0, "SELECT pg_my_temp_schema()<>0", "T:?column?;t C:SELECT 1" },
+        .{ 0, "\\disconnect", "" },
+        .{ 1, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "T:count;1 C:SELECT 1" },
+    });
+}
+
+fn rejectNamespaceCommit(_: ?*anyopaque, _: []const u8) anyerror!void {
+    return error.StorageFailure;
+}
+
+fn namespacePublicationFailure() !void {
+    try reset();
+    try steps(&.{
+        .{ 0, "BEGIN", "C:BEGIN" },
+        .{ 0, "CREATE TABLE ns_permanent(id INT)", "C:CREATE TABLE" },
+        .{ 0, "CREATE TEMP TABLE ns_unflushed(id INT)", "C:CREATE TABLE" },
+    });
+    store.commit_fn = &rejectNamespaceCommit;
+    try steps(&.{.{ 0, "COMMIT", "E:58030" }});
+    try check(store.storage_failed);
+    try check(store.database.pending_temp_namespaces == 0);
+    try expectRows(&store.database, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'", "0");
+    try expectRows(&store.database, "SELECT count(*) FROM pg_class WHERE relname='ns_permanent'", "0");
+}
+
 pub fn main() !void {
+    try namespaceRollback();
+    try namespacePublicationFailure();
     try temporaryScenario();
     try durabilityScenario();
     try otherSessions();

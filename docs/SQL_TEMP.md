@@ -14,6 +14,17 @@ store publishes for its permanent statements alone.
 
 ## Temporary relations (F531)
 
+Integration correction, 28 November 2026: a namespace's first creation is
+transactional. Parse/describe may reserve a private slot but does not create a
+visible namespace (`pg_my_temp_schema()` remains 0). Execution attaches the
+claim to the transaction epoch and write watermark. Aborting its statement or
+rolling back to a preceding savepoint removes it; a savepoint after creation
+preserves it. Successful commit makes the namespace visible to other sessions
+after durable publication, and a later rollback does not remove it. A failed
+durability hook undoes the claim with the transaction. Copies discard provisional
+namespaces. The catalog, regnamespace and information_schema paths use the same
+snapshot visibility rule; binding can still use a session's private reservation.
+
 | Area | Behaviour |
 |---|---|
 | Creation | `CREATE [LOCAL \| GLOBAL] {TEMP \| TEMPORARY} TABLE` (column lists, `AS` query, `PARTITION OF`, `INHERITS`, SERIAL / identity), `CREATE [OR REPLACE] TEMP VIEW`, `CREATE TEMP SEQUENCE`. GLOBAL raises PostgreSQL's WARNING 01000 and behaves as LOCAL. `CREATE TABLE pg_temp.x` and an unqualified CREATE while `pg_temp` leads search_path make temporary relations too. TEMP with another schema named is 42P16, another session's `pg_temp_N` 42P16, a missing schema 3F000. |

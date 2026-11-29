@@ -545,7 +545,21 @@ fn collationMetadata() !void {
     try expect("SELECT a.attname,(SELECT c.collname FROM pg_catalog.pg_collation c,pg_catalog.pg_type t WHERE c.oid=a.attcollation AND t.oid=a.atttypid AND a.attcollation<>t.typcollation) FROM pg_catalog.pg_attribute a WHERE a.attrelid='t'::regclass AND a.attnum>0 ORDER BY a.attnum", "a|NULL;b|NULL;c|NULL;d|NULL;e|NULL;f|NULL");
 }
 
+fn serialDefaultSearchPath() !void {
+    db = .{};
+    try run("CREATE TABLE public.serial_catalog(id serial,ordinal bigserial)");
+    const probe = "SELECT pg_get_expr(adbin,adrelid,false) FROM pg_attrdef WHERE adrelid='public.serial_catalog'::regclass ORDER BY adnum";
+    try expect(probe, "nextval('serial_catalog_id_seq'::regclass);nextval('serial_catalog_ordinal_seq'::regclass)");
+    try run("SET search_path TO ''");
+    try expect(probe, "nextval('public.serial_catalog_id_seq'::regclass);nextval('public.serial_catalog_ordinal_seq'::regclass)");
+    try expect("SELECT column_default FROM information_schema.columns WHERE table_schema='public' AND table_name='serial_catalog' ORDER BY ordinal_position", "nextval('public.serial_catalog_id_seq'::regclass);nextval('public.serial_catalog_ordinal_seq'::regclass)");
+    try run("SET quote_all_identifiers=on");
+    try expect(probe, "\"nextval\"('\"public\".\"serial_catalog_id_seq\"'::\"regclass\");\"nextval\"('\"public\".\"serial_catalog_ordinal_seq\"'::\"regclass\")");
+    db = .{};
+}
+
 pub fn main(init: std.process.Init) !void {
+    try serialDefaultSearchPath();
     try types();
     try dumpDiscovery();
     try typeDiscovery();
