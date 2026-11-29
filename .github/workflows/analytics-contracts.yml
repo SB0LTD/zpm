@@ -1,0 +1,97 @@
+name: Analytics contracts (diagnostic)
+
+# Bench branches only, never merged: the SQL contracts the analytics lane
+# touches (ReleaseSafe), the 4 MiB stack gates, and compile time and peak RSS
+# of contract-sql at this head and at the lane's base.
+on:
+  push:
+    branches: ['bench/analytics-*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_URL: https://github.com/SB0LTD/sig/releases/download/sig-0.6.6-zig0.17.0.a31d24c/sig-0.6.6-zig0.17.0.a31d24c-x86_64-linux.tar.xz
+  SIG_SHA256: f5ca1e2517ecb07d6c6eb55a072730510a28e60224b2c9b20a50bbb5541868bc
+  BASE_REVISION: fc47291b07a4ae7e7e1e75084ef5c2b976582baf
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - 'sql-features sql-compact-scan sql-narrow-scan sql-numeric-functions'
+          - 'sql-block-presence sql-stream-prefix sql-factor-join sql-factor-cte'
+          - 'sql-dimension-group-ids sql-dimension-distinct sql-typed-multi-group'
+          - 'sql-projected-filter sql-grouping-rollup sql-wide-dense'
+          - 'sql-stream-group sql-scan-budget sql-integral-versions sql-split-versions'
+          - 'sql-index-external sql-scan-lanes parallel-read lane-pool'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sig
+        run: |
+          curl -fsSL -o /tmp/sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  /tmp/sig.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/sig && tar -xJf /tmp/sig.tar.xz -C /tmp/sig
+          SIG=$(find /tmp/sig -type f -name sig -perm -u+x | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          echo "SIG_LIB_DIR=$(dirname "$(dirname "$SIG")")/lib" >> "$GITHUB_ENV"
+      - name: contracts (ReleaseSafe)
+        run: |
+          set -o pipefail
+          for c in ${{ matrix.group }}; do
+            /usr/bin/time -v "$SIG" build contract-$c -Doptimize=ReleaseSafe -j2 --prefix "$RUNNER_TEMP/out" --Sig-lib-dir "$SIG_LIB_DIR" 2> "$RUNNER_TEMP/time.txt" || { tail -40 "$RUNNER_TEMP/time.txt"; exit 1; }
+            echo "contract-$c $(grep -E 'Elapsed|Maximum resident' "$RUNNER_TEMP/time.txt" | tr -s ' ' | tr '\n' ' ')"
+            "$RUNNER_TEMP/out/bin/contract-$c" 2>&1 | tail -3
+          done
+
+  stack-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sig
+        run: |
+          curl -fsSL -o /tmp/sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  /tmp/sig.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/sig && tar -xJf /tmp/sig.tar.xz -C /tmp/sig
+          SIG=$(find /tmp/sig -type f -name sig -perm -u+x | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          echo "SIG_LIB_DIR=$(dirname "$(dirname "$SIG")")/lib" >> "$GITHUB_ENV"
+      - name: LOP and routines on a 4 MiB stack (Debug and ReleaseSafe)
+        run: |
+          for optimize in Debug ReleaseSafe; do for c in sql-large-object-pages sql-routines; do
+            "$SIG" build contract-$c -Doptimize=$optimize -j2 --prefix "$RUNNER_TEMP/out-$optimize" --Sig-lib-dir "$SIG_LIB_DIR"
+            ( ulimit -s 4096; "$RUNNER_TEMP/out-$optimize/bin/contract-$c" > "$RUNNER_TEMP/gate.txt" 2>&1 ); rc=$?
+            tail -2 "$RUNNER_TEMP/gate.txt"; echo "gate $c $optimize rc=$rc"; [ $rc = 0 ] || exit 1
+          done; done
+
+  compile-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Sig
+        run: |
+          curl -fsSL -o /tmp/sig.tar.xz "$SIG_URL"
+          echo "$SIG_SHA256  /tmp/sig.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/sig && tar -xJf /tmp/sig.tar.xz -C /tmp/sig
+          SIG=$(find /tmp/sig -type f -name sig -perm -u+x | head -1)
+          echo "SIG=$SIG" >> "$GITHUB_ENV"
+          echo "SIG_LIB_DIR=$(dirname "$(dirname "$SIG")")/lib" >> "$GITHUB_ENV"
+      - name: contract-sql compile time and peak RSS (${{ matrix.revision }}, ReleaseSafe, -j1)
+        run: |
+          [ "${{ matrix.revision }}" = base ] && git checkout -q "$BASE_REVISION"
+          git rev-parse HEAD
+          /usr/bin/time -v "$SIG" build contract-sql -Doptimize=ReleaseSafe -j1 --prefix "$RUNNER_TEMP/out" --Sig-lib-dir "$SIG_LIB_DIR" 2> "$RUNNER_TEMP/time.txt" || { tail -40 "$RUNNER_TEMP/time.txt"; exit 1; }
+          grep -E "Elapsed|Maximum resident" "$RUNNER_TEMP/time.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/out/bin/contract-sql" | tail -2
