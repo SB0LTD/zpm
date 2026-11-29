@@ -517,6 +517,48 @@ pub fn pairAggregate(agg: Agg) bool {
     };
 }
 
+/// `ptr.* = .{}` for a struct whose defaults are mostly `undefined` arrays:
+/// stores every field's default except those that are `undefined` (any
+/// value refines `undefined`), recursing into struct fields, so neither
+/// the whole default image is copied nor every byte written. Sized by the
+/// defined fields, not by the configured capacities. (mem_init.sig does
+/// the zero-filling variants; this module's files may not import it.)
+pub inline fn initDefined(comptime T: type, ptr: *T) void {
+    storeDefined(T, comptime defaultValue(T), ptr);
+}
+
+fn defaultValue(comptime T: type) T {
+    const value: T = .{};
+    return value;
+}
+
+fn storeDefined(comptime F: type, comptime value: F, ptr: *F) void {
+    if (comptime undefinedValue(F, value)) return;
+    switch (@typeInfo(F)) {
+        .@"struct" => |info| if (info.layout != .@"packed") {
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                if (attrs.@"comptime") continue;
+                storeDefined(Field, @field(value, name), &@field(ptr.*, name));
+            }
+            return;
+        },
+        else => {},
+    }
+    ptr.* = value;
+}
+
+/// A type whose identity is the interned comptime value it captures.
+fn ValueProbe(comptime F: type, comptime value: F) type {
+    return struct {
+        const captured = value;
+    };
+}
+
+/// Whether `value` is `undefined` as a whole, decided without reading it.
+fn undefinedValue(comptime F: type, comptime value: F) bool {
+    return ValueProbe(F, value) == ValueProbe(F, undefined);
+}
+
 /// Relation slot of the grouped row (keys then aggregates) after grouping.
 pub fn groupRelation(comptime config: types.Config) u8 {
     return @intCast(config.relations);
@@ -813,7 +855,11 @@ pub fn Ast(comptime config: types.Config) type {
             /// large; they are never copied while parsing).
             pub fn newQuery(self: *Pool) Error!u16 {
                 if (self.query_len == config.subqueries) return error.StatementTooComplex;
-                self.queries[self.query_len] = .{};
+                // `.{}` copied the block's whole default image (tens of KiB
+                // with the production relations, columns and CTEs) per
+                // block; its arrays default to undefined and are written
+                // before they are read, so only the defined defaults go in.
+                initDefined(Select, &self.queries[self.query_len]);
                 self.query_len += 1;
                 return @intCast(self.query_len - 1);
             }

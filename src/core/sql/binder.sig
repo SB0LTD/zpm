@@ -14533,7 +14533,17 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         inline fn setBound(bound: *Bound, comptime kind: std.meta.Tag(Bound), payload: @FieldType(Bound, @tagName(kind))) void {
-            bound.* = @unionInit(Bound, @tagName(kind), payload);
+            storeBound(kind, bound, &payload);
+        }
+
+        /// Stores `kind` with a copy of `payload` into `bound`: the payload's
+        /// bytes and the tag. Inside the large statement binders the union
+        /// value was built in a temporary as large as Bound's largest
+        /// variant (CREATE TABLE's columns and constraints) and copied
+        /// whole, which cost every bound SELECT that size. Kept out of line
+        /// so the store is the whole function and goes straight to `bound`.
+        noinline fn storeBound(comptime kind: std.meta.Tag(Bound), bound: *Bound, payload: *const @FieldType(Bound, @tagName(kind))) void {
+            bound.* = @unionInit(Bound, @tagName(kind), payload.*);
         }
 
         inline fn setBoundValue(bound: *Bound, payload: Bound) void {

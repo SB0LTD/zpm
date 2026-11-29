@@ -1836,7 +1836,8 @@ pub fn Database(comptime config: Config) type {
                 self.session.sequences=null;
                 self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
                 self.session.domains=&self.domain_hook;
-                var parsed=try P.parseWithOptions(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0});
+                var parsed:A.Statement=undefined;
+                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
                 try self.session.checkpoint();
@@ -4100,7 +4101,8 @@ pub fn Database(comptime config: Config) type {
                 var routine: R.Statement = undefined;
                 return R.parse(source, &self.workspace.nodes, &routine);
             }
-            _ = try P.parseTopWithOptions(source, &self.workspace.nodes, options);
+            var top: P.Parsed = undefined;
+            try P.parseTopInto(source, &self.workspace.nodes, options, &top);
         }
 
         /// Runs one statement in transaction `slot` as a statement
@@ -4145,7 +4147,12 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared) return error.ObjectNotInPrerequisiteState;
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
-            const top: P.Parsed = if (routine) .{ .command = .{ .control = .commit } } else P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }) catch |err| {
+            // Parsed in place: a statement is as large as its largest
+            // variant, and every copy of it costs that much per statement.
+            var top: P.Parsed = undefined;
+            if (routine) {
+                top = .{ .command = .{ .control = .commit } };
+            } else P.parseTopInto(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
                 if (err == error.Syntax) self.syntaxFailure(source);
                 return legacy(options.mode, err);
@@ -4306,6 +4313,18 @@ pub fn Database(comptime config: Config) type {
 
         const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null };
 
+        /// `dest.* = source.*`, copying only the active variant: a statement
+        /// is as large as its largest variant (CREATE TABLE's columns and
+        /// constraints) while a SELECT is a two-byte block index, so a whole
+        /// copy would cost every statement the largest one's size. Out of
+        /// line: its per-variant temporaries stay out of body()'s frame,
+        /// which nested statements stack.
+        noinline fn copyStatement(dest: *A.Statement, source: *const A.Statement) void {
+            switch (source.*) {
+                inline else => |*payload, tag| dest.* = @unionInit(A.Statement, @tagName(tag), payload.*),
+            }
+        }
+
         fn body(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, result: *Result, execution_options: BodyOptions) Error!void {
             const mode = execution_options.mode;
             const explain = execution_options.explain;
@@ -4343,7 +4362,8 @@ pub fn Database(comptime config: Config) type {
                 .drop_index => |*drop| if (drop.concurrently and !self.statement_implicit) return error.ActiveSqlTransaction,
                 else => {},
             }
-            var statement_copy = parsed.*;
+            var statement_copy: A.Statement = undefined;
+            copyStatement(&statement_copy, parsed);
             // INSERT / UPDATE / DELETE on a view (B11 wave 4): its INSTEAD
             // OF triggers, or the same statement on its base relation.
             var text = original;
@@ -23708,7 +23728,8 @@ pub fn Database(comptime config: Config) type {
             if (self.cursors.find(state.id, name.slice()) != null) return error.DuplicatePortal;
             const index = self.cursors.free() orelse return error.SessionCapacity;
             const inner_source = source[declare.body..];
-            const inner = try P.parseWithOptions(inner_source, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect });
+            var inner: A.Statement = undefined;
+            try P.parseInto(inner_source, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &inner);
             const locking = switch (inner) {
                 .select, .query => |query| self.workspace.nodes.queries[query].lock.strength != .none,
                 else => return error.Syntax,
@@ -23846,10 +23867,10 @@ pub fn Database(comptime config: Config) type {
             var params: B.Parameters = .{ .count = prepare.count };
             for (0..prepare.count) |position| params.types[position] = prepare.types[position];
             // Parse analysis now, as PostgreSQL's PREPARE (42P01, 42703 ...).
-            const inner = try P.parseWithOptions(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect });
+            var copy: A.Statement = undefined;
+            try P.parseInto(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &copy);
             self.active_params = &params;
             defer self.active_params = null;
-            var copy = inner;
             // Parse analysis checks no privileges (EXECUTE does).
             const expanded = try expandRelations(self, &self.workspace, text, snap, &copy, CO.bootstrap_role, &self.session);
             var context = self.bindContext(expanded, mode, snap);
@@ -23897,7 +23918,9 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             const text = state.preparedSource(prepared);
-            const inner = try P.parseWithOptions(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect });
+            // EXECUTE runs per statement: parsed in place (see statementBody).
+            var inner: A.Statement = undefined;
+            try P.parseInto(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &inner);
             self.active_params = &params;
             self.session.params = @ptrCast(&self.param_values);
             defer {
@@ -30657,7 +30680,8 @@ pub fn Database(comptime config: Config) type {
         /// ordinary statement. Syntax errors in a control command return.
         pub fn control(self: *Self, source: []const u8) Error!Control {
             if (!controlWord(source)) return .none;
-            const parsed = P.parseWithOptions(source, &self.workspace.nodes, .{ .dialect = self.dialect }) catch |err| {
+            var parsed: A.Statement = undefined;
+            P.parseInto(source, &self.workspace.nodes, .{ .dialect = self.dialect }, &parsed) catch |err| {
                 if (err == error.Syntax) self.syntaxFailure(source);
                 return err;
             };
@@ -30761,27 +30785,29 @@ pub fn Database(comptime config: Config) type {
                 result.command = R.command(kind);
                 return;
             }
-            const top = try P.parseTopWithOptions(source, &self.workspace.nodes, .{ .dialect = self.dialect });
-            const parsed = top.command;
+            var top: P.Parsed = undefined;
+            try P.parseTopInto(source, &self.workspace.nodes, .{ .dialect = self.dialect }, &top);
+            const parsed = &top.command;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
             // Catalog-object statements return no rows (B11 wave 3).
-            if (parsed == .catalog_object) {
+            if (parsed.* == .catalog_object) {
                 result.clear(0);
                 return;
             }
             // A described CREATE TEMP binds in the session's temporary
             // schema too (claimed as the execution would, F531).
-            if (self.createsTemporary(source, &parsed, snap)) _ = try self.claimTempNamespace(snap);
-            var statement_copy = parsed;
+            if (self.createsTemporary(source, parsed, snap)) _ = try self.claimTempNamespace(snap);
+            var statement_copy: A.Statement = undefined;
+            copyStatement(&statement_copy, parsed);
             // Describing checks no privileges (execution does), as parse analysis.
             const expanded = try expandRelations(self, &self.workspace, source, snap, &statement_copy, CO.bootstrap_role, &self.session);
             var context = self.bindContext(expanded, .standard, snap);
             context.stored_source_start = source.len;
             context.describe_only=true;
-            if (parsed == .select) context.user_type_catalog = &self.catalog_objects;
+            if (parsed.* == .select) context.user_type_catalog = &self.catalog_objects;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &statement_copy, &bound);
             if (top.explain != null) {

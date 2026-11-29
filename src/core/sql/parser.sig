@@ -82,12 +82,22 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         pub fn parseWithOptions(source: []const u8, pool: *Ast.Pool, options: Options) Error!Ast.Statement {
+            var statement: Ast.Statement = undefined;
+            try parseInto(source, pool, options, &statement);
+            return statement;
+        }
+
+        /// parseWithOptions writing the statement into `dest`. A statement
+        /// is as large as its largest variant (CREATE TABLE's columns and
+        /// constraints), so per-statement paths parse in place instead of
+        /// copying the whole union through every return.
+        pub fn parseInto(source: []const u8, pool: *Ast.Pool, options: Options, dest: *Ast.Statement) Error!void {
             var self: Self = undefined;
             self.pool = pool;
             self.source = &.{};
             pool.syntax_kind = .none;
             initParser(source, pool, options, &self) catch |err| return self.noteSyntax(err);
-            return self.statement() catch |err| self.noteSyntax(err);
+            return self.statementInto(dest) catch |err| self.noteSyntax(err);
         }
 
         /// Records where a syntax error was found (messages lane): the
@@ -267,21 +277,30 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         pub fn parseTopWithOptions(source: []const u8, pool: *Ast.Pool, options: Options) Error!Parsed {
+            var parsed: Parsed = undefined;
+            try parseTopInto(source, pool, options, &parsed);
+            return parsed;
+        }
+
+        /// parseTopWithOptions writing into `dest` (no statement copies;
+        /// see parseInto).
+        pub fn parseTopInto(source: []const u8, pool: *Ast.Pool, options: Options, dest: *Parsed) Error!void {
             var self: Self = undefined;
             self.pool = pool;
             self.source = &.{};
             pool.syntax_kind = .none;
             initParser(source, pool, options, &self) catch |err| return self.noteSyntax(err);
-            return self.parseTopBody(options) catch |err| self.noteSyntax(err);
+            return self.parseTopBody(options, dest) catch |err| self.noteSyntax(err);
         }
 
-        fn parseTopBody(self: *Self, options: Options) Error!Parsed {
+        fn parseTopBody(self: *Self, options: Options, dest: *Parsed) Error!void {
             const pool = self.pool;
-            if (options.mode != .standard or !try self.takeRaw("explain")) return .{ .command = try self.statement() };
+            dest.explain = null;
+            if (options.mode != .standard or !try self.takeRaw("explain")) return self.statementInto(&dest.command);
             const explain = try self.explainOptions();
             if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
-            const command = try self.statement();
-            const root = switch (command) {
+            try self.statementInto(&dest.command);
+            const root = switch (dest.command) {
                 .select, .query => |index| index,
                 else => return error.UnsupportedStatement,
             };
@@ -291,7 +310,7 @@ pub fn Parser(comptime config: types.Config) type {
                 selected.distinct or selected.distinct_on_count != 0 or selected.group_count != 0 or
                 selected.grouping_sets != none or selected.rollup or selected.having != none or selected.window_defs != none))
                 return error.UnsupportedStatement;
-            return .{ .command = command, .explain = explain };
+            dest.explain = explain;
         }
 
         fn initParser(source: []const u8, pool: *Ast.Pool, options: Options, self: *Self) Error!void {
@@ -717,19 +736,24 @@ pub fn Parser(comptime config: types.Config) type {
             return out;
         }
 
-        fn statement(self: *Self) Error!Ast.Statement {
-            if (self.mode == .standard) if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| return .{ .catalog_object = object };
+        fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
+            if (self.mode == .standard) {
+                if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| { dest.* = .{ .catalog_object = object }; return; }
+            }
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
                 var replacement = try self.insertTarget();
                 if (replacement.source != .values or replacement.conflict != null or replacement.returning.count != 0 or
                     replacement.overriding != .none or replacement.alias != null) return error.UnsupportedStatement;
                 replacement.replace = true;
-                return .{ .insert = replacement };
+                dest.* = .{ .insert = replacement };
+                return;
             }
             if (try self.takeWord("CREATE")) {
-                if (self.mode == .standard) if (try self.schemaObject()) |object| return object;
-                if (self.mode == .standard and try self.takeWord("SEQUENCE")) return .{ .create_sequence = try self.createSequence() };
+                if (self.mode == .standard) {
+                    if (try self.schemaObject()) |object| { dest.* = object; return; }
+                }
+                if (self.mode == .standard and try self.takeWord("SEQUENCE")) { dest.* = .{ .create_sequence = try self.createSequence() }; return; }
                 if (self.mode == .standard and try self.takeRaw("schema")) {
                     var out: Ast.CreateSchema = .{ .if_not_exists = try self.ifNotExists() };
                     // [name] [AUTHORIZATION role_spec] (ddl-dml, wave 4).
@@ -758,9 +782,11 @@ pub fn Parser(comptime config: types.Config) type {
                         out.elements = .{ .start = start, .len = end - start };
                     }
                     try self.finish();
-                    return .{ .create_schema = out };
+                    dest.* = .{ .create_schema = out };
+                    return;
                 }
-                return .{ .create_table = try self.create() };
+                dest.* = .{ .create_table = try self.create() };
+                return;
             }
             if (try self.takeWord("DROP")) {
                 if (self.mode == .standard and (self.rawWord("index") or self.rawWord("view") or self.rawWord("materialized"))) {
@@ -775,15 +801,17 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.isSymbol(.comma)) return error.UnsupportedStatement;
                     drop.cascade = try self.dropBehavior();
                     try self.finish();
-                    if (index) return .{ .drop_index = drop };
-                    return .{ .drop_view = .{ .drop = drop, .materialized = materialized } };
+                    if (index) { dest.* = .{ .drop_index = drop }; return; }
+                    dest.* = .{ .drop_view = .{ .drop = drop, .materialized = materialized } };
+                    return;
                 }
                 if (self.mode == .standard and try self.takeRaw("schema")) {
                     var out: Ast.DropSchema = .{ .if_exists = try self.ifExists() };
                     out.name = try self.identifier();
                     if (try self.takeRaw("cascade")) out.cascade = true else _ = try self.takeRaw("restrict");
                     try self.finish();
-                    return .{ .drop_schema = out };
+                    dest.* = .{ .drop_schema = out };
+                    return;
                 }
                 const sequence_kind = self.mode == .standard and try self.takeWord("SEQUENCE");
                 if (!sequence_kind) try self.expectWord("TABLE");
@@ -797,18 +825,20 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (self.mode == .standard) drop.cascade = try self.dropBehavior();
                 try self.finish();
-                return if (sequence_kind) .{ .drop_sequence = drop } else .{ .drop_table = drop };
+                dest.* = if (sequence_kind) .{ .drop_sequence = drop } else .{ .drop_table = drop };
+                return;
             }
-            if (try self.takeWord("INSERT")) return .{ .insert = try self.insert() };
-            if (self.isWord("SELECT") or (self.mode == .standard and (self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE")))) return self.topQuery();
+            if (try self.takeWord("INSERT")) { dest.* = .{ .insert = try self.insert() }; return; }
+            if (self.isWord("SELECT") or (self.mode == .standard and (self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE")))) return self.topQueryInto(dest);
             // `(SELECT ... ORDER BY ...) UNION ...`: a parenthesized query
             // expression as the statement (F855, B11 wave 5).
-            if (self.mode == .standard and self.isSymbol(.lparen) and try self.parenthesizedQuery(false)) return self.topQuery();
-            if (try self.takeWord("UPDATE")) return .{ .update = try self.update() };
-            if (try self.takeWord("DELETE")) return .{ .delete = try self.delete() };
+            if (self.mode == .standard and self.isSymbol(.lparen) and try self.parenthesizedQuery(false)) return self.topQueryInto(dest);
+            if (try self.takeWord("UPDATE")) { dest.* = .{ .update = try self.update() }; return; }
+            if (try self.takeWord("DELETE")) { dest.* = .{ .delete = try self.delete() }; return; }
             if (self.mode == .standard and self.rawWord("copy")) {
                 try self.advance();
-                return .{ .copy = try self.copyStatement() };
+                dest.* = .{ .copy = try self.copyStatement() };
+                return;
             }
             if (self.mode == .standard and self.rawWord("refresh")) {
                 try self.advance();
@@ -820,11 +850,13 @@ pub fn Parser(comptime config: types.Config) type {
                 // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
                 // be used together" (42601).
                 if (concurrently and !with_data) return error.Syntax;
-                return .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
+                dest.* = .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
+                return;
             }
             if (self.mode == .standard and self.rawWord("merge")) {
                 try self.advance();
-                return .{ .merge = try self.merge() };
+                dest.* = .{ .merge = try self.merge() };
+                return;
             }
             if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "constraints")) {
                 try self.advance();
@@ -842,41 +874,47 @@ pub fn Parser(comptime config: types.Config) type {
                     out.deferred = true;
                 } else if (!try self.takeRaw("immediate")) return error.Syntax;
                 try self.finish();
-                return .{ .set_constraints = out };
+                dest.* = .{ .set_constraints = out };
+                return;
             }
             if (self.mode == .standard and self.rawWord("truncate")) {
                 try self.advance();
-                return .{ .truncate = try self.truncateStatement() };
+                dest.* = .{ .truncate = try self.truncateStatement() };
+                return;
             }
             if (self.mode == .standard and self.rawWord("alter")) {
                 try self.advance();
-                if (try self.takeWord("TABLE")) return .{ .alter_table = try self.alterTable() };
-                if (try self.takeRaw("view")) return .{ .alter_table = try self.alterView() };
+                if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
+                if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
                 if (try self.takeWord("SEQUENCE")) {
                     var out: Ast.AlterSequence = .{ .if_exists = try self.ifExists() };
                     out.name = try self.qualifiedName();
                     try self.sequenceOptions(&out.options, &out.owned_by);
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) return error.UnsupportedStatement;
                     try self.finish();
-                    return .{ .alter_sequence = out };
+                    dest.* = .{ .alter_sequence = out };
+                    return;
                 }
                 return error.UnsupportedStatement;
             }
             if (self.mode == .legacy_alpha) {
-                if (try self.takeWord("BEGIN")) return self.legacyControl(.{ .begin = .{} });
-                if (try self.takeWord("COMMIT")) return self.legacyControl(.commit);
-                if (try self.takeWord("ROLLBACK")) return self.legacyControl(.rollback);
+                if (try self.takeWord("BEGIN")) return self.legacyControlInto(.{ .begin = .{} }, dest);
+                if (try self.takeWord("COMMIT")) return self.legacyControlInto(.commit, dest);
+                if (try self.takeWord("ROLLBACK")) return self.legacyControlInto(.rollback, dest);
                 return error.UnsupportedStatement;
             }
             if (self.tokens.dialect == .postgres and self.rawWord("prepare") and (try self.peek()).isWord("TRANSACTION")) {
                 try self.advance();
-                return .{ .control = try self.preparedTransaction(.prepare) };
+                dest.* = .{ .control = try self.preparedTransaction(.prepare) };
+                return;
             }
-            if (self.mode == .standard) if (try self.sessionCommand()) |command| return .{ .session = command };
+            if (self.mode == .standard) {
+                if (try self.sessionCommand()) |command| { dest.* = .{ .session = command }; return; }
+            }
             // A word that starts no PostgreSQL statement is a syntax error
             // (42601), not an unsupported command (ddl-dml, wave 4).
             if (self.mode == .standard and self.tokens.dialect == .postgres and !self.statementKeyword()) return error.Syntax;
-            return .{ .control = try self.controlStatement() };
+            dest.* = .{ .control = try self.controlStatement() };
         }
 
         /// The first token can start a statement of PostgreSQL's grammar
@@ -1933,10 +1971,10 @@ pub fn Parser(comptime config: types.Config) type {
             }
         }
 
-        fn legacyControl(self: *Self, control: ast.Control) Error!Ast.Statement {
+        fn legacyControlInto(self: *Self, control: ast.Control, dest: *Ast.Statement) Error!void {
             _ = self.takeWord("TRANSACTION") catch return error.UnsupportedStatement;
             self.finish() catch return error.UnsupportedStatement;
-            return .{ .control = control };
+            dest.* = .{ .control = control };
         }
 
         /// Transaction control and session commands (the store executes them).
@@ -2528,7 +2566,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (!try self.takeWord("FOR")) return error.Syntax;
             const body = self.current.start;
             if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
-            _ = try self.topQuery();
+            var declared: Ast.Statement = undefined;
+            try self.topQueryInto(&declared);
             return .{ .declare = .{ .name = name, .scroll = scroll, .hold = hold, .binary = binary, .body = body } };
         }
 
@@ -2585,7 +2624,8 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.expectWord("AS");
             prepare.body = self.current.start;
-            const inner = try self.statement();
+            var inner: Ast.Statement = undefined;
+            try self.statementInto(&inner);
             switch (inner) {
                 .select, .query, .insert, .update, .delete, .merge => {},
                 else => return error.Syntax,
@@ -3801,23 +3841,26 @@ pub fn Parser(comptime config: types.Config) type {
         /// grouping, DISTINCT, OFFSET, subqueries, CTEs or set operations
         /// stay on the simple path (`.select`); the rest use the general
         /// query engine (`.query`).
-        fn topQuery(self: *Self) Error!Ast.Statement {
+        fn topQueryInto(self: *Self, dest: *Ast.Statement) Error!void {
             const top = try self.query();
             if (self.with_dml != none) {
                 const with = self.with_dml;
                 self.with_dml = none;
-                return self.withStatement(with);
+                return self.withStatementInto(with, dest);
             }
             try self.finish();
             const block = &self.pool.queries[top];
-            if (!self.pool.complex and block.set_op == .none) return .{ .select = top };
-            return .{ .query = top };
+            if (!self.pool.complex and block.set_op == .none) {
+                dest.* = .{ .select = top };
+                return;
+            }
+            dest.* = .{ .query = top };
         }
 
         /// The data-modifying statement after a top-level WITH list (B12
         /// wave 7): its CTEs are visible to the statement's FROM / USING
         /// items and subqueries; an INSERT ... SELECT's query takes them.
-        fn withStatement(self: *Self, with: u16) Error!Ast.Statement {
+        fn withStatementInto(self: *Self, with: u16, dest: *Ast.Statement) Error!void {
             if (try self.takeWord("INSERT")) {
                 var out = try self.insert();
                 const block = &self.pool.queries[with];
@@ -3836,17 +3879,20 @@ pub fn Parser(comptime config: types.Config) type {
                     target.cte_count += block.cte_count;
                     target.recursive = target.recursive or block.recursive;
                 } else out.with = with;
-                return .{ .insert = out };
+                dest.* = .{ .insert = out };
+                return;
             }
             if (try self.takeWord("UPDATE")) {
                 var out = try self.update();
                 out.with = with;
-                return .{ .update = out };
+                dest.* = .{ .update = out };
+                return;
             }
             if (try self.takeWord("DELETE")) {
                 var out = try self.delete();
                 out.with = with;
-                return .{ .delete = out };
+                dest.* = .{ .delete = out };
+                return;
             }
             return error.Syntax;
         }
