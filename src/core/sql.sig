@@ -17113,9 +17113,13 @@ pub fn Database(comptime config: Config) type {
 
         /// A full row-lock table (Config.row_locks) waits for another
         /// transaction holding entries to end, as a lock wait (LIM-05);
-        /// only a transaction that holds every entry itself fails (53200).
+        /// it fails (53200) only when it holds every entry itself, or holds
+        /// its fair share (RB-15) when shares are configured.
         fn rowLockRoom(self: *Self, slot: u16, table_index: usize, rowid: u64) Error!void {
             if (self.locks.rowEntryAvailable(table_index, rowid, slot)) return;
+            // With fair shares configured (RB-15), a transaction that already
+            // holds its share fails instead of waiting for the others.
+            if (L.row_reserve != 0 and self.locks.rowsHeld(slot) >= L.row_reserve) return error.LockCapacity;
             var waits: L.Set = .{};
             self.locks.rowEntryOwners(slot, &waits);
             if (!waits.any()) return error.LockCapacity;
