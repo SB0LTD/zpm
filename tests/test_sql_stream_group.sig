@@ -375,10 +375,18 @@ fn joinedGroups() !void {
     try check(star_result.rows[0].cells[0].integer==97);
     try star.execute("SELECT COUNT(DISTINCT amt) FROM facts WHERE id<0",&star_result);
     try check(star_result.rows[0].cells[0].integer==0);
-    // Non-count DISTINCT, outer joins, non-key joins and excessive groups retain bounded
+    // A LEFT JOIN through a primary key streams as the inner join does
+    // (planner lane, Exec.streamShape): one row per fact row, NULLs for a
+    // fact row without its shop.
+    try star.execute("SELECT COUNT(*) FROM facts f JOIN shops s ON s.id=f.shop",&star_result);
+    const with_shop=star_result.rows[0].cells[0].integer;
+    try star.execute("SELECT COUNT(*) FROM facts",&star_result);
+    const every_fact=star_result.rows[0].cells[0].integer;
+    try star.execute("SELECT COUNT(*),COUNT(s.id) FROM facts f LEFT JOIN shops s ON s.id=f.shop",&star_result);
+    try check(star_result.rows[0].cells[0].integer==every_fact and star_result.rows[0].cells[1].integer==with_shop);
+    // Non-count DISTINCT, non-key joins and excessive groups retain bounded
     // failure/previous-result behavior rather than silently changing semantics.
     try starRejected("SELECT SUM(DISTINCT f.amt) FROM facts f JOIN shops s ON s.id=f.shop",error.WorkspaceCapacity);
-    try starRejected("SELECT COUNT(*) FROM facts f LEFT JOIN shops s ON s.id=f.shop",error.WorkspaceCapacity);
     try starRejected("SELECT COUNT(*) FROM facts f JOIN shops s ON s.region=f.shop",error.WorkspaceCapacity);
     try starRejected("SELECT f.id,COUNT(*) FROM facts f JOIN shops s ON s.id=f.shop GROUP BY f.id ORDER BY f.id",error.WorkspaceCapacity);
     var cancel:Cancel=.{};

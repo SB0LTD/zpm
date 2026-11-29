@@ -146,7 +146,11 @@ for every outer row. The executor allows that for 16 outer rows per
 subquery and statement (`Exec.decor_rescans`), then fails the statement
 with 54000 (WorkspaceCapacity) and a message naming the workspace, instead
 of slowing down without saying so. Raise `work_rows` or index the
-correlation key. The other planner limits (four key pairs per decorrelated
+correlation key. An equi-join stage never fails for want of room for its
+hash table: when its inner rows fit the workspace neither hashed nor
+sorted by key it runs in passes over a part of them at a time (passes x
+(outer + inner) rows of work); 54000 is left for a join's output that
+does not fit, or the inner rows of one key. The other planner limits (four key pairs per decorrelated
 block, eight enclosing columns and a bounded share of the workspace per
 key memo, four statement constants) fall back to the written form and
 never fail a statement.

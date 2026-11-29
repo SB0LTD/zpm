@@ -69,7 +69,7 @@ pub fn Exec(comptime config: types.Config) type {
         const Cache = struct {
             valid: bool = false,
             rows: List = .{},
-            hash: enum(u8) { none, built, unusable } = .none,
+            hash: enum(u8) { none, built, sorted, unusable } = .none,
             table: JH.Table = .{},
             has_null: bool = false,
             memo: enum(u8) { none, built, unusable } = .none,
@@ -192,6 +192,18 @@ pub fn Exec(comptime config: types.Config) type {
             decor_rescans: usize = 0,
             /// First joins driven from the second item (planner lane).
             reverse_joins: usize = 0,
+            /// Joined rows grouped by hashed key instead of a sort, and
+            /// grouped joins folded while their second table was read
+            /// (planner lane).
+            hash_groups: usize = 0,
+            fold_groups: usize = 0,
+            /// Equi-join stages run in passes over a part of their inner
+            /// rows, and the passes (two rounds of the classes each), and
+            /// IN lists searched sorted because their hash table did not
+            /// fit (planner lane).
+            partition_joins: usize = 0,
+            partition_passes: usize = 0,
+            sorted_in_lists: usize = 0,
             /// Correlated blocks answered from their key memo, and their
             /// runs with a memo open.
             keyed_hits: usize = 0,
@@ -1624,19 +1636,29 @@ pub fn Exec(comptime config: types.Config) type {
                     if (!probing and stage != 0 and current.count >= 2 and @as(u64, current.count) * rows.count >= JH.min_pairs) hashed: {
                         const keys = self.hashJoinKeys(p, source, stage) orelse break :hashed;
                         const before_build = self.mark();
-                        var build = (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) orelse break :hashed;
                         const visit: JoinVisit = .{ .p = p, .source = source, .rows = rows, .stage = stage, .last = last, .early = early, .tracks = tracks, .matched = matched, .current = current, .index = 0 };
-                        if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
-                            current = joined;
+                        if (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) |built| {
+                            const build = built;
+                            if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
+                                current = joined;
+                                continue;
+                            } else |err| {
+                                // The build's references can leave too
+                                // little room for the stage's output:
+                                // release them and join again, when nothing
+                                // in the statement can observe a rerun.
+                                if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                                self.release(before_build);
+                                if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
+                            }
+                        }
+                        // The inner rows fit neither hashed nor sorted, or
+                        // not beside the output: the stage runs in passes
+                        // over a part of them at a time (planner lane),
+                        // unless a second evaluation could be observed.
+                        if (self.repeatable()) {
+                            current = try self.partitionedStage(keys, visit, &ctx, &tuple_rows);
                             continue;
-                        } else |err| {
-                            // The build's references can leave too little
-                            // room for the output the nested loop would
-                            // still fit: release them and join again, when
-                            // nothing in the statement can observe a rerun.
-                            if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
-                            self.release(before_build);
-                            if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
                         }
                     }
                     var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(stage + 1) };
@@ -1697,6 +1719,167 @@ pub fn Exec(comptime config: types.Config) type {
                     current = next;
                 }
                 return current;
+            }
+
+            // ---- an equi-join in passes (planner lane) --------------------
+
+            /// The class of a key hash among `parts`: from bits the hash
+            /// table's buckets do not use.
+            fn partOf(code: u64, parts: usize) usize {
+                return @intCast((((code ^ (code >> 29)) *% 0x9e3779b97f4a7c15) >> 40) % parts);
+            }
+
+            fn workspaceShort(self: *Query, comptime what: []const u8) Error {
+                if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message(what ++ " does not fit the query workspace ({d} cells, {d} references; work_rows)", .{ self.work.cells.len, self.work.refs.len });
+                return error.WorkspaceCapacity;
+            }
+
+            /// An equi-join stage whose inner rows fit the workspace
+            /// neither hashed nor sorted by key, or not beside the stage's
+            /// output. It ran as a nested loop: every pair of rows, the
+            /// product of its inputs. Here it runs in passes. The inner
+            /// rows are split into `parts` classes by key hash; a pass
+            /// hashes one class, as many rows as fit, and probes it with
+            /// the outer tuples whose key falls in the same class. Equal
+            /// keys share a class, so every pair the join has is met in
+            /// exactly one pass: the work is parts x (outer + inner) and
+            /// the memory one class.
+            ///
+            /// The stage's output keeps the nested loop's order: outer
+            /// tuples in their order, each with its matches in the inner
+            /// rows' scan order (later stages, an ORDER BY's ties and a
+            /// LIMIT see that order). All the matches of an outer tuple
+            /// come from one pass, so a first round counts them per outer
+            /// tuple, the counts become positions, and a second round
+            /// writes each outer tuple's rows where they belong. ON and
+            /// the WHERE conjuncts are evaluated once per round, which the
+            /// caller has checked nothing can observe.
+            ///
+            /// Only what cannot be held at all fails, with 54000 naming
+            /// the workspace: the output itself, or the inner rows of one
+            /// key (a class is halved until it fits, down to one key).
+            noinline fn partitionedStage(self: *Query, keys: JH.Keys, base: JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows) Error!Tuples {
+                const m: usize = base.current.count;
+                const n: usize = base.rows.count;
+                const width: u32 = @intCast(base.stage + 1);
+                const counts = self.refs(m) catch |err| return if (err == error.WorkspaceCapacity) self.workspaceShort("a join's row counts") else err;
+                var parts: usize = 2;
+                self.work.stream_stats.partition_joins += 1;
+                // Round one: how many rows each outer tuple yields.
+                const first = self.mark();
+                while (true) {
+                    if (self.partitionRound(keys, base, ctx, tuple_rows, counts, null, parts)) |_| break else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        if (parts > 2 * n) return self.workspaceShort("a join's inner rows of one key");
+                        parts *= 2;
+                        self.release(first);
+                    }
+                }
+                self.release(first);
+                var total: usize = 0;
+                for (self.work.refs[counts..][0..m]) |*count| {
+                    const rows = count.*;
+                    count.* = @intCast(total);
+                    total += rows;
+                }
+                // Round two: each outer tuple's rows at their position.
+                const at = self.refs(total * width) catch |err| return if (err == error.WorkspaceCapacity) self.workspaceShort("a join's result") else err;
+                const second = self.mark();
+                while (true) {
+                    if (self.partitionRound(keys, base, ctx, tuple_rows, counts, at, parts)) |_| break else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        if (parts > 2 * n) return self.workspaceShort("a join's result and the inner rows of one key");
+                        parts *= 2;
+                        self.release(second);
+                    }
+                }
+                self.release(second);
+                var out: Tuples = .{ .start = at, .count = @intCast(total), .width = width };
+                // RIGHT and FULL joins: the inner rows no pass matched.
+                if (base.tracks) for (self.handles(base.rows), 0..) |handle, position| {
+                    if (self.work.refs[base.matched + position] != 0) continue;
+                    for (0..base.stage) |slot| ctx.tuple[slot] = null;
+                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, &tuple_rows[base.stage]);
+                    if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early)) try self.emit(&out, base.current, null, handle);
+                };
+                return out;
+            }
+
+            /// One round of passes: for every class, its inner rows hashed
+            /// and probed by the outer tuples of the class. `place` null:
+            /// the rows of outer tuple i are counted into counts[i];
+            /// otherwise they are written at place + counts[i] tuples.
+            noinline fn partitionRound(self: *Query, keys: JH.Keys, base: JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, counts: u32, place: ?u32, parts: usize) Error!void {
+                const p = base.p;
+                const stage = base.stage;
+                const width: usize = stage + 1;
+                const outer_join = base.source.join == .left or base.source.join == .full;
+                const top = self.mark();
+                for (0..parts) |class| {
+                    self.release(top);
+                    self.work.stream_stats.partition_passes += 1;
+                    // The class's inner rows, in scan order; for RIGHT and
+                    // FULL joins also where each stands among all of them.
+                    var part: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (self.handles(base.rows)) |handle| {
+                        try self.session.checkpoint();
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
+                        if (partOf(code, parts) == class) try self.push(&part, handle);
+                    }
+                    const count: usize = part.count;
+                    var visit = base;
+                    visit.rows = part;
+                    var positions: u32 = 0;
+                    if (base.tracks) {
+                        positions = try self.refs(count);
+                        visit.matched = try self.refs(count);
+                        @memset(self.work.refs[visit.matched..][0..count], 0);
+                        var found: usize = 0;
+                        for (self.handles(base.rows), 0..) |handle, position| {
+                            ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                            const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
+                            if (partOf(code, parts) != class) continue;
+                            self.work.refs[positions + found] = @intCast(position);
+                            found += 1;
+                        }
+                    }
+                    const table_at = try self.refs(JH.Table.refsNeeded(count));
+                    const build: JoinBuild = .{ .keys = keys, .table = JH.Table.init(self.work.refs[0..], table_at, count), .count = part.count };
+                    var position = count;
+                    while (position != 0) {
+                        position -= 1;
+                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], &tuple_rows[stage]);
+                        if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                            build.table.insert(self.work.refs[0..], @intCast(position), code);
+                        } else build.table.skip(self.work.refs[0..], @intCast(position));
+                    }
+                    const scratch = self.mark();
+                    for (0..base.current.count) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, ctx, tuple_rows, base.current, index);
+                        // An outer tuple without a key matches nothing; it
+                        // is handled with the first class.
+                        const code = try keyCode(ctx, keys.probe[0..keys.count]);
+                        if ((if (code) |hash| partOf(hash, parts) else 0) != class) continue;
+                        visit.index = index;
+                        var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(width) };
+                        const any = try self.joinCandidates(&build, &visit, ctx, tuple_rows, &next);
+                        if (!any and outer_join) {
+                            ctx.tuple[stage] = null;
+                            if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, index, absent);
+                        }
+                        if (place) |at| {
+                            const to = at + self.work.refs[counts + index] * width;
+                            @memcpy(self.work.refs[to..][0 .. next.count * width], self.work.refs[next.start..][0 .. next.count * width]);
+                        } else self.work.refs[counts + index] = next.count;
+                        self.release(scratch);
+                    }
+                    if (base.tracks) for (0..count) |local| {
+                        if (self.work.refs[visit.matched + local] != 0) self.work.refs[base.matched + self.work.refs[positions + local]] = 1;
+                    };
+                }
+                self.release(top);
             }
 
             // ---- the driving side of the first join (planner lane) -------
@@ -1798,6 +1981,250 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.refs[start + index * 2 + 1] = self.work.refs[pair + 2];
                 }
                 return .{ .start = start, .count = count, .width = 2 };
+            }
+
+            // ---- grouping joined rows by hash (planner lane) --------------
+
+            /// Group records of a grouped block, found by hashed key (the
+            /// record streamGroup keeps: the keys, the aggregate results,
+            /// then the aggregate states). Their number follows the groups,
+            /// not the rows grouped.
+            const Groups = struct {
+                buckets: u32,
+                tickets: u32,
+                slots: usize,
+                capacity: usize,
+                record_cells: usize,
+                count: usize = 0,
+            };
+
+            /// Room for the groups of at most `rows` input rows.
+            fn groupsOpen(self: *Query, p: *const B.Plan, rows: usize) Error!Groups {
+                const record_cells = p.key_count + p.agg_count + accumulatorCells(p.agg_count);
+                const cell_budget = self.work.cell_high - self.work.cell_low;
+                const ref_budget = self.work.ref_high - self.work.ref_low;
+                // A group's projection takes p.width cells more; the
+                // references cover the buckets, the tickets, their sort and
+                // the output list.
+                const capacity = @min(@max(rows, 1), @min(cell_budget / (record_cells + p.width), ref_budget / 8));
+                if (capacity == 0) return error.WorkspaceCapacity;
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const buckets = try self.refs(slots);
+                @memset(self.work.refs[buckets..][0..slots], absent);
+                const tickets = try self.refs(capacity);
+                return .{ .buckets = buckets, .tickets = tickets, .slots = slots, .capacity = capacity, .record_cells = record_cells };
+            }
+
+            /// Adds the row in `ctx` to its group: the record of its key
+            /// values, created with empty aggregate states on first sight.
+            fn groupAdd(self: *Query, p: *const B.Plan, ctx: *E.Context, groups: *Groups) Error!void {
+                var computed: [config.columns]V.Cell = undefined;
+                var keys: [config.columns]*const V.Cell = undefined;
+                var code: usize = 2166136261;
+                for (p.keys[0..p.key_count], 0..) |key, column| {
+                    keys[column] = try E.evalRef(ctx, key, &computed[column]);
+                    // V.hash rejects NULL; NULL keys are one group.
+                    const hash: usize = if (keys[column].* == .null_value) 0x9e3779b9 else V.hash(keys[column]);
+                    code = (code ^ hash) *% 16777619;
+                }
+                const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                var bucket = code & (groups.slots - 1);
+                var at: u32 = undefined;
+                while (true) {
+                    try self.session.checkpoint();
+                    const found = self.work.refs[groups.buckets + bucket];
+                    if (found == absent) {
+                        if (groups.count == groups.capacity) return error.WorkspaceCapacity;
+                        at = try self.cells(groups.record_cells);
+                        for (keys[0..p.key_count], 0..) |key, column| self.work.cells[at + column] = key.*;
+                        for (self.accumulators(at + states_at, p.agg_count)) |*state| state.* = .{};
+                        self.work.refs[groups.tickets + groups.count] = at;
+                        self.work.refs[groups.buckets + bucket] = at;
+                        groups.count += 1;
+                        break;
+                    }
+                    var equal = true;
+                    for (keys[0..p.key_count], 0..) |key, column| {
+                        if (V.compare(key, &self.work.cells[found + column]) != 0) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if (equal) {
+                        at = found;
+                        break;
+                    }
+                    bucket = (bucket + 1) & (groups.slots - 1);
+                }
+                try self.addAggregates(p, ctx, self.accumulators(at + states_at, p.agg_count));
+            }
+
+            /// The groups' rows in key order, the order the sorted grouping
+            /// operator yields them, HAVING applied.
+            fn groupsRows(self: *Query, p: *const B.Plan, groups: *const Groups, outer: ?*const E.Context) Error!List {
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                if (groups.count == 0) return out;
+                const scratch = try self.refs(groups.count);
+                const tickets = self.work.refs[groups.tickets..][0..groups.count];
+                const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
+                const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                for (tickets) |at| try self.projectGroup(p, at, self.accumulators(at + states_at, p.agg_count), outer, &out);
+                self.work.stream_stats.groups += groups.count;
+                return out;
+            }
+
+            /// Whether grouped block `p` can keep one record per group
+            /// while its rows pass once (the conditions streamGroup has):
+            /// GROUP BY keys, aggregates with a fixed-size state and no
+            /// DISTINCT, nothing a second evaluation could change, and no
+            /// LIMIT that stops the sorted operator after its first groups.
+            fn hashGroupable(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or p.key_count == 0 or !self.repeatable() or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
+                if (p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
+                return true;
+            }
+
+            /// Groups joined tuples. The sorted operator (group) evaluates
+            /// every tuple's keys into the workspace and sorts the tuples:
+            /// n keys held and n log n comparisons. A block that qualifies
+            /// keeps a record per group instead and reads each tuple once,
+            /// in the same order, so every aggregate sees its inputs as the
+            /// sorted operator hands them over (it sorts stably). When the
+            /// records do not fit, the sorted operator runs.
+            fn groupTuples(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                if (tuples.count >= 2 and !self.work.written_only and self.hashGroupable(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    if (self.hashGroup(p, tuples, outer)) |rows| return rows else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        self.release(at);
+                        self.work.stream_stats = stats;
+                    }
+                }
+                return self.group(p, tuples, outer);
+            }
+
+            noinline fn hashGroup(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                var groups = try self.groupsOpen(p, tuples.count);
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    try self.groupAdd(p, &ctx, &groups);
+                }
+                self.work.stream_stats.hash_groups += 1;
+                return self.groupsRows(p, &groups, outer);
+            }
+
+            /// Types whose equal values are the same value: a group's key,
+            /// a minimum or a maximum of such a type does not depend on
+            /// which of its rows came first. (A numeric keeps its scale, a
+            /// float its zero's sign, a bpchar its trailing blanks.)
+            fn identical(ty: ast.Type) bool {
+                return switch (ty) {
+                    .int2, .int4, .int8, .boolean, .text, .name, .varchar, .oid, .date, .timestamp, .timestamptz, .time, .uuid, .bytea => true,
+                    else => false,
+                };
+            }
+
+            /// Whether the join of grouped block `p` may be folded from its
+            /// second table (foldGroup): two base tables joined on the
+            /// first one's primary key (binder Source.fold), neither read
+            /// through a key or an index, keys of types whose equal values
+            /// are the same value, and aggregates whose result does not
+            /// depend on the order of their inputs: counts, integer and
+            /// numeric sums and averages, extremes of such types, boolean
+            /// and bitwise folds. (A float sum rounds by order.)
+            fn foldCandidate(self: *const Query, p: *const B.Plan) bool {
+                if (self.work.written_only or p.source_count != 2 or p.general_join or p.correlated or !self.hashGroupable(p)) return false;
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                if (first.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
+                const kept = &self.tables[first.table orelse return false];
+                const read = &self.tables[second.table orelse return false];
+                if (indexedSource(kept, first) or indexedSource(read, second)) return false;
+                for (p.keys[0..p.key_count]) |key| if (!identical(self.pool.nodes[key].ty)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count, .count_star, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => {},
+                        .sum, .avg => if (!value_module.integral(agg.arg_ty) and agg.arg_ty != .numeric) return false,
+                        .min, .max => if (!identical(agg.arg_ty)) return false,
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
+            /// A grouped join of two tables on the first one's primary
+            /// key, `first.pk = f(second)`, folded while the second table
+            /// is read. The join's rows are the pairs that pass ON, and for
+            /// a LEFT JOIN each first-table row without a pair, NULL
+            /// extended. The key is unique, so a second-table row pairs
+            /// with at most the one first-table row its key names: reading
+            /// the second table once and probing the primary key meets
+            /// every pair exactly once, and the first-table rows no pair
+            /// marked are the NULL-extended ones. Each row that passes
+            /// WHERE goes straight into its group. Nothing the size of the
+            /// join is kept: a bit per first-table row slot and a record
+            /// per group. The rows reach their groups in another order
+            /// than the written join's, which the aggregates admitted
+            /// (foldCandidate) cannot tell.
+            noinline fn foldGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                const kept = &self.tables[first.table.?];
+                const read = &self.tables[second.table.?];
+                const left = second.join == .left;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                var groups = try self.groupsOpen(p, @as(usize, read.row_high) + kept.row_high);
+                const words: usize = if (left) (@as(usize, kept.row_high) + 31) / 32 else 0;
+                const matched = try self.refs(words);
+                @memset(self.work.refs[matched..][0..words], 0);
+                var scan = S.PhysicalScan.init(read, false);
+                while (scan.next(read, read.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(read, slot, self.snap) orelse continue;
+                        ctx.tuple[0] = null;
+                        ctx.tuple[1] = self.rowOf(second, version, &tuple_rows[1]);
+                        ctx.row = null;
+                        const key = try E.eval(&ctx, first.fold);
+                        if (key == .null_value) continue;
+                        self.work.stream_stats.dimension_probes += 1;
+                        const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
+                        ctx.tuple[0] = S.borrowVersionRow(kept, pair, &tuple_rows[0]);
+                        if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
+                        if (left) {
+                            const kept_slot = kept.versions[pair].rowSlot();
+                            self.work.refs[matched + kept_slot / 32] |= @as(u32, 1) << @intCast(kept_slot % 32);
+                        }
+                        if (!try keep(&ctx, p.where, null)) continue;
+                        try self.groupAdd(p, &ctx, &groups);
+                    }
+                }
+                if (left) {
+                    ctx.tuple[1] = null;
+                    var rest = S.PhysicalScan.init(kept, false);
+                    while (rest.next(kept, kept.row_high)) |range| {
+                        for (range.start..range.end) |slot| {
+                            try self.session.checkpoint();
+                            if (self.work.refs[matched + slot / 32] & (@as(u32, 1) << @intCast(slot % 32)) != 0) continue;
+                            const version = S.visibleAt(kept, slot, self.snap) orelse continue;
+                            ctx.tuple[0] = S.borrowVersionRow(kept, version, &tuple_rows[0]);
+                            if (!try keep(&ctx, p.where, null)) continue;
+                            try self.groupAdd(p, &ctx, &groups);
+                        }
+                    }
+                }
+                self.work.stream_stats.fold_groups += 1;
+                return self.finish(p, try self.groupsRows(p, &groups, outer));
             }
 
             // ---- hash joins and subquery memos (PERF-01/02) --------------
@@ -2453,14 +2880,71 @@ pub fn Exec(comptime config: types.Config) type {
             /// True on a match, false on none; null when the table cannot
             /// be used (small list, unhashable value or no room): the linear
             /// scan then decides, with identical results.
+            /// Heap sort of cell handles by V.compare (NULLs first), in
+            /// place: no reference beyond the handles themselves.
+            fn sortCells(self: *Query, items: []u32) Error!void {
+                const values = self.work.cells;
+                var end = items.len;
+                var start = end / 2;
+                while (end > 1) {
+                    if (start > 0) {
+                        start -= 1;
+                    } else {
+                        end -= 1;
+                        const swap = items[0];
+                        items[0] = items[end];
+                        items[end] = swap;
+                    }
+                    var parent = start;
+                    while (parent * 2 + 1 < end) {
+                        try self.session.checkpoint();
+                        var child = parent * 2 + 1;
+                        if (child + 1 < end and V.compare(&values[items[child]], &values[items[child + 1]]) < 0) child += 1;
+                        if (V.compare(&values[items[parent]], &values[items[child]]) >= 0) break;
+                        const swap = items[parent];
+                        items[parent] = items[child];
+                        items[child] = swap;
+                        parent = child;
+                    }
+                }
+            }
+
+            /// `value` among the sorted list of `cache`.
+            fn sortedMembership(self: *Query, cache: *const Cache, value: *const V.Cell) Error!bool {
+                const items = self.work.refs[cache.rows.start..][0..cache.rows.count];
+                var low: usize = 0;
+                var high: usize = items.len;
+                while (low < high) {
+                    try self.session.checkpoint();
+                    const middle = low + (high - low) / 2;
+                    if (V.compare(&self.work.cells[items[middle]], value) < 0) low = middle + 1 else high = middle;
+                }
+                while (low < items.len and V.compare(&self.work.cells[items[low]], value) == 0) : (low += 1) {
+                    if (E.compareOp(.eq, value, &self.work.cells[items[low]]) == true) return true;
+                }
+                return false;
+            }
+
             fn hashedMembership(self: *Query, cache: *Cache, value: *const V.Cell) Error!?bool {
                 if (cache.hash == .unusable or !JHP.hashableTag(value.*)) return null;
+                if (cache.hash == .sorted) return try self.sortedMembership(cache, value);
                 const slots = self.work.refs[0..];
                 if (cache.hash == .none) {
                     cache.hash = .unusable;
                     const n: usize = cache.rows.count;
                     const work = self.work;
-                    if (n < 8 or work.ref_high - work.ref_low < JH.Table.refsNeeded(n)) return null;
+                    if (n < 8) return null;
+                    if (work.ref_high - work.ref_low < JH.Table.refsNeeded(n)) {
+                        // No room for the table: the list's handles are
+                        // sorted by value where they are (planner lane)
+                        // and searched, instead of read whole per value.
+                        // Membership does not depend on their order.
+                        try self.sortCells(slots[cache.rows.start..][0..n]);
+                        cache.has_null = work.cells[slots[cache.rows.start]] == .null_value;
+                        cache.hash = .sorted;
+                        self.work.stream_stats.sorted_in_lists += 1;
+                        return try self.sortedMembership(cache, value);
+                    }
                     work.ref_high -= JH.Table.refsNeeded(n);
                     const hashed = JH.Table.init(slots, work.ref_high, n);
                     var has_null = false;
@@ -2918,12 +3402,20 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn streamEligible(p: *const B.Plan) bool {
+                return streamShape(p, false);
+            }
+
+            /// `left`: a LEFT JOIN through a unique key qualifies too. It
+            /// also yields one row per fact row, the matching one or
+            /// NULLs, and streams row by row (planner lane); the operators
+            /// that read a join as an inner one keep to streamEligible.
+            fn streamShape(p: *const B.Plan, left: bool) bool {
                 if (!p.grouped or p.source_count == 0 or p.sources[0].table == null) return false;
                 // Each later input contributes at most one visible row through
                 // its unique primary key. Other join shapes retain the general
                 // operator; no fanout-sized state is hidden in this path.
                 for(p.sources[1..p.source_count]) |source| {
-                    if(source.join!=.inner or source.table==null or source.probe==none) return false;
+                    if((source.join!=.inner and !(left and source.join==.left)) or source.table==null or source.probe==none) return false;
                 }
                 // Integral COUNT(DISTINCT) may use exact caller-backed bitmap
                 // states. Other types/aggregates keep the general operator.
@@ -2934,6 +3426,13 @@ pub fn Exec(comptime config: types.Config) type {
                     if (p.key_count != 0 or (p.limit == 0 and p.offset == 0)) return false;
                 }
                 return true;
+            }
+
+            /// Whether a streamed block joins a later item with LEFT JOIN
+            /// (streamShape).
+            fn outerStream(p: *const B.Plan) bool {
+                for (p.sources[1..p.source_count]) |source| if (source.join == .left) return true;
+                return false;
             }
 
             /// A bound column input can be borrowed for this synchronous step;
@@ -4011,12 +4510,19 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();
                         var key_value:V.Cell=undefined;
                         const key=try E.evalRef(ctx,source.probe,&key_value);
-                        if(key.*==.null_value) continue :scan;
+                        // A LEFT JOIN keeps the row, NULL-extended, when
+                        // its key is NULL, names no row or fails ON.
+                        const outer_join=source.join==.left;
+                        ctx.tuple[stage]=null;
+                        if(key.*==.null_value) {if(outer_join) continue;continue :scan;}
                         const dimension=&self.tables[source.table.?];
                         self.work.stream_stats.dimension_probes+=1;
-                        const visible=S.lookupVersionAt(dimension,key,self.snap) orelse continue :scan;
+                        const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {if(outer_join) continue;continue :scan;};
                         ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&cursor.version_rows[stage]);
-                        if(source.on!=none and (try E.truth(ctx,source.on))!=true) continue :scan;
+                        if(source.on!=none and (try E.truth(ctx,source.on))!=true) {
+                            if(!outer_join) continue :scan;
+                            ctx.tuple[stage]=null;continue;
+                        }
                         if(stage+1<p.source_count and early and !try self.earlyKeep(ctx,p.where,stage,require_infallible)) continue :scan;
                     }
                     if(try keep(ctx,p.where,null)) return true;
@@ -7259,7 +7765,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const table = &self.tables[p.sources[0].table.?];
                 const compact_scan = S.hasCompactScan(table);
-                if (compact_scan) {
+                const outer_stream = outerStream(p);
+                if (compact_scan and !outer_stream) {
                     if(comptime config.dimension_distinct_groups and S.compact_enabled) {
                         const at=self.mark();const stats=self.work.stream_stats;
                         if(self.dimensionDistinctGroup(p,outer,table)) |result| {if(result) |rows| return rows;} else |err| {
@@ -7292,7 +7799,8 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
                 }
-                const early=p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
+                // WHERE is judged on the complete row of an outer join.
+                const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 var cursor:StreamCursor=.{};
                 self.prepareStreamCursor(p,&cursor,early);
                 if (p.key_count == 0) {
@@ -8939,7 +9447,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = self.mark();
                     if (try self.reverseStart(p, outer)) |start| {
                         const tuples = try self.joinFrom(p, outer, start);
-                        const rows = if (p.grouped) try self.group(p, tuples, outer) else try self.project(p, tuples, outer);
+                        const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                         return self.finish(p, rows);
                     }
                     self.release(at);
@@ -8952,6 +9460,23 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);self.work.stream_stats=stats;
                     }
                 };
+                // A grouped join on the first table's primary key folds its
+                // rows into their groups while the second table is read
+                // (planner lane). It decides no error: the written join
+                // runs when it fails or its groups do not fit.
+                if (self.foldCandidate(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    const reads = self.work.read_stats;
+                    if (self.foldGroup(p, outer)) |rows| return rows else |err| switch (err) {
+                        error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                        else => {
+                            self.release(at);
+                            self.work.stream_stats = stats;
+                            self.work.read_stats = reads;
+                        },
+                    }
+                }
                 // An indexed FROM item reads its rows through join(). A
                 // streamable aggregate whose index rows overflow the
                 // workspace streams over a scan instead (B11 wave 5). Over a
@@ -8959,7 +9484,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // than an index range materializes its rows, only an
                 // equality lookup takes the index first.
                 const indexed = p.source_count == 1 and p.sources[0].table != null and indexedSource(&self.tables[p.sources[0].table.?], &p.sources[0]);
-                const streamable = streamEligible(p) and self.repeatable() and !self.collectingPlan(p);
+                const streamable = streamShape(p, !self.work.written_only) and self.repeatable() and !self.collectingPlan(p);
                 const lookup = indexed and ((p.sources[0].index.eq_count != 0 and !p.sources[0].index.ranged and p.sources[0].index.list == none) or p.sources[0].index.primary_list != none);
                 if (indexed and streamable and (lookup or !S.hasCompactScan(&self.tables[p.sources[0].table.?]))) {
                     const at = self.mark();
@@ -9185,7 +9710,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn joinedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const tuples = try self.join(p, outer);
-                const rows = if (p.grouped) try self.group(p, tuples, outer) else try self.project(p, tuples, outer);
+                const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                 return self.finish(p, rows);
             }
 

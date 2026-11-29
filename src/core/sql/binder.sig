@@ -866,6 +866,12 @@ pub fn Binder(comptime config: types.Config) type {
             /// lane), or none. The executor may then drive the first join
             /// from the second item when that table is much the smaller.
             reverse: u16 = none,
+            /// On the first item of a block of two items: the same
+            /// expression, also when the second item is LEFT JOINed and
+            /// the conjunct stands in its ON (reverseProbe, planner lane).
+            /// A grouped block may then fold its join's rows into their
+            /// groups while it reads the second table (Exec.foldGroup).
+            fold: u16 = none,
             /// A column of an earlier item equal to the first key element of
             /// ordered index `probe_index` of this table (B11 wave 5; only
             /// without a primary-key `probe`): the nested loop walks the
@@ -7841,19 +7847,22 @@ pub fn Binder(comptime config: types.Config) type {
         /// WHERE conjunct can fail (the pairs the two directions judge are
         /// then the same pairs, and none raises an error the other would
         /// not). The executor decides by the tables' sizes (Exec.join).
-        fn reverseProbe(context: *const Context, p: *const Plan) u16 {
+        fn reverseProbe(context: *const Context, p: *const Plan, left: bool) u16 {
             if (p.general_join or p.source_count < 2) return none;
+            // `left`: the block's one join is a LEFT JOIN, whose pairs
+            // its ON alone decides.
+            if (left and (p.source_count != 2 or p.sources[1].join != .left)) return none;
             const first = &p.sources[0];
             const table = first.table orelse return none;
             const entry = &context.tables[table];
             const primary = entry.primary_column orelse return none;
             if (first.sample_method != 0 or first.lateral or p.sources[1].table == null or p.sources[1].sample_method != 0) return none;
             for (p.sources[1..p.source_count]) |*source| {
-                if (source.join != .inner and source.join != .cross) return none;
+                if (!left and source.join != .inner and source.join != .cross) return none;
                 if (source.lateral or !JHP.infallible(context.pool, source.on, 0)) return none;
             }
             if (!JHP.infallible(context.pool, p.where, 0)) return none;
-            for ([_]u16{ p.sources[1].on, p.where }) |root| {
+            for ([_]u16{ p.sources[1].on, if (left) none else p.where }) |root| {
                 if (root == none) continue;
                 var terms: [index_conjuncts]u16 = undefined;
                 const count = conjunctsOf(context, root, &terms) orelse continue;
@@ -14390,7 +14399,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (source.sample_method != 0 or source.lateral) continue;
                 if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
             };
-            p.sources[0].reverse = reverseProbe(context, p);
+            p.sources[0].reverse = reverseProbe(context, p, false);
+            p.sources[0].fold = if (p.source_count != 2) none else if (p.sources[0].reverse != none) p.sources[0].reverse else reverseProbe(context, p, true);
             for (q.group[0..q.group_count]) |expr_id| {
                 p.keys[p.key_count] = try groupKey(context, &scope, q, expr_id);
                 try keyCollation(context, p.keys[p.key_count], false);
