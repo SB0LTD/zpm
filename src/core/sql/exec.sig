@@ -5821,6 +5821,7 @@ pub fn Exec(comptime config: types.Config) type {
             };
             const DimensionScan = struct {
                 mapping: u32,
+                key_span: usize = 0,
                 join_low: i64,
                 fact_low: i64,
                 fact_span: usize,
@@ -5904,12 +5905,116 @@ pub fn Exec(comptime config: types.Config) type {
                     region_cells: usize,
                     shadow_from: usize = 0,
                     stats: [max_scan_lanes]RecordLaneStats = @splat(.{}),
+                    /// Compact fold (dense, NULL-free, join and fact keys of 1 or 2
+                    /// bytes, at most two SUMs): each lane adds into arrays indexed
+                    /// by group = record ordinal x buckets + fact value -- rows,
+                    /// then one total array per SUM, the oracle loop's layout --
+                    /// added into the records once after the scan. 0 cells: off.
+                    compact_cells: usize = 0,
+                    compact_from: usize = 0,
+                    groups: usize = 0,
+                    compact_sums: [2]usize = undefined,
+                    compact_sum_count: usize = 0,
+                    /// Join index -> record ordinal x buckets, or `absent`.
+                    group_of: [*]const u32 = undefined,
+                    const Total = @FieldType(Aggregate, "total");
                     fn delta(scan: *const Scan, index: usize) usize {
                         return recordDelta(scan.region_from, scan.region_cells, scan.shadow_from, index);
                     }
                     fn begin(scan: *Scan, index: usize) void {
+                        if (scan.compact_cells != 0) {
+                            @memset(scan.compactBase(index)[0 .. scan.compact_cells * @sizeOf(V.Cell)], 0);
+                            return;
+                        }
                         const bytes: [*]u8 = @ptrCast(&scan.cells[scan.region_from + scan.delta(index)]);
                         @memset(bytes[0 .. scan.region_cells * @sizeOf(V.Cell)], 0);
+                    }
+                    fn compactBase(scan: *const Scan, index: usize) [*]u8 {
+                        return @ptrCast(&scan.cells[scan.compact_from + index * scan.compact_cells]);
+                    }
+                    fn compactTotalsAt(groups: usize) usize {
+                        return (groups * @sizeOf(i64) + 15) / 16 * 16;
+                    }
+                    fn compactBytes(groups: usize) usize {
+                        return compactTotalsAt(groups) + 2 * groups * @sizeOf(Total);
+                    }
+                    fn compactTyped(scan: *Scan, index: usize, start: usize, end: usize, comptime J: type, comptime F: type, comptime n: usize) bool {
+                        const block_rows = 1024;
+                        const base = scan.compactBase(index);
+                        const groups = scan.groups;
+                        const rows: [*]i64 = @ptrCast(@alignCast(base));
+                        var totals: [n][*]Total = undefined;
+                        inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(groups) + k * groups * @sizeOf(Total)));
+                        const joins: [*]const J = @ptrCast(@alignCast(scan.join.bytes));
+                        const join_shift: u32 = @truncate(@as(u64, @bitCast(scan.join.base)) -% scan.join_low);
+                        const facts: [*]const F = @ptrCast(@alignCast(scan.fact.bytes));
+                        const fact_shift: u32 = @truncate(@as(u64, @bitCast(scan.fact.base)) -% scan.fact_low);
+                        const group_of = scan.group_of;
+                        const days = scan.days;
+                        var values: [n][block_rows]i64 = undefined;
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count: usize = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            lane_stats.bytes += count * (@sizeOf(J) + @sizeOf(F));
+                            var columns: [n][]const i64 = undefined;
+                            inline for (0..n) |k| {
+                                const column = scan.columns[scan.compact_sums[k]];
+                                columns[k] = column.block(block, values[k][0..count]);
+                                lane_stats.bytes += count * column.width;
+                            }
+                            var kept: usize = 0;
+                            for (joins[block..][0..count], facts[block..][0..count], 0..) |join_stored, fact_stored, position| {
+                                const first: usize = group_of[@as(u32, join_stored) +% join_shift];
+                                if (first == absent) continue;
+                                const fact_offset: u32 = @as(u32, fact_stored) +% fact_shift;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = days[fact_offset];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_offset;
+                                const slot = first + value;
+                                rows[slot] += 1;
+                                inline for (0..n) |k| totals[k][slot] += columns[k][position];
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                        }
+                        return true;
+                    }
+                    fn compactRange(scan: *Scan, index: usize, start: usize, end: usize) bool {
+                        switch (scan.join.width) {
+                            inline 1, 2 => |join_width| switch (scan.fact.width) {
+                                inline 1, 2 => |fact_width| switch (scan.compact_sum_count) {
+                                    inline 0, 1, 2 => |n| return scan.compactTyped(index, start, end, WidthType(join_width), WidthType(fact_width), n),
+                                    else => unreachable,
+                                },
+                                else => unreachable,
+                            },
+                            else => unreachable,
+                        }
+                    }
+                    /// Adds one lane's compact arrays into the records (main copy).
+                    fn compactFlush(scan: *const Scan, index: usize, records_from: usize, record_cells: usize, buckets: usize) void {
+                        const base = scan.compactBase(index);
+                        const groups = scan.groups;
+                        const rows: [*]const i64 = @ptrCast(@alignCast(base));
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        for (0..groups) |slot| {
+                            const count = rows[slot];
+                            if (count == 0) continue;
+                            const ordinal = slot / buckets;
+                            const value = slot % buckets;
+                            const state = cell_bytes + (records_from + ordinal * record_cells + 1) * @sizeOf(V.Cell) + value * scan.stride;
+                            factorRows(state).* += count;
+                            for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, k| {
+                                const lane_totals: [*]const Total = @ptrCast(@alignCast(base + compactTotalsAt(groups) + k * groups * @sizeOf(Total)));
+                                const total: *align(@alignOf(Aggregate)) Total = @ptrCast(@alignCast(state + factorHeader(Aggregate) + channel * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total")));
+                                total.* += lane_totals[slot];
+                            }
+                        }
                     }
                     /// Every slot live and every input present: resolve group
                     /// states for a block first, then fold one column at a time.
@@ -6095,6 +6200,7 @@ pub fn Exec(comptime config: types.Config) type {
                         return true;
                     }
                     fn range(scan: *Scan, index: usize, _: usize, start: usize, end: usize) bool {
+                        if (scan.compact_cells != 0) return scan.compactRange(index, start, end);
                         if (all_nonnull and scan.dense) return scan.denseRange(index, start, end);
                         const table = scan.table;
                         const shift = scan.delta(index) + 1;
@@ -6151,6 +6257,49 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
 
+            /// Admits the compact dimension fold: dense facts, join and fact keys
+            /// of 1 or 2 bytes, at most two SUM channels, contiguous records and
+            /// at most 2^20 groups whose per-lane arrays fit half of the
+            /// remaining cell scratch. Returns the helper lanes, or null.
+            fn compactDimension(self: *Query, comptime Lanes: type, lanes_scan: *Lanes, scan: DimensionScan) Error!?usize {
+                if (!lanes_scan.dense or scan.record_cells == 0 or scan.key_span == 0 or scan.buckets == 0) return null;
+                if (lanes_scan.join.width > 2 or lanes_scan.fact.width > 2) return null;
+                var sum_count: usize = 0;
+                for (lanes_scan.channels, 0..) |item, channel| {
+                    if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                    if (sum_count == 2) return null;
+                    lanes_scan.compact_sums[sum_count] = channel;
+                    sum_count += 1;
+                }
+                const region = scan.records_to - scan.records_from;
+                if (region == 0 or region % scan.record_cells != 0) return null;
+                const records = region / scan.record_cells;
+                const groups_wide = @as(u128, records) * scan.buckets;
+                if (groups_wide > 1 << 20) return null;
+                const groups: usize = @intCast(groups_wide);
+                const lane_cells = (Lanes.compactBytes(groups) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (self.work.ref_high - self.work.ref_low < scan.key_span) return null;
+                if (self.work.cell_high - self.work.cell_low < 2 * lane_cells) return null;
+                const group_at = try self.refs(scan.key_span);
+                const group_of = self.work.refs[group_at..][0..scan.key_span];
+                for (self.work.refs[scan.mapping..][0..scan.key_span], group_of) |record, *first| {
+                    if (record == absent) {
+                        first.* = absent;
+                        continue;
+                    }
+                    if (record < scan.records_from or (record - scan.records_from) % scan.record_cells != 0) return null;
+                    first.* = @intCast((record - scan.records_from) / scan.record_cells * scan.buckets);
+                }
+                const helpers = self.laneHelpersFor(lanes_scan.table.scan_high, lane_cells * @sizeOf(V.Cell));
+                lanes_scan.compact_from = try self.cells(lane_cells * (1 + helpers));
+                lanes_scan.compact_cells = lane_cells;
+                lanes_scan.groups = groups;
+                lanes_scan.compact_sum_count = sum_count;
+                lanes_scan.group_of = group_of.ptr;
+                lanes_scan.begin(0);
+                return helpers;
+            }
+
             noinline fn scanDimensionGroups(self: *Query, comptime format_dates: bool, comptime Aggregate: type,
                 comptime all_nonnull: bool, table: *const S.Table, input: *const DimensionTransitions, scan: DimensionScan,
                 formatted_keys: *DateKeys) Error!void {
@@ -6172,15 +6321,24 @@ pub fn Exec(comptime config: types.Config) type {
                     lanes_scan.columns[index] = S.scanColumn(table, item.column);
                     lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
                 }
-                const helpers = self.laneHelpersFor(table.scan_high, lanes_scan.region_cells * @sizeOf(V.Cell));
-                if (helpers != 0) lanes_scan.shadow_from = try self.cells(lanes_scan.region_cells * helpers);
+                var helpers: usize = 0;
+                const compact = if (all_nonnull) try self.compactDimension(Lanes, &lanes_scan, scan) else null;
+                if (compact) |lane_helpers| {
+                    helpers = lane_helpers;
+                } else {
+                    helpers = self.laneHelpersFor(table.scan_high, lanes_scan.region_cells * @sizeOf(V.Cell));
+                    if (helpers != 0) lanes_scan.shadow_from = try self.cells(lanes_scan.region_cells * helpers);
+                }
                 const lanes = try self.runLanes(Lanes, &lanes_scan, table.scan_high, helpers);
                 for (0..lanes) |index| {
                     self.work.stream_stats.rows += lanes_scan.stats[index].rows;
                     self.work.stream_stats.dimension_group_rows += lanes_scan.stats[index].grouped;
                     self.work.stream_stats.scan_bytes += lanes_scan.stats[index].bytes;
                 }
-                if (lanes > 1) {
+                if (compact != null) {
+                    self.work.stream_stats.compact_folds += 1;
+                    for (0..lanes) |index| lanes_scan.compactFlush(index, scan.records_from, scan.record_cells, scan.buckets);
+                } else if (lanes > 1) {
                     // Records are contiguous [records_from, records_to): a label
                     // Cell followed by its bucket states, record_cells apart.
                     var record = scan.records_from;
@@ -6352,7 +6510,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // The same committed snapshot guards the summary and compact
                 // columns. Row holes still require the ordinary live mask.
                 const scan: DimensionScan = .{
-                    .mapping = map.mapping, .join_low = keys.low, .fact_low = facts.low, .fact_span = fact_span, .stride = stride,
+                    .mapping = map.mapping, .key_span = key_span, .join_low = keys.low, .fact_low = facts.low, .fact_span = fact_span, .stride = stride,
                     .join_nonnull = join_nonnull, .fact_nonnull = fact_nonnull, .channel_nonnull = nonnull[0..channel_count],
                     .records_from = map.first_record, .records_to = records_to, .buckets = fact_span, .record_cells = 1 + state_cells,
                 };
