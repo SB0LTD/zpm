@@ -826,7 +826,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// tgtype & (ROW | INSTEAD | event) on the view.
                 fn insteadTrigger(self: *const Self, table: *const S.Table, event: u8) bool {
                     const wanted = trigger_row | trigger_instead | event;
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (trigger.live and trigger.table_oid == table.oid and trigger.stamp.visible(self.snap) and trigger.tgtype & wanted == wanted) return true;
                     }
                     return false;
@@ -862,7 +862,7 @@ pub fn Rows(comptime config: types.Config) type {
                 /// Events covered by an unconditional DO INSTEAD rule.
                 fn ruleEvents(self: *const Self, table: *const S.Table) u8 {
                     var events: u8 = 0;
-                    for (&self.db.objects.rules) |*rule| {
+                    for (self.db.objects.rules[0..self.db.objects.rules_end]) |*rule| {
                         if (!rule.live or rule.table_oid != table.oid or !rule.stamp.visible(self.snap)) continue;
                         if (!rule.instead or rule.where.len != 0) continue;
                         events |= switch (rule.event) {
@@ -2351,7 +2351,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn triggers(self: *Self) Error!void {
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (!trigger.live or !trigger.stamp.visible(self.snap)) continue;
                         const table = self.visibleTable(trigger.table_oid) orelse continue;
                         if (!self.seesConstraints(table)) continue;
@@ -2399,7 +2399,7 @@ pub fn Rows(comptime config: types.Config) type {
                 fn actionOrder(self: *const Self, trigger: anytype, table: *const S.Table, event: u8) i64 {
                     var rank: i64 = 1;
                     const timing = trigger.tgtype & (trigger_before | trigger_instead);
-                    for (&self.db.objects.triggers) |*other| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*other| {
                         if (!other.live or !other.stamp.visible(self.snap) or other.table_oid != table.oid) continue;
                         if (other.tgtype & event == 0 or other.tgtype & trigger_row != trigger.tgtype & trigger_row) continue;
                         if (other.tgtype & (trigger_before | trigger_instead) != timing) continue;
@@ -2409,7 +2409,7 @@ pub fn Rows(comptime config: types.Config) type {
                 }
 
                 fn triggeredUpdateColumns(self: *Self) Error!void {
-                    for (&self.db.objects.triggers) |*trigger| {
+                    for (self.db.objects.triggers[0..self.db.objects.triggers_end]) |*trigger| {
                         if (!trigger.live or !trigger.stamp.visible(self.snap)) continue;
                         const table = self.visibleTable(trigger.table_oid) orelse continue;
                         const schema = self.namespaceName(table.namespace);

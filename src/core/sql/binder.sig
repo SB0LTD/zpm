@@ -3867,7 +3867,7 @@ pub fn Binder(comptime config: types.Config) type {
             const set = context.routines orelse return false;
             if (!context.routine_path_known) return false;
             const name = toName(context, n.name);
-            for (&set.routines) |*routine| {
+            for (set.routines[0..set.routines_end]) |*routine| {
                 if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
                 if (std.mem.indexOfScalar(u32, context.routine_path, routine.namespace) != null) return true;
             }
@@ -9452,7 +9452,7 @@ pub fn Binder(comptime config: types.Config) type {
             const target_typmod: i32 = if (target == .record) typmod else -1;
             switch (cast.method) {
                 'f' => {
-                    const routine_index = for (&set.routines, 0..) |*routine, position| {
+                    const routine_index = for (set.routines[0..set.routines_end], 0..) |*routine, position| {
                         if (routine.live and routine.oid == cast.function and routine.stamp.visible(context.snapshot)) break position;
                     } else return error.UndefinedFunction;
                     const routine = &set.routines[routine_index];
@@ -9978,7 +9978,7 @@ pub fn Binder(comptime config: types.Config) type {
                 count += 1;
             }
             const path = context.routine_path[0..@min(context.catalog_rank, context.routine_path.len)];
-            for (&set.routines, 0..) |*routine, index| {
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
                 if (!routine.live or !routine.stamp.visible(context.snapshot) or routine.kind != 'f') continue;
                 if (!types.same(routine.name.slice(), name.slice()) or routine.arg_count != count) continue;
                 if (std.mem.indexOfScalar(u32, path, routine.namespace) == null or routineHidden(set, index, context.routine_path, context.snapshot)) continue;
@@ -10415,7 +10415,7 @@ pub fn Binder(comptime config: types.Config) type {
             var ambiguous = false;
             var params: [config.routine_args]RC.Param = undefined;
             var candidate: RC.Match = undefined;
-            for (&set.routines, 0..) |*routine, index| {
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
                 if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
                 if (!types.same(routine.name.slice(), name.slice())) continue;
                 if (routineHidden(set, index, path, context.snapshot)) continue;
@@ -10662,7 +10662,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn routineHidden(set: *const RC.Set, index: usize, path: []const u32, snap: storage.Snapshot) bool {
             const routine = &set.routines[index];
             const rank = std.mem.indexOfScalar(u32, path, routine.namespace) orelse return true;
-            for (&set.routines) |*other| {
+            for (set.routines[0..set.routines_end]) |*other| {
                 if (!other.live or !other.stamp.visible(snap) or !types.same(other.name.slice(), routine.name.slice())) continue;
                 if (std.mem.indexOfScalar(u32, path[0..rank], other.namespace) == null) continue;
                 if (RC.sameArgs(other.args(), routine.args())) return true;
@@ -17053,7 +17053,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
                 // Constraint triggers are constraints too (B11 wave 5).
-                if (context.routines) |objects| for (&objects.triggers) |*trigger| {
+                if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
                     if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
                     if (!trigger.deferrable) return error.WrongObjectType;
                     if (out.count == out.names.len) return error.TableCapacity;
