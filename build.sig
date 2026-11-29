@@ -240,10 +240,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try ctx.addDependency(test_all, test_workers);
     _ = try addContract(ctx, test_workers, "contract-worker-thread", "tests/test_worker_thread.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_workers, "contract-rwlock", "tests/test_rwlock.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    const lane_pool_module = try ctx.addModule("lane_pool", "src/platform/lane_pool.sig");
+    try ctx.addImport(lane_pool_module, "worker_thread", "src/platform/worker_thread.sig");
+    _ = try addContract(ctx, test_workers, "contract-lane-pool", "tests/test_lane_pool.sig", &.{
+        importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     const test_parallel=try ctx.addStep("test-parallel-read","Execute independent SQL read contexts over shared storage",&noopStep);
     try ctx.addDependency(test_all,test_parallel);
     _=try addContract(ctx,test_parallel,"contract-parallel-read","tests/test_sql_parallel_read.sig",&.{
         importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
+    _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     _ = try addContract(ctx, test_parallel, "contract-detached-temporal-zone", "tests/test_sql_detached_temporal_zone.sig", &.{
         importEntry("sql", "src/core/sql.sig"),
     });

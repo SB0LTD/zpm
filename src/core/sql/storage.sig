@@ -3331,6 +3331,25 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// Hints what a dense-directory lookup of integral `key` will read:
+        /// the slot's newest version and the given cells of its row. Only a
+        /// prefetch; lookupVersionAt still validates every candidate.
+        pub fn prefetchKey(table: *const Table, key: i64, columns: []const u16) void {
+            if (table.primary_directory.state != .candidate) return;
+            const offset = @as(i128, key) - table.primary_directory.base;
+            if (offset < 0 or offset >= table.row_high) return;
+            const ref = table.rows[@intCast(offset)].newest;
+            if (ref == 0) return;
+            @prefetch(&table.versions[ref - 1], .{});
+            if (comptime integral_enabled) if (integralBank(table)) return;
+            const row = rowAtVersion(table, ref - 1);
+            for (columns) |column| {
+                const cell: [*]const u8 = @ptrCast(&row[column]);
+                @prefetch(cell, .{});
+                @prefetch(cell + @sizeOf(V.Cell) - 1, .{});
+            }
+        }
+
         /// Directory slot of the row visible to `snap` whose key equals value.
         pub fn lookupKeyAt(table: *const Table, value: *const V.Cell, snap: Snapshot) ?u32 {
             const version = lookupVersionAt(table, value, snap) orelse return null;

@@ -1,0 +1,167 @@
+//! Helper threads for intra-query scan lanes (SQL `Work.lanes`). No heap: the
+//! pool, its helper control blocks and thread handles live at one stable
+//! caller-owned address, and every job lives on the requesting thread's stack
+//! until all of its lanes have returned.
+//!
+//! A statement asks for helpers; the pool grants only idle helpers and only
+//! while the CPU budget has room: `running` (the caller's count of statements
+//! executing now, including the requester) plus helpers already working must
+//! stay within `cpu_budget`. A saturated server therefore runs every scan on
+//! the statement's own thread, and a lone statement can use the idle CPUs.
+const std = @import("std");
+const threads = @import("worker_thread");
+
+pub const available = threads.available;
+/// `task(arg, lane, lanes)` runs once per lane, lane in [0, lanes).
+pub const Task = *const fn (arg: *anyopaque, lane: usize, lanes: usize) void;
+
+pub fn LanePool(comptime capacity: usize) type {
+    if (capacity > 64) @compileError("lane pools track idle helpers in one 64-bit word");
+    return struct {
+        const Pool = @This();
+
+        const Job = struct {
+            task: Task,
+            arg: *anyopaque,
+            lanes: usize,
+            pending: std.atomic.Value(u32),
+        };
+
+        const Helper = struct {
+            thread: threads.Thread = .{},
+            /// Bumped (release) after `job` and `lane` are published.
+            posted: std.atomic.Value(u32) = .init(0),
+            job: ?*Job = null,
+            lane: usize = 0,
+            pool: ?*Pool = null,
+        };
+
+        helpers: [capacity]Helper = @splat(.{}),
+        /// Helpers started (the most any statement can be granted).
+        count: usize = 0,
+        cpu_budget: usize = 1,
+        running: ?*const std.atomic.Value(u32) = null,
+        idle: std.atomic.Value(u64) = .init(0),
+        busy: std.atomic.Value(u32) = .init(0),
+        stopping: std.atomic.Value(u32) = .init(0),
+        /// Jobs that received helpers, and helper lanes granted in total.
+        jobs: std.atomic.Value(u64) = .init(0),
+        granted: std.atomic.Value(u64) = .init(0),
+
+        /// Starts `helpers` threads (at most `capacity`). The pool must stay
+        /// at this address until `stop` returns. On a platform without native
+        /// workers nothing starts and every run stays on the caller's thread.
+        pub fn start(self: *Pool, helpers: usize, cpu_budget: usize, running: ?*const std.atomic.Value(u32)) threads.Error!void {
+            self.cpu_budget = @max(cpu_budget, 1);
+            self.running = running;
+            self.stopping.store(0, .release);
+            if (!threads.available) return;
+            const wanted = @min(helpers, capacity);
+            errdefer self.stop();
+            while (self.count < wanted) {
+                const helper = &self.helpers[self.count];
+                helper.* = .{ .pool = self };
+                try helper.thread.start(&main, helper);
+                self.count += 1;
+                _ = self.idle.fetchOr(@as(u64, 1) << @intCast(self.count - 1), .release);
+            }
+        }
+
+        /// Stops and joins every helper. No run may be in progress.
+        pub fn stop(self: *Pool) void {
+            self.stopping.store(1, .release);
+            for (self.helpers[0..self.count]) |*helper| {
+                _ = helper.posted.fetchAdd(1, .release);
+                threads.wakeAll(&helper.posted);
+            }
+            for (self.helpers[0..self.count]) |*helper| helper.thread.join() catch @panic("cannot release live lane helper ownership");
+            self.count = 0;
+            self.idle.store(0, .release);
+        }
+
+        fn main(raw: ?*anyopaque) void {
+            const helper: *Helper = @ptrCast(@alignCast(raw.?));
+            const pool = helper.pool.?;
+            var seen: u32 = helper.posted.load(.acquire);
+            while (true) {
+                const posted = helper.posted.load(.acquire);
+                if (posted == seen) {
+                    threads.waitForChange(&helper.posted, seen, 1000);
+                    continue;
+                }
+                seen = posted;
+                if (pool.stopping.load(.acquire) != 0) return;
+                const job = helper.job orelse continue;
+                helper.job = null;
+                job.task(job.arg, helper.lane, job.lanes);
+                if (job.pending.fetchSub(1, .acq_rel) == 1) threads.wakeAll(&job.pending);
+            }
+        }
+
+        fn claim(self: *Pool, wanted: usize) u64 {
+            if (wanted == 0 or self.count == 0) return 0;
+            const running: u32 = if (self.running) |counter| @max(counter.load(.monotonic), 1) else 1;
+            const working = self.busy.load(.monotonic);
+            var allowed = @min(wanted, self.cpu_budget -| (@as(usize, running) + working));
+            var claimed: u64 = 0;
+            while (allowed != 0) {
+                const idle = self.idle.load(.monotonic);
+                if (idle == 0) break;
+                const bit = idle & (~idle +% 1);
+                if (self.idle.cmpxchgWeak(idle, idle & ~bit, .acquire, .monotonic) == null) {
+                    claimed |= bit;
+                    allowed -= 1;
+                }
+            }
+            return claimed;
+        }
+
+        /// Runs `task` on lane 0 here and on every granted helper lane, at
+        /// most `wanted` helpers, and returns the lane count once all lanes
+        /// have returned.
+        pub fn run(self: *Pool, wanted: usize, task: Task, arg: *anyopaque) usize {
+            const claimed = self.claim(wanted);
+            const helpers: usize = @popCount(claimed);
+            if (helpers == 0) {
+                task(arg, 0, 1);
+                return 1;
+            }
+            _ = self.busy.fetchAdd(@intCast(helpers), .monotonic);
+            _ = self.jobs.fetchAdd(1, .monotonic);
+            _ = self.granted.fetchAdd(helpers, .monotonic);
+            var job: Job = .{ .task = task, .arg = arg, .lanes = helpers + 1, .pending = .init(@intCast(helpers)) };
+            var bits = claimed;
+            var lane: usize = 1;
+            while (bits != 0) : (lane += 1) {
+                const helper = &self.helpers[@ctz(bits)];
+                bits &= bits - 1;
+                helper.job = &job;
+                helper.lane = lane;
+                _ = helper.posted.fetchAdd(1, .release);
+                threads.wakeAll(&helper.posted);
+            }
+            task(arg, 0, helpers + 1);
+            var spins: usize = 0;
+            while (true) {
+                const left = job.pending.load(.acquire);
+                if (left == 0) break;
+                if (spins < 4096) {
+                    spins += 1;
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                threads.waitForChange(&job.pending, left, 1000);
+            }
+            _ = self.busy.fetchSub(@intCast(helpers), .monotonic);
+            _ = self.idle.fetchOr(claimed, .release);
+            return helpers + 1;
+        }
+
+        /// `run` behind an opaque pointer, the shape of SQL `LaneHook.run`.
+        pub fn runOpaque(ptr: *anyopaque, wanted: usize, task: Task, arg: *anyopaque) usize {
+            const self: *Pool = @ptrCast(@alignCast(ptr));
+            return self.run(wanted, task, arg);
+        }
+    };
+}
+
