@@ -35,6 +35,7 @@ const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
 const messages = @import("messages.sig");
 const stack_guard = @import("stack_guard.sig");
+const qualified_names = @import("qualified_names.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -291,19 +292,33 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // assigned, else null_value).
     xact_id };
 
+/// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
+/// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
+/// other text a routine name through the catalog hook.
 pub fn routineOid(session: *const Session, input: []const u8, strict: bool) Error!?u32 {
-    if (types.same(input, "-")) return 0;
-    if (input.len != 0) {
-        const digits_only = for (input) |byte| {
-            if (!types.digit(byte)) break false;
-        } else true;
-        if (digits_only) return @as(?u32, @import("std").fmt.parseInt(u32, input, 10) catch return error.NumericValueOutOfRange);
+    switch (qualified_names.dashOrOid(input)) {
+        .oid => |oid| return oid,
+        .invalid => {
+            if (!strict) return null;
+            return oidInputFailure(session, error.InvalidTextRepresentation, input);
+        },
+        .out_of_range => {
+            if (!strict) return null;
+            return oidInputFailure(session, error.NumericValueOutOfRange, input);
+        },
+        .name => {},
     }
     if (session.sequences) |hook| {
         if (hook.routine_lookup) |lookup| return lookup(hook.ptr, input, strict);
     }
     if (strict) return error.UndefinedFunction;
     return null;
+}
+
+/// oidin's message for a reg* text of digits it rejects (messages lane).
+pub noinline fn oidInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+    if (session.report) |report| messages.describeInput(report, err, .oid, input);
+    return err;
 }
 
 /// Advisory call flags: 1 shared, 2 transaction-level, 4 two int4 keys;

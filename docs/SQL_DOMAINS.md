@@ -198,7 +198,9 @@ Recorded in `contract-sql-domain-routines` against native PostgreSQL 18.7.
   `[schema.]name(type, ...)` with built-in types (`pg_catalog.` names too)
   and domains, enums, composite and row types and their arrays (`name[]`,
   `_name`), schema-qualified or through the search path; typmods do not
-  identify a routine; digits are an OID and `-` is 0. Errors are
+  identify a routine; digits are an OID as oidin reads them (a leading 0
+  is octal; 22P02 / 22003, NULL for `to_regprocedure`) and exactly `-` is
+  0 (B12 wave 7); access method handlers are `name(internal)`. Errors are
   regprocedurein's: `expected a left / right parenthesis` (22P02), `invalid
   name syntax` (42602), `type "x" does not exist` (42704), `schema "x"
   does not exist` (3F000), `function "f(text)" does not exist` (42883, also
