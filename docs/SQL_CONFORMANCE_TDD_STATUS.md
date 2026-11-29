@@ -12,6 +12,13 @@ while repairing physically incomplete final appends. Existing corrupt-tail
 repair remains separate. Follow-up tests and stock PG16/18 CI remain required;
 these changes are not shipped qualifications.
 
+Native follow-up: Sig 0.6.6 resolves the pinned compiler crash. QEMU then
+exposes uninitialized PL011 receive FIFO state; an 8-byte startup header loses
+bytes with FEN at reset. A native classifier/UART probe verifies that explicit
+8N1/FIFO initialization preserves the exact header. Shared QEMU virt UART
+initialization lives in ZPM; RAMSQL's privileged boot and public ABI fixture
+must call it before readiness. Full SB0X/SB0K protocol/loader gates are required.
+
 ## Bounded fetch-all result candidate — 29 November 2026
 
 This candidate integrates merged main `fc47291b` with direct-projection result
