@@ -413,6 +413,71 @@ test "the any-GPU backend follows the CPU executor on an ideal GPU, and the CPU 
     _ = try followTheCpu(.ideal, 1e-4, true);
 }
 
+test "narrow matrix passes (Options.narrow_tokens), the compact row kernels or not: calls of 3, 8 and 2 tokens, then steps, the CPU's logits to the bit" {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const src = fixture.source();
+    for ([_]bool{ true, false }) |compact| {
+        const d = makeDevice(.ideal);
+        var backend = try Backend.init(d, plan, &fixture.index, src, .{ .max_batch = 16, .attention_tokens = 8, .narrow_tokens = 8, .compact = compact }, &work);
+        defer backend.deinit();
+        var gc = try backend.newCache(CONTEXT);
+        defer backend.freeCache(&gc);
+        var ccache = cpuCache(CONTEXT);
+        const prompt = [_]u32{ 1, 5, 2, 7, 3, 9, 4, 4, 11, 0, 6, 8, 2 };
+        var at: usize = 0;
+        var token: u32 = 0;
+        for ([_]usize{ 3, 8, 2 }) |n| {
+            const part = prompt[at..][0..n];
+            at += n;
+            token = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = part }, .logits, .{})).?;
+            const g = (backend.forward(&gc, .{ .tokens = part }, .logits) catch |e| return failure(&backend, e)).?;
+            try std.testing.expectEqual(token, g);
+            _ = try compare(at, cpu_work.logits[0..VOCAB], backend.logits(), 0);
+        }
+        for (0..3) |step| {
+            const next = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{token} }, .logits, .{})).?;
+            const g = (backend.forward(&gc, .{ .tokens = &.{token} }, .logits) catch |e| return failure(&backend, e)).?;
+            try std.testing.expectEqual(next, g);
+            _ = try compare(20 + step, cpu_work.logits[0..VOCAB], backend.logits(), 0);
+            token = next;
+        }
+    }
+}
+
+test "logits of a call's last rows (forwardRows, a draft checked): each row's the CPU's as if read a token at a time" {
+    try fixture.initialize();
+    const plan = &fixture.plan;
+    const src = fixture.source();
+    for ([_]u32{ 0, 8 }) |narrow| {
+        const d = makeDevice(.ideal);
+        var backend = try Backend.init(d, plan, &fixture.index, src, .{ .max_batch = 16, .attention_tokens = 8, .narrow_tokens = narrow }, &work);
+        defer backend.deinit();
+        var gc = try backend.newCache(CONTEXT);
+        defer backend.freeCache(&gc);
+        var ccache = cpuCache(CONTEXT);
+        const prompt = [_]u32{ 1, 5, 2, 7, 3, 9 };
+        _ = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &prompt }, .logits, .{})).?;
+        _ = (backend.forward(&gc, .{ .tokens = &prompt }, .logits) catch |e| return failure(&backend, e)).?;
+        // a call of 5 tokens whose last 4 rows' logits are asked for
+        const call = [_]u32{ 4, 4, 11, 0, 6 };
+        const rows = 4;
+        const g = (backend.forwardRows(&gc, .{ .tokens = &call }, rows) catch |e| return failure(&backend, e)).?;
+        var want: u32 = 0;
+        for (call, 0..) |t, i| {
+            want = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{t} }, .logits, .{})).?;
+            if (i + rows >= call.len) _ = try compare(i, cpu_work.logits[0..VOCAB], backend.logitsAt(i + rows - call.len), 0);
+        }
+        try std.testing.expectEqual(want, g);
+        _ = try compare(9, cpu_work.logits[0..VOCAB], backend.logits(), 0);
+        // and the next call a plain one again
+        const n1 = (try executor.forwardInput(CAPACITY, LIMITS, src, &fixture.index, plan, &unpacked, &cpu_work, &ccache, .{ .tokens = &.{want} }, .logits, .{})).?;
+        const g1 = (backend.forward(&gc, .{ .tokens = &.{want} }, .logits) catch |e| return failure(&backend, e)).?;
+        try std.testing.expectEqual(n1, g1);
+        _ = try compare(10, cpu_work.logits[0..VOCAB], backend.logits(), 0);
+    }
+}
+
 test "...on a GPU without fused FMA, mad rounded twice, denormals flushed, subgroups of 64" {
     _ = try followTheCpu(.unfused, 1e-4, true);
     _ = try followTheCpu(.unfused, 1e-4, false);

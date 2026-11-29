@@ -635,6 +635,22 @@ pub const Builder = struct {
         return b.fdiv(F(1.0), R(b.fsqrt(R(b.fadd(R(mean), epsilon)))));
     }
 
+    /// normInverse for a row of `n` elements, n a power of two: ddDiv's
+    /// divisions by n as multiplications by 1 / n (x / 2^k and x * 2^-k are
+    /// the same correctly rounded value of the same real number, for every
+    /// x), so its bits with two fewer divisions' code.
+    pub fn normInversePow2(b: *Builder, sum: DD, n: u32, epsilon: Arg) V {
+        if (!std.math.isPowerOfTwo(n) or n > (1 << 24)) return b.normInverse(sum, F(@floatFromInt(n)), epsilon);
+        const nf = b.mov(.f32, F(@floatFromInt(n)));
+        const r_n = F(1.0 / @as(f32, @floatFromInt(n)));
+        const q = b.fmul(R(sum.hi), r_n);
+        const p = b.fmul(R(q), R(nf));
+        const e = b.prodErr(q, nf, p);
+        const r = b.fadd(R(b.fsub(R(b.fsub(R(sum.hi), R(p))), R(e))), R(sum.lo));
+        const mean = b.fadd(R(q), R(b.fmul(R(r), r_n)));
+        return b.fdiv(F(1.0), R(b.fsqrt(R(b.fadd(R(mean), epsilon)))));
+    }
+
     /// (hi + lo) / n rounded once (but for ties of the pair): q = hi / n,
     /// then the remainder hi - q n (exact) + lo divided again.
     pub fn ddDiv(b: *Builder, s: DD, n: Arg) V {
@@ -2452,6 +2468,33 @@ pub fn quantGroups(caps: Caps, mode: QuantMode, k: u32, tokens: u32) [3]u32 {
 /// exactly, rounded to nearest even; a zero block is zeros. `index` is the
 /// block's number in the activation arrays; `ok`: store (else only compute).
 fn quantQ8K(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, AS: u8) void {
+    quantQ8KWith(b, x, i, t, index, ok, false, AQ, AD, AS);
+}
+
+/// quantizeQ8K's inverse (-127 / maximum) and d (1 / inverse) from one copy
+/// of the division's code: a loop of two (the compact kernels').
+fn q8kDivs(b: *Builder, maximum: V) struct { inverse: V, d: V } {
+    const num = b.mov(.f32, F(-127.0));
+    const den = b.mov(.f32, R(maximum));
+    const inverse = b.mov(.f32, F(0));
+    const d = b.mov(.f32, F(0));
+    const it = b.mov(.u32, U(0));
+    b.loop();
+    {
+        const q = b.fdiv(R(num), R(den));
+        b.set(d, .mov, .f32, R(q), NO, NO);
+        b.brk(b.icmp(.u32, .ne, R(it), U(0)));
+        b.set(inverse, .mov, .f32, R(q), NO, NO);
+        b.set(num, .mov, .f32, F(1.0), NO, NO);
+        b.set(den, .mov, .f32, R(q), NO, NO);
+        b.set(it, .mov, .u32, U(1), NO, NO);
+    }
+    b.endloop();
+    return .{ .inverse = inverse, .d = d };
+}
+
+/// quantQ8K; `one_div`: its two divisions from one copy of the code.
+fn quantQ8KWith(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, one_div: bool, AQ: u8, AD: u8, AS: u8) void {
     var a: [8]V = undefined;
     for (0..8) |j| a[j] = b.as(.u32, b.fabs(R(x[j])));
     var mag = a[0];
@@ -2469,8 +2512,16 @@ fn quantQ8K(b: *Builder, x: [8]V, i: V, t: V, index: V, ok: V, AQ: u8, AD: u8, A
     key = b.xorReduce(.imin, .u32, key, 32, t);
     const maximum = b.as(.f32, b.bor(R(mag), R(b.shl(R(key), 31))));
     const zero = b.icmp(.u32, .eq, R(mag), U(0));
-    const inverse = b.fdiv(F(-127.0), R(maximum));
-    const d = b.sel(.f32, zero, F(0), R(b.fdiv(F(1.0), R(inverse))));
+    var inverse: V = undefined;
+    var d: V = undefined;
+    if (one_div) {
+        const dv = q8kDivs(b, maximum);
+        inverse = dv.inverse;
+        d = b.sel(.f32, zero, F(0), R(dv.d));
+    } else {
+        inverse = b.fdiv(F(-127.0), R(maximum));
+        d = b.sel(.f32, zero, F(0), R(b.fdiv(F(1.0), R(inverse))));
+    }
     var q: [8]V = undefined;
     for (0..8) |e| {
         const n = b.cvt(.f32, .i32, .rz, R(b.frne(R(b.fmul(R(inverse), R(x[e]))))));
@@ -2816,6 +2867,301 @@ fn residualBody(b: *Builder, m: ResidualBind, threads: u32, postnorm: bool, a: R
     b.endloop();
 }
 
+// ── Compact row kernels (little code a launch) ──────────────────────────────
+//
+// On the RTX 2080 Ti (galaxy-turing, a decode step profiled) a launch's time
+// past its ~5 us floor grew with its code, about 12 ns an instruction
+// whatever the kernel did (swiglu+quant 2958 instructions: 37 us; quant 462:
+// 7 us; the matrices, a short loop each, near the memory's speed): a
+// launch's workgroups fetch their code anew, the step's other kernels having
+// taken the SM's instruction cache since. A one-token row kernel is mostly
+// that fetch. These make the same values as quant, residualNormQuant and
+// the quant after conv and attention, with little code a launch: one
+// element a thread where those unrolled eight (silu once, not eight times),
+// one copy of the reduction and the inverse for both of a residual's norms
+// (a loop of two), and the quantization inside the kernel before it (one
+// launch, not two).
+
+/// Shared bytes quantQ8K1 takes: a word a warp, for the maximum and the key.
+const Q1_SHARED = 64;
+
+/// Q8_K of a workgroup of QK_K threads, element i of the block in thread i
+/// (`x`), as quantQ8K (quantizeQ8K's bits): the first element of largest
+/// magnitude sets the scale, -127 / max and its reciprocal divided exactly,
+/// rounded to nearest even; a zero block is zeros. The maximum and the key
+/// are each warp's (shuffles), then the eight warps' from shared memory
+/// (`sm`: Q1_SHARED bytes). `index`: the block's number in the activation
+/// arrays. `lead`: a barrier first (when called again in a loop, so no
+/// thread still reads the last call's words).
+fn quantQ8K1(b: *Builder, x: V, i: V, index: V, sm: u32, lead: bool, AQ: u8, AD: u8, AS: u8) void {
+    const lane = b.band(R(i), U(31));
+    const w4 = b.shl(R(b.shr(R(i), 5)), 2);
+    const zero = b.mov(.u32, U(0));
+    const first = b.icmp(.u32, .eq, R(lane), U(0));
+    const a = b.as(.u32, b.fabs(R(x)));
+    // the largest magnitude: the warp's, then the block's
+    var mag = b.xorReduce(.imax, .u32, a, 32, i);
+    if (lead) b.barrier();
+    b.if_(first);
+    b.sts(R(w4), sm, mag, 1);
+    b.endif();
+    b.barrier();
+    {
+        const m0 = b.lds(.u32, R(zero), sm, 4);
+        const m1 = b.lds(.u32, R(zero), sm + 16, 4);
+        const p0 = b.umax(R(b.umax(R(at(m0, 0)), R(at(m0, 1)))), R(b.umax(R(at(m0, 2)), R(at(m0, 3)))));
+        const p1 = b.umax(R(b.umax(R(at(m1, 0)), R(at(m1, 1)))), R(b.umax(R(at(m1, 2)), R(at(m1, 3)))));
+        mag = b.umax(R(p0), R(p1));
+    }
+    // the first element of that magnitude: key = index << 1 | sign, least wins
+    const kj = b.bor(R(b.shl(R(i), 1)), R(b.shr(R(b.as(.u32, x)), 31)));
+    var key = b.sel(.u32, b.icmp(.u32, .eq, R(a), R(mag)), R(kj), U(0xffffffff));
+    key = b.xorReduce(.imin, .u32, key, 32, i);
+    b.if_(first);
+    b.sts(R(w4), sm + 32, key, 1);
+    b.endif();
+    b.barrier();
+    {
+        const k0 = b.lds(.u32, R(zero), sm + 32, 4);
+        const k1 = b.lds(.u32, R(zero), sm + 48, 4);
+        const p0 = b.umin(R(b.umin(R(at(k0, 0)), R(at(k0, 1)))), R(b.umin(R(at(k0, 2)), R(at(k0, 3)))));
+        const p1 = b.umin(R(b.umin(R(at(k1, 0)), R(at(k1, 1)))), R(b.umin(R(at(k1, 2)), R(at(k1, 3)))));
+        key = b.umin(R(p0), R(p1));
+    }
+    const maximum = b.as(.f32, b.bor(R(mag), R(b.shl(R(key), 31))));
+    const zero_block = b.icmp(.u32, .eq, R(mag), U(0));
+    const dv = q8kDivs(b, maximum);
+    const inverse = dv.inverse;
+    const d = b.sel(.f32, zero_block, F(0), R(dv.d));
+    const n = b.cvt(.f32, .i32, .rz, R(b.frne(R(b.fmul(R(inverse), R(x))))));
+    const q = b.sel(.i32, zero_block, I(0), R(b.op2(.imin, .i32, R(n), I(127))));
+    // the bytes: a word of four elements, from the lanes of 4k .. 4k + 3
+    const byte = b.band(R(b.as(.u32, q)), U(0xff));
+    var word = byte;
+    for (1..4) |e| word = b.bor(R(word), R(b.shl(R(b.shfl(.down, byte, U(@intCast(e)))), @intCast(8 * e))));
+    // sums of 16 (exact in integers, any order)
+    var s16 = q;
+    var m: u32 = 1;
+    while (m < 16) : (m *= 2) s16 = b.iaddS(R(s16), R(b.shfl(.xor, s16, U(m))));
+    b.if_(b.icmp(.u32, .eq, R(b.band(R(i), U(3))), U(0)));
+    b.st(AQ, R(b.add(R(b.shl(R(index), 8)), R(i))), 0, 5, word);
+    b.endif();
+    b.if_(b.icmp(.u32, .eq, R(b.band(R(i), U(15))), U(0)));
+    b.st(AS, R(b.add(R(b.shl(R(index), 5)), R(b.shr(R(i), 3)))), 0, 4, s16);
+    b.endif();
+    b.if_(b.icmp(.u32, .eq, R(i), U(0)));
+    b.st(AD, R(b.shl(R(index), 2)), 0, 5, d);
+    b.endif();
+}
+
+/// Workgroups of quant1: a block a workgroup, by token.
+pub fn quant1Groups(k: u32, tokens: u32) [3]u32 {
+    return .{ k / QK_K, tokens, 1 };
+}
+
+/// quant's `.plain` and `.swiglu` with one element a thread: a workgroup a
+/// Q8_K block (QK_K threads), each element's silu and product as quant
+/// makes them, then quantQ8K1. The same bits as quant. Bindings:
+/// QuantBinding (normalized unused). Params: quantParams. Groups:
+/// quant1Groups. K a multiple of 256.
+pub fn quant1(s: kir.Storage, caps: Caps, mode: QuantMode) Error!kir.Kernel {
+    if (mode == .norm or caps.subgroup < 32 or caps.max_group < QK_K) return error.Unsupported;
+    var k = begin(s, if (mode == .swiglu) "lfm3_swiglu_quant1" else "lfm3_quant1", QK_K);
+    var b = Builder.init(&k, caps);
+    const X = k.binding();
+    const WB = k.binding();
+    _ = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    k.param_words = 6;
+    k.shared_bytes = Q1_SHARED;
+    const i = b.tid(0);
+    const index = b.add(R(b.mul(R(b.gid(1)), R(b.param(1)))), R(b.gid(0)));
+    const off = b.shl(R(b.add(R(b.shl(R(index), 8)), R(i))), 2);
+    var x = b.ld(X, .f32, R(b.add(R(b.param(3)), R(off))), 0, 5);
+    if (mode == .swiglu) {
+        const u = b.ld(WB, .f32, R(b.add(R(b.param(4)), R(off))), 0, 5);
+        // (g / (1 + exp(-g))) * u
+        x = b.fmul(R(b.silu(x)), R(u));
+    }
+    quantQ8K1(&b, x, i, index, 0, false, AQ, AD, AS);
+    try k.finish();
+    return k;
+}
+
+/// A token's row of `width` (8 a thread) whose square sum is reduced: each
+/// thread's in turn, then the butterfly's pairs (residualBody's and
+/// normQuantBody's xorReduceDD): within a warp by shuffles, across warps
+/// from shared memory (`sm` + `base`: 8 bytes a warp), the same pairs, so
+/// the same bits with one barrier.
+fn reduceRowDD(b: *Builder, sum: DD, i: V, warps: u32, sm: u32, base: V) DD {
+    var acc = sum;
+    var m: u32 = 1;
+    while (m < 32) : (m *= 2) acc = b.ddAdd(acc, .{ .hi = b.shfl(.xor, acc.hi, U(m)), .lo = b.shfl(.xor, acc.lo, U(m)) });
+    if (warps == 1) return acc;
+    const w8 = b.add(R(base), R(b.shl(R(b.shr(R(i), 5)), 3)));
+    b.if_(b.icmp(.u32, .eq, R(b.band(R(i), U(31))), U(0)));
+    b.sts(R(w8), sm, acc.hi, 1);
+    b.sts(R(w8), sm + 4, acc.lo, 1);
+    b.endif();
+    b.barrier();
+    var vals: [32]DD = undefined;
+    var w: u32 = 0;
+    while (w < warps) : (w += 2) {
+        const v = b.lds(.f32, R(base), sm + 8 * w, 4);
+        vals[w] = .{ .hi = at(v, 0), .lo = at(v, 1) };
+        vals[w + 1] = .{ .hi = at(v, 2), .lo = at(v, 3) };
+    }
+    var n = warps;
+    while (n > 1) : (n /= 2) {
+        for (0..n / 2) |j| vals[j] = b.ddAdd(vals[2 * j], vals[2 * j + 1]);
+    }
+    return vals[0];
+}
+
+/// The threads of the compact norm kernels for a row of `width`, or null
+/// when they do not take it (width / 8 a power of two from 32 to 1024).
+pub fn normThreads(caps: Caps, width: u32) ?u32 {
+    if (width % 8 != 0 or caps.subgroup < 32) return null;
+    const t = width / 8;
+    if (t < 32 or t > @min(1024, caps.max_group) or !std.math.isPowerOfTwo(t)) return null;
+    return t;
+}
+
+/// residualNormQuant (hidden += post(block), then norm+quant of the new
+/// rows) for rows of exactly `width`, compact: a workgroup a token, eight
+/// elements a thread (normQuantBody's: block t / 32's lanes 8 (t % 32) ..
+/// + 7); the residual's square sum over residualBody's elements (t + 256 c)
+/// in its order; both norms' reduction and inverse one copy of code (a loop
+/// of two); everything each thread reads loaded at once. The two kernels'
+/// bits. Bindings, params and groups: residualNormQuant's.
+pub fn residualNormQuant2(s: kir.Storage, caps: Caps, width: u32, postnorm: bool) Error!kir.Kernel {
+    const threads = normThreads(caps, width) orelse return error.Unsupported;
+    var k = begin(s, if (postnorm) "lfm3_residual_norm_quant_post2" else "lfm3_residual_norm_quant2", threads);
+    var b = Builder.init(&k, caps);
+    const HID = k.binding();
+    const BLK = k.binding();
+    const W = k.binding();
+    const NB = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    k.param_words = ResidualNormParams.WORDS;
+    const warps = threads / 32;
+    // two areas of the warps' sums (the loop's two reductions)
+    k.shared_bytes = 2 * warps * 8;
+    const t = b.tid(0);
+    const i = b.band(R(t), U(31));
+    const bin = b.shr(R(t), 5);
+    const tok = b.gid(1);
+    const row = b.mul(R(tok), U(width * 4));
+    const col = b.add(R(b.shl(R(bin), 10)), R(b.shl(R(i), 5)));
+    const off = b.add(R(row), R(col));
+    const eps = R(b.as(.f32, b.param(2)));
+    // everything this thread reads, at once
+    const hid = [2]V{ b.ldv(HID, .f32, R(off), 0, 4), b.ldv(HID, .f32, R(off), 16, 4) };
+    const blk = [2]V{ b.ldv(BLK, .f32, R(off), 0, 4), b.ldv(BLK, .f32, R(off), 16, 4) };
+    const wo = b.add(R(b.param(4)), R(col));
+    const wn = [2]V{ b.ldv(W, .f32, R(wo), 0, 4), b.ldv(W, .f32, R(wo), 16, 4) };
+    // the new rows (vectors, for the stores)
+    const h = [2]V{ b.k.vec(.f32, 4), b.k.vec(.f32, 4) };
+    var inverse: V = undefined;
+    if (postnorm) {
+        const po = b.add(R(b.param(6)), R(col));
+        const wp = [2]V{ b.ldv(W, .f32, R(po), 0, 4), b.ldv(W, .f32, R(po), 16, 4) };
+        // residualBody's elements t + threads c, its square sum in its order
+        var strided: [8]V = undefined;
+        const so = b.add(R(row), R(b.shl(R(t), 2)));
+        for (0..8) |c| strided[c] = b.ld(BLK, .f32, R(so), @intCast(c * threads * 4), 5);
+        const sum = b.ddZero();
+        for (0..8) |c| b.ddAccumulate(sum, b.square(strided[c]));
+        for (0..2) |v| for (0..4) |e| b.set(at(h[v], e), .mov, .f32, F(0), NO, NO);
+        inverse = b.mov(.f32, F(0));
+        const it = b.mov(.u32, U(0));
+        // two turns: the residual's norm (then the new rows), the norm's
+        b.loop();
+        {
+            const total = reduceRowDD(&b, sum, t, warps, 0, b.mul(R(it), U(warps * 8)));
+            const inv = b.normInversePow2(total, width, eps);
+            b.set(inverse, .mov, .f32, R(inv), NO, NO);
+            b.brk(b.icmp(.u32, .ne, R(it), U(0)));
+            // hidden += block * inverse * weight
+            for (0..2) |v| for (0..4) |e| {
+                const x = b.fmul(R(b.fmul(R(at(blk[v], e)), R(inv))), R(at(wp[v], e)));
+                b.set(at(h[v], e), .fadd, .f32, R(at(hid[v], e)), R(x), NO);
+            };
+            b.st(HID, R(off), 0, 7, h[0]);
+            b.st(HID, R(off), 16, 7, h[1]);
+            const s2 = b.ddZero();
+            for (0..2) |v| for (0..4) |e| b.ddAccumulate(s2, b.square(at(h[v], e)));
+            b.set(sum.hi, .mov, .f32, R(s2.hi), NO, NO);
+            b.set(sum.lo, .mov, .f32, R(s2.lo), NO, NO);
+            b.set(it, .mov, .u32, U(1), NO, NO);
+        }
+        b.endloop();
+    } else {
+        for (0..2) |v| for (0..4) |e| b.set(at(h[v], e), .fadd, .f32, R(at(hid[v], e)), R(at(blk[v], e)), NO);
+        b.st(HID, R(off), 0, 7, h[0]);
+        b.st(HID, R(off), 16, 7, h[1]);
+        const sum = b.ddZero();
+        for (0..2) |v| for (0..4) |e| b.ddAccumulate(sum, b.square(at(h[v], e)));
+        inverse = b.normInversePow2(reduceRowDD(&b, sum, t, warps, 0, b.mov(.u32, U(0))), width, eps);
+    }
+    normOut(&b, h, inverse, wn, b.add(R(b.param(5)), R(off)), b.add(R(b.mul(R(tok), U(width / QK_K))), R(bin)), i, t, NB, AQ, AD, AS);
+    try k.finish();
+    return k;
+}
+
+/// quant's `.norm` (RMSNorm, the normalized rows out, then Q8_K) for rows
+/// of exactly `width`, compact: residualNormQuant2's second half alone. The
+/// same bits. Bindings, params and groups: quant's (.norm).
+pub fn normQuant2(s: kir.Storage, caps: Caps, width: u32) Error!kir.Kernel {
+    const threads = normThreads(caps, width) orelse return error.Unsupported;
+    var k = begin(s, "lfm3_norm_quant2", threads);
+    var b = Builder.init(&k, caps);
+    const X = k.binding();
+    const WB = k.binding();
+    const NB = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    k.param_words = 6;
+    const warps = threads / 32;
+    k.shared_bytes = warps * 8;
+    const t = b.tid(0);
+    const i = b.band(R(t), U(31));
+    const bin = b.shr(R(t), 5);
+    const tok = b.gid(1);
+    const row = b.mul(R(tok), U(width * 4));
+    const col = b.add(R(b.shl(R(bin), 10)), R(b.shl(R(i), 5)));
+    const xo = b.add(R(b.add(R(b.param(3)), R(row))), R(col));
+    const x = [2]V{ b.ldv(X, .f32, R(xo), 0, 4), b.ldv(X, .f32, R(xo), 16, 4) };
+    const wo = b.add(R(b.param(4)), R(col));
+    const wn = [2]V{ b.ldv(WB, .f32, R(wo), 0, 4), b.ldv(WB, .f32, R(wo), 16, 4) };
+    const sum = b.ddZero();
+    for (0..2) |v| for (0..4) |e| b.ddAccumulate(sum, b.square(at(x[v], e)));
+    const inverse = b.normInversePow2(reduceRowDD(&b, sum, t, warps, 0, b.mov(.u32, U(0))), width, R(b.as(.f32, b.param(2))));
+    normOut(&b, x, inverse, wn, b.add(R(b.add(R(b.param(5)), R(row))), R(col)), b.add(R(b.mul(R(tok), U(width / QK_K))), R(bin)), i, t, NB, AQ, AD, AS);
+    try k.finish();
+    return k;
+}
+
+/// The normalized elements (x * inverse * weight, normQuantBody's), stored
+/// at `noff` and quantized (quantQ8K: block `index`).
+fn normOut(b: *Builder, x: [2]V, inverse: V, wn: [2]V, noff: V, index: V, i: V, t: V, NB: u8, AQ: u8, AD: u8, AS: u8) void {
+    const y = [2]V{ b.k.vec(.f32, 4), b.k.vec(.f32, 4) };
+    var ys: [8]V = undefined;
+    for (0..2) |v| for (0..4) |e| {
+        b.set(at(y[v], e), .fmul, .f32, R(b.fmul(R(at(x[v], e)), R(inverse))), R(at(wn[v], e)), NO);
+        ys[v * 4 + e] = at(y[v], e);
+    };
+    b.st(NB, R(noff), 0, 7, y[0]);
+    b.st(NB, R(noff), 16, 7, y[1]);
+    const yes = b.icmp(.u32, .eq, R(i), R(i));
+    quantQ8KWith(b, ys, i, t, index, yes, true, AQ, AD, AS);
+}
+
 // ── Short convolution ───────────────────────────────────────────────────────
 
 pub const MIN_TAPS = 2;
@@ -2889,6 +3235,75 @@ pub fn conv(s: kir.Storage, caps: Caps, taps: u32) Error!kir.Kernel {
     return k;
 }
 
+/// Workgroups of convQuant: a Q8_K block of channels each.
+pub fn convQuantGroups(hidden: u32) [3]u32 {
+    return .{ hidden / QK_K, 1, 1 };
+}
+
+/// conv, then each token's row of its outputs quantized (Q8_K) as quant
+/// does it after conv: a workgroup QK_K channels (one block), a thread a
+/// channel; each token's outputs (conv's per channel, also stored to `out`)
+/// quantized by quantQ8K1. One launch for conv and the quant after it, the
+/// same bits. Bindings: conv's four, then act_q, act_d, act_sums. Params:
+/// conv's. Groups: convQuantGroups (hidden a multiple of 256).
+pub fn convQuant(s: kir.Storage, caps: Caps, taps: u32) Error!kir.Kernel {
+    if (taps < MIN_TAPS or taps > MAX_TAPS or caps.subgroup < 32 or caps.max_group < QK_K) return error.Unsupported;
+    var k = begin(s, "lfm3_conv_quant", QK_K);
+    var b = Builder.init(&k, caps);
+    const MIX = k.binding();
+    const TAP = k.binding();
+    const STATE = k.binding();
+    const OUT = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    k.param_words = 4;
+    k.shared_bytes = Q1_SHARED;
+    const hist = taps - 1;
+    const hidden = b.param(0);
+    const tokens = b.param(1);
+    const i = b.tid(0);
+    const bl = b.gid(0);
+    const blocks = b.shr(R(hidden), log2(QK_K));
+    const ch = b.add(R(b.shl(R(bl), log2(QK_K))), R(i));
+    const c4 = b.shl(R(ch), 2);
+    const h4 = b.shl(R(hidden), 2);
+    const sc4 = b.add(R(b.param(3)), R(c4));
+    var w: [MAX_TAPS]V = undefined;
+    const toff = b.add(R(b.param(2)), R(b.mul(R(ch), U(taps * 4))));
+    for (0..taps) |j| w[j] = b.ld(TAP, .f32, R(toff), @intCast(4 * j), 5);
+    var win: [MAX_TAPS]V = undefined;
+    for (0..hist) |r| win[r] = b.mov(.f32, R(b.ld(STATE, .f32, R(b.add(R(b.mul(R(h4), U(@intCast(r)))), R(sc4))), 0, 5)));
+    win[hist] = b.mov(.f32, F(0));
+    const tok = b.mov(.u32, U(0));
+    const moff = b.mov(.u32, R(c4));
+    const ooff = b.mov(.u32, R(c4));
+    const index = b.mov(.u32, R(bl));
+    const m3 = b.mul(R(h4), U(3));
+    b.loop();
+    {
+        const bv = b.ld(MIX, .f32, R(moff), 0, 5);
+        const cv = b.ld(MIX, .f32, R(b.add(R(moff), R(h4))), 0, 5);
+        const xv = b.ld(MIX, .f32, R(b.add(R(moff), R(b.shl(R(h4), 1)))), 0, 5);
+        b.set(win[hist], .fmul, .f32, R(bv), R(xv), NO);
+        var sum = b.mov(.f32, F(0));
+        for (0..taps) |j| sum = b.fadd(R(sum), R(b.fmul(R(win[j]), R(w[j]))));
+        const y = b.fmul(R(cv), R(sum));
+        b.st(OUT, R(ooff), 0, 5, y);
+        quantQ8K1(&b, y, i, index, 0, true, AQ, AD, AS);
+        for (0..hist) |j| b.set(win[j], .mov, .f32, R(win[j + 1]), NO, NO);
+        b.set(moff, .iadd, .u32, R(moff), R(m3), NO);
+        b.set(ooff, .iadd, .u32, R(ooff), R(h4), NO);
+        b.set(index, .iadd, .u32, R(index), R(blocks), NO);
+        b.set(tok, .iadd, .u32, R(tok), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(tok), R(tokens)));
+    }
+    b.endloop();
+    for (0..hist) |r| b.st(STATE, R(b.add(R(b.mul(R(h4), U(@intCast(r)))), R(sc4))), 0, 5, win[r]);
+    try k.finish();
+    return k;
+}
+
 // ── Attention ───────────────────────────────────────────────────────────────
 
 /// Bindings of prepare: query (f32 [T][heads][128], normed, rotated and
@@ -2926,7 +3341,14 @@ pub fn prepareGroups(heads: u32, kv_heads: u32, tokens: u32) [3]u32 {
 /// rounded through f16, back in place. Key heads: RMSNorm, RoPE, f16 into
 /// the cache. Value heads: f16 into the cache. Groups: prepareGroups.
 pub fn prepare(s: kir.Storage, caps: Caps) Error!kir.Kernel {
-    var k = begin(s, "lfm3_prepare", 64);
+    return prepareWith(s, caps, false);
+}
+
+/// prepare; `pow2`: the head's RMSNorm mean divided by its 128 as a
+/// multiplication (normInversePow2: the same bits, two divisions' less
+/// code a launch: the compact kernels').
+pub fn prepareWith(s: kir.Storage, caps: Caps, pow2: bool) Error!kir.Kernel {
+    var k = begin(s, if (pow2) "lfm3_prepare2" else "lfm3_prepare", 64);
     var b = Builder.init(&k, caps);
     const Q = k.binding();
     const K = k.binding();
@@ -2965,7 +3387,7 @@ pub fn prepare(s: kir.Storage, caps: Caps) Error!kir.Kernel {
     b.endif();
     // the head's RMSNorm (every workgroup computes it: uniform reductions)
     const total = b.xorReduceDD(b.ddAdd(b.square(lo), b.square(hi)), 64, t);
-    const inverse = b.normInverse(total, F(128.0), R(b.as(.f32, b.param(2))));
+    const inverse = if (pow2) b.normInversePow2(total, HEAD_SIZE, R(b.as(.f32, b.param(2)))) else b.normInverse(total, F(128.0), R(b.as(.f32, b.param(2))));
     const nlo = b.mov(.f32, F(0));
     const nhi = b.mov(.f32, F(0));
     b.if_(is_q);
@@ -3324,8 +3746,17 @@ pub fn attnSoftmax(s: kir.Storage, caps: Caps) Error!kir.Kernel {
 /// RTX). Each row's partial for the chunk goes to partial[row][chunk -
 /// first chunk]. Groups: valueGroups.
 pub fn attnValues(s: kir.Storage, caps: Caps, hg: u32, tt: u32) Error!kir.Kernel {
+    return attnValuesWith(s, caps, hg, tt, false);
+}
+
+/// attnValues; `one_path` (a token a workgroup, tt 1: decode's): every row
+/// is the same token's, so each position's test is the rows' one, made
+/// once, and no fast iterations beside the general ones (half the code a
+/// launch: lfm3_kir's compact kernels). The same adds in the same order.
+pub fn attnValuesWith(s: kir.Storage, caps: Caps, hg: u32, tt: u32, one_path: bool) Error!kir.Kernel {
     if (hg * tt == 0 or hg * tt > MAX_ROWS) return error.Unsupported;
-    var k = begin(s, "lfm3_attn_values", 64);
+    if (one_path and tt != 1) return error.Unsupported;
+    var k = begin(s, if (one_path) "lfm3_attn_values1" else "lfm3_attn_values", 64);
     var b = Builder.init(&k, caps);
     const KV = k.binding();
     const S = k.binding();
@@ -3356,6 +3787,37 @@ pub fn attnValues(s: kir.Storage, caps: Caps, hg: u32, tt: u32) Error!kir.Kernel
         // backend's loop branch waits for every load in flight, so one
         // position an iteration waited out a memory round trip each.
         const unroll = valueUnroll(caps, n);
+        if (one_path) {
+            // (a token's rows: one test a position, theirs all)
+            const row0 = tile.rows[0];
+            b.loop();
+            {
+                var v0: [VALUE_UNROLL]V = undefined;
+                var v1: [VALUE_UNROLL]V = undefined;
+                var w: [VALUE_UNROLL][MAX_ROWS]V = undefined;
+                var in: [VALUE_UNROLL]V = undefined;
+                for (0..unroll) |u| {
+                    const pu = if (u == 0) p else b.add(R(p), U(@intCast(u)));
+                    const valid = b.icmp(.u32, .le, R(pu), R(ce));
+                    const pc = b.umin(R(pu), R(ce));
+                    const vw = b.ld(KV, .u32, R(b.add(R(vaddr), R(b.shl(R(pc), 8)))), 0, 5);
+                    v0[u] = b.half(vw, false);
+                    v1[u] = b.half(vw, true);
+                    in[u] = b.pand(b.pand(b.pand(row0.ok, b.icmp(.u32, .ge, R(pc), R(row0.first))), b.icmp(.u32, .le, R(pc), R(row0.last))), b.pand(attnSeen(&b, pc), valid));
+                    const rel4 = b.shl(R(b.sel(.u32, in[u], R(b.sub(R(pc), R(row0.first))), U(0))), 2);
+                    for (0..n) |r| w[u][r] = b.ld(S, .f32, R(b.add(R(srow[r]), R(rel4))), 0, 5);
+                }
+                for (0..unroll) |u| {
+                    for (0..n) |r| {
+                        b.set(acc[r][0], .sel, .f32, R(b.fadd(R(acc[r][0]), R(b.fmul(R(w[u][r]), R(v0[u]))))), R(acc[r][0]), R(in[u]));
+                        b.set(acc[r][1], .sel, .f32, R(b.fadd(R(acc[r][1]), R(b.fmul(R(w[u][r]), R(v1[u]))))), R(acc[r][1]), R(in[u]));
+                    }
+                }
+                b.set(p, .iadd, .u32, R(p), U(unroll), NO);
+                b.brk(b.icmp(.u32, .gt, R(p), R(ce)));
+            }
+            b.endloop();
+        } else {
         // The fast iterations: every row sees all `unroll` positions (each
         // token's span covers them, no hole), so no clamps, no per-row
         // tests and no selects, the same adds in the same order. The rest
@@ -3436,6 +3898,7 @@ pub fn attnValues(s: kir.Storage, caps: Caps, hg: u32, tt: u32) Error!kir.Kernel
             b.brk(b.icmp(.u32, .gt, R(p), R(ce)));
         }
         b.endloop();
+        }
         // each row's partial, where the chunk meets the row's span
         const chunks_bytes = b.shl(R(b.param(9)), 9);
         for (0..n) |r| {
@@ -3489,6 +3952,102 @@ pub fn attnCombine(s: kir.Storage, caps: Caps) Error!kir.Kernel {
     const oo = b.add(R(b.add(R(b.param(14)), R(rowOffset(&b, tok, h, b.mov(.u32, U(HEAD_SIZE * 4)))))), R(b.shl(R(t), 2)));
     b.st(OUT, R(oo), 0, 5, b.fmul(R(o0), R(gate)));
     b.st(OUT, R(oo), 256, 5, b.fmul(R(o1), R(gate)));
+    try k.finish();
+    return k;
+}
+
+/// Workgroups of attnCombineQuant: two heads (a Q8_K block) by token.
+pub fn combineQuantGroups(p: AttnParams) [3]u32 {
+    return .{ p.heads / 2, p.tokens, 1 };
+}
+
+/// attnCombine, then each row's output quantized (Q8_K) as quant does it
+/// after attention: a workgroup two heads of a token (QK_K threads, an
+/// element each: attnCombine's sums in chunk order and gate), quantized by
+/// quantQ8K1 into block (out / 1024) + token * heads / 2 + the pair. One
+/// launch for combine and the quant after it, the same bits. Bindings:
+/// combine's three, then act_q, act_d, act_sums. Params: AttnParams.
+/// Groups: combineQuantGroups (heads even).
+pub fn attnCombineQuant(s: kir.Storage, caps: Caps) Error!kir.Kernel {
+    if (caps.subgroup < 32 or caps.max_group < QK_K) return error.Unsupported;
+    var k = begin(s, "lfm3_attn_combine_quant", QK_K);
+    var b = Builder.init(&k, caps);
+    const P = k.binding();
+    const G = k.binding();
+    const OUT = k.binding();
+    const AQ = k.binding();
+    const AD = k.binding();
+    const AS = k.binding();
+    k.param_words = AttnParams.WORDS;
+    k.shared_bytes = Q1_SHARED;
+    const t = b.tid(0);
+    const pair = b.gid(0);
+    const h = b.add(R(b.shl(R(pair), 1)), R(b.shr(R(t), 7)));
+    const e4 = b.shl(R(b.band(R(t), U(HEAD_SIZE - 1))), 2);
+    const tok = b.gid(1);
+    const row = attnRow(&b, tok, b.param(3), b.param(4), b.param(2));
+    const cshift = log2(VALUE_CHUNK);
+    const count = b.add(R(b.sub(R(b.shr(R(row.last), cshift)), R(b.shr(R(row.first), cshift)))), U(1));
+    const base = b.add(R(rowOffset(&b, tok, h, b.shl(R(b.param(9)), 9))), R(e4));
+    const o = b.mov(.f32, R(b.ld(P, .f32, R(base), 0, 5)));
+    const c = b.mov(.u32, U(1));
+    b.if_(b.icmp(.u32, .gt, R(count), U(1)));
+    b.loop();
+    {
+        b.set(o, .fadd, .f32, R(o), R(b.ld(P, .f32, R(b.add(R(base), R(b.shl(R(c), 9)))), 0, 5)), NO);
+        b.set(c, .iadd, .u32, R(c), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(c), R(count)));
+    }
+    b.endloop();
+    b.endif();
+    const gate = b.sigmoid(b.ld(G, .f32, R(b.add(R(b.param(13)), R(rowOffset(&b, tok, h, b.mov(.u32, U(4)))))), 0, 5));
+    const y = b.fmul(R(o), R(gate));
+    b.st(OUT, R(b.add(R(b.add(R(b.param(14)), R(rowOffset(&b, tok, h, b.mov(.u32, U(HEAD_SIZE * 4)))))), R(e4))), 0, 5, y);
+    // the block: the launch's first token's (out / 1024: heads / 2 blocks of
+    // 1024 bytes a token), then this token's and this pair's
+    const index = b.add(R(b.add(R(b.shr(R(b.param(14)), 10)), R(b.mul(R(tok), R(b.shr(R(b.param(0)), 1)))))), R(pair));
+    quantQ8K1(&b, y, t, index, 0, false, AQ, AD, AS);
+    try k.finish();
+    return k;
+}
+
+// ── The instruction fetch probe ─────────────────────────────────────────────
+
+/// Instructions a fetch probe's loop body takes (fetchProbe's `loop`).
+pub const PROBE_BODY = 64;
+
+/// A probe of what a launch's code costs: one warp of 32 threads runs `n`
+/// integer multiply-adds (eight independent chains, side by side), either
+/// straight (`loop` false: n instructions of code) or as a loop of
+/// PROBE_BODY of them n / PROBE_BODY times (PROBE_BODY of code); then one
+/// word stored. The same work either way: a straight probe slower than its
+/// loop is its code's fetching. Bindings: out (4 bytes). Groups (1, 1, 1).
+pub fn fetchProbe(s: kir.Storage, caps: Caps, n: u32, loop: bool) Error!kir.Kernel {
+    if (n < 8 or (loop and n % PROBE_BODY != 0)) return error.Unsupported;
+    var k = begin(s, if (loop) "fetch_probe_loop" else "fetch_probe_straight", 32);
+    var b = Builder.init(&k, caps);
+    const OUT = k.binding();
+    const t = b.tid(0);
+    var x: [8]V = undefined;
+    for (0..8) |c| x[c] = b.add(R(t), U(@intCast(c)));
+    const steps = (if (loop) PROBE_BODY else n) / 8;
+    if (loop) {
+        const it = b.mov(.u32, U(0));
+        b.loop();
+        for (0..steps) |_| for (0..8) |c| b.set(x[c], .imad, .u32, R(x[c]), U(3), U(@intCast(c + 1)));
+        b.set(it, .iadd, .u32, R(it), U(1), NO);
+        b.brk(b.icmp(.u32, .ge, R(it), U(n / PROBE_BODY)));
+        b.endloop();
+    } else {
+        for (0..steps) |_| for (0..8) |c| {
+            x[c] = b.op3(.imad, .u32, R(x[c]), U(3), U(@intCast(c + 1)));
+        };
+    }
+    var sum = x[0];
+    for (1..8) |c| sum = b.add(R(sum), R(x[c]));
+    b.if_(b.icmp(.u32, .eq, R(t), U(0)));
+    b.st(OUT, R(b.mov(.u32, U(0))), 0, 5, sum);
+    b.endif();
     try k.finish();
     return k;
 }
@@ -4244,6 +4803,9 @@ test "Q4_K and Q6_K on the emulated RTX 2080 Ti (kir_sm120 for sm_75; sm120_emu 
         try testMatrixRtx(.{ .lanes = 1, .slots = 4 }, f, 1, 9, 30);
         try testMatrixRtx(.{ .lanes = 2, .slots = 8, .unroll = 2 }, f, 1, 7, 30);
         try testMatrixRtx(.{ .lanes = 4, .slots = 2, .unroll = 2 }, f, 2, 37, 8);
+        // (lfm3_any's narrow passes: one lane, two slots, 3 and 8 tokens)
+        try testMatrixRtx(.{ .lanes = 1, .slots = 2 }, f, 3, 21, 30);
+        try testMatrixRtx(.{ .lanes = 1, .slots = 2 }, f, 8, 13, 8);
     }
 }
 
@@ -4859,8 +5421,16 @@ fn testAttention(caps: Caps, heads: u32, kv_heads: u32, context: u32, tokens: u3
     };
     // GPU
     const pp = PrepareParams{ .heads = heads, .kv_heads = kv_heads, .epsilon = 1e-5, .first_position = first, .context = context, .slot = slot, .max_kv_heads = max_kv, .query_norm = 0, .key_norm = hd * 4 };
+    // (the queries as they were, for the compact prepare after prepare)
+    const qb2 = T.f[0 .. q.len * 4];
+    @memcpy(qb2, T.a[0 .. tokens * heads * hd * 4]);
     var k = try prepare(testStorage(), caps);
     _ = try runOn(&k, caps, prepareGroups(heads, kv_heads, tokens), &.{ T.a[0 .. tokens * heads * hd * 4], T.b[0 .. tokens * kv_heads * hd * 4], T.b[tokens * kv_heads * hd * 4 ..][0 .. tokens * kv_heads * hd * 4], T.c[0 .. 2 * hd * 4], T.c[0 .. 2 * hd * 4], T.c[2 * hd * 4 ..][0 .. tokens * 64 * 2 * 4], T.e[0..kv_bytes] }, &pp.words());
+    // the compact prepare: prepare's queries, and the cache rows (written
+    // over prepare's: the CPU's, checked below), bit for bit
+    var k2 = try prepareWith(testStorage(), caps, true);
+    _ = try runOn(&k2, caps, prepareGroups(heads, kv_heads, tokens), &.{ qb2, T.b[0 .. tokens * kv_heads * hd * 4], T.b[tokens * kv_heads * hd * 4 ..][0 .. tokens * kv_heads * hd * 4], T.c[0 .. 2 * hd * 4], T.c[0 .. 2 * hd * 4], T.c[2 * hd * 4 ..][0 .. tokens * 64 * 2 * 4], T.e[0..kv_bytes] }, &pp.words());
+    try std.testing.expectEqualSlices(u8, T.a[0 .. tokens * heads * hd * 4], qb2);
     // the prepared queries and the cache: the CPU's (norms within an ulp, w.h.p. exact)
     var q_diff: usize = 0;
     for (cq[0..q.len], q) |a, b| {
@@ -4884,6 +5454,22 @@ fn testAttention(caps: Caps, heads: u32, kv_heads: u32, context: u32, tokens: u3
     k = try attnValues(testStorage(), caps, hg, tt);
     @memset(pbuf, 0);
     _ = try runOn(&k, caps, valueGroups(ap, hg, tt), &.{ T.e[0..kv_bytes], sbuf, pbuf }, &words);
+    if (tt == 1) {
+        // decode's one-path values (the compact kernels'): the same partials, bit for bit
+        const obuf1 = T.g[256 << 10 ..][0..pbuf.len];
+        @memset(obuf1, 0);
+        var k1 = try attnValuesWith(testStorage(), caps, hg, tt, true);
+        _ = try runOn(&k1, caps, valueGroups(ap, hg, tt), &.{ T.e[0..kv_bytes], sbuf, obuf1 }, &words);
+        try std.testing.expectEqualSlices(u8, pbuf, obuf1);
+        if (attention_rtx) |sm| {
+            Rtx.sm = sm;
+            defer Rtx.sm = .sm_120;
+            @memset(obuf1, 0);
+            var rk1 = try attnValuesWith(testStorage(), gpu.nvidia_device.emuCapsFor(sm), hg, tt, true);
+            try runOnRtx(&rk1, valueGroups(ap, hg, tt), &.{ T.e[0..kv_bytes], sbuf, obuf1 }, &words);
+            try std.testing.expectEqualSlices(u8, pbuf, obuf1);
+        }
+    }
     if (attention_rtx) |sm| {
         // the values kernel built for the emulated RTX: the interpreter's partials, bit for bit
         Rtx.sm = sm;
@@ -4973,4 +5559,276 @@ test "readProbe: writes only the 16 bytes whose sum is the mark" {
     @memset(T.b[0..4096], 0);
     _ = try runOn(&k, caps, copyGroups(100), &.{ T.a[0..4096], T.b[0..4096] }, &.{ 100, 32, 0xdead_beef });
     for (T.b[0..16]) |x| try std.testing.expect(x == 0);
+}
+
+/// ── The compact row kernels, against the CPU and the kernels they replace ───
+
+fn runWhere(where: Where2, k: *const kir.Kernel, caps: Caps, groups: [3]u32, bindings: []const []u8, params: []const u32) !void {
+    if (where == .interp) {
+        _ = try runOn(k, caps, groups, bindings, params);
+    } else try runOnRtx(k, groups, bindings, params);
+}
+
+fn capsWhere(where: Where2, fused: bool) Caps {
+    return if (where == .interp) caps32(fused, 32) else gpu.nvidia_device.emuCapsFor(.sm_75);
+}
+
+fn expectSameBits(what: []const u8, a: []const u8, b: []const u8) !void {
+    if (!std.mem.eql(u8, a, b)) {
+        const at_ = std.mem.indexOfDiff(u8, a, b).?;
+        std.debug.print("{s}: differs from byte {d} (of {d})\n", .{ what, at_, a.len });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "compact quantization (quant1): quantizeQ8K's bits, plain and SwiGLU, interpreter and emulated RTX 2080 Ti" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    for ([_]Where2{ .interp, .rtx }) |where| for ([_]QuantMode{ .plain, .swiglu }) |mode| {
+        const caps = capsWhere(where, false);
+        const tokens = 2;
+        const k_cols = 7680;
+        const blocks = k_cols / QK_K;
+        var seed: u32 = 5 + @as(u32, @intFromEnum(mode));
+        const x = f32s(T.a[0 .. tokens * k_cols * 4]);
+        quantInput(x, &seed);
+        const u = f32s(T.e[0 .. tokens * k_cols * 4]);
+        for (u) |*v| v.* = unit(&seed) * 4;
+        var k = try quant1(testStorage(), caps, mode);
+        try runWhere(where, &k, caps, quant1Groups(k_cols, tokens), &.{ T.a[0 .. tokens * k_cols * 4], T.e[0 .. tokens * k_cols * 4], T.a[0..16], T.b[0 .. tokens * k_cols], T.c[0 .. tokens * blocks * 4], T.d[0 .. tokens * blocks * 32] }, &quantParams(k_cols, 0, 0, 0, 0));
+        const v = T.x[0 .. tokens * k_cols];
+        if (mode == .swiglu) {
+            for (v, x, u) |*o, g, uv| o.* = (g / (1.0 + @exp(-g))) * uv;
+        } else @memcpy(v, x);
+        const cpu = T.q8k[0 .. tokens * blocks];
+        try quantized.quantizeQ8K(v, cpu);
+        try expectQ8K(cpu, &T.b, &T.c, &T.d);
+    };
+}
+
+test "compact residual+norm+quant and norm+quant: the old kernels' bits and the CPU's, interpreter and emulated RTX 2080 Ti" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    const tokens = 3;
+    const width = 2048;
+    const blocks = width / QK_K;
+    const rb = tokens * width * 4;
+    const old_at = 0;
+    const new_at = 256 << 10;
+    for ([_]Where2{ .interp, .rtx }) |where| for ([_]bool{ true, false }) |postnorm| for ([_]bool{ false, true }) |fused| {
+        if (where == .rtx and fused) continue;
+        const caps = capsWhere(where, fused);
+        var seed: u32 = 41 + @as(u32, @intFromBool(postnorm)) * 7 + @as(u32, @intFromBool(fused));
+        const hid = f32s(T.a[old_at..][0..rb]);
+        const blk = f32s(T.b[0..rb]);
+        const post_w = f32s(T.e[64..][0 .. width * 4]);
+        const norm_w = f32s(T.e[64 + width * 4 ..][0 .. width * 4]);
+        for (hid) |*v| v.* = unit(&seed) * 8;
+        for (blk) |*v| v.* = unit(&seed) * 3;
+        for (post_w) |*v| v.* = 0.75 + unit(&seed);
+        for (norm_w) |*v| v.* = 0.5 + unit(&seed) + 0.5;
+        // (a row whose block is zeros: the residual's square sum 0)
+        @memset(blk[width .. 2 * width], 0);
+        @memcpy(T.a[new_at..][0..rb], T.a[old_at..][0..rb]);
+        const params = ResidualNormParams.words(width, 1e-5, 0, 64 + width * 4, 16, 64);
+        var ko = try residualNormQuant(testStorage(), caps, postnorm);
+        try runWhere(where, &ko, caps, .{ 1, tokens, 1 }, &.{ T.a[old_at..][0..rb], T.b[0..rb], T.e[0 .. 64 + 2 * width * 4], T.f[old_at..][0 .. 16 + rb], T.c[old_at..][0 .. tokens * width], T.d[old_at..][0 .. tokens * blocks * 4], T.g[old_at..][0 .. tokens * blocks * 32] }, &params);
+        var kn = try residualNormQuant2(testStorage(), caps, width, postnorm);
+        try runWhere(where, &kn, caps, .{ 1, tokens, 1 }, &.{ T.a[new_at..][0..rb], T.b[0..rb], T.e[0 .. 64 + 2 * width * 4], T.f[new_at..][0 .. 16 + rb], T.c[new_at..][0 .. tokens * width], T.d[new_at..][0 .. tokens * blocks * 4], T.g[new_at..][0 .. tokens * blocks * 32] }, &params);
+        try expectSameBits("hidden", T.a[old_at..][0..rb], T.a[new_at..][0..rb]);
+        try expectSameBits("normalized", T.f[old_at + 16 ..][0..rb], T.f[new_at + 16 ..][0..rb]);
+        try expectSameBits("act_q", T.c[old_at..][0 .. tokens * width], T.c[new_at..][0 .. tokens * width]);
+        try expectSameBits("act_d", T.d[old_at..][0 .. tokens * blocks * 4], T.d[new_at..][0 .. tokens * blocks * 4]);
+        try expectSameBits("act_sums", T.g[old_at..][0 .. tokens * blocks * 32], T.g[new_at..][0 .. tokens * blocks * 32]);
+        // and the CPU's: the new rows' RMSNorm, then quantizeQ8K
+        const got_hid = f32s(T.a[new_at..][0..rb]);
+        const want_y = T.x[0 .. tokens * width];
+        for (0..tokens) |t| rmsNormRow(got_hid[t * width ..][0..width], norm_w, want_y[t * width ..][0..width], 1e-5);
+        const y = f32s(T.f[new_at + 16 ..][0..rb]);
+        for (want_y, y) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+        const cpu = T.q8k[0 .. tokens * blocks];
+        try quantized.quantizeQ8K(want_y, cpu);
+        try expectQ8K(cpu, T.c[new_at..], T.d[new_at..], T.g[new_at..]);
+
+        // norm+quant alone: quant(.norm)'s bits
+        const qp = quantParams(width, 1e-5, 0, 64 + width * 4, 16);
+        var qo = try quant(testStorage(), caps, .norm);
+        try runWhere(where, &qo, caps, quantGroups(caps, .norm, width, tokens), &.{ T.a[old_at..][0..rb], T.e[0 .. 64 + 2 * width * 4], T.f[old_at..][0 .. 16 + rb], T.c[old_at..][0 .. tokens * width], T.d[old_at..][0 .. tokens * blocks * 4], T.g[old_at..][0 .. tokens * blocks * 32] }, &qp);
+        var qn = try normQuant2(testStorage(), caps, width);
+        try runWhere(where, &qn, caps, .{ 1, tokens, 1 }, &.{ T.a[old_at..][0..rb], T.e[0 .. 64 + 2 * width * 4], T.f[new_at..][0 .. 16 + rb], T.c[new_at..][0 .. tokens * width], T.d[new_at..][0 .. tokens * blocks * 4], T.g[new_at..][0 .. tokens * blocks * 32] }, &qp);
+        try expectSameBits("normalized (norm+quant)", T.f[old_at + 16 ..][0..rb], T.f[new_at + 16 ..][0..rb]);
+        try expectSameBits("act_q (norm+quant)", T.c[old_at..][0 .. tokens * width], T.c[new_at..][0 .. tokens * width]);
+        try expectSameBits("act_d (norm+quant)", T.d[old_at..][0 .. tokens * blocks * 4], T.d[new_at..][0 .. tokens * blocks * 4]);
+        try expectSameBits("act_sums (norm+quant)", T.g[old_at..][0 .. tokens * blocks * 32], T.g[new_at..][0 .. tokens * blocks * 32]);
+    };
+}
+
+test "conv with its quantization (convQuant): conv then quant's bits, interpreter and emulated RTX 2080 Ti" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    const hidden = 512;
+    const taps = 3;
+    const blocks = hidden / QK_K;
+    for ([_]Where2{ .interp, .rtx }) |where| for ([_]u32{ 1, 5 }) |tokens| {
+        const caps = capsWhere(where, true);
+        var seed: u32 = 71 + tokens;
+        const mixed = f32s(T.a[0 .. tokens * 3 * hidden * 4]);
+        for (mixed) |*v| v.* = unit(&seed) * 4;
+        const tw = f32s(T.e[0 .. hidden * taps * 4]);
+        for (tw) |*v| v.* = unit(&seed);
+        const st_bytes = (taps - 1) * hidden * 4;
+        const st0 = f32s(T.b[0..st_bytes]);
+        for (st0) |*v| v.* = unit(&seed) * 2;
+        @memcpy(T.b[64 << 10 ..][0..st_bytes], T.b[0..st_bytes]);
+        const ob = tokens * hidden * 4;
+        // the old: conv, then quant of its rows
+        var kc = try conv(testStorage(), caps, taps);
+        try runWhere(where, &kc, caps, convGroups(hidden), &.{ T.a[0 .. tokens * 3 * hidden * 4], T.e[0 .. hidden * taps * 4], T.b[0..st_bytes], T.f[0..ob] }, &.{ hidden, tokens, 0, 0 });
+        var kq = try quant(testStorage(), caps, .plain);
+        try runWhere(where, &kq, caps, quantGroups(caps, .plain, hidden, tokens), &.{ T.f[0..ob], T.f[0..16], T.f[0..16], T.c[0 .. tokens * hidden], T.d[0 .. tokens * blocks * 4], T.g[0 .. tokens * blocks * 32] }, &quantParams(hidden, 0, 0, 0, 0));
+        // the new, one launch
+        var kn = try convQuant(testStorage(), caps, taps);
+        try runWhere(where, &kn, caps, convQuantGroups(hidden), &.{ T.a[0 .. tokens * 3 * hidden * 4], T.e[0 .. hidden * taps * 4], T.b[64 << 10 ..][0..st_bytes], T.f[256 << 10 ..][0..ob], T.c[256 << 10 ..][0 .. tokens * hidden], T.d[256 << 10 ..][0 .. tokens * blocks * 4], T.g[256 << 10 ..][0 .. tokens * blocks * 32] }, &.{ hidden, tokens, 0, 0 });
+        try expectSameBits("conv out", T.f[0..ob], T.f[256 << 10 ..][0..ob]);
+        try expectSameBits("conv state", T.b[0..st_bytes], T.b[64 << 10 ..][0..st_bytes]);
+        try expectSameBits("act_q", T.c[0 .. tokens * hidden], T.c[256 << 10 ..][0 .. tokens * hidden]);
+        try expectSameBits("act_d", T.d[0 .. tokens * blocks * 4], T.d[256 << 10 ..][0 .. tokens * blocks * 4]);
+        try expectSameBits("act_sums", T.g[0 .. tokens * blocks * 32], T.g[256 << 10 ..][0 .. tokens * blocks * 32]);
+    };
+}
+
+test "attention combine with its quantization: combine then quant's bits, interpreter and emulated RTX 2080 Ti" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    const heads = 4;
+    const chunks = 4;
+    const tokens = 3;
+    const width = heads * HEAD_SIZE;
+    const blocks = width / QK_K;
+    for ([_]Where2{ .interp, .rtx }) |where| for ([_]u32{ 0, 2 }) |t0| {
+        const caps = capsWhere(where, true);
+        var seed: u32 = 91 + t0;
+        const all = t0 + tokens;
+        const pb = all * heads * chunks * HEAD_SIZE * 4;
+        for (f32s(T.a[0..pb])) |*v| v.* = unit(&seed) * 3;
+        for (f32s(T.e[0 .. all * heads * 4])) |*v| v.* = unit(&seed) * 6;
+        // (a launch of `tokens` rows from token t0, as attend sends them:
+        // its first rows' partials, gates and outputs at its own offsets)
+        const ap = AttnParams{ .heads = heads, .kv_heads = 2, .first_position = 700 + t0, .tokens = tokens, .window = 0, .context = 1024, .slot = 0, .max_kv_heads = 2, .span = 1024, .chunks = chunks, .gate = t0 * heads * 4, .out = t0 * heads * HEAD_SIZE * 4 };
+        const pa = t0 * heads * chunks * HEAD_SIZE * 4;
+        const ob = all * width * 4;
+        @memset(T.f[0..ob], 0);
+        @memset(T.f[256 << 10 ..][0..ob], 0);
+        var kc = try attnCombine(testStorage(), caps);
+        try runWhere(where, &kc, caps, combineGroups(ap), &.{ T.a[pa..pb], T.e[0 .. all * heads * 4], T.f[0..ob] }, &ap.words());
+        var kq = try quant(testStorage(), caps, .plain);
+        try runWhere(where, &kq, caps, quantGroups(caps, .plain, width, all), &.{ T.f[0..ob], T.f[0..16], T.f[0..16], T.c[0 .. all * width], T.d[0 .. all * blocks * 4], T.g[0 .. all * blocks * 32] }, &quantParams(width, 0, 0, 0, 0));
+        @memset(T.c[256 << 10 ..][0 .. all * width], 0);
+        var kn = try attnCombineQuant(testStorage(), caps);
+        try runWhere(where, &kn, caps, combineQuantGroups(ap), &.{ T.a[pa..pb], T.e[0 .. all * heads * 4], T.f[256 << 10 ..][0..ob], T.c[256 << 10 ..][0 .. all * width], T.d[256 << 10 ..][0 .. all * blocks * 4], T.g[256 << 10 ..][0 .. all * blocks * 32] }, &ap.words());
+        const r0 = t0 * width;
+        try expectSameBits("combine out", T.f[r0 * 4 .. ob], T.f[(256 << 10) + r0 * 4 ..][0 .. ob - r0 * 4]);
+        try expectSameBits("act_q", T.c[r0 .. all * width], T.c[(256 << 10) + r0 ..][0 .. tokens * width]);
+        const b0 = t0 * blocks;
+        try expectSameBits("act_d", T.d[b0 * 4 .. all * blocks * 4], T.d[(256 << 10) + b0 * 4 ..][0 .. tokens * blocks * 4]);
+        try expectSameBits("act_sums", T.g[b0 * 32 .. all * blocks * 32], T.g[(256 << 10) + b0 * 32 ..][0 .. tokens * blocks * 32]);
+    };
+}
+
+test "fetch probe: the straight and the looped probes compute the same" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    for ([_]Where2{ .interp, .rtx }) |where| {
+        const caps = capsWhere(where, true);
+        var ks = try fetchProbe(testStorage(), caps, 1024, false);
+        try runWhere(where, &ks, caps, .{ 1, 1, 1 }, &.{T.a[0..16]}, &.{});
+        var kl = try fetchProbe(testStorage(), caps, 1024, true);
+        try runWhere(where, &kl, caps, .{ 1, 1, 1 }, &.{T.b[0..16]}, &.{});
+        try expectSameBits("probe", T.a[0..4], T.b[0..4]);
+    }
+}
+
+// ── Costs on the emulated RTX 2080 Ti (printed: "COST" in a test filter) ────
+//
+// What compares kernels where the card's own timing is not at hand: each
+// kernel's code size on sm_75 (a launch fetches it: about 12 ns an
+// instruction on galaxy-turing) and, run once, its warp instructions and
+// its longest warp's in-order cycles (no memory latency).
+
+/// `k` once on the emulated RTX (sm as Rtx.sm): its warp instructions and
+/// longest warp's cycles, printed with `what`.
+fn costOnRtx(what: []const u8, k: *const kir.Kernel, groups: [3]u32, bindings: []const []u8, params: []const u32) !void {
+    Rtx.dev.raw.stats = .{};
+    try runOnRtx(k, groups, bindings, params);
+    const st = Rtx.dev.raw.stats;
+    std.debug.print("COST {s}: {d} ctas, {d} warp instructions, longest warp {d} cycles\n", .{ what, st.ctas, st.instructions, st.cycles });
+}
+
+test "COST row kernels, 1 token" {
+    const T = TestRig;
+    Rtx.sm = .sm_75;
+    defer Rtx.sm = .sm_120;
+    const caps = gpu.nvidia_device.emuCapsFor(.sm_75);
+    var seed: u32 = 9;
+    const width = 2048;
+    const blocks = width / QK_K;
+    for (f32s(T.a[0 .. width * 4])) |*v| v.* = unit(&seed) * 8;
+    for (f32s(T.b[0 .. width * 4])) |*v| v.* = unit(&seed) * 3;
+    for (f32s(T.e[64..][0 .. 2 * width * 4])) |*v| v.* = 0.75 + unit(&seed);
+    const rp = ResidualNormParams.words(width, 1e-5, 0, 64 + width * 4, 16, 64);
+    {
+        var k = try residualNormQuant(testStorage(), caps, true);
+        try costOnRtx("residual+norm+quant (old)", &k, .{ 1, 1, 1 }, &.{ T.a[0 .. width * 4], T.b[0 .. width * 4], T.e[0 .. 64 + 2 * width * 4], T.f[0 .. 16 + width * 4], T.c[0..width], T.d[0 .. blocks * 4], T.g[0 .. blocks * 32] }, &rp);
+        var k2 = try residualNormQuant2(testStorage(), caps, width, true);
+        try costOnRtx("residual+norm+quant (compact)", &k2, .{ 1, 1, 1 }, &.{ T.a[0 .. width * 4], T.b[0 .. width * 4], T.e[0 .. 64 + 2 * width * 4], T.f[0 .. 16 + width * 4], T.c[0..width], T.d[0 .. blocks * 4], T.g[0 .. blocks * 32] }, &rp);
+    }
+    {
+        const ff = 7680;
+        const fb = ff / QK_K;
+        for (f32s(T.a[0 .. ff * 4])) |*v| v.* = unit(&seed) * 8;
+        for (f32s(T.e[0 .. ff * 4])) |*v| v.* = unit(&seed) * 3;
+        var k = try quant(testStorage(), caps, .swiglu);
+        try costOnRtx("swiglu+quant (old)", &k, quantGroups(caps, .swiglu, ff, 1), &.{ T.a[0 .. ff * 4], T.e[0 .. ff * 4], T.a[0..16], T.b[0..ff], T.c[0 .. fb * 4], T.d[0 .. fb * 32] }, &quantParams(ff, 0, 0, 0, 0));
+        var k1 = try quant1(testStorage(), caps, .swiglu);
+        try costOnRtx("swiglu+quant (compact)", &k1, quant1Groups(ff, 1), &.{ T.a[0 .. ff * 4], T.e[0 .. ff * 4], T.a[0..16], T.b[0..ff], T.c[0 .. fb * 4], T.d[0 .. fb * 32] }, &quantParams(ff, 0, 0, 0, 0));
+        var kq = try quant(testStorage(), caps, .plain);
+        try costOnRtx("quant (old)", &kq, quantGroups(caps, .plain, width, 1), &.{ T.a[0 .. width * 4], T.a[0..16], T.a[0..16], T.b[0..width], T.c[0 .. blocks * 4], T.d[0 .. blocks * 32] }, &quantParams(width, 0, 0, 0, 0));
+    }
+}
+
+fn sizeOn75(k: kir.Kernel) !void {
+    const caps = gpu.nvidia_device.emuCapsFor(.sm_75);
+    var cw = gpu.Work.init(&TestRig.work);
+    const bin = try gpu.compile(&k, caps, &cw, &Rtx.code);
+    std.debug.print("SIZE {s}: {d} instructions, {d} registers\n", .{ k.name, bin.extra[gpu.nvidia_device.kir_sm120.EXTRA_INSTRUCTIONS], bin.regs });
+}
+
+test "COST sizes of a decode step's kernels on sm_75" {
+    const caps = gpu.nvidia_device.emuCapsFor(.sm_75);
+    const s = testStorage();
+    try sizeOn75(try residualNormQuant(s, caps, true));
+    try sizeOn75(try residualNormQuant2(s, caps, 2048, true));
+    try sizeOn75(try quant(s, caps, .swiglu));
+    try sizeOn75(try quant1(s, caps, .swiglu));
+    try sizeOn75(try quant(s, caps, .plain));
+    try sizeOn75(try quant1(s, caps, .plain));
+    try sizeOn75(try quant(s, caps, .norm));
+    try sizeOn75(try normQuant2(s, caps, 2048));
+    try sizeOn75(try conv(s, caps, 3));
+    try sizeOn75(try convQuant(s, caps, 3));
+    try sizeOn75(try attnCombine(s, caps));
+    try sizeOn75(try attnCombineQuant(s, caps));
+    try sizeOn75(try prepare(s, caps));
+    try sizeOn75(try prepareWith(s, caps, true));
+    try sizeOn75(try attnScores(s, caps, 4, 1));
+    try sizeOn75(try attnSoftmax(s, caps));
+    try sizeOn75(try attnValues(s, caps, 4, 1));
+    try sizeOn75(try attnValuesWith(s, caps, 4, 1, true));
+    try sizeOn75(try fetchProbe(s, caps, 4096, false));
+    try sizeOn75(try fetchProbe(s, caps, 4096, true));
 }

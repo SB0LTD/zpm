@@ -165,7 +165,27 @@ pub const Options = struct {
     /// runs a layer at a time, each layer's rows read back (a measurement:
     /// slower). null: calls as they are. Diagnose mode does without it.
     influence: ?*Influence = null,
+    /// The compact row kernels where they build (lfm3_kir's "Compact row
+    /// kernels": the same bits with little code a launch, and conv's and
+    /// attention's quantization inside them): on the RTX 2080 Ti a
+    /// launch's time grew with its code, ~12 ns an instruction. False: the
+    /// kernels as before.
+    compact: bool = true,
+    /// Calls of 2 up to this many tokens (at most MATRIX_VARIANTS) take
+    /// narrow matrix passes: lfm3_kir.matrix for that many tokens in
+    /// NARROW_LAYOUT (each weight block read once for all of them, a row's
+    /// blocks two threads side by side), before the tiled kernels' 32-token
+    /// tiles. 0: none (the tiled kernels from tiled_tokens). The same bits.
+    narrow_tokens: u32 = 0,
 };
+
+/// The most rows of logits a call makes (forwardRows: a draft of up to 8
+/// tokens checked, and the token before it).
+pub const MAX_LOGIT_ROWS = 9;
+
+/// The narrow passes' layout (Options.narrow_tokens): one lane a thread,
+/// two slots (the layout decode's tuner took most on the RTX 2080 Ti).
+pub const NARROW_LAYOUT = kernels.Layout{ .lanes = 1, .slots = 2 };
 
 /// Block Influence (ShortGPT, arXiv 2403.03853): BI_l = 1 - the mean over
 /// rows of cos(h_in, h_out), layer l's input and output rows of the
@@ -404,6 +424,10 @@ const Programs = struct {
     /// default, which q4k[0] and q6k[0] are, or does not build).
     q4k1: [LAYOUTS.len]?Program = @splat(null),
     q6k1: [LAYOUTS.len]?Program = @splat(null),
+    /// Passes of 2..MATRIX_VARIANTS tokens in NARROW_LAYOUT (index tokens
+    /// - 1; Options.narrow_tokens; null where not built).
+    q4k_narrow: [MATRIX_VARIANTS]?Program = @splat(null),
+    q6k_narrow: [MATRIX_VARIANTS]?Program = @splat(null),
     /// A prompt's parts: the tiled kernels, by token groups (1, 2, 4: 8 to
     /// 32 tokens a workgroup; null where it does not build for the GPU).
     q4k_tiled: [TILED_VARIANTS]?Program = @splat(null),
@@ -429,6 +453,20 @@ const Programs = struct {
     copy: ?Program = null,
     /// the memory's read speed (readSpeed; null: not built)
     read: ?Program = null,
+    /// The compact row kernels (Options.compact; null where they do not
+    /// build): norm+quant and residual+norm+quant for the model's hidden
+    /// rows, swiglu+quant and quant one element a thread, conv and
+    /// attention's combine with the quant after them.
+    norm_quant2: ?Program = null,
+    residual_norm2: ?Program = null,
+    swiglu1: ?Program = null,
+    quant1: ?Program = null,
+    conv_quant: ?Program = null,
+    combine_quant: ?Program = null,
+    /// decode's attention values in one path (lfm3_kir.attnValuesWith)
+    values_decode1: ?Program = null,
+    /// prepare with its head norm's mean multiplied (lfm3_kir.prepareWith)
+    prepare2: ?Program = null,
 };
 
 /// Activation buffers, sized for max_batch.
@@ -632,6 +670,10 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// Each residual and the norm after it in one dispatch where the
         /// fused kernel built (locate turns it off: it checks them apart).
         fuse: bool = true,
+        /// The rows of logits the next call makes (forwardRows), and the
+        /// last call's (logitsAt).
+        rows_ask: u32 = 1,
+        rows_out: u32 = 1,
         /// Each matrix shape's layout for one-token passes (tuneMatrices).
         tuned: [MAX_TUNED]Tuned = undefined,
         n_tuned: usize = 0,
@@ -674,11 +716,13 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             for (&k.q6k) |*p| self.unload(p);
             for (&k.q4k1) |*p| self.unload(p);
             for (&k.q6k1) |*p| self.unload(p);
+            for (&k.q4k_narrow) |*p| self.unload(p);
+            for (&k.q6k_narrow) |*p| self.unload(p);
             for (&k.q4k_tiled) |*p| self.unload(p);
             for (&k.q6k_tiled) |*p| self.unload(p);
             self.unload(&k.q4k_mma);
             self.unload(&k.q6k_mma);
-            const progs = [_]*?Program{ &k.norm_quant, &k.quant, &k.swiglu, &k.residual, &k.residual_norm, &k.conv, &k.prepare, &k.scores_decode, &k.scores_prefill, &k.softmax, &k.values_decode, &k.values_prefill, &k.combine, &k.copy, &k.read };
+            const progs = [_]*?Program{ &k.norm_quant, &k.quant, &k.swiglu, &k.residual, &k.residual_norm, &k.conv, &k.prepare, &k.scores_decode, &k.scores_prefill, &k.softmax, &k.values_decode, &k.values_prefill, &k.combine, &k.copy, &k.read, &k.norm_quant2, &k.residual_norm2, &k.swiglu1, &k.quant1, &k.conv_quant, &k.combine_quant, &k.values_decode1, &k.prepare2 };
             for (progs) |p| self.unload(p);
         }
 
@@ -736,6 +780,17 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 };
                 if (used.q6) self.build(&self.k.q6k1[li], kernels.matrixWith(s, caps, lay, .q6_k, 1)) catch {
                     self.k.q6k1[li] = null;
+                };
+            }
+            self.compile_error = null;
+            // (the narrow passes of 2.. tokens: each that builds)
+            for (1..@min(self.options.max_batch, MATRIX_VARIANTS)) |t| {
+                const tokens: u32 = @intCast(t + 1);
+                if (used.q4) self.build(&self.k.q4k_narrow[t], kernels.matrixWith(s, caps, NARROW_LAYOUT, .q4_k, tokens)) catch {
+                    self.k.q4k_narrow[t] = null;
+                };
+                if (used.q6) self.build(&self.k.q6k_narrow[t], kernels.matrixWith(s, caps, NARROW_LAYOUT, .q6_k, tokens)) catch {
+                    self.k.q6k_narrow[t] = null;
                 };
             }
             self.compile_error = null;
@@ -805,6 +860,35 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 try self.build(&self.k.softmax, kernels.attnSoftmax(s, caps));
                 try self.build(&self.k.combine, kernels.attnCombine(s, caps));
             }
+            // (the compact row kernels: each one that builds for this GPU)
+            const compact = [_]struct { slot: *?Program, k: kernels.Error!kir.Kernel }{
+                .{ .slot = &self.k.norm_quant2, .k = kernels.normQuant2(s, caps, plan.hidden_size) },
+                .{ .slot = &self.k.residual_norm2, .k = kernels.residualNormQuant2(s, caps, plan.hidden_size, plan.sandwich_norms) },
+                .{ .slot = &self.k.swiglu1, .k = kernels.quant1(s, caps, .swiglu) },
+                .{ .slot = &self.k.quant1, .k = kernels.quant1(s, caps, .plain) },
+            };
+            for (compact) |c| self.build(c.slot, c.k) catch {
+                c.slot.* = null;
+            };
+            if (plan.conv_layer_count > 0 and plan.hidden_size % kernels.QK_K == 0) self.build(&self.k.conv_quant, kernels.convQuant(s, caps, plan.conv_kernel)) catch {
+                self.k.conv_quant = null;
+            };
+            if (plan.attention_layer_count > 0 and plan.head_count % 2 == 0) self.build(&self.k.combine_quant, kernels.attnCombineQuant(s, caps)) catch {
+                self.k.combine_quant = null;
+            };
+            if (plan.attention_layer_count > 0) self.build(&self.k.values_decode1, kernels.attnValuesWith(s, caps, self.heads_per_group, 1, true)) catch {
+                self.k.values_decode1 = null;
+            };
+            if (plan.attention_layer_count > 0) self.build(&self.k.prepare2, kernels.prepareWith(s, caps, true)) catch {
+                self.k.prepare2 = null;
+            };
+            self.compile_error = null;
+        }
+
+        /// A compact kernel, when Options.compact and it built.
+        fn compactOf(self: *const Self, p: *const ?Program) ?*const Program {
+            if (!self.options.compact) return null;
+            return if (p.*) |*pp| pp else null;
         }
 
         // ── Memory ──
@@ -892,6 +976,56 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const ns = self.dev.lastRunNs();
             if (ns == 0) return null;
             return @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(ns));
+        }
+
+        /// The probes fetchProbe times: (instructions of work, straight).
+        pub const FETCH_PROBES = [_]struct { n: u32, loop: bool }{
+            .{ .n = 64, .loop = false },
+            .{ .n = 1024, .loop = false },
+            .{ .n = 4096, .loop = false },
+            .{ .n = 4096, .loop = true },
+            .{ .n = 65536, .loop = true },
+        };
+
+        /// What a launch's code costs on this GPU: each of FETCH_PROBES
+        /// (lfm3_kir.fetchProbe: one warp, the same multiply-adds straight
+        /// or as a loop of PROBE_BODY) alone in a run, the best of three
+        /// runs, its time (ns, the run's GPU time) and its instructions as
+        /// compiled; also the same probe twice in one run, the second's
+        /// code fetched again or not. False: no timestamps, or a probe did
+        /// not build or run.
+        pub fn fetchProbe(self: *Self, ns: *[FETCH_PROBES.len]u64, sizes: *[FETCH_PROBES.len]u32, twice_ns: *u64) bool {
+            const s = kir.Storage{ .insts = &self.work.insts, .tys = &self.work.tys };
+            const out = self.dev.alloc(256, .device) catch return false;
+            defer self.dev.free(out);
+            for (FETCH_PROBES, 0..) |pr, i| {
+                var prog: ?Program = null;
+                self.build(&prog, kernels.fetchProbe(s, self.caps, pr.n, pr.loop)) catch return false;
+                defer self.unload(&prog);
+                sizes[i] = prog.?.bin.extra[gpu.nvidia_device.kir_sm120.EXTRA_INSTRUCTIONS];
+                var best: u64 = std.math.maxInt(u64);
+                for (0..3) |_| {
+                    var l = List{ .work = self.work };
+                    l.what = .{ .kernel = "fetch probe" };
+                    l.add(&prog.?, .{ 1, 1, 1 }, &.{out}, &.{}) catch return false;
+                    self.runNow(&l) catch return false;
+                    const t = self.dev.lastRunNs();
+                    if (t == 0) return false;
+                    best = @min(best, t);
+                }
+                ns[i] = best;
+                // (the 4096 straight one twice in a run: a barrier between,
+                // as two dependent launches)
+                if (pr.n == 4096 and !pr.loop) {
+                    var l = List{ .work = self.work };
+                    l.what = .{ .kernel = "fetch probe" };
+                    l.add(&prog.?, .{ 1, 1, 1 }, &.{out}, &.{}) catch return false;
+                    l.add(&prog.?, .{ 1, 1, 1 }, &.{out}, &.{}) catch return false;
+                    self.runNow(&l) catch return false;
+                    twice_ns.* = self.dev.lastRunNs();
+                }
+            }
+            return true;
         }
 
         /// The KV stage (made the first time).
@@ -987,8 +1121,10 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 s.rope_swa = try d.alloc(rope_bytes, .upload);
             }
             if (s.hidden.cpu.len == 0) s.input = try d.alloc(b * h * 4, .upload);
-            self.out_hidden = try d.alloc(h * 4, .host);
-            self.out_logits = try d.alloc(@as(u64, plan.vocabulary_size) * 4, .host);
+            // (rows of the last positions' logits a call may ask for: forwardRows)
+            const rows: u64 = if (self.options.max_batch > 1) MAX_LOGIT_ROWS else 1;
+            self.out_hidden = try d.alloc(rows * h * 4, .host);
+            self.out_logits = try d.alloc(rows * @as(u64, plan.vocabulary_size) * 4, .host);
             self.conv_snapshot = try d.alloc(@max(try executor.requiredConvElements(plan), 1) * 4, .host);
             if (self.options.max_batch > WHOLE_TOKENS and s.hidden.cpu.len == 0) self.out_rows = try d.alloc(MAX_ROWS_OUT * h * 4, .host);
         }
@@ -1092,13 +1228,37 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         /// hidden state of its last position.
         pub fn hidden(self: *const Self) []const f32 {
             const v: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, self.out_hidden.cpu));
-            return v[0..self.plan.hidden_size];
+            const h = self.plan.hidden_size;
+            return v[(self.rows_out - 1) * h ..][0..h];
         }
 
         /// After a call with Output.logits: the scores of its last position.
         pub fn logits(self: *const Self) []const f32 {
+            return self.logitsAt(self.rows_out - 1);
+        }
+
+        /// After forwardRows: the scores of row `i` of the call's last
+        /// rows_out positions (0: the first of them).
+        pub fn logitsAt(self: *const Self, i: usize) []const f32 {
             const v: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, self.out_logits.cpu));
-            return v[0..self.plan.vocabulary_size];
+            const vocab = self.plan.vocabulary_size;
+            return v[i * vocab ..][0..vocab];
+        }
+
+        /// `input` as forward with Output.logits, and the logits of each of
+        /// its last `rows` positions (1 to MAX_LOGIT_ROWS, at most its
+        /// tokens): logitsAt(0 .. rows - 1), the last logits(). Each row's
+        /// the output norm and matrix's as the last position's (the CPU's
+        /// bits each). The greedy token of the last.
+        pub fn forwardRows(self: *Self, c: *Cache, input: executor.Input, rows: u32) Error!?u32 {
+            const count: usize = switch (input) {
+                .tokens => |t| t.len,
+                .embeddings => |e| e.len / self.plan.hidden_size,
+            };
+            if (rows < 1 or rows > count or rows > MAX_LOGIT_ROWS or (rows > 1 and self.options.max_batch < 2)) return error.BatchCapacity;
+            self.rows_ask = rows;
+            defer self.rows_ask = 1;
+            return self.forward(c, input, .logits);
         }
 
         /// Run `input` at the cache's next positions (as the CPU's
@@ -1487,7 +1647,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 const after = plan.nextRun(li);
                 const next: ?NextNorm = if (after < plan.layer_count)
                     .{ .norm = plan.layers[after].attn_norm, .rows = n, .out = self.s.normalized }
-                else if (output != .none and count == 1)
+                else if (output != .none and count == 1 and self.rows_ask == 1)
                     .{ .norm = plan.output_norm, .rows = 1, .out = self.out_hidden }
                 else
                     null;
@@ -1495,11 +1655,14 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 ran = true;
             }
             l.what = .{};
+            // (the rows of logits: the last position's, or forwardRows' last ones)
+            const rows: u32 = if (output == .logits) @intCast(@min(self.rows_ask, count)) else 1;
             if (output != .none) {
-                // the last position's output norm (and its quantization)
-                if (!(ran and count == 1 and self.fused())) try self.normQuant(&l, @intCast((count - 1) * h * 4), plan.output_norm, 1, self.out_hidden);
-                if (output == .logits) try self.linear(&l, try self.matrixOf(plan.output), 1, self.out_logits, plan.vocabulary_size * 4);
+                // the last positions' output norm (and its quantization)
+                if (!(ran and count == 1 and rows == 1 and self.fused())) try self.normQuant(&l, @intCast((count - rows) * h * 4), plan.output_norm, rows, self.out_hidden);
+                if (output == .logits) try self.linear(&l, try self.matrixOf(plan.output), rows, self.out_logits, plan.vocabulary_size * 4);
             }
+            self.rows_out = rows;
             self.dispatches = @intCast(l.n);
             self.total_dispatches += l.n;
             return .{ .list = l, .count = count, .kv_back = kv_back, .conv_bytes = conv_bytes };
@@ -1512,9 +1675,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             self.dev.fromDevice(c.conv, 0, call.conv_bytes);
             c.cpu.position += call.count;
             if (output == .none) return null;
-            self.dev.fromDevice(self.out_hidden, 0, h * 4);
+            self.dev.fromDevice(self.out_hidden, 0, self.rows_out * h * 4);
             if (output == .hidden) return null;
-            self.dev.fromDevice(self.out_logits, 0, self.out_logits.bytes);
+            self.dev.fromDevice(self.out_logits, 0, self.rows_out * @as(u64, self.plan.vocabulary_size) * 4);
             return @intCast(argmax(self.logits()));
         }
 
@@ -1591,6 +1754,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 .{ "attention scores", k.scores_decode }, .{ "attention scores (tiles)", k.scores_prefill }, .{ "attention softmax", k.softmax },
                 .{ "attention values", k.values_decode }, .{ "attention values (tiles)", k.values_prefill }, .{ "attention combine", k.combine },
                 .{ "copy", k.copy },                  .{ "read probe", k.read },
+                .{ "norm+quant (compact)", k.norm_quant2 }, .{ "residual+norm+quant (compact)", k.residual_norm2 }, .{ "swiglu+quant (compact)", k.swiglu1 },
+                .{ "quant (compact)", k.quant1 }, .{ "conv+quant", k.conv_quant }, .{ "attention combine+quant", k.combine_quant },
+                .{ "attention values (one path)", k.values_decode1 }, .{ "prepare (compact)", k.prepare2 },
             };
             for (named) |n| if (n[1]) |pp| if (pp.code.gpu == code_va) return n[0];
             return "?";
@@ -1679,10 +1845,15 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const diagnose = self.options.diagnose;
             self.options.diagnose = null;
             defer self.options.diagnose = diagnose;
-            // (each dispatch checked against its CPU step: residual and norm apart)
+            // (each dispatch checked against its CPU step: residual and norm
+            // apart, and the row kernels as they were, conv's and attention's
+            // quant apart from them)
             const fuse = self.fuse;
             self.fuse = false;
             defer self.fuse = fuse;
+            const compact = self.options.compact;
+            self.options.compact = false;
+            defer self.options.compact = compact;
             var plan: lfm3.Plan = undefined;
             const n = full.layer_count;
             var line: [320]u8 = undefined;
@@ -2241,9 +2412,16 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 .short_conv => {
                     try self.linear(l, try self.matrixOf(ly.in_proj), n, s.mixed, 3 * h * 4);
                     const taps: u32 = plan.conv_kernel;
-                    l.named("conv", ly.conv.index, 0, n);
-                    try l.add(&self.k.conv.?, kernels.convGroups(h), &.{ s.mixed, self.weights, c.conv, s.mixer }, &.{ h, n, try self.tensorOffset(ly.conv), @as(u32, ly.slot) * (taps - 1) * h * 4 });
-                    try self.quant(l, s.mixer, h, n);
+                    const cw = [_]u32{ h, n, try self.tensorOffset(ly.conv), @as(u32, ly.slot) * (taps - 1) * h * 4 };
+                    if (self.compactOf(&self.k.conv_quant)) |cq| {
+                        // (conv and the quant after it in one launch)
+                        l.named("conv+quant", ly.conv.index, 0, n);
+                        try l.add(cq, kernels.convQuantGroups(h), &.{ s.mixed, self.weights, c.conv, s.mixer, s.act_q, s.act_d, s.act_sums }, &cw);
+                    } else {
+                        l.named("conv", ly.conv.index, 0, n);
+                        try l.add(&self.k.conv.?, kernels.convGroups(h), &.{ s.mixed, self.weights, c.conv, s.mixer }, &cw);
+                        try self.quant(l, s.mixer, h, n);
+                    }
                     try self.linear(l, try self.matrixOf(ly.out_proj), n, s.projected, h * 4);
                 },
                 .attention => try self.attention(l, ly, c, n),
@@ -2253,7 +2431,9 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             try self.linear(l, try self.matrixOf(ly.ffn_gate), n, s.ffn_gate, ff * 4);
             try self.linear(l, try self.matrixOf(ly.ffn_up), n, s.ffn_up, ff * 4);
             l.named("swiglu+quant", null, 0, n);
-            try l.add(&self.k.swiglu.?, kernels.quantGroups(self.caps, .swiglu, ff, n), &.{ s.ffn_gate, s.ffn_up, s.ffn_gate, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(ff, 0, 0, 0, 0));
+            if (self.compactOf(&self.k.swiglu1)) |sq| {
+                try l.add(sq, kernels.quant1Groups(ff, n), &.{ s.ffn_gate, s.ffn_up, s.ffn_gate, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(ff, 0, 0, 0, 0));
+            } else try l.add(&self.k.swiglu.?, kernels.quantGroups(self.caps, .swiglu, ff, n), &.{ s.ffn_gate, s.ffn_up, s.ffn_gate, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(ff, 0, 0, 0, 0));
             try self.linear(l, try self.matrixOf(ly.ffn_down), n, s.projected, h * 4);
             if (next) |nx| {
                 if (self.fused() and nx.rows == n) {
@@ -2275,7 +2455,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const s = &self.s;
             const w = if (self.plan.sandwich_norms) try self.tensorOffset(post) else 0;
             l.named("residual+norm+quant", norm.index, 0, n);
-            try l.add(&self.k.residual_norm.?, .{ 1, n, 1 }, &.{ s.hidden, s.projected, self.weights, normalized, s.act_q, s.act_d, s.act_sums }, &kernels.ResidualNormParams.words(h, self.plan.rms_norm_epsilon, 0, try self.tensorOffset(norm), 0, w));
+            const prog = self.compactOf(&self.k.residual_norm2) orelse &self.k.residual_norm.?;
+            try l.add(prog, .{ 1, n, 1 }, &.{ s.hidden, s.projected, self.weights, normalized, s.act_q, s.act_d, s.act_sums }, &kernels.ResidualNormParams.words(h, self.plan.rms_norm_epsilon, 0, try self.tensorOffset(norm), 0, w));
         }
 
         fn attention(self: *Self, l: *List, ly: *const lfm3.Layer, c: *const Cache, n: u32) Error!void {
@@ -2301,7 +2482,7 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             };
             const rope = if (ly.sliding_window) s.rope_swa else s.rope_full;
             l.named("prepare", null, 0, n);
-            try l.add(&self.k.prepare.?, kernels.prepareGroups(heads, kv_heads, n), &.{ s.query, s.key, s.value, self.weights, self.weights, rope, c.kv }, &pp.words());
+            try l.add(self.compactOf(&self.k.prepare2) orelse &self.k.prepare.?, kernels.prepareGroups(heads, kv_heads, n), &.{ s.query, s.key, s.value, self.weights, self.weights, rope, c.kv }, &pp.words());
             // A seen pass's full-attention layer: the state's rows, then each
             // group's, each run reading the same keys. Else causal: every row
             // up to its own position (a sliding layer always).
@@ -2310,7 +2491,8 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 const k = seenRuns(self.sees.?, n, &runs) orelse return error.Unsupported;
                 for (runs[0..k]) |r| try self.attend(l, ly, c, r);
             } else try self.attend(l, ly, c, .{ .first = 0, .count = n, .seen = 0, .hole_first = 0, .hole_end = 0 });
-            try self.quant(l, s.mixer, @intCast(plan.queryWidth()), n);
+            // (the compact combine quantized each launch's rows itself)
+            if (self.compactOf(&self.k.combine_quant) == null) try self.quant(l, s.mixer, @intCast(plan.queryWidth()), n);
             try self.linear(l, try self.matrixOf(ly.attn_output), n, s.projected, plan.hidden_size * 4);
         }
 
@@ -2350,15 +2532,21 @@ pub fn Backend(comptime tensor_capacity: usize) type {
                 const hg = self.heads_per_group;
                 const tt: u32 = if (prefill) self.tokens_per_group else 1;
                 const scores = if (prefill) &self.k.scores_prefill.? else &self.k.scores_decode.?;
-                const values = if (prefill) &self.k.values_prefill.? else &self.k.values_decode.?;
+                const values = if (prefill) &self.k.values_prefill.? else self.compactOf(&self.k.values_decode1) orelse &self.k.values_decode.?;
                 l.named("attention scores", null, t0, tokens);
                 try l.add(scores, kernels.scoreGroups(ap, hg, tt), &.{ s.query, c.kv, s.scores }, &words);
                 l.named("attention softmax", null, t0, tokens);
                 try l.add(&self.k.softmax.?, kernels.softmaxGroups(ap), &.{s.scores}, &words);
                 l.named("attention values", null, t0, tokens);
                 try l.add(values, kernels.valueGroups(ap, hg, tt), &.{ c.kv, s.scores, s.partial }, &words);
-                l.named("attention combine", null, t0, tokens);
-                try l.add(&self.k.combine.?, kernels.combineGroups(ap), &.{ s.partial, s.gate, s.mixer }, &words);
+                if (self.compactOf(&self.k.combine_quant)) |cq| {
+                    // (combine and the quant of its rows in one launch)
+                    l.named("attention combine+quant", null, t0, tokens);
+                    try l.add(cq, kernels.combineQuantGroups(ap), &.{ s.partial, s.gate, s.mixer, s.act_q, s.act_d, s.act_sums }, &words);
+                } else {
+                    l.named("attention combine", null, t0, tokens);
+                    try l.add(&self.k.combine.?, kernels.combineGroups(ap), &.{ s.partial, s.gate, s.mixer }, &words);
+                }
             }
         }
 
@@ -2368,13 +2556,19 @@ pub fn Backend(comptime tensor_capacity: usize) type {
             const h = self.plan.hidden_size;
             const s = &self.s;
             l.named("norm+quant", norm.index, x_off / (h * 4), n);
-            try l.add(&self.k.norm_quant.?, kernels.quantGroups(self.caps, .norm, h, n), &.{ s.hidden, self.weights, normalized, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(h, self.plan.rms_norm_epsilon, x_off, try self.tensorOffset(norm), 0));
+            const qp = kernels.quantParams(h, self.plan.rms_norm_epsilon, x_off, try self.tensorOffset(norm), 0);
+            if (self.compactOf(&self.k.norm_quant2)) |nq| {
+                try l.add(nq, .{ 1, n, 1 }, &.{ s.hidden, self.weights, normalized, s.act_q, s.act_d, s.act_sums }, &qp);
+            } else try l.add(&self.k.norm_quant.?, kernels.quantGroups(self.caps, .norm, h, n), &.{ s.hidden, self.weights, normalized, s.act_q, s.act_d, s.act_sums }, &qp);
         }
 
         /// `n` rows of `width` in `x` into the activation arrays.
         fn quant(self: *Self, l: *List, x: Buffer, width: u32, n: u32) Error!void {
             const s = &self.s;
             l.named("quant", null, 0, n);
+            if (self.compactOf(&self.k.quant1)) |q1| {
+                if (width % kernels.QK_K == 0) return l.add(q1, kernels.quant1Groups(width, n), &.{ x, x, x, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(width, 0, 0, 0, 0));
+            }
             try l.add(&self.k.quant.?, kernels.quantGroups(self.caps, .plain, width, n), &.{ x, x, x, s.act_q, s.act_d, s.act_sums }, &kernels.quantParams(width, 0, 0, 0, 0));
         }
 
@@ -2392,6 +2586,15 @@ pub fn Backend(comptime tensor_capacity: usize) type {
         fn linear(self: *Self, l: *List, m: MatrixInfo, n: u32, out: Buffer, out_stride: u32) Error!void {
             const s = &self.s;
             const k: u32 = m.blocks * @as(u32, quantized.QK_K);
+            // a few tokens: one narrow pass (each block read once for them)
+            if (n >= 2 and n <= self.options.narrow_tokens and n <= MATRIX_VARIANTS and m.blocks >= NARROW_LAYOUT.step()) {
+                const progs = if (m.q4) &self.k.q4k_narrow else &self.k.q6k_narrow;
+                if (progs[n - 1]) |*prog| {
+                    const p = kernels.MatrixParams{ .row_bytes = m.row_bytes, .blocks = m.blocks, .rows = m.rows, .out_stride = out_stride, .weights = m.offset };
+                    l.named(if (m.q4) "matrix q4k narrow" else "matrix q6k narrow", m.tensor, 0, n);
+                    return l.add(prog, kernels.matrixGroupsWith(NARROW_LAYOUT, m.rows), &.{ self.weights, s.act_q, s.act_d, s.act_sums, out }, &p.words(.q4_k));
+                }
+            }
             // a prompt's part: one tiled launch for all its tokens
             if (self.tiledProgram(m.q4, n)) |tp| {
                 const p = kernels.TiledParams{ .m = .{
