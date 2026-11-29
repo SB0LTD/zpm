@@ -431,6 +431,10 @@ fn errorShapes() !void {
     try expect("SELECT a FROM two ORDER BY a LIMIT 1.5", "1;2");
     try expect("SELECT a FROM two ORDER BY a LIMIT 1.5::float8", "1;2");
     try expect("SELECT a FROM two ORDER BY a OFFSET 1.5", "3");
+    // pg_get_expr's first argument is pg_node_tree, which takes no input.
+    try rejects("SELECT pg_get_expr('x', 9999999999)", "UnsupportedStatement");
+    try same(field(error.UnsupportedStatement, .message), "cannot accept a value of type pg_node_tree");
+    try rejects("SELECT pg_get_expr('x', 0)", "UnsupportedStatement");
     try rejects("SELECT a FROM two LIMIT 'x'::text", "TypeMismatch");
     // Engine errors no site described carry PostgreSQL-style text.
     try rejects("SELECT a FROM two ORDER BY a LIMIT 1 OFFSET -1", "InvalidRowCountInResultOffset");

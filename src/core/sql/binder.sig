@@ -3605,6 +3605,10 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_get_expr => {
                     if (count != 2 and count != 3) return error.UndefinedFunction;
+                    // A quoted literal is pg_node_tree input, which
+                    // PostgreSQL refuses (0A000; B12 wave 7, RB-33).
+                    if (context.node(n.b).kind == .text_literal and context.node(n.b).ty == .unknown)
+                        return fail(context, error.UnsupportedStatement).message("cannot accept a value of type pg_node_tree", .{}).raise();
                     if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                     if (context.node(n.b).ty != .text) return error.UndefinedFunction;
                     n.ty = .text;
