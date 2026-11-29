@@ -138,6 +138,66 @@ written and whose table memo does not fit. The ways out are a larger
 `work_rows`, or an index on the correlation key: an indexed key is read
 through the index for each outer row and needs no workspace.
 
+The whole ladder, in the order tried, and the test that pins each rung
+(`tests/test_sql_decorrelate.sig`, `capacity`, a database of 128 work
+rows):
+
+| What is tried | Fits when | Otherwise |
+|---|---|---|
+| An index on the correlation key | it exists | next rung |
+| The block's rows keyed and hashed (`decorBuild`) | the block's result and its hash table fit | the written form per outer row, next rungs |
+| The table memo: the inner table's rows hashed by key (`memoRows`) | about three references per table row fit | next rung (350 keys of two rows: served for all 40 outer rows, pinned) |
+| The key memo of any other correlated block (`keyedRows`) | its share of the workspace has room | it closes and keeps answering from what it holds; new keys run the block |
+| Reading the tables whole for an outer row | at most 16 outer rows a block and statement | 54000 naming `work_rows` (the 17th outer row, pinned with its message) |
+
+### An equi-join whose inner rows do not fit (`partitionedStage`)
+
+A join stage hashes its inner rows (PERF-01); when the table does not fit
+it sorts them by key and searches; when neither fits, or the stage's
+output did not fit beside them, it compared every pair of rows, the
+product of its inputs, without saying so. It now runs in passes. The
+inner rows are split into classes by key hash; a pass hashes one class,
+as many rows as fit, and probes it with the outer tuples whose key falls
+in the same class. Equal keys share a class, so every pair the join has
+is met in exactly one pass. The work is passes x (outer + inner) rows and
+the memory one class; the number of classes doubles until a class fits.
+
+Order: a join stage yields its outer tuples in their order, each with its
+matches in the inner rows' scan order, then for RIGHT and FULL joins the
+unmatched inner rows in scan order. Later stages, the ties of an ORDER BY
+and a LIMIT without ORDER BY see that order, so the passes keep it for
+every join form: all matches of an outer tuple come from one pass, a
+first round of passes counts them per outer tuple, the counts become
+positions, and a second round writes each tuple's rows where they belong.
+ON and the WHERE conjuncts are evaluated once per round, so the passes
+run only when nothing in the statement can observe a second evaluation
+(otherwise the nested loop runs, once per pair, as before).
+
+Nothing fails that the workspace can hold. 54000 (naming the workspace
+and `work_rows`) is left for the stage's output itself, and for the inner
+rows of a single key when they alone do not fit hashed.
+
+A join without an equality to hash (a cross join, a range or inequality
+join), or whose other conjuncts could fail, compares its pairs: that is
+its written cost and has no cap of its own. The statement's work limit
+and cancellation bound it as they bound everything else.
+
+`tests/test_sql_equivalent_forms.sig`, "join in passes": inner, LEFT and
+RIGHT joins and a comma join under ORDER BY ... LIMIT, 300 x 1500 rows in
+a workspace of 4608 references, return the rows of the roomy database's
+hash join in the same order for at most passes x (outer + inner) x 4 work
+units.
+
+### An IN list whose hash table does not fit
+
+`x IN (uncorrelated subquery)` probes a hash table over the subquery's
+rows (PERF-02). Without room for the table the list was read whole for
+every outer row. Its handles are now sorted by value where they lie (a
+heap sort, no reference beyond the list itself) and searched: outer rows
+x log(list) (`sortedMembership`; same contract, "sorted in list").
+Membership does not depend on the list's order, and a NULL in the list
+is found at its front.
+
 ## Uncorrelated blocks
 
 An uncorrelated subquery runs once per statement as a block of its own,
@@ -201,6 +261,52 @@ operators, at two table sizes).
 | `pk = constant` on any FROM item of a general block | that one row | `sourceKey`: a top-level WHERE conjunct that fixes an item's primary key is strict, so a result row either holds the item's row with that key or holds none and fails WHERE; the item is read through its primary key, whatever its join. A block whose driving item is keyed reads that row and joins from it. |
 | `FROM big JOIN small ON big.pk = f(small)` and `FROM small JOIN big ...` (an inner or comma join on the first table's primary key) | the join driven from the smaller table | `reverseProbe` / `reverseStart`: when every join of the block is an inner or comma join and no ON or WHERE conjunct can fail, both directions judge the same pairs. The executor drives from the second item when its table has at most an eighth of the first table's row slots and at most one of its rows per 64 of those slots passes the WHERE conjuncts over it alone; each such row probes the first table's primary key, and the pairs are returned in the written join's order (the first table's rows in heap order, a stable sort by row slot). Otherwise the join runs as written. |
 | WHERE conjuncts over the items before a LATERAL item | judged before the item runs | See LATERAL above. |
+| `SELECT DISTINCT a, b FROM ...` | `SELECT a, b FROM ... GROUP BY a, b` | `distinctAsGroup`: both keep one row per distinct value of the select list, NULLs equal. A block that neither groups nor aggregates and whose targets hold no subquery, window or set-returning call is bound as the grouped form, so it takes every grouping operator there is and its state is the distinct values, not the input. The rows still leave in select-list order, as DISTINCT rows always have. Not DISTINCT ON, and not the TDS dialect (its result metadata reads the FROM items). |
+| `ORDER BY ... LIMIT k OFFSET n` on a single-table block | the bounded scan of `LIMIT n + k`, its first n rows dropped | `simpleTwin` gives the twin `LIMIT n + k` and `selectMode` skips n rows of the ordered result: the scan keeps n + k rows in its heap, never its input. Without a LIMIT there is no bound and the block stays general. |
+| `ORDER BY <expression> LIMIT k` on a single-table block | the same heap of k rows a column key gets | `selectMode`: when nothing in the statement changes on a second evaluation, each row's key expressions are evaluated once as it is read (so a failing key fails the statement as it does when every row is sorted) and kept for the two rows a heap compares most, the row offered and the worst row kept (`KeyMemo`, up to 4 sort keys). Before, every row and its keys were collected and sorted, or did not fit. |
+
+### Grouped joins
+
+A grouped block over a join used to sort the join's rows by key (`group`:
+n keys held in the workspace, n log n comparisons) unless its fact table
+came first with every other table inner-joined through its primary key.
+Three operators replace the sort; `Work.written_only` turns each off, and
+the equivalent-forms contract compares every shape with that oracle.
+
+- **Folded** (`foldGroup`, binder `Source.fold`): a block of two base
+  tables joined on the first one's primary key, `first.pk = f(second)`,
+  inner or LEFT (`FROM customers c LEFT JOIN orders o ON o.customer = c.id
+  GROUP BY c.region`). The key is unique, so a second-table row pairs with
+  at most one first-table row: reading the second table once and probing
+  the primary key meets every pair exactly once. A LEFT JOIN marks the
+  first-table rows a pair matched (one bit per row slot) and adds the
+  others, NULL-extended, afterwards. Each row that passes WHERE goes
+  straight into its group, so the state is one record per group and the
+  work is the two tables' rows. The rows reach their groups in another
+  order than the written join's: only aggregates that cannot tell qualify
+  (counts, sums and averages of integers and numerics, minima and maxima
+  and GROUP BY keys of types whose equal values are the same value,
+  boolean and bitwise folds), ON and WHERE must be unable to fail, and
+  neither table may be read through a key or an index. The fold decides
+  no error: when it fails, or its groups do not fit, the written join
+  runs.
+- **Streamed** (`streamShape`, `nextStreamTuple`): the fact table first and
+  a LEFT JOIN through another table's primary key (`FROM orders o LEFT
+  JOIN customers c ON c.id = o.customer GROUP BY ...`). Such a join
+  yields one row per fact row, the matching one or NULLs, exactly as the
+  inner join the stream operator already read; it now null-extends
+  instead of dropping the row. WHERE is judged on the complete row. The
+  operators that read a join as an inner one (the dimension and factor
+  groups) do not run for these blocks.
+- **Hashed** (`groupTuples`, `hashGroup`): any other grouped join whose
+  aggregates have a fixed-size state (no DISTINCT, no collecting
+  aggregate) and that nothing forbids evaluating twice. The join's rows
+  are read once, in the join's order, into one record per group, so each
+  aggregate sees its inputs in the order the stable sort handed them
+  over; the result is the sorted operator's. When the records do not fit
+  the sorted operator runs.
+
+Groups leave all three in key order, as from the sort.
 
 Not canonicalized, each because the typed scans would have to read a new
 predicate shape (requests for the scan lane):
@@ -215,8 +321,19 @@ predicate shape (requests for the scan lane):
   no index on the join column (`FROM d JOIN t ON t.k = d.id WHERE d.id =
   7`) reads `t` row by row; the typed filter scan of `t.k = 7` would need
   the driving row's value as its literal.
-- A correlation that is not an equality of two columns runs once per
-  distinct key (the key memo), which is still keys times inner rows.
+- A correlation that is not an equality of two columns (`i.k < o.x`)
+  runs once per distinct value of the enclosing columns it reads (the key
+  memo). Its cost is distinct keys times the inner block's cost: linear
+  in the inner table while the keys repeat, and the product of the two
+  tables when every outer row brings a new key. The complexity contract
+  pins both (`tests/test_sql_decorrelate.sig`, the known class): 4x the
+  rows cost about 4x with a fixed set of keys and about 16x with keys
+  that grow with the table, and never more than the written form. A
+  sorted build side with prefix aggregates would answer a range key by
+  binary search; it is not implemented.
+- An expression sort key of a bounded ORDER BY is evaluated row by row
+  (about 40 ns a row); the typed top-n scan reads plain integer columns
+  only.
 
 ## Limits
 
@@ -226,4 +343,5 @@ predicate shape (requests for the scan lane):
 | Enclosing columns of one key memo | 8 (`param_capacity`) | no memo: the block runs per outer row |
 | Key memo slots / cells | 1/16 of the free references (at most 65536 slots, half used) / 1/8 of the free cells | the memo closes and keeps answering |
 | Statement constants | 4 per statement | the others are evaluated by the block |
+| Sort keys of a bounded ORDER BY kept per compared row | 4 (`KeyMemo.width`) | the keys are evaluated again for each comparison |
 | Outer rows a correlated block may serve by reading its tables whole when nothing keyed fits the workspace | 16 (`Exec.decor_rescans`) | 54000, naming `work_rows` |

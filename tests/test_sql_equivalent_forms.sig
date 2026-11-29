@@ -28,7 +28,7 @@ const config: sql.Config = .{
     .dimension_group_ids = true,
     .dimension_distinct_groups = true,
     .summary_groups = 16,
-    .tables = 6,
+    .tables = 9,
     .columns = 8,
     .rows_per_table = 4,
     .work_rows = 16384,
@@ -42,14 +42,17 @@ const config: sql.Config = .{
 };
 const DB = sql.Database(config);
 
-// Slots in creation order: f1, f4, d1, d4, m, spare.
-const budgets: [6]DB.TableBudget = .{
+// Slots in creation order: f1, f4, d1, d4, m, fn, ja, jb, jl.
+const budgets: [9]DB.TableBudget = .{
     .{ .rows = 2048, .versions = 4096 },
     .{ .rows = 8192, .versions = 16384 },
     .{ .rows = 128, .versions = 256 },
     .{ .rows = 512, .versions = 1024 },
     .{ .rows = 16, .versions = 32 },
-    .{ .rows = 16, .versions = 32 },
+    .{ .rows = 2048, .versions = 4096 },
+    .{ .rows = 512, .versions = 1024 },
+    .{ .rows = 2048, .versions = 4096 },
+    .{ .rows = 2048, .versions = 4096 },
 };
 const refs = 16384 * 4 * 8;
 const bytes = DB.backingBytesFor(budgets, refs) catch unreachable;
@@ -59,13 +62,16 @@ var workspace: [workspace_bytes]u8 align(64) = undefined;
 var db: DB = .{};
 
 // A second database with the rows of f4 and d4 and a query workspace far
-// smaller than them: 256 work rows (4096 cells) and 4096 references for
+// smaller than them: 256 work rows (4096 cells) and 4608 references for
 // 8000 rows. A statement that answers there cannot have held its input.
 const tight_work_rows = 256;
-const tight_refs = 4096;
-const tight_budgets: [6]DB.TableBudget = .{
+const tight_refs = 4608;
+const tight_budgets: [9]DB.TableBudget = .{
     .{ .rows = 8192, .versions = 16384 },
     .{ .rows = 512, .versions = 1024 },
+    .{ .rows = 512, .versions = 1024 },
+    .{ .rows = 2048, .versions = 4096 },
+    .{ .rows = 2048, .versions = 4096 },
     .{ .rows = 16, .versions = 32 },
     .{ .rows = 16, .versions = 32 },
     .{ .rows = 16, .versions = 32 },
@@ -108,6 +114,11 @@ const Path = struct {
     hash_joins: usize,
     hashed_in_lists: usize,
     keyed_blocks: usize,
+    fold_groups: usize,
+    hash_groups: usize,
+    partition_joins: usize,
+    partition_passes: usize,
+    sorted_in_lists: usize,
 
     fn same(a: Path, b: Path) bool {
         return std.meta.eql(a, b);
@@ -181,6 +192,11 @@ fn run(source: []const u8) !Run {
             .hash_joins = s.hash_joins,
             .hashed_in_lists = s.hashed_in_lists,
             .keyed_blocks = s.decor_builds,
+            .fold_groups = s.fold_groups,
+            .hash_groups = s.hash_groups,
+            .partition_joins = s.partition_joins,
+            .partition_passes = s.partition_passes,
+            .sorted_in_lists = s.sorted_in_lists,
         },
     };
 }
@@ -265,6 +281,13 @@ const pairs = [_]Pair{
     .{ .name = "join driven from either side", .a = "SELECT count(*), sum(f.val) FROM {d} d JOIN {f} f ON f.id = d.id WHERE d.x = 7", .b = "SELECT count(*), sum(f.val) FROM {f} f JOIN {d} d ON f.id = d.id WHERE d.x = 7", .same_path = false, .one_sided = true, .percent = 250 },
     .{ .name = "join rows from either side", .a = "SELECT f.id, d.label FROM {d} d JOIN {f} f ON f.id = d.id WHERE d.x = 7", .b = "SELECT f.id, d.label FROM {f} f JOIN {d} d ON d.id = f.id WHERE d.x = 7", .same_path = false, .one_sided = true, .percent = 250 },
     .{ .name = "comma join from either side", .a = "SELECT f.id, d.label FROM {d} d, {f} f WHERE f.id = d.id AND d.x = 7", .b = "SELECT f.id, d.label FROM {f} f, {d} d WHERE f.id = d.id AND d.x = 7", .same_path = false, .one_sided = true, .percent = 250 },
+    // ---- grouped joins ----------------------------------------------
+    // (the fact table first runs a typed operator; the dimension first is
+    // folded row by row, about five work units a row; sorting the join's
+    // rows cost twenty)
+    .{ .name = "grouped join from either side", .a = "SELECT d.x, count(*), sum(f.val) FROM {f} f JOIN {d} d ON d.id = f.k WHERE f.val > 5 GROUP BY d.x ORDER BY d.x", .b = "SELECT d.x, count(*), sum(f.val) FROM {d} d JOIN {f} f ON f.k = d.id WHERE f.val > 5 GROUP BY d.x ORDER BY d.x", .same_path = false, .one_sided = true, .percent = 600 },
+    .{ .name = "left join that always matches", .a = "SELECT f.grp, count(d.id), min(d.x) FROM {f} f JOIN {d} d ON d.id = f.k WHERE f.val > 5 GROUP BY f.grp ORDER BY f.grp", .b = "SELECT f.grp, count(d.id), min(d.x) FROM {f} f LEFT JOIN {d} d ON d.id = f.k WHERE f.val > 5 GROUP BY f.grp ORDER BY f.grp", .same_path = false, .percent = 150 },
+    .{ .name = "left join from the dimension", .a = "SELECT d.x, count(f.id), sum(f.val) FROM {d} d JOIN {f} f ON f.k = d.id GROUP BY d.x ORDER BY d.x", .b = "SELECT d.x, count(f.id), sum(f.val) FROM {d} d LEFT JOIN {f} f ON f.k = d.id GROUP BY d.x ORDER BY d.x", .same_path = false, .percent = 130 },
     // ---- subqueries -------------------------------------------------
     .{ .name = "scalar subqueries as with queries", .a = "WITH a AS (SELECT count(*) AS v FROM {f} WHERE grp = 1 AND val > 900000), b AS (SELECT count(*) AS v FROM {f} WHERE grp = 2 AND val > 900000) SELECT a.v, b.v FROM a, b", .b = "SELECT (SELECT count(*) FROM {f} WHERE grp = 1 AND val > 900000), (SELECT count(*) FROM {f} WHERE grp = 2 AND val > 900000)", .same_path = false },
     .{ .name = "exists as in", .a = "SELECT count(*) FROM {d} d WHERE d.id IN (SELECT f.k FROM {f} f WHERE f.val > 900000)", .b = "SELECT count(*) FROM {d} d WHERE EXISTS (SELECT 1 FROM {f} f WHERE f.k = d.id AND f.val > 900000)", .same_path = false, .one_sided = true, .percent = 300 },
@@ -295,6 +318,44 @@ const offsets = [_]Offset{
     .{ .whole = "SELECT name FROM {f} ORDER BY id DESC LIMIT 12", .part = "SELECT name FROM {f} ORDER BY id DESC OFFSET 7 ROWS FETCH NEXT 5 ROWS ONLY", .skip = 7, .keep = 5 },
 };
 
+/// Grouped joins and the operator that groups each (see `grouped` below).
+const Grouped = struct { sql: []const u8, by: enum { fold, hash, stream } };
+
+const grouped_joins = [_]Grouped{
+    // The dimension first: folded while the fact table is read.
+    .{ .by = .fold, .sql = "SELECT d.x, count(f.id), sum(f.val), min(f.val), max(f.id) FROM {d} d LEFT JOIN {f} f ON f.k = d.id GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.x, count(f.id), count(*) FROM {d} d LEFT JOIN {f} f ON f.k = d.id AND f.val > 900000 GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.id, count(f.id) FROM {d} d LEFT JOIN {f} f ON f.k = d.id AND f.val > 990000 WHERE d.id <= 50 GROUP BY d.id ORDER BY d.id" },
+    .{ .by = .fold, .sql = "SELECT d.x, count(*) FROM {d} d LEFT JOIN {f} f ON f.k = d.id AND f.val > 990000 WHERE f.id IS NULL OR f.grp = 2 GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.x, count(f.id), sum(f.val), count(*) FROM {d} d LEFT JOIN fn f ON f.k = d.id GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.x, count(*), min(f.val) FROM {d} d JOIN fn f ON f.k = d.id WHERE f.val > 700 GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.label, avg(f.val), bool_or(f.grp = 3) FROM {d} d LEFT JOIN {f} f ON f.k = d.id AND f.grp < 5 WHERE d.x = 4 GROUP BY d.label HAVING count(f.id) > 2 ORDER BY d.label" },
+    .{ .by = .fold, .sql = "SELECT d.x, count(f.id), sum(f.val) FROM {d} d JOIN {f} f ON f.k = d.id WHERE f.grp <> 1 GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .fold, .sql = "SELECT d.x, f.grp, count(*) FROM {d} d, {f} f WHERE f.k = d.id AND f.val < 500000 GROUP BY d.x, f.grp ORDER BY d.x, f.grp" },
+    // The fact table first, each row with its one dimension row or NULLs:
+    // streamed.
+    .{ .by = .stream, .sql = "SELECT f.grp, count(d.id), count(*), min(d.x) FROM {f} f LEFT JOIN {d} d ON d.id = f.k AND d.x < 5 GROUP BY f.grp ORDER BY f.grp" },
+    .{ .by = .stream, .sql = "SELECT f.grp, d.x, sum(f.val) FROM {f} f LEFT JOIN {d} d ON d.id = f.k AND d.x <> 3 WHERE f.val > 500000 GROUP BY f.grp, d.x ORDER BY f.grp, d.x" },
+    .{ .by = .stream, .sql = "SELECT d.x, count(*), count(d.id), sum(f.val) FROM fn f LEFT JOIN {d} d ON d.id = f.k GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .stream, .sql = "SELECT count(d.id), count(*), sum(d.x) FROM {f} f LEFT JOIN {d} d ON d.id = f.k AND d.x = 2" },
+    .{ .by = .stream, .sql = "SELECT f.grp, count(*) FROM {f} f LEFT JOIN {d} d ON d.id = f.k WHERE d.id IS NULL OR d.x = 1 GROUP BY f.grp ORDER BY f.grp" },
+    // Neither: the join's rows are grouped by hash, in the join's order
+    // (a float sum rounds by order and is not folded).
+    .{ .by = .hash, .sql = "SELECT f.grp, count(m.id), sum(m.id) FROM {f} f LEFT JOIN m ON m.x = f.grp GROUP BY f.grp ORDER BY f.grp" },
+    .{ .by = .hash, .sql = "SELECT d.x, sum(f.val::float8 / 3) FROM {d} d LEFT JOIN {f} f ON f.k = d.id GROUP BY d.x ORDER BY d.x" },
+    // An ON that could fail keeps the written join's order of evaluation.
+    .{ .by = .hash, .sql = "SELECT d.x, count(*) FROM {d} d LEFT JOIN {f} f ON d.id = nullif(f.k, 3) WHERE f.id IS NULL OR f.grp = 2 GROUP BY d.x ORDER BY d.x" },
+    .{ .by = .hash, .sql = "SELECT m.x, count(f.id), max(f.val) FROM m RIGHT JOIN {f} f ON m.id = f.grp AND m.x = 1 GROUP BY m.x ORDER BY m.x" },
+};
+
+/// Equi-joins without a key to probe (see "join in passes").
+const partitioned = [_][]const u8{
+    "SELECT a.id, b.id FROM ja a JOIN jb b ON b.x = a.x",
+    "SELECT a.id, b.id FROM ja a LEFT JOIN jb b ON b.x = a.x AND b.id > 700",
+    "SELECT a.id, b.id FROM ja a RIGHT JOIN jb b ON b.x = a.x WHERE b.id <= 100 OR a.id < 20",
+    "SELECT a.id, b.id FROM ja a, jb b WHERE b.x = a.x AND b.id <> 9 ORDER BY b.id % 5, a.id LIMIT 40",
+};
+
 /// Statements whose work is linear in their input.
 const linear = [_][]const u8{
     "SELECT DISTINCT grp FROM {f}",
@@ -306,6 +367,10 @@ const linear = [_][]const u8{
     "SELECT id, val FROM {f} WHERE grp <> 3 ORDER BY val, id LIMIT 5 OFFSET 100",
     "SELECT id, val FROM {f} ORDER BY val * 2 DESC, id LIMIT 10",
     "SELECT id, val FROM {f} ORDER BY val + grp DESC, id LIMIT 10 OFFSET 30",
+    "SELECT d.x, count(f.id), sum(f.val) FROM {d} d LEFT JOIN {f} f ON f.k = d.id GROUP BY d.x",
+    "SELECT d.x, count(f.id) FROM {d} d JOIN {f} f ON f.k = d.id GROUP BY d.x",
+    "SELECT f.grp, count(d.id), min(d.x) FROM {f} f LEFT JOIN {d} d ON d.id = f.k GROUP BY f.grp",
+    "SELECT f.grp, count(m.id) FROM {f} f LEFT JOIN m ON m.x = f.grp GROUP BY f.grp",
 };
 
 /// Statements that answer in a workspace smaller than their input.
@@ -318,6 +383,9 @@ const bounded_memory = [_][]const u8{
     "SELECT id, val FROM {f} WHERE grp <> 3 ORDER BY val, id LIMIT 5 OFFSET 100",
     "SELECT id, val FROM {f} ORDER BY val * 2 DESC, id LIMIT 10",
     "SELECT id, val FROM {f} ORDER BY val + grp DESC, id LIMIT 10 OFFSET 30",
+    "SELECT d.x, count(f.id), sum(f.val) FROM {d} d LEFT JOIN {f} f ON f.k = d.id GROUP BY d.x ORDER BY d.x",
+    "SELECT d.x, count(f.id) FROM {d} d JOIN {f} f ON f.k = d.id AND f.val > 500000 GROUP BY d.x ORDER BY d.x",
+    "SELECT f.grp, count(d.id), min(d.x) FROM {f} f LEFT JOIN {d} d ON d.id = f.k AND d.x < 5 GROUP BY f.grp ORDER BY f.grp",
 };
 
 /// And statements that cannot: their result alone is larger.
@@ -338,6 +406,10 @@ fn setup() !void {
     }
     try execute("CREATE TABLE m (id int PRIMARY KEY, x int NOT NULL)");
     try execute("INSERT INTO m SELECT i, i % 3 FROM generate_series(0, 9) i");
+    // A fact table whose key is NULL in every seventh row and names no
+    // dimension row in others (d1 has 100 rows, d4 400).
+    try execute("CREATE TABLE fn (id int PRIMARY KEY, k int, val int NOT NULL)");
+    try execute("INSERT INTO fn SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 450 + 1 END, (i * 37) % 1000 FROM generate_series(1, 1500) i");
     for ([_]usize{ 1, 4 }) |scale| {
         const rows = 2000 * scale;
         const keys = 100 * scale;
@@ -362,6 +434,25 @@ fn setup() !void {
     while (low <= 400) : (low += 50) {
         try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO d4 SELECT i, i % 10, 'label-' || i FROM generate_series({d}, {d}) i", .{ low, low + 49 }));
     }
+    // Two tables whose equi-join has no key to probe, 300 and 1500 rows,
+    // in both databases: ja.x names one jb row, a NULL or none.
+    for ([_]*DB{ &tight, &db }) |database| {
+        active = database;
+        try execute("CREATE TABLE ja (id int PRIMARY KEY, x int)");
+        try execute("CREATE TABLE jb (id int PRIMARY KEY, x int NOT NULL)");
+        low = 1;
+        while (low <= 1500) : (low += 50) {
+            if (low <= 300) try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO ja SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7) % 1700 + 1 END FROM generate_series({d}, {d}) i", .{ low, low + 49 }));
+            try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO jb SELECT i, i FROM generate_series({d}, {d}) i", .{ low, low + 49 }));
+        }
+        // A list of 1030 values: its hash table takes 4108 references.
+        try execute("CREATE TABLE jl (id int PRIMARY KEY, x int NOT NULL)");
+        low = 1;
+        while (low <= 1030) : (low += 50) {
+            try execute(try std.fmt.bufPrint(&buffer, "INSERT INTO jl SELECT i, i * 3 FROM generate_series({d}, {d}) i", .{ low, @min(low + 49, 1030) }));
+        }
+    }
+    active = &tight;
 }
 
 fn within(a: u64, b: u64, percent: u64) bool {
@@ -438,6 +529,32 @@ pub fn main(init: std.process.Init) !void {
             try check(part.path.same(whole.path));
         }
     }
+    // Grouped joins return what the sorted grouping of the written join
+    // returns (Work.written_only), for no more work, through the operator
+    // named.
+    phase = "grouped joins";
+    for (grouped_joins) |shape| {
+        for ([_]usize{ 1, 4 }) |scale| {
+            const planned = try run(sized(&first, shape.sql, scale));
+            active.workspace.query.written_only = true;
+            const written = run(sized(&first, shape.sql, scale));
+            active.workspace.query.written_only = false;
+            const oracle = try written;
+            if (verbose) std.debug.print("{s}\t{d}\t{d}\t{d}\t{d}\n", .{ shape.sql, scale, oracle.work, planned.work, planned.rows });
+            if (planned.rows != oracle.rows or planned.sequence != oracle.sequence) std.debug.print("{s} (x{d}): rows differ from the written join's ({d} and {d})\n", .{ shape.sql, scale, planned.rows, oracle.rows });
+            try check(planned.rows == oracle.rows and planned.sequence == oracle.sequence);
+            if (planned.work > oracle.work + 64) std.debug.print("{s} (x{d}): work {d}, written {d}\n", .{ shape.sql, scale, planned.work, oracle.work });
+            try check(planned.work <= oracle.work + 64);
+            const by_operator = switch (shape.by) {
+                .fold => planned.path.fold_groups == 1 and planned.path.hash_groups == 0 and planned.path.hash_joins == 0,
+                .hash => planned.path.hash_groups == 1 and planned.path.fold_groups == 0,
+                .stream => planned.path.fold_groups == 0 and planned.path.hash_groups == 0 and planned.path.hash_joins == 0,
+            };
+            if (!by_operator) std.debug.print("{s} (x{d}): path {any}\n", .{ shape.sql, scale, planned.path });
+            try check(by_operator);
+            try check(oracle.path.fold_groups == 0 and oracle.path.hash_groups == 0);
+        }
+    }
     // Work grows with the rows read, not faster: 4x the rows, about 4x
     // the work (a sort of every row would add its comparisons' share,
     // a pass per distinct value or per skipped row far more).
@@ -475,6 +592,42 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("{s}: fits a workspace of {d} work rows\n", .{ shape, tight_work_rows });
             try check(false);
         } else |err| try check(err == error.WorkspaceCapacity);
+    }
+    // Over budget. In the tight database the 1500 inner rows of an
+    // equi-join fit neither hashed nor sorted by key: the stage runs in
+    // passes over a part of them at a time. It returns the rows of the
+    // roomy database's hash join in the same order, its work is passes x
+    // (outer + inner) rows (a nested loop is their product, 450,000
+    // pairs), and nothing fails.
+    phase = "join in passes";
+    for (partitioned) |shape| {
+        const roomy = try run(shape);
+        try check(roomy.path.hash_joins == 1 and roomy.path.partition_joins == 0);
+        active = &tight;
+        const narrow = run(shape);
+        active = &db;
+        const answer = try narrow;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work, answer.path.partition_passes, answer.rows });
+        try check(answer.rows == roomy.rows and answer.sequence == roomy.sequence);
+        try check(answer.path.partition_joins == 1 and answer.path.hash_joins == 0);
+        const passes = answer.path.partition_passes;
+        if (passes < 4 or passes > 256 or answer.work > passes * (300 + 1500) * 4) std.debug.print("{s}: {d} passes, work {d}\n", .{ shape, passes, answer.work });
+        try check(passes >= 4 and passes <= 256 and answer.work <= passes * (300 + 1500) * 4);
+    }
+    // An IN list whose hash table does not fit there is sorted where it
+    // lies and searched: the same answers for the work of the subquery
+    // plus a search per outer row, not the list per outer row (400 x 1030).
+    phase = "sorted in list";
+    for ([_][]const u8{ "SELECT count(*) FROM d4 WHERE id IN (SELECT x FROM jl)", "SELECT count(*) FROM d4 WHERE id NOT IN (SELECT x FROM jl)", "SELECT count(*), min(id) FROM d4 WHERE id * 3 + 3000 IN (SELECT x FROM jl)" }) |shape| {
+        const roomy = try run(shape);
+        active = &tight;
+        const narrow = run(shape);
+        active = &db;
+        const answer = try narrow;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work });
+        try check(answer.rows == 1 and answer.sequence == roomy.sequence);
+        if (answer.path.sorted_in_lists != 1 or answer.work > 60000) std.debug.print("{s}: {d} sorted lists, work {d}\n", .{ shape, answer.path.sorted_in_lists, answer.work });
+        try check(answer.path.sorted_in_lists == 1 and answer.work <= 60000);
     }
     var buffer: [128]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-equivalent-forms\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});

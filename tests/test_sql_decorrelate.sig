@@ -20,7 +20,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 10, .columns = 8, .rows_per_table = 4000, .text_bytes = 24, .result_rows = 8192, .work_rows = 16384, .relations = 4, .expr_nodes = 1024 });
 /// A workspace too small for the keyed rows of a 1200-row table.
-const Small = sql.Database(.{ .tables = 3, .columns = 3, .rows_per_table = 1300, .text_bytes = 16, .work_rows = 128, .result_rows = 256, .relations = 4 });
+const Small = sql.Database(.{ .tables = 5, .columns = 3, .rows_per_table = 1300, .text_bytes = 16, .work_rows = 128, .result_rows = 256, .relations = 4 });
 
 var db: DB = .{};
 var r: DB.Result = .{};
@@ -268,8 +268,28 @@ fn capacity() !void {
     if (small.execute("SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s WHERE s.id <= 17", &small_result)) |_| {
         return error.DecorrelateContractFailed;
     } else |err| try check(err == error.WorkspaceCapacity);
+    // The error names the limit to raise and what the statement did.
+    try check(small.messages.describes(error.WorkspaceCapacity));
+    try check(std.mem.indexOf(u8, small.messages.text(.message), "work_rows") != null and std.mem.indexOf(u8, small.messages.text(.message), "16 outer rows") != null);
     // The failed statement left the previous result in place.
     try check(small_result.row_count == 16);
+    // One rung up: 350 keys of two rows. Their keyed rows do not fit, the
+    // table's rows hashed by key do (the table memo): every outer row
+    // probes them and none reads the table whole, so all 40 are served.
+    try smallRun("CREATE TABLE u (id int PRIMARY KEY, k int, v int)");
+    low = 1;
+    while (low <= 700) : (low += 100) {
+        try smallRun(try std.fmt.bufPrint(&buffer, "INSERT INTO u SELECT i, i % 350, i FROM generate_series({d}, {d}) i", .{ low, low + 99 }));
+    }
+    try smallRun("SELECT s.id, (SELECT count(*) FROM u WHERE u.k = s.k) FROM s");
+    try check(small_result.row_count == 40 and small_result.rows[39].cells[1].integer == 2);
+    {
+        const rung = small.workspace.query.stream_stats;
+        if (rung.decor_builds != 0 or rung.memo_builds != 1 or rung.memo_probes != 40) std.debug.print("table memo rung: {d} keyed builds, {d} memo builds, {d} probes, {d} rescans\n", .{ rung.decor_builds, rung.memo_builds, rung.memo_probes, rung.decor_rescans });
+        // (40 runs of the written form, each one probe of the memo: more
+        // than the 16 that may read the table whole.)
+        try check(rung.decor_builds == 0 and rung.memo_builds == 1 and rung.memo_probes == 40 and rung.decor_rescans == 40);
+    }
     try smallRun("CREATE INDEX t_k ON t (k)");
     try smallRun("SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s");
     try check(small_result.row_count == 40 and small_result.rows[39].cells[1].integer == 2);
@@ -353,6 +373,33 @@ fn complexity() !void {
         try check(written[1] >= written[0] * 10);
         try check(planned[1] * 4 < written[1]);
     }
+    // The known class that is not linear. A correlation that is not an
+    // equality of two columns runs once per distinct value of the
+    // enclosing columns it reads (docs/SQL_PLANNER_FORMS.md). Over a fixed
+    // set of key values that is linear in the inner table (the last shape
+    // above: seven values). When every outer row brings a key of its own
+    // it is the product of the two tables, as the written form is: 4x the
+    // rows cost about 16x. Pinned so that a change of class in either
+    // direction shows here.
+    phase = "known class: range correlation";
+    const ranged = "SELECT count(*) FROM o{d} o WHERE (SELECT count(*) FROM i{d} i WHERE i.k < o.id) > 3";
+    var planned: [2]u64 = undefined;
+    var written: [2]u64 = undefined;
+    for ([_]usize{ 1, 4 }, 0..) |scale, which| {
+        const source = scaled(&buffer, ranged, scale);
+        db.workspace.query.written_only = false;
+        planned[which] = try worked(source);
+        const seen = try sequence();
+        db.workspace.query.written_only = true;
+        written[which] = try worked(source);
+        try check(try sequence() == seen);
+    }
+    db.workspace.query.written_only = false;
+    if (verbose) std.debug.print("{s}\tplanned {d} -> {d}\twritten {d} -> {d}\n", .{ ranged, planned[0], planned[1], written[0], written[1] });
+    if (planned[1] < planned[0] * 12 or planned[1] > planned[0] * 20) std.debug.print("{s}: planned work {d} -> {d}\n", .{ ranged, planned[0], planned[1] });
+    try check(planned[1] >= planned[0] * 12 and planned[1] <= planned[0] * 20);
+    // Never more than the written form (one run per outer row).
+    try check(planned[1] <= written[1] + written[1] / 10);
 }
 
 var verbose = false;
