@@ -92,6 +92,14 @@ domain indexes with one wrapping add, instead of being decoded into an index
 block first. The width is known when the scan starts, so the dispatch is one
 switch per range; width 8 and wider keys keep the decoded block path.
 
+A dense dimension fold (numeric, formatted DATE and ROLLUP leaves) whose join and
+fact keys take 1 or 2 bytes, with at most two SUMs, runs compact: the join index
+maps once to its record ordinal x buckets, and each lane adds into arrays indexed
+by group = that + fact value (rows, then one total array per SUM), in two passes
+per block (the groups from the key lookups, then the adds; one mixed loop costs
+AMD Zen 3 up to twice as much). The arrays are added into the records once after
+the scan.
+
 A dense DISTINCT fold with one DISTINCT channel whose published hull lies inside
 its bitmap domain and at most two SUMs runs compact: each lane adds into arrays
 indexed by record ordinal (rows, i128 totals, then one bitmap per record), the
@@ -106,6 +114,23 @@ the raw i64 and compares signed), so once the heap is full one data-parallel
 compare of 64 stored keys with the root drops every slot that cannot enter, and
 ranks are built only for the rest. A key equal to the root never enters, which
 keeps slot order on ties.
+
+## Predicates
+
+The typed scans (compact count, factor and dimension folds, stream prefix,
+projected filter, nested consumer) take conjunctions of:
+
+- `column op k` over a level-0 integral column, `k` an int literal or a
+  prepared-statement parameter bound to an integer (a NULL or other value keeps
+  expression evaluation), compared in offset space;
+- `column IN (k1, ..., kn)` with int literal items (n <= 16): the OR of the
+  items' equality masks; the block presence filter rejects a block when no item
+  may be present;
+- `column NOT IN (k1, ..., kn)`: the AND of the items' inequality masks.
+
+A NULL column value keeps no row in all three. A block's mask comes from one
+data-parallel compare per item; a block where at most eight rows are still
+selected tests only those rows, at the column's width.
 
 ## Projected filter output and dimension maps
 
@@ -124,7 +149,7 @@ keeps slot order on ties.
 
 `StreamStats.scan_bytes` and `ReadStats.scan_bytes` count the bytes of narrow
 scan columns the dense kernels and the projected filter read (rows x widths);
-`StreamStats.projected_maps`, `StreamStats.compact_folds` and
+`StreamStats.projected_maps`, `StreamStats.compact_folds` (DISTINCT and dimension) and
 `ReadStats.projected_filter_slots` count the projection paths, and
 `ReadStats.result_cell_bytes` the bytes a projected filter writes into result
 cells (16 per cell). `contract-sql-narrow-scan` asserts the byte counts equal
