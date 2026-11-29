@@ -3595,6 +3595,8 @@ pub fn Exec(comptime config: types.Config) type {
                     sum_columns[sum_count] = transition.column;
                     sum_count += 1;
                 };
+                // The narrow totals must leave the admitted group scratch intact.
+                if (narrow and (span * (1 + sum_count) * @sizeOf(i64) / @sizeOf(V.Cell) + 2) * 2 > self.work.cell_high - self.work.cell_low) narrow = false;
                 if (narrow) {
                     const totals = try self.narrowFold(table, join_key.column, bounds.low, span, sum_columns[0..sum_count]);
                     for (0..span) |key_index| {

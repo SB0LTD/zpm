@@ -82,7 +82,9 @@ pub fn LanePool(comptime capacity: usize) type {
         fn main(raw: ?*anyopaque) void {
             const helper: *Helper = @ptrCast(@alignCast(raw.?));
             const pool = helper.pool.?;
-            var seen: u32 = helper.posted.load(.acquire);
+            // `posted` starts at 0 before the thread does; a job may already
+            // be waiting when this thread first runs.
+            var seen: u32 = 0;
             while (true) {
                 const posted = helper.posted.load(.acquire);
                 if (posted == seen) {
