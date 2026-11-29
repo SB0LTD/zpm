@@ -372,6 +372,12 @@ pub const Adapter = struct {
     /// Every graphics dispatch waits for the one before it to be done
     /// (as before draws overlapped: to compare).
     serial_draws: bool = false,
+    /// Every dispatch waits for the ones before it (a diagnosis: a fault
+    /// that goes away so is a barrier Hazards missed).
+    barrier_all: bool = false,
+    /// Registers added to each dispatch's count in its QMD (a diagnosis:
+    /// a fault that goes away so is a kernel using more than it says).
+    pad_regs: u8 = 0,
     /// Why the last graphics dispatch was refused (gl3d.whyNot:
     /// the 3D engine would lose the channel to it), or null.
     refused: ?[]const u8 = null,
@@ -752,7 +758,7 @@ pub const Adapter = struct {
             try a.buildSlot(s, i, d, if (s.profiled) i else null);
             // (each dispatch sees the writes of those before it that it
             // meets; the others run with it)
-            if (hz.barrierBefore(&d) and i > 0 and d.indirect == null) {
+            if ((hz.barrierBefore(&d) or a.barrier_all) and i > 0 and d.indirect == null) {
                 p.method(push.SUBCH_COMPUTE, WAIT_FOR_IDLE, &.{0});
                 // (the code is the run's, as at its start: the SMs keep it)
                 p.invalidateDataCaches();
@@ -802,7 +808,7 @@ pub const Adapter = struct {
                 .prog_va = d.prog.code.gpu,
                 .prog_bytes = bin.code.len,
                 .cbuf_va = s.slots.va + at + CBUF_AT,
-                .registers = bin.regs,
+                .registers = @min(@as(u32, bin.regs) + a.pad_regs, 255),
                 .grid = d.groups,
                 .block = bin.group,
                 .shared_bytes = bin.shared_bytes,

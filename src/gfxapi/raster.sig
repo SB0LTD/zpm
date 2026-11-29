@@ -2420,7 +2420,16 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         k.loop();
         {
             k.brk(r(k.cmp(.u32, .ge, r(ix), r(cut.total))));
-            const tc = k.load(.u32, shAt(list), r(k.op2(.shl, .u32, r(ix), u(2))));
+            // (the triangle clamped below the draw's count: on the Legion's
+            // RTX this read now and then gives a stale shared word, never
+            // one a covered pixel uses (the picture is byte for byte the
+            // same clamped or not), but the record read at it went past
+            // the triangle buffer: a page fault, the GPU lost. A G-buffer
+            // pass of Final Fantasy XIV's, 1920x1080, every time with its
+            // records in a buffer of their own (tools/mrtfault). The
+            // emulated RTX, in either warp order, and KIR's interpreter
+            // never read one.)
+            const tc = k.op2(.imin, .u32, r(k.load(.u32, shAt(list), r(k.op2(.shl, .u32, r(ix), u(2))))), r(k.op2(.isub, .u32, r(ntri), u(1))));
             k.set(ix, .iadd, r(ix), u(1), no);
             const base = k.op2(.shl, .u32, r(k.op2(.imul, .u32, r(tc), r(sstride))), u(2));
             // coverage: single-sampled, `covered`; multisampled, `cmask`

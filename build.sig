@@ -1748,6 +1748,24 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
         },
     });
+    // mrtfault: a G-buffer pass's draw (five targets, one of floats, a
+    // float depth image, many triangles) through gfxapi's engine on the
+    // real GPU behind /dev/dxg (WSL), the emulated RTX or the CPU: a fault
+    // the emulator does not show, found and named.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/mrtfault.sig",
+        .output_name = "mrtfault",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+            importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        },
+    });
     // voicebench: LFM3-Audio's depthformer on the real GPU behind /dev/dxg
     // (WSL), its weights in VRAM without a CPU view, timed and profiled.
     _ = try ctx.addCompileStep(.{
