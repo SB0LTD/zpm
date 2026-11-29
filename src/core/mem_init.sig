@@ -44,6 +44,16 @@ pub noinline fn initInPlace(comptime T: type, ptr: *T) void {
     fill(T, comptime defaultOf(T), ptr);
 }
 
+/// `initInPlace` for memory the caller guarantees already holds only zero
+/// bytes: a fresh .bss global, a newly mapped region. Stores only the parts
+/// of T's default that are not zero bytes and never writes the rest, so
+/// pages whose default is zero are never touched and stay unbacked: a
+/// process does not fault in a megabyte-scale store or read context at
+/// startup. On memory that may hold anything, use initInPlace.
+pub noinline fn initFresh(comptime T: type, ptr: *T) void {
+    fill(T, comptime defaultOf(T), ptr);
+}
+
 /// Initialises `ptr.*` in place to the value `.{ .a = x, ... }` gives with
 /// `values` = `.{ .a = x, ... }` (run-time values): fields named in
 /// `values` take those values, every other field its default. Fields

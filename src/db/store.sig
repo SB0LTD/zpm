@@ -69,6 +69,10 @@ const assign_init = struct {
         ptr.* = .{};
     }
 
+    pub fn initFresh(comptime T: type, ptr: *T) void {
+        ptr.* = .{};
+    }
+
     pub fn initInPlaceWith(comptime T: type, ptr: *T, values: anytype) void {
         const info = @typeInfo(T).@"struct";
         inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
@@ -741,6 +745,13 @@ pub fn Store(comptime Raw: type) type {
         /// database's: megabytes, nearly all zero bytes; mem_init.sig).
         pub fn initInPlace(self: *Self) void {
             mem_init.initInPlace(Self, self);
+        }
+
+        /// initInPlace on memory that holds only zero bytes (the server's
+        /// .bss store, a new cluster region): only the non-zero defaults are
+        /// written, so a process does not fault in the whole store at start.
+        pub fn initFresh(self: *Self) void {
+            mem_init.initFresh(Self, self);
         }
 
         database: Raw = .{},

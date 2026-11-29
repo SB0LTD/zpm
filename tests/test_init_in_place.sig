@@ -374,10 +374,47 @@ fn worksInPlace() !void {
     try check(written > 4 and std.mem.indexOf(u8, greeting[0..written], "RAMSQL") != null, "MySQL session initialised in place greets");
 }
 
+// ---- initFresh: zeroed memory, only the non-zero defaults written ------
+
+/// initFresh on memory that holds only zero bytes equals `.{}`.
+fn freshEquals(comptime T: type, what: []const u8) !void {
+    const pair = Pair(T);
+    const bytes: [*]u8 = @ptrCast(&pair.actual);
+    @memset(bytes[0..@sizeOf(T)], 0);
+    pair.actual.initFresh();
+    pair.reference = .{};
+    const before = compared;
+    const ok = same(T, comptime mem_init.defaultOf(T), &pair.actual, &pair.reference);
+    try check(ok and compared > before, what);
+}
+
+/// initFresh never writes a byte whose default is zero (so fresh pages stay
+/// untouched): over a 0xa5 pattern, those bytes keep the pattern.
+fn freshTouchesOnlyNonZero() !void {
+    const bytes: [*]u8 = @ptrCast(&kinds_actual);
+    @memset(bytes[0..@sizeOf(Kinds)], 0xa5);
+    mem_init.initFresh(Kinds, &kinds_actual);
+    for (std.mem.asBytes(&kinds_actual.zero_int)) |byte| try check(byte == 0xa5, "initFresh leaves a zero default unwritten");
+    try check(kinds_actual.one_int == 1 and kinds_actual.negative == -1 and kinds_actual.nested.inner.a == 4, "initFresh writes the non-zero defaults");
+    for (kinds_actual.splat_ones) |value| try check(value == 0xffff, "initFresh fills a non-zero splat");
+}
+
+fn freshTypesEqual() !void {
+    try freshEquals(Plain, "Database initFresh (inline storage)");
+    try freshEquals(External, "Database initFresh (external storage)");
+    try freshEquals(Plain.ReadContext, "ReadContext initFresh (inline)");
+    try freshEquals(External.ReadContext, "ReadContext initFresh (external)");
+    try freshEquals(Plain.Result, "Result initFresh");
+    try freshEquals(PlainStore, "Store initFresh (inline storage)");
+    try freshEquals(ExternalStore, "Store initFresh (external storage)");
+    try freshTouchesOnlyNonZero();
+}
+
 pub fn main() !void {
     try kindsClassified();
     try kindsEqual();
     try zpmTypesEqual();
+    try freshTypesEqual();
     try worksInPlace();
     std.debug.print("init-in-place: {d} assertions, {d} values compared\n", .{ assertions, compared });
 }
