@@ -4,6 +4,9 @@
 //! leaves the caller's result untouched: every fallible evaluation (and every
 //! lock wait) completes before the first result byte is written.
 const types = @import("types.sig");
+/// Diagnostic: 0 current folds; 1 column-at-a-time (no fused, no compact);
+/// 2 one-pass decoded (no in-place keys, no compact).
+pub var debug_fold_mode: u8 = 0;
 const ast = @import("ast.sig");
 const storage = @import("storage.sig");
 const expr = @import("expr.sig");
@@ -3768,6 +3771,27 @@ pub fn Exec(comptime config: types.Config) type {
                             lane_stats.bytes += count * column.width;
                         }
                         var kept: usize = 0;
+                        if (debug_fold_mode == 3) {
+                            var targets: [block_rows]u32 = undefined;
+                            var words_at: [block_rows]u32 = undefined;
+                            for (keys[block..][0..count], positions[block..][0..count], targets[0..count], words_at[0..count]) |key, member, *target, *word_at| {
+                                const ordinal = ordinals[@as(u32, key) +% key_shift];
+                                const position: u32 = @as(u32, member) +% member_shift;
+                                target.* = ordinal;
+                                word_at.* = if (ordinal == absent) 0 else ordinal * @as(u32, @intCast(words)) + position / 64;
+                            }
+                            for (targets[0..count], words_at[0..count], positions[block..][0..count], 0..) |ordinal, word_at, member, row_index| {
+                                if (ordinal == absent) continue;
+                                const position: u32 = @as(u32, member) +% member_shift;
+                                rows[ordinal] += 1;
+                                seen[word_at] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                                inline for (0..n) |k| totals[k][ordinal] += columns[k][row_index];
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                            lane_stats.distinct += kept;
+                            continue;
+                        }
                         for (keys[block..][0..count], positions[block..][0..count], 0..) |key, member, row_index| {
                             const ordinal: usize = ordinals[@as(u32, key) +% key_shift];
                             if (ordinal == absent) continue;
@@ -3880,7 +3904,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 }
                             }
                         }
-                        if (fusable) if (distinct_channel) |channel| switch (sum_count) {
+                        if (fusable and debug_fold_mode != 1) if (distinct_channel) |channel| switch (sum_count) {
                             0 => return scan.fusedRange(index, start, end, channel, 0, .{}),
                             1 => return scan.fusedRange(index, start, end, channel, 1, .{sums[0]}),
                             else => return scan.fusedRange(index, start, end, channel, 2, .{ sums[0], sums[1] }),
@@ -5682,7 +5706,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// cell scratch. Returns the helper lanes, or null for the record
             /// path. Builds the join-index -> record-ordinal map.
             fn compactDistinct(self: *Query, scan: anytype, mapping_at: usize, span: usize, records_to: usize, record_cells: usize) Error!?usize {
-                if (!scan.denseMode() or record_cells == 0) return null;
+                if ((debug_fold_mode != 0 and debug_fold_mode != 3) or !scan.denseMode() or record_cells == 0) return null;
                 var channel: ?usize = null;
                 var sum_count: usize = 0;
                 for (scan.transitions, 0..) |item, index| {
@@ -6184,7 +6208,7 @@ pub fn Exec(comptime config: types.Config) type {
                             sum_count += 1;
                         }
                         // Join and fact keys of 1 or 2 bytes: read in place.
-                        if (sum_count <= 2) switch (scan.join.width) {
+                        if (debug_fold_mode == 0 and sum_count <= 2) switch (scan.join.width) {
                             inline 1, 2 => |join_width| switch (scan.fact.width) {
                                 inline 1, 2 => |fact_width| switch (sum_count) {
                                     0 => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 0, .{}),
@@ -6195,12 +6219,12 @@ pub fn Exec(comptime config: types.Config) type {
                             },
                             else => {},
                         };
-                        switch (sum_count) {
+                        if (debug_fold_mode != 1) switch (sum_count) {
                             0 => return scan.fusedRange(index, start, end, 0, .{}),
                             1 => return scan.fusedRange(index, start, end, 1, .{sums[0]}),
                             2 => return scan.fusedRange(index, start, end, 2, .{ sums[0], sums[1] }),
                             else => {},
-                        }
+                        };
                         const block_rows = 1024;
                         const cell_bytes: [*]u8 = @ptrCast(scan.cells);
                         const shift = scan.delta(index) + 1;
@@ -6318,7 +6342,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// at most 2^20 groups whose per-lane arrays fit half of the
             /// remaining cell scratch. Returns the helper lanes, or null.
             fn compactDimension(self: *Query, comptime Lanes: type, lanes_scan: *Lanes, scan: DimensionScan) Error!?usize {
-                if (!lanes_scan.dense or scan.record_cells == 0 or scan.key_span == 0 or scan.buckets == 0) return null;
+                if (debug_fold_mode != 0 or !lanes_scan.dense or scan.record_cells == 0 or scan.key_span == 0 or scan.buckets == 0) return null;
                 if (lanes_scan.join.width > 2 or lanes_scan.fact.width > 2) return null;
                 var sum_count: usize = 0;
                 for (lanes_scan.channels, 0..) |item, channel| {
