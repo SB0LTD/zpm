@@ -512,6 +512,40 @@ fn explainForms() !void {
     try fails("EXPLAIN (BOGUS) SELECT 1", error.Syntax, null);
 }
 
+// ---- U-20: multi-object DROP ---------------------------------------------
+
+fn dropLists() !void {
+    try exec("CREATE TABLE dp (id INT PRIMARY KEY)");
+    try exec("CREATE TABLE dc (id INT, p INT REFERENCES dp)");
+    try exec("CREATE TABLE dx (a INT)");
+    // Objects dropped together: a referenced table before its referrer.
+    try exec("DROP TABLE dp, dc");
+    try exec("CREATE TABLE dp (id INT PRIMARY KEY)");
+    try exec("CREATE TABLE dc (id INT, p INT REFERENCES dp)");
+    // All or nothing.
+    try fails("DROP TABLE dp, nosuch", error.TableNotFound, "table \"nosuch\" does not exist");
+    try expect("SELECT count(*) FROM dp", "0");
+    try exec("DROP TABLE IF EXISTS nosuch, dx");
+    try fails("DROP TABLE dx", error.TableNotFound, null);
+    try exec("CREATE FUNCTION g1() RETURNS INT LANGUAGE sql AS 'SELECT 1'");
+    try exec("CREATE FUNCTION g2(INT) RETURNS INT LANGUAGE sql AS 'SELECT 1'");
+    try exec("DROP FUNCTION g1(), g2(INT)");
+    try fails("SELECT g1()", error.UndefinedFunction, null);
+    try exec("CREATE INDEX dc_i ON dc (id)");
+    try exec("CREATE INDEX dc_j ON dc (p)");
+    try fails("DROP INDEX CONCURRENTLY dc_i, dc_j", error.UnsupportedStatement, null);
+    try exec("DROP INDEX dc_i, dc_j");
+    try exec("CREATE VIEW v1 AS SELECT * FROM dc");
+    try exec("CREATE VIEW v2 AS SELECT * FROM v1");
+    try exec("DROP VIEW v1, v2");
+    const t = try db.begin();
+    _ = try run(t, "DROP TABLE dp, dc CASCADE");
+    db.abort(t);
+    try expect("SELECT count(*) FROM dc", "0");
+    try exec("DROP TABLE dp, dc");
+    try empty();
+}
+
 pub fn main(init: std.process.Init) !void {
     const sections = [_]struct { name: []const u8, run: *const fn () anyerror!void }{
         .{ .name = "row locking", .run = &rowLocking },
@@ -524,6 +558,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "small forms", .run = &smallForms },
         .{ .name = "alter function", .run = &alterFunctions },
         .{ .name = "explain", .run = &explainForms },
+        .{ .name = "drop lists", .run = &dropLists },
     };
     for (sections) |section| {
         section.run() catch |err| {

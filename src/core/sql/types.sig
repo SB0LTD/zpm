@@ -212,6 +212,10 @@ pub const Config = struct {
     /// Elements of one CREATE SCHEMA statement (ddl-alter, wave 5; more
     /// is 54000).
     schema_elements: usize = 16,
+    /// Objects one DROP statement names (B12 wave 7, ddl-compat; more is
+    /// 54001), and the bytes of one item's DROP command.
+    drop_list_items: usize = 64,
+    drop_item_bytes: usize = 2048,
     /// Relations a CREATE VIEW names unqualified that resolve outside
     /// public: the stored text qualifies them (ddl-alter; more is 54000).
     view_qualifiers: usize = 16,

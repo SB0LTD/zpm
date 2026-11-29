@@ -2459,6 +2459,8 @@ pub fn Database(comptime config: Config) type {
         table_stats: [config.tables]activity.TableStats = @splat(.{}),
         database_stats: activity.DatabaseStats = .{},
         activity_query: []const u8 = "",
+        /// One item's command of a multi-object DROP (B12 wave 7).
+        drop_item_text: [config.drop_item_bytes]u8 = undefined,
         /// Client messages (B11 wave 6, sql/messages.sig): the description
         /// of the running statement's error (fail / errorReport) and the
         /// record a notice is built in (notice), each with its storage.
@@ -3825,6 +3827,10 @@ pub fn Database(comptime config: Config) type {
         /// (atomicity) and leaves `result` untouched; WouldBlock keeps it
         /// open with its versions and locks (re-deliver with .resume).
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
+                var list: DropList = .{};
+                if (try splitDropList(source, &list)) return self.dropList(slot, source, &list, result, options);
+            }
             if (!options.@"resume") self.clearMessages();
             self.activity_query = source;
             defer self.activity_query = "";
@@ -5307,6 +5313,170 @@ pub fn Database(comptime config: Config) type {
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             // ALTER DEFAULT PRIVILEGES ... ON SCHEMAS (privileges lane).
             if (schema.private_usage) try self.applyDefaultAcl(slot, 'n', .schema_acl, schema.oid, owner, 0, snap);
+        }
+
+        // ---- multi-object DROP (B12 wave 7, ddl-compat) ------------------
+
+        const DropList = struct {
+            /// `DROP <kind> [IF EXISTS] ` and the trailing ` CASCADE` /
+            /// ` RESTRICT` (or nothing), as source spans.
+            head_end: usize = 0,
+            tail_start: usize = 0,
+            items: [config.drop_list_items][2]usize = undefined,
+            count: usize = 0,
+        };
+
+        /// `DROP <kind> [IF EXISTS] a, b, ... [CASCADE | RESTRICT]` naming
+        /// two or more objects: their spans (false for any other text).
+        fn splitDropList(source: []const u8, list: *DropList) Error!bool {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = config.text_bytes, .dialect = .postgres };
+            const first = tokens.next() catch return false;
+            if (first.kind != .word or !types.keyword(first.raw(source), "drop")) return false;
+            // The kind: its words up to the first item.
+            const kinds = [_][]const []const u8{
+                &.{"table"}, &.{"view"}, &.{ "materialized", "view" }, &.{"index"}, &.{"sequence"}, &.{ "foreign", "table" },
+                &.{"function"}, &.{"procedure"}, &.{"routine"}, &.{"aggregate"}, &.{"type"}, &.{"domain"}, &.{"schema"},
+                &.{"collation"}, &.{"conversion"}, &.{"extension"}, &.{"role"}, &.{"user"}, &.{"group"}, &.{"statistics"},
+                &.{"server"}, &.{"publication"},
+            };
+            var token = tokens.next() catch return false;
+            const matched = for (kinds) |kind| {
+                var probe = tokens;
+                var current = token;
+                var ok = true;
+                for (kind, 0..) |word, position| {
+                    if (position != 0) current = probe.next() catch return false;
+                    if (current.kind != .word or !types.keyword(current.raw(source), word)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    tokens = probe;
+                    break true;
+                }
+            } else false;
+            if (!matched) return false;
+            token = tokens.next() catch return false;
+            const concurrently = token.kind == .word and types.keyword(token.raw(source), "concurrently");
+            if (concurrently) token = tokens.next() catch return false;
+            if (token.kind == .word and types.keyword(token.raw(source), "if")) {
+                const exists = tokens.next() catch return false;
+                if (exists.kind != .word or !types.keyword(exists.raw(source), "exists")) return false;
+                token = tokens.next() catch return false;
+            }
+            list.head_end = token.start - token.prefix;
+            list.tail_start = source.len;
+            var depth: usize = 0;
+            var item_start = list.head_end;
+            var last_end = item_start;
+            while (true) {
+                if (token.kind == .end or (token.kind == .symbol and token.symbol == .semicolon and depth == 0)) break;
+                if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                if (token.kind == .symbol and token.symbol == .rparen and depth != 0) depth -= 1;
+                if (depth == 0 and token.kind == .symbol and token.symbol == .comma) {
+                    if (list.count == list.items.len) return error.StatementTooComplex;
+                    list.items[list.count] = .{ item_start, last_end };
+                    list.count += 1;
+                    token = tokens.next() catch return false;
+                    item_start = token.start - token.prefix;
+                    continue;
+                }
+                if (depth == 0 and token.kind == .word and (types.keyword(token.raw(source), "cascade") or types.keyword(token.raw(source), "restrict"))) {
+                    const after = tokens.next() catch return false;
+                    if (after.kind == .end or (after.kind == .symbol and after.symbol == .semicolon)) {
+                        list.tail_start = token.start;
+                        break;
+                    }
+                    last_end = token.end + token.suffix;
+                    token = after;
+                    continue;
+                }
+                last_end = token.end + token.suffix;
+                token = tokens.next() catch return false;
+            }
+            if (list.count == 0) return false;
+            if (list.count == list.items.len) return error.StatementTooComplex;
+            list.items[list.count] = .{ item_start, last_end };
+            list.count += 1;
+            // PostgreSQL: "DROP INDEX CONCURRENTLY does not support dropping
+            // multiple objects" (0A000).
+            if (concurrently) return error.UnsupportedStatement;
+            return true;
+        }
+
+        /// A DROP naming several objects (PostgreSQL drops them together,
+        /// in one statement): each runs as its own command of the
+        /// transaction, in statement order; one that other listed objects
+        /// still depend on is retried after them. Any failure undoes every
+        /// item. A lock wait is reported at once (55P03): the list is not
+        /// resumed after a park.
+        noinline fn dropList(self: *Self, slot: u16, source: []const u8, list: *const DropList, result: *Result, options: StatementOptions) Error!void {
+            if (!self.active(slot)) return error.NoActiveTransaction;
+            const tx = &self.txs[slot];
+            const write_start = tx.write_len;
+            const lock_start = tx.lock_len;
+            var done: [config.drop_list_items]bool = @splat(false);
+            var remaining = list.count;
+            const head = source[0..list.head_end];
+            const tail = source[list.tail_start..];
+            const item_options = options;
+            var failure: ?Error = null;
+            while (remaining != 0) {
+                var progress = false;
+                failure = null;
+                for (list.items[0..list.count], 0..) |span, index| {
+                    if (done[index]) continue;
+                    const item = source[span[0]..span[1]];
+                    const length = head.len + item.len + 1 + tail.len;
+                    if (length > self.drop_item_text.len) return error.StatementTooComplex;
+                    @memcpy(self.drop_item_text[0..head.len], head);
+                    @memcpy(self.drop_item_text[head.len..][0..item.len], item);
+                    self.drop_item_text[head.len + item.len] = ' ';
+                    @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
+                    self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                        if (err == error.WouldBlock) {
+                            self.abortStatement(slot);
+                            tx.pin = null;
+                            tx.waiting_for = .{};
+                            tx.fresh = false;
+                            self.setTableWait(slot, null);
+                        }
+                        if (err == error.DependentObjects and failure == null) {
+                            failure = err;
+                            continue;
+                        }
+                        M.abortSlice(self, slot, write_start, lock_start);
+                        self.wake_epoch +%= 1;
+                        return if (err == error.WouldBlock) error.LockNotAvailable else err;
+                    };
+                    done[index] = true;
+                    remaining -= 1;
+                    progress = true;
+                }
+                if (!progress) break;
+            }
+            if (remaining != 0) {
+                M.abortSlice(self, slot, write_start, lock_start);
+                self.wake_epoch +%= 1;
+                // The first item still depended on, described again.
+                for (list.items[0..list.count], 0..) |span, index| {
+                    if (done[index]) continue;
+                    const item = source[span[0]..span[1]];
+                    const length = head.len + item.len + 1 + tail.len;
+                    @memcpy(self.drop_item_text[0..head.len], head);
+                    @memcpy(self.drop_item_text[head.len..][0..item.len], item);
+                    self.drop_item_text[head.len + item.len] = ' ';
+                    @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
+                    self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                        M.abortSlice(self, slot, write_start, lock_start);
+                        return err;
+                    };
+                    M.abortSlice(self, slot, write_start, lock_start);
+                    break;
+                }
+                return failure orelse error.DependentObjects;
+            }
         }
 
         /// CREATE SCHEMA's elements (ddl-alter, wave 5), ordered as
