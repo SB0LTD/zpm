@@ -371,6 +371,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    // pg_get_sequence_data (PostgreSQL 18; pg_dump 18's sequence query) and
+    // client_encoding's unsupported-conversion error, against native 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequence-data", "tests/test_sql_sequence_data.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-features", "tests/test_sql_features.sig", &.{
         importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),

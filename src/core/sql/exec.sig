@@ -419,8 +419,9 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .transition) return self.transitionRows(p);
                 if (p.series == .none) {
                     const at = try self.cells(p.width);
-                    self.work.cells[at] = try E.eval(&ctx, p.function);
-                    if (p.ordinality) self.work.cells[at + 1] = .{ .integer = 1 };
+                    const columns = p.count - @intFromBool(p.ordinality);
+                    if (p.split_record) try self.recordColumns(p, &ctx, at, columns) else self.work.cells[at] = try E.eval(&ctx, p.function);
+                    if (p.ordinality) self.work.cells[at + columns] = .{ .integer = 1 };
                     try self.push(&out, at);
                     return self.finish(p, out);
                 }
@@ -476,6 +477,21 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 return self.finish(p, out);
+            }
+
+            /// A record-returning function in FROM whose fields are the
+            /// columns (pg_get_sequence_data): the record's fields into the
+            /// row's first `columns` cells, NULLs for a NULL record.
+            noinline fn recordColumns(self: *Query, p: *const B.Plan, ctx: *const E.Context, at: usize, columns: usize) Error!void {
+                const target = self.work.cells[at..][0..columns];
+                @memset(target, .null_value);
+                const value = try E.eval(ctx, p.function);
+                if (value == .null_value) return;
+                if (value != .record) return error.TypeMismatch;
+                var reader = V.Records.Reader.init(value.record.slice());
+                var field: V.Records.Field = .{};
+                var column: usize = 0;
+                while (column < columns and reader.next(&field)) : (column += 1) target[column] = field.cell;
             }
 
             fn partitionAncestorRows(self: *Query, p: *const B.Plan, ctx: *E.Context) Error!List {

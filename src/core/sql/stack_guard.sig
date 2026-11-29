@@ -12,7 +12,8 @@
 //! - Windows: GetCurrentThreadStackLimits, for any thread (the main thread,
 //!   RAMSQL's reactors and workers).
 //! - Linux, the main thread: the top of the stack (the page holding the
-//!   AT_EXECFN string the kernel copies there) minus RLIMIT_STACK.
+//!   AT_EXECFN string the kernel copies there, read from libc's getauxval
+//!   when libc is linked) minus RLIMIT_STACK.
 //! - Linux, other threads: the /proc/self/maps mapping that holds the stack
 //!   pointer (it starts above the thread's guard page).
 //! - Elsewhere, or when the bounds cannot be read: no floor (the Config
@@ -25,9 +26,11 @@ const builtin = @import("builtin");
 /// Bytes kept free below the deepest check: the largest chain of frames
 /// between two checks (one nested function call with its arguments, a
 /// statement's binder or executor entry) and the operating system's own
-/// guard pages. Debug frames are several times larger, but the 4 MiB Debug
-/// stack gate leaves about 128 KiB of headroom, so Debug keeps the margin
-/// below it (Debug workers run on 16 MiB stacks).
+/// guard pages. Debug frames are several times larger: the largest Debug
+/// chain measured between two checks is about 83 KiB (an inline arm of
+/// expr.evalFunction, whose frame alone is 77 KiB; a parser leaf below
+/// expression() is about 75 KiB). Debug keeps 96 KiB, well inside the 4 MiB
+/// Debug stack gate's headroom (Debug workers run on 16 MiB stacks).
 pub const margin: usize = if (builtin.mode == .debug) 96 * 1024 else 256 * 1024;
 
 const unknown: usize = std.math.maxInt(usize);
@@ -101,7 +104,7 @@ fn threadStack(frame: usize) ?[2]usize {
         },
         .linux => {
             const linux = std.os.linux;
-            if (linux.gettid() == linux.getpid()) return mainStack();
+            if (linux.gettid() == linux.getpid()) return mainStack(frame);
             return mappingAt(frame);
         },
         else => return null,
@@ -109,19 +112,29 @@ fn threadStack(frame: usize) ?[2]usize {
 }
 
 /// The main thread's stack grows down from the top of its mapping to
-/// RLIMIT_STACK below it (the kernel's acct_stack_growth).
-fn mainStack() ?[2]usize {
+/// RLIMIT_STACK below it (the kernel's acct_stack_growth). The top is the
+/// page above the AT_EXECFN string the kernel copies there, or else the end
+/// of the mapping that holds the caller's frame.
+fn mainStack(frame: usize) ?[2]usize {
     const linux = std.os.linux;
     const page: usize = 4096;
-    const execfn = linux.getauxval(std.elf.AT.EXECFN);
-    if (execfn == 0) return null;
-    const top = std.mem.alignForward(usize, execfn + 1, page);
+    const execfn = auxiliaryValue(std.elf.AT.EXECFN);
+    const top = if (execfn != 0) std.mem.alignForward(usize, execfn + 1, page) else (mappingAt(frame) orelse return null)[1];
     var limits: linux.rlimit = undefined;
     if (linux.errno(linux.getrlimit(.STACK, &limits)) != .SUCCESS) return null;
     // An unlimited stack still meets other mappings; assume the default.
     const size: usize = if (limits.cur == linux.RLIM.INFINITY or limits.cur > top) 8 * 1024 * 1024 else @intCast(limits.cur);
     if (size <= page) return null;
     return .{ top - size + page, top };
+}
+
+/// getauxval. With libc linked (Linux contracts and servers link glibc),
+/// libc's startup code receives the auxiliary vector and Sig's startup never
+/// runs, so std.os.linux.getauxval (which reads the copy Sig's startup
+/// records) answers 0 for every entry: ask libc instead.
+fn auxiliaryValue(kind: usize) usize {
+    if (builtin.link_libc) return std.c.getauxval(kind);
+    return std.os.linux.getauxval(kind);
 }
 
 /// The /proc/self/maps entry holding `address` (a thread's stack mapping).

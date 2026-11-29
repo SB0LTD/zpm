@@ -383,7 +383,7 @@ fn startupSettings() !void {
         "R:0 S:application_name= S:client_encoding=SQL_ASCII S:DateStyle=ISO, MDY S:integer_datetimes=on S:IntervalStyle=postgres S:server_encoding=UTF8 S:server_version=18.7 S:standard_conforming_strings=on S:TimeZone=UTC K Z:I");
     try expect(try query("SET client_encoding = 'utf-8'"), "C:SET S:client_encoding=UTF8 Z:I");
     try expect(try query("SET client_encoding = unicode"), "C:SET Z:I");
-    try expect(try query("SET client_encoding = latin1"), "E:ERROR:0A000:conversion between LATIN1 and UTF8 is not supported Z:I");
+    try expect(try query("SET client_encoding = latin1"), "E:ERROR:0A000:invalid value for parameter \"client_encoding\": \"latin1\" Z:I");
     try expect(try query("SET client_encoding = nosuch"), "E:ERROR:22023:invalid value for parameter \"client_encoding\": \"nosuch\" Z:I");
     close();
     try expect(try startup(&.{ "user", "app", "client_encoding", "LATIN1" }), "E:FATAL:0A000:conversion between the requested client_encoding and UTF8 is not supported");
