@@ -424,13 +424,14 @@ kernel keeps its place.
   second item joins on its primary key from a fact column
   (`ON dim.pk = fact.col`, inner or LEFT, read from a current projection) runs
   on the pipeline.
-  - A dense map from key to dimension slot + 1 is built per statement over the
-    keys both hulls allow. It covers at most 2^22 keys and at most
+  - Arrays by key are built per statement over the keys both hulls allow,
+    with one more entry for keys out of range: presence, and each gathered
+    attribute's value and NULL flag. They cover at most 2^22 keys and at most
     4 x (fact + dimension rows) + 4096, from the statement workspace.
-  - The first operation, `dim_probe`, gives each lane its dimension slot. An
-    inner join drops lanes with no row before WHERE, as the row path joins
-    first; a NULL key names no row. `dim_load` gathers an attribute from the
-    dimension's narrow projection. A lane with no row (LEFT) reads NULL.
+  - The first operation, `dim_probe`, gives each lane its key index. An inner
+    join drops lanes with no row before WHERE, as the row path joins first; a
+    NULL key names no row. `dim_load` is one gather per attribute (no slot
+    indirection). A lane with no row (LEFT) reads NULL.
   - Dimension attributes are values like any other: expressions, WHERE,
     GROUP BY keys (dense or hashed), aggregate arguments, FILTER, HAVING.
   - An inner join's row path may test conjuncts over fact columns alone
@@ -440,10 +441,48 @@ kernel keeps its place.
     place in front. The pipeline takes what they decline: expressions over
     attributes, filters on attributes, LEFT JOIN.
   - Next: more than one dimension (a chain through the first dimension's
-    key), and attribute arrays by key to save the slot indirection.
-- **Compact text.** Equality and prefix predicates on dictionary-coded TEXT
-  compare u16 codes (prefix: code ranges from a sorted dictionary) instead of
-  216-byte cells. `GROUP BY name` gets dense ids from codes.
+    key). Expressions over attributes alone could also be evaluated once per
+    key, as text predicates are per dictionary entry.
+- **Compact text** (implemented for dictionary-coded columns).
+  - The dictionary is the projection's own. Publication (commit) gives each
+    TEXT/VARCHAR value a u16 code in the column's projection region: codes
+    per slot, an open-addressing table, the entries, then the string bytes.
+    It holds at most min(rows / 8, 32767) distinct values within the 8 bytes
+    per row the projection already holds per column. So it adds nothing to
+    the capacity ledger beyond the projection's existing per-column bytes.
+  - A value that does not fit (too many distinct values, an out-of-line
+    value, string bytes full) marks the dictionary `.failed` until the next
+    rebuild.
+  - `.failed` or absent (a table under 64 rows, a column that was never
+    coded): the column is not a vector value, and every statement that reads
+    it keeps the row path, unchanged.
+  - A boolean expression that reads one coded column and constants only
+    (comparisons, LIKE/ILIKE with ESCAPE, IN, BETWEEN, IS NULL, CASE,
+    COALESCE, casts, `||`; no functions or subqueries) is evaluated once per
+    dictionary entry, and once for NULL, by the row path's own evaluator
+    (`E.truth` on a row holding that text). That keeps LIKE, collation and
+    error semantics exact.
+    - Each lane then reads its entry's state: TRUE, FALSE, NULL, or raises.
+      An entry that raises raises its error at its first selected lane in
+      scan order.
+    - When exactly one entry is TRUE (and none raises) the test is a code
+      compare.
+    - Evaluating entries charges no work: there are at most rows / 8 of them,
+      against the row path's one evaluation per row.
+  - `GROUP BY` a coded column takes dense ids from codes (count + 1 with
+    NULL). Codes are not ordered by value, so groups are sorted by key cells
+    with `GroupSorter`, as the row path's are. COUNT is the only aggregate
+    over a coded value; MIN/MAX and ORDER BY keep the row path.
+  - A grouped plan with LIMIT and no ORDER BY is not a stream shape. It now
+    tries the pipeline before the general engine, whose groups come out in
+    the same key order. The differential contract compares their rows.
+  - Unique text (`'row-' || id`) exceeds the dictionary's limit and keeps the
+    row path (51-127 ns per row). Fixed-width 8-byte prefixes per slot would
+    serve equality (a prefix compare, then the full value for candidates)
+    and prefix LIKE (a prefix range) for unique text at a fraction of the
+    216-byte cell reads. That is a new projection form with its own memory
+    (8 bytes per row per column) and capacity line, so it is proposed, not
+    built.
 - **Result batches to the wire.** Typed column views plus a row count, encoded
   straight into the send buffer by the server lane's codec. This is compatible
   with #391's bounded batches. The server lane measured the transport floor at

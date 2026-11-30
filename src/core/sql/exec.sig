@@ -221,6 +221,10 @@ pub fn Exec(comptime config: types.Config) type {
             vector_hashed_groups: usize = 0,
             /// Vector programs over a joined dimension.
             vector_joins: usize = 0,
+            /// Predicates over dictionary text evaluated per entry, and groups
+            /// keyed by dictionary codes.
+            vector_code_predicates: usize = 0,
+            vector_text_groups: usize = 0,
             /// Rows a vector top-K kept (its output before OFFSET).
             vector_top_rows: usize = 0,
             /// Rows a vector WHERE of a plain SELECT selected.
@@ -4623,20 +4627,47 @@ pub fn Exec(comptime config: types.Config) type {
                 if (budget < register_cells + p.agg_count + 1) return null;
                 var groups: VX.Groups = .{};
                 if (dimension_join) |dimension| {
-                    // The dense key -> slot map over the keys both hulls allow.
+                    // Arrays by key over the keys both hulls allow (one more entry
+                    // for keys out of range): presence, and each gathered
+                    // attribute's value and NULL flag.
                     const fact_codec = table.scan_codec[dimension.key];
-                    const dim_codec = dimension.table.scan_codec[dimension.table.primary_column.?];
+                    const dim = dimension.table;
+                    const pk: u16 = @intCast(dim.primary_column.?);
+                    const dim_codec = dim.scan_codec[pk];
                     if (!fact_codec.known or !dim_codec.known) return null;
                     const low = @max(fact_codec.low, dim_codec.low);
                     const high = @min(fact_codec.high, dim_codec.high);
                     const span: usize = if (high < low) 0 else @intCast(@as(i128, high) - low + 1);
-                    if (span > vector_dim_span or span > 4 * (table.scan_high + dimension.table.scan_high) + 4096) return null;
-                    const map_cells = (span * @sizeOf(u32) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    if (span > vector_dim_span or span > 4 * (table.scan_high + dim.scan_high) + 4096) return null;
+                    const entries = span + 1;
+                    const attributes: usize = @popCount(program.dim_columns);
+                    const bytes = entries * (1 + attributes * (@sizeOf(i64) + 1)) + 8 * (1 + attributes);
+                    const map_cells = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                     if (map_cells + register_cells > budget) return null;
-                    const map: [*]u32 = @ptrCast(@alignCast(&self.work.cells[try self.vectorCells(map_cells)]));
-                    @memset(map[0..span], 0);
-                    const dim = dimension.table;
-                    const pk: u16 = @intCast(dim.primary_column.?);
+                    const base: [*]u8 = @ptrCast(&self.work.cells[try self.vectorCells(map_cells)]);
+                    var next: usize = 0;
+                    // i64 arrays first (8-byte aligned), then the byte arrays.
+                    var columns = program.dim_columns;
+                    while (columns != 0) {
+                        const column: usize = @ctz(columns);
+                        columns &= columns - 1;
+                        const values: [*]i64 = @ptrCast(@alignCast(base + next));
+                        @memset(values[0..entries], 0);
+                        groups.dim_values[column] = values[0..entries];
+                        next += entries * @sizeOf(i64);
+                    }
+                    const present = base[next..][0..entries];
+                    @memset(present, 0);
+                    next += entries;
+                    columns = program.dim_columns;
+                    while (columns != 0) {
+                        const column: usize = @ctz(columns);
+                        columns &= columns - 1;
+                        const flags = base[next..][0..entries];
+                        @memset(flags, 1);
+                        groups.dim_nulls[column] = flags;
+                        next += entries;
+                    }
                     const dim_dense = dim.summary.rows == @as(i64, @intCast(dim.scan_high));
                     const pk_bit = @as(u64, 1) << @intCast(pk);
                     var start: usize = 0;
@@ -4649,11 +4680,19 @@ pub fn Exec(comptime config: types.Config) type {
                             if (dim.scan_nonnull[slot] & pk_bit == 0) continue;
                             const key = S.scanValue(dim, pk, slot);
                             if (key < low or key > high) continue;
-                            map[@intCast(key - low)] = @intCast(slot + 1);
+                            const index: usize = @intCast(key - low);
+                            present[index] = 1;
+                            columns = program.dim_columns;
+                            while (columns != 0) {
+                                const column: u6 = @intCast(@ctz(columns));
+                                columns &= columns - 1;
+                                if (dim.scan_nonnull[slot] & (@as(u64, 1) << column) == 0) continue;
+                                @constCast(groups.dim_values[column])[index] = S.scanValue(dim, column, slot);
+                                @constCast(groups.dim_nulls[column])[index] = 0;
+                            }
                         }
                     }
-                    groups.dim = dim;
-                    groups.dim_map = map[0..span];
+                    groups.dim_present = present;
                     groups.dim_low = low;
                     self.work.stream_stats.vector_joins += 1;
                 }
@@ -4709,6 +4748,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     VX.resetGroups(&program, &groups);
                 }
+                vectorCodeTables(&program, self.source, self.pool, table, self.session, &groups, self.work) orelse return null;
                 const saved = self.mark();
                 // Registers are 64-byte aligned: pad the reservation.
                 const first = try self.vectorCells(register_cells);
@@ -4726,7 +4766,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.vector_column_bytes += stats.column_bytes;
                 self.work.stream_stats.vector_gathered += stats.gathered_batches;
                 self.work.stream_stats.rows += stats.rows;
-                if (program.key_count != 0) return try self.vectorGroups(p, outer, &program, &groups);
+                if (program.key_count != 0) return try self.vectorGroups(p, outer, table, &program, &groups);
                 var states: [config.columns]Accumulator = undefined;
                 for (states[0..p.agg_count]) |*state| state.* = .{};
                 for (program.agg_index[0..program.agg_count], results[0..program.agg_count], program.aggs[0..program.agg_count]) |index, result, spec| {
@@ -4767,30 +4807,49 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
 
-            fn vectorKey(kind: VX.Kind, value: i64) V.Cell {
-                return if (kind == .date) .{ .date = @intCast(value) } else .{ .integer = value };
+            fn vectorKey(table: *const S.Table, key: VX.KeySpec, value: i64) Error!V.Cell {
+                return switch (key.kind) {
+                    .date => .{ .date = @intCast(value) },
+                    // A dictionary code: its text.
+                    .code => E.textCell((S.textCodes(table, key.column) orelse return error.InternalError).text(@intCast(value))),
+                    else => .{ .integer = value },
+                };
             }
 
             /// The groups a vector program filled, in the row path's key order
-            /// (NULL first, then ascending): dense ids are in that order already,
-            /// hashed groups are sorted with `GroupSorter` like the row path's.
-            fn vectorGroups(self: *Query, p: *const B.Plan, outer: ?*const E.Context, program: *const VX.Program, groups: *const VX.Groups) Error!List {
+            /// (NULL first, then ascending). Dense integer ids are in that order
+            /// already; hashed groups and dictionary-coded keys (codes are not
+            /// ordered by value) are sorted with `GroupSorter` like the row
+            /// path's.
+            fn vectorGroups(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table, program: *const VX.Program, groups: *const VX.Groups) Error!List {
                 var out: List = .{};
                 var states: [config.columns]Accumulator = undefined;
                 var emitted: usize = 0;
-                if (program.hashed) {
-                    const n = groups.used;
+                if (program.hashed or program.sort_groups) {
+                    var n: usize = 0;
+                    if (program.hashed) n = groups.used else for (groups.rows[0..program.groups]) |rows| {
+                        n += @intFromBool(rows != 0);
+                    }
                     if (n != 0) {
                         const tickets = try self.refs(n);
-                        for (0..n) |id| {
+                        var ticket: usize = 0;
+                        const limit = if (program.hashed) groups.used else program.groups;
+                        for (0..limit) |id| {
+                            if (!program.hashed and groups.rows[id] == 0) continue;
                             try self.session.checkpoint();
                             const at = try self.cells(p.key_count + p.agg_count + 1);
                             for (program.keys[0..program.key_count], 0..) |key, column| {
-                                self.work.cells[at + column] = if (groups.key_nulls[id] >> @intCast(column) & 1 != 0) .null_value else vectorKey(key.kind, groups.key_values[column][id]);
+                                self.work.cells[at + column] = if (program.hashed)
+                                    (if (groups.key_nulls[id] >> @intCast(column) & 1 != 0) .null_value else try vectorKey(table, key, groups.key_values[column][id]))
+                                else blk: {
+                                    const digit = (id / key.stride) % key.radix;
+                                    break :blk if (digit == 0) .null_value else try vectorKey(table, key, key.lo + @as(i64, @intCast(digit)) - 1);
+                                };
                             }
                             // The group's id, after its keys and aggregate outputs.
                             self.work.cells[at + p.key_count + p.agg_count] = .{ .integer = @intCast(id) };
-                            self.work.refs[tickets + id] = at;
+                            self.work.refs[tickets + ticket] = at;
+                            ticket += 1;
                         }
                         const scratch = try self.refs(n);
                         const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
@@ -4808,7 +4867,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = try self.cells(p.key_count + p.agg_count);
                     for (program.keys[0..program.key_count], 0..) |key, column| {
                         const digit = (id / key.stride) % key.radix;
-                        self.work.cells[at + column] = if (digit == 0) .null_value else vectorKey(key.kind, key.lo + @as(i64, @intCast(digit)) - 1);
+                        self.work.cells[at + column] = if (digit == 0) .null_value else try vectorKey(table, key, key.lo + @as(i64, @intCast(digit)) - 1);
                     }
                     vectorStates(p, program, groups, id, states[0..p.agg_count]);
                     try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
@@ -4817,7 +4876,26 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.groups += emitted;
                 self.work.stream_stats.vector_groups += emitted;
                 if (program.hashed) self.work.stream_stats.vector_hashed_groups += emitted;
+                if (program.sort_groups) self.work.stream_stats.vector_text_groups += emitted;
                 return try self.finish(p, out);
+            }
+
+            /// Code predicate tables (each dictionary entry evaluated once),
+            /// from the workspace; null when a dictionary is gone.
+            fn vectorCodeTables(program: *const VX.Program, source: []const u8, pool: *const Ast.Pool, table: *const S.Table, session: *const value_module.Session,
+                groups: *VX.Groups, work: *Work) ?void {
+                if (program.code_count == 0) return;
+                var bytes: usize = 0;
+                for (program.code_preds[0..program.code_count]) |pred| {
+                    const view = S.textCodes(table, pred.column) orelse return null;
+                    bytes += 3 * (view.count + 1) + 2;
+                }
+                const cells_needed = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (work.cell_high < work.cell_low or cells_needed > work.cell_high - work.cell_low) return null;
+                const table_bytes: [*]u8 = @ptrCast(&work.cells[work.cell_low]);
+                work.cell_low += cells_needed;
+                _ = VX.codeTables(program, source, pool, table, session, groups, table_bytes[0..bytes]) orelse return null;
+                work.stream_stats.vector_code_predicates += program.code_count;
             }
 
             const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true,
@@ -10553,6 +10631,14 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 if (try self.projectCatalog(p, outer)) |rows| return rows;
+                // GROUP BY with LIMIT and no ORDER BY is not a stream shape; the
+                // general engine emits its groups in key order too, so the
+                // vector program (key order, then LIMIT in finish) gives its rows.
+                if (p.grouped and p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none and
+                    (p.source_count == 1 or p.source_count == 2) and p.sources[0].table != null and S.hasCompactScan(&self.tables[p.sources[0].table.?]))
+                {
+                    if (try self.vectorAggregates(p, outer, &self.tables[p.sources[0].table.?])) |rows| return rows;
+                }
                 return self.joinedRows(p, outer);
             }
 
@@ -12078,6 +12164,7 @@ pub fn Exec(comptime config: types.Config) type {
             defer work.cell_low = low;
             const base: [*]i64 = @ptrCast(@alignCast(&work.cells[low]));
             var groups: VX.Groups = .{ .limit = limit };
+            Query.vectorCodeTables(&program, ctx.source, ctx.pool, table, session, &groups, work) orelse return null;
             for (0..program.key_count) |k| groups.key_values[k] = base[k * entries ..][0..entries];
             const narrow: [*]u32 = @ptrCast(base[program.key_count * entries ..]);
             groups.key_nulls = narrow[0..entries];
@@ -12126,6 +12213,7 @@ pub fn Exec(comptime config: types.Config) type {
             // selected row is collected and the caller sorts.
             const limit: usize = if (query.order_count == 0) @intCast(@min(query.limit, @as(u64, indices.len) + 1)) else indices.len + 1;
             var groups: VX.Groups = .{ .out = indices, .limit = limit };
+            Query.vectorCodeTables(&program, ctx.source, ctx.pool, table, session, &groups, work) orelse return null;
             var stats: VX.Stats = .{};
             work.stream_stats.vector_plans += 1;
             var no_results: [0]VX.AggResult = .{};

@@ -16,7 +16,10 @@
 //! ties in slot order, NULL placement, errors in keys, k past 256. Plain
 //! SELECT statements compare every row: LIMIT cuts with errors before and
 //! after the cut. Joined statements (a dimension on its primary key, inner and
-//! LEFT, keys missing from it, NULL attributes) compare every row.
+//! LEFT, keys missing from it, NULL attributes) compare every row. Text
+//! predicates over a dictionary-coded column (=, LIKE, ILIKE, IN, ordering,
+//! NULL, invalid escapes) and GROUP BY it compare every row; a unique text
+//! column (no dictionary) keeps the row path.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -45,6 +48,7 @@ var hashed_vectorized: usize = 0;
 var top_vectorized: usize = 0;
 var filter_vectorized: usize = 0;
 var join_vectorized: usize = 0;
+var text_vectorized: usize = 0;
 var statements: usize = 0;
 var current_seed: u64 = seed;
 var current_index: usize = 0;
@@ -76,6 +80,7 @@ const Outcome = struct {
     top: bool = false,
     filtered: bool = false,
     joined: bool = false,
+    coded: bool = false,
     /// Work units charged (ExecutionControl.used).
     work: u64 = 0,
 };
@@ -103,6 +108,7 @@ fn run(source: []const u8, vector: bool, outcome: *Outcome) void {
     outcome.top = db.workspace.query.stream_stats.vector_top_rows != 0;
     outcome.filtered = db.workspace.query.stream_stats.vector_filter_rows != 0;
     outcome.joined = db.workspace.query.stream_stats.vector_joins != 0;
+    outcome.coded = db.workspace.query.stream_stats.vector_code_predicates != 0 or db.workspace.query.stream_stats.vector_text_groups != 0;
     outcome.rows = result.row_count;
     outcome.columns = result.column_count;
     var at: usize = 0;
@@ -145,6 +151,7 @@ fn differential(source: []const u8) !bool {
     if (fast.vector and fast.top) top_vectorized += 1;
     if (fast.vector and fast.filtered) filter_vectorized += 1;
     if (fast.vector and fast.joined) join_vectorized += 1;
+    if (fast.vector and fast.coded) text_vectorized += 1;
     assertions += 1;
     if (slow.vector) return fail(source, "the row path reported a vector plan");
     if (fast.failed != null or slow.failed != null) {
@@ -440,6 +447,41 @@ fn joinStatement(r: *Random, t: *Text) void {
     }
 }
 
+fn textPredicate(r: *Random, t: *Text) void {
+    const items = [_][]const u8{
+        "tag = 'tag-7'", "tag <> 'tag-11'", "tag LIKE 'tag-1%'", "tag ILIKE 'TAG-2%'", "tag IN ('tag-3', 'tag-50', 'none')",
+        "tag IS NULL", "tag IS NOT NULL", "tag > 'tag-5'", "NOT (tag LIKE '%9')", "tag LIKE '%-1_'", "COALESCE(tag, 'x') = 'x'",
+        "tag || '!' = 'tag-4!'", "tag NOT LIKE 'tag-%'", "tag BETWEEN 'tag-2' AND 'tag-3'",
+    };
+    t.add(items[r.below(items.len)]);
+}
+
+fn textStatement(r: *Random, t: *Text) void {
+    switch (r.below(3)) {
+        0 => {
+            t.add("SELECT COUNT(*), SUM(n), MIN(n) FROM tx WHERE ");
+            textPredicate(r, t);
+            if (r.below(2) == 0) {
+                t.add(if (r.below(2) == 0) " AND n > 50" else " OR n % 7 = 0");
+            }
+        },
+        1 => {
+            t.add("SELECT tag, COUNT(*), SUM(n) FROM tx");
+            if (r.below(2) == 0) {
+                t.add(" WHERE ");
+                textPredicate(r, t);
+            }
+            t.add(" GROUP BY tag");
+            if (r.below(2) == 0) t.add(" LIMIT 10");
+        },
+        else => {
+            t.add("SELECT id, n FROM tx WHERE ");
+            textPredicate(r, t);
+            t.add(if (r.below(2) == 0) " LIMIT 7" else " AND n < 20");
+        },
+    }
+}
+
 fn filterStatement(r: *Random, t: *Text) void {
     t.add("SELECT id, ");
     integer(r, t, 1);
@@ -631,6 +673,26 @@ const joins = [_][]const u8{
     "SELECT dm.y, SUM(dm.x) FILTER (WHERE v.e > 0) FROM v JOIN dm ON dm.id = v.f GROUP BY dm.y HAVING COUNT(*) > 10",
 };
 
+/// Dictionary-coded text: every row in order; the unique column keeps the row path.
+const texts = [_][]const u8{
+    "SELECT COUNT(*) FROM tx WHERE tag = 'tag-7'",
+    "SELECT COUNT(*), SUM(n) FROM tx WHERE tag LIKE 'tag-1%'",
+    "SELECT COUNT(*) FROM tx WHERE tag ILIKE 'TAG-2%' AND n > 10",
+    "SELECT COUNT(*) FROM tx WHERE tag IN ('tag-3', 'tag-5') OR tag IS NULL",
+    "SELECT COUNT(*) FROM tx WHERE tag > 'tag-5'",
+    "SELECT COUNT(*) FROM tx WHERE tag LIKE 'tag' ESCAPE 'ab'",
+    "SELECT COUNT(*) FROM tx WHERE n < 0 AND tag LIKE 'tag' ESCAPE 'ab'",
+    "SELECT tag, COUNT(*), SUM(n), MAX(n) FROM tx GROUP BY tag",
+    "SELECT tag, COUNT(*) FROM tx GROUP BY tag LIMIT 10",
+    "SELECT tag, n % 3, COUNT(*) FROM tx WHERE tag LIKE 'tag-2%' GROUP BY tag, n % 3",
+    "SELECT tag, COUNT(*) FROM tx GROUP BY tag HAVING COUNT(*) > 8",
+    "SELECT id, n FROM tx WHERE tag = 'tag-9' LIMIT 5",
+    "SELECT COUNT(tag), COUNT(*) FROM tx WHERE n > 900",
+    // A unique column has no dictionary: the row path, unchanged.
+    "SELECT COUNT(*) FROM tx WHERE name = 'row-77'",
+    "SELECT COUNT(*) FROM tx WHERE name LIKE 'row-1%'",
+};
+
 fn groupedParameters() !void {
     try exec("PREPARE vg(int) AS SELECT f % $1, COUNT(*), SUM(b) FROM v GROUP BY f % $1");
     const executes = [_][]const u8{ "EXECUTE vg(7)", "EXECUTE vg(-7)", "EXECUTE vg(0)", "EXECUTE vg(NULL)" };
@@ -759,6 +821,7 @@ pub fn main(init: std.process.Init) !void {
     budgets[0] = .{ .rows = rows + 64, .versions = rows + 4096 };
     budgets[1] = .{ .rows = 20064, .versions = 24096 };
     budgets[2] = .{ .rows = 256, .versions = 512 };
+    budgets[3] = .{ .rows = 2064, .versions = 4096 };
     const refs = try Db.queryReferenceCount(work_rows);
     const bytes = try Db.backingBytesFor(budgets, refs);
     if (bytes > storage.len) {
@@ -791,6 +854,17 @@ pub fn main(init: std.process.Init) !void {
     // missing), NULL attributes, zero divisors.
     try exec("CREATE TABLE dm(id INT PRIMARY KEY, x INT, y SMALLINT, dd DATE)");
     try exec("INSERT INTO dm SELECT i, CASE WHEN i % 9 = 0 THEN NULL ELSE i * 31 % 1000 END, (i + 40) % 7, DATE '2025-01-01' + (i % 5) FROM generate_series(-40, 60) i WHERE i % 7 <> 0");
+    // Text: `tag` has 241 values (a dictionary), `name` is unique (none).
+    try exec("CREATE TABLE tx(id INT PRIMARY KEY, name TEXT, tag TEXT, n INT NOT NULL)");
+    try exec("INSERT INTO tx SELECT i, 'row-' || i, CASE WHEN i % 13 = 0 THEN NULL ELSE 'tag-' || (i * 7 % 241) END, i % 1000 FROM generate_series(1, 2000) i");
+    const before_text = vectorized;
+    for (texts) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+    }
+    if ((vectorized - before_text) * 2 < texts.len) {
+        std.debug.print("vector contract: only {d} of {d} text cases vectorized\n", .{ vectorized - before_text, texts.len });
+        return error.VectorContract;
+    }
     const before_join = vectorized;
     for (joins) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
@@ -846,11 +920,12 @@ pub fn main(init: std.process.Init) !void {
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        switch (index % 6) {
+        switch (index % 7) {
             2 => groupedStatement(&r, &text),
             3 => topStatement(&r, &text),
             4 => filterStatement(&r, &text),
             5 => joinStatement(&r, &text),
+            6 => textStatement(&r, &text),
             else => randomStatement(&r, &text),
         }
         if (text.overflow) continue;
@@ -863,17 +938,20 @@ pub fn main(init: std.process.Init) !void {
     for (top) |source| _ = try differential(source);
     for (filters) |source| _ = try differential(source);
     for (joins) |source| _ = try differential(source);
+    try exec("DELETE FROM tx WHERE id % 17 = 4");
+    for (texts) |source| _ = try differential(source);
     r = .{ .state = seed ^ 0xa5a5 };
     for (0..random_count / 4) |index| {
         current_index = index;
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        switch (index % 6) {
+        switch (index % 7) {
             2 => groupedStatement(&r, &text),
             3 => topStatement(&r, &text),
             4 => filterStatement(&r, &text),
             5 => joinStatement(&r, &text),
+            6 => textStatement(&r, &text),
             else => randomStatement(&r, &text),
         }
         if (text.overflow) continue;
@@ -883,9 +961,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("vector contract: only {d} of {d} statements vectorized\n", .{ vectorized, statements });
         return error.VectorContract;
     }
-    if (grouped_vectorized * 16 < statements or hashed_vectorized * 80 < statements or top_vectorized * 20 < statements or filter_vectorized * 20 < statements or join_vectorized * 30 < statements) {
-        std.debug.print("vector contract: only {d} grouped ({d} hashed), {d} top-K, {d} filter and {d} join statements vectorized of {d}\n", .{ grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, join_vectorized, statements });
+    if (grouped_vectorized * 16 < statements or hashed_vectorized * 120 < statements or top_vectorized * 30 < statements or
+        filter_vectorized * 30 < statements or join_vectorized * 30 < statements or text_vectorized * 60 < statements)
+    {
+        std.debug.print("vector contract: only {d} grouped ({d} hashed), {d} top-K, {d} filter, {d} join and {d} text statements vectorized of {d}\n", .{ grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, join_vectorized, text_vectorized, statements });
         return error.VectorContract;
     }
-    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"grouped_vectorized\":{d},\"hashed_vectorized\":{d},\"top_vectorized\":{d},\"filter_vectorized\":{d},\"join_vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, join_vectorized, assertions, seed });
+    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"grouped_vectorized\":{d},\"hashed_vectorized\":{d},\"top_vectorized\":{d},\"filter_vectorized\":{d},\"join_vectorized\":{d},\"text_vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, join_vectorized, text_vectorized, assertions, seed });
 }

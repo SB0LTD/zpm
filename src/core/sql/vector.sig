@@ -7,6 +7,11 @@
 //! Stage 2: a dimension joined on its primary key from a fact column (inner
 //! or LEFT): its attributes are gathers through a dense key -> slot map.
 //!
+//! Stage 2: a TEXT/VARCHAR column with an active dictionary (u16 codes in its
+//! projection): a predicate over that column alone is evaluated once per
+//! dictionary entry by the row path's evaluator and tested by code per lane;
+//! GROUP BY it takes dense ids from codes (groups sorted as the row path).
+//!
 //! Stage 1: one table, integral and DATE columns, WHERE, aggregates and
 //! GROUP BY (dense group ids from the keys' intervals, or a hash table when
 //! the key domain is wide but the groups fit), and ORDER BY ... LIMIT k as a
@@ -126,7 +131,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         const base_reg: u8 = 0;
 
         /// Value kinds: the declared result type decides the range check.
-        pub const Kind = enum(u8) { int2, int4, int8, date };
+        /// `code`: a dictionary code of a text column (not ordered by value).
+        pub const Kind = enum(u8) { int2, int4, int8, date, code };
 
         pub const Code = enum(u8) {
             load, constant, null_constant,
@@ -137,7 +143,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             copy, set_null, nullif,
             accumulate,
             group_ids, group_count, top_k, collect,
-            dim_probe, dim_load,
+            dim_probe, dim_load, code_truth,
         };
 
         pub const Op = struct {
@@ -187,6 +193,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// group id is the sum of digit * stride, the first key most
         /// significant, so ids ascend in the row path's group order
         /// (`GroupSorter`: NULL first, then ascending values).
+        pub const CodePredicate = struct { node: u16, column: u16 };
+
         pub const KeySpec = struct {
             kind: Kind,
             lo: i64,
@@ -198,6 +206,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// ORDER BY keys: direction and NULL placement.
             descending: bool = false,
             nulls_first: bool = false,
+            /// A dictionary key's text column.
+            column: u16 = 0,
         };
 
         /// Per-group state, `groups` entries per array: selected rows (a group
@@ -226,11 +236,20 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// The slot of the last collected lane (or of the one past the
             /// room when `overflow`): where the row path's scan stopped.
             last_slot: u32 = 0,
-            /// The joined dimension: its table and the dense map from a key
-            /// (`dim_low` + index) to its slot + 1 (0: no row).
-            dim: ?*const S.Table = null,
-            dim_map: []const u32 = &.{},
+            /// The joined dimension by key index (`dim_low` + index), one entry
+            /// more for keys out of range: whether a row has the key, and each
+            /// gathered attribute's value and NULL flag.
+            dim_present: []const u8 = &.{},
+            dim_values: [config.columns][]const i64 = undefined,
+            dim_nulls: [config.columns][]const u8 = undefined,
             dim_low: i64 = 0,
+            /// Per code predicate: each entry's state (0 FALSE, 1 TRUE, 2 NULL,
+            /// 3 raises with `code_errors`), one more entry for a NULL value.
+            code_states: [8][]const u8 = undefined,
+            code_errors: [8][]const u16 = undefined,
+            /// The one entry a predicate holds for (all others FALSE, none
+            /// raising), or -1: then a code compare stands for the table.
+            code_single: [8]i32 = @splat(-1),
         };
 
         pub const AggResult = struct {
@@ -272,11 +291,19 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// Scan from a synchronized scan's shared start (a plain SELECT
             /// without ORDER BY, as the row path's physical scan).
             synchronize: bool = false,
+            /// Predicates over one dictionary column (`code_truth` by index).
+            code_preds: [8]CodePredicate = undefined,
+            code_count: usize = 0,
+            /// A GROUP BY key is a dictionary code: groups are sorted by key
+            /// cells (codes are not ordered by value).
+            sort_groups: bool = false,
             /// Some WHERE conjunct may raise (one over fact columns alone).
             where_raises: bool = false,
             fact_where_raises: bool = false,
-            /// A joined dimension (`dim_probe` / `dim_load`).
+            /// A joined dimension (`dim_probe` / `dim_load`) and the dimension
+            /// columns it gathers.
             joined: bool = false,
+            dim_columns: u64 = 0,
         };
 
         pub const Stats = struct {
@@ -295,6 +322,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             .{ .lo = -2147483648, .hi = 2147483647 },
             .{ .lo = -9223372036854775808, .hi = 9223372036854775807 },
             .{ .lo = -2147483648, .hi = 2147483647 },
+            .{ .lo = 0, .hi = 32767 },
         };
 
         fn kindOf(ty: types.Type) ?Kind {
@@ -308,11 +336,11 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         }
 
         fn typeOf(kind: Kind) types.Type {
-            return switch (kind) { .int2 => .int2, .int4 => .int4, .int8 => .int8, .date => .date };
+            return switch (kind) { .int2 => .int2, .int4 => .int4, .int8 => .int8, .date => .date, .code => .text };
         }
 
         fn integralKind(kind: Kind) bool {
-            return kind != .date;
+            return kind != .date and kind != .code;
         }
 
         // ---- compiler -----------------------------------------------------
@@ -389,6 +417,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     if (c.dim_loaded[column] == no_reg) {
                         const reg = c.valueReg() orelse return null;
                         c.emit(.{ .code = .dim_load, .dst = reg, .column = column, .kind = v.kind }) orelse return null;
+                        if (column >= 64) return null;
+                        c.program.dim_columns |= @as(u64, 1) << @intCast(column);
                         c.dim_loaded[column] = reg;
                         c.pinned |= @as(u32, 1) << @intCast(reg);
                     }
@@ -425,6 +455,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             fn columnKind(c: *const Compiler, n: *const ast.Node) ?Kind {
                 if (n.level != 0 or n.relation != 0 or n.column >= c.table.column_count) return null;
                 return switch (c.table.columns[n.column].data_type) {
+                    // Codes compare equal only to codes of the same column.
+                    .text, .varchar => if (S.textCodes(c.table, n.column) != null and n.column < 64) .code else null,
                     .integer, .integer32, .smallint => kindOf(n.ty),
                     .date => if (n.ty == .date) .date else null,
                     else => null,
@@ -460,7 +492,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         }
                         const kind = c.columnKind(n) orelse return null;
                         const codec = c.table.scan_codec[n.column];
-                        const range: Interval = if (codec.known) .{ .lo = codec.low, .hi = codec.high } else .{ .lo = 0, .hi = 0 };
+                        const range: Interval = if (kind == .code)
+                            .{ .lo = 0, .hi = @max(@as(i128, codec.dict_count), 1) - 1 }
+                        else if (codec.known) .{ .lo = codec.low, .hi = codec.high } else .{ .lo = 0, .hi = 0 };
                         return .{ .column = n.column, .kind = kind, .range = range };
                     },
                     .int_literal => {
@@ -718,6 +752,41 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 return .{ .reg = reg, .raises = false };
             }
 
+            /// The text column a boolean expression reads, when it reads only
+            /// that column (dictionary-coded) and constants through nodes whose
+            /// value depends on their inputs alone. Past the depth bound, or on
+            /// anything else, null: the expression keeps its other paths.
+            fn dictionaryPredicate(c: *const Compiler, id: u16) ?u16 {
+                var column: ?u16 = null;
+                if (!c.dictionaryNodes(id, &column, 0, true)) return null;
+                return column;
+            }
+
+            fn dictionaryNodes(c: *const Compiler, id: u16, column: *?u16, depth: usize, root: bool) bool {
+                if (id == none) return true;
+                if (depth > 32) return false;
+                const n = c.node(id);
+                switch (n.kind) {
+                    .column => {
+                        if (n.level != 0 or n.relation != 0 or n.column >= c.table.column_count) return false;
+                        if (c.columnKind(n) != .code) return false;
+                        if (column.*) |seen| if (seen != n.column) return false;
+                        column.* = n.column;
+                        return true;
+                    },
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .param => {},
+                    .unary, .binary, .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like, .cast,
+                    .case_expr, .when_arm, .coalesce, .nullif => {},
+                    else => return false,
+                }
+                if (!c.dictionaryNodes(n.a, column, depth + 1, false) or !c.dictionaryNodes(n.b, column, depth + 1, false) or
+                    !c.dictionaryNodes(n.c, column, depth + 1, false)) return false;
+                // List siblings (IN items, CASE arms) hang off `next`; the root's
+                // own `next` is not part of it.
+                if (!root and !c.dictionaryNodes(n.next, column, depth + 1, false)) return false;
+                return if (root) column.* != null else true;
+            }
+
             fn nonnullColumn(c: *const Compiler, column: u16) bool {
                 return c.table.summary.columns[column].nonnull == c.table.summary.rows;
             }
@@ -725,6 +794,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// A three-valued truth for the lanes of `act`.
             pub fn truth(c: *Compiler, id: u16, act: u8) ?Truth {
                 if (id == none) return null;
+                if (c.dictionaryPredicate(id)) |column| {
+                    if (c.program.code_count == c.program.code_preds.len) return null;
+                    const index = c.program.code_count;
+                    c.program.code_preds[index] = .{ .node = id, .column = column };
+                    c.program.code_count += 1;
+                    const reg = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .code_truth, .dst = reg, .act = act, .column = column, .value = @intCast(index) }) orelse return null;
+                    // An entry that raises raises at its first selected row.
+                    return .{ .reg = reg, .raises = true };
+                }
                 const n = c.node(id);
                 switch (n.kind) {
                     .bool_literal => {
@@ -741,7 +820,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         .eq, .ne, .lt, .le, .gt, .ge => {
                             var left = c.value(n.a, act) orelse return null;
                             var right = c.value(n.b, act) orelse return null;
-                            if (integralKind(left.kind) != integralKind(right.kind)) return null;
+                            if (integralKind(left.kind) != integralKind(right.kind) or left.kind == .code or right.kind == .code) return null;
                             var op = n.op;
                             if (left.literal != null and right.literal == null) {
                                 const swap = left;
@@ -827,7 +906,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         var subject = c.value(n.a, act) orelse return null;
                         var low = c.value(n.b, act) orelse return null;
                         var high = c.value(n.c, act) orelse return null;
-                        if (integralKind(subject.kind) != integralKind(low.kind) or integralKind(subject.kind) != integralKind(high.kind)) return null;
+                        if (integralKind(subject.kind) != integralKind(low.kind) or integralKind(subject.kind) != integralKind(high.kind) or subject.kind == .code) return null;
                         const a = c.materialize(&subject) orelse return null;
                         const lower = c.boolReg() orelse return null;
                         var first: Op = .{ .code = .compare, .dst = lower, .a = a, .act = act, .op = .ge };
@@ -985,8 +1064,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     const range = clamp(v.range, v.kind);
                     const radix: u128 = @intCast(range.hi - range.lo + 2);
                     domain = if (domain > (1 << 64) / radix) (1 << 64) else domain * radix;
+                    const text_column = v.column orelse 0;
+                    if (v.kind == .code) program.sort_groups = true;
                     const reg = c.materialize(&v) orelse return null;
-                    program.keys[index] = .{ .kind = v.kind, .lo = @intCast(range.lo), .radix = @intCast(@min(radix, std.math.maxInt(u64))), .reg = reg };
+                    program.keys[index] = .{ .kind = v.kind, .lo = @intCast(range.lo), .radix = @intCast(@min(radix, std.math.maxInt(u64))), .reg = reg, .column = text_column };
                     keys[index] = v;
                 }
                 // Every key of a row is evaluated before its group is found.
@@ -1054,6 +1135,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     arg_reg = c.materialize(&v) orelse return null;
                     arg = v;
                     spec.date = v.kind == .date;
+                    if (v.kind == .code and agg.kind != .count) return null;
                     if ((agg.kind == .sum or agg.kind == .avg) and spec.date) return null;
                     const magnitude: i128 = @intCast(@max(@abs(v.range.lo), @abs(v.range.hi)));
                     spec.block_i64 = magnitude * block_rows <= kind_ranges[2].hi;
@@ -1125,6 +1207,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             var keys: [config.columns]Value = undefined;
             for (order, 0..) |key, index| {
                 var v = c.value(key.expr, selection) orelse return null;
+                if (v.kind == .code) return null;
                 const reg = c.materialize(&v) orelse return null;
                 program.keys[index] = .{ .kind = v.kind, .lo = 0, .radix = 0, .reg = reg, .descending = key.descending,
                     .nulls_first = key.nulls_first orelse (config.nulls_first_ascending != key.descending) };
@@ -1174,8 +1257,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             slots: [block_rows]u32 = undefined,
             /// Dense group id of each lane (grouped programs).
             ids: [block_rows]u32 = undefined,
-            /// Each lane's dimension slot + 1 (0: no dimension row).
-            dim_slots: [block_rows]u32 = undefined,
+            /// Each lane's dimension key index (`span`: no key in range).
+            dim_index: [block_rows]u32 = undefined,
             values: [max_values][block_rows]i64 align(64) = undefined,
             nulls: [max_values]Mask = undefined,
             truths: [max_bools]Mask = undefined,
@@ -1515,8 +1598,77 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             for (program.ops[0..program.len]) |op| {
                 const act = r.truths[op.act];
                 switch (op.code) {
-                    .load => stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
+                    .load => stats.column_bytes += if (op.kind == .code) loadCodes(table, op.column, start, count, gather, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
+                        else if (gather) gatherColumn(table, op.column, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
                         else loadColumn(table, op.column, start, count, &r.values[op.dst], &r.nulls[op.dst]),
+                    .code_truth => {
+                        const view = S.textCodes(table, op.column).?;
+                        const states = groups.code_states[@intCast(op.value)];
+                        const null_state = states[states.len - 1];
+                        var codes: [block_rows]u16 = undefined;
+                        var nulls: Mask = undefined;
+                        if (gather) {
+                            for (r.slots[0..count], codes[0..count]) |slot, *code| code.* = view.codes[slot];
+                            nulls = @splat(0);
+                            const bit = @as(u64, 1) << @intCast(op.column);
+                            for (r.slots[0..count], 0..) |slot, i| {
+                                if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                            }
+                        } else {
+                            @memcpy(codes[0..count], view.codes[start..][0..count]);
+                            nulls = nullWords(table, op.column, start, count);
+                        }
+                        stats.column_bytes += count * 2;
+                        var truths: Mask = @splat(0);
+                        var unknowns: Mask = @splat(0);
+                        var raising: Mask = @splat(0);
+                        // One TRUE entry: a code compare. Otherwise branch-free, one
+                        // word at a time: a NULL lane's code is 0 and takes the NULL
+                        // entry's state below.
+                        const single = groups.code_single[@intCast(op.value)];
+                        var word: usize = 0;
+                        if (single >= 0) {
+                            const k: u16 = @intCast(single);
+                            while (word * 64 < count) : (word += 1) {
+                                const n: usize = @min(@as(usize, 64), count - word * 64);
+                                var t: u64 = 0;
+                                for (codes[word * 64 ..][0..n], 0..) |code, j| t |= @as(u64, @intFromBool(code == k)) << @intCast(j);
+                                truths[word] = t;
+                            }
+                        } else while (word * 64 < count) : (word += 1) {
+                            const n: usize = @min(@as(usize, 64), count - word * 64);
+                            var t: u64 = 0;
+                            var u: u64 = 0;
+                            var x: u64 = 0;
+                            for (codes[word * 64 ..][0..n], 0..) |code, j| {
+                                const state = states[code];
+                                const shift: u6 = @intCast(j);
+                                t |= @as(u64, @intFromBool(state == 1)) << shift;
+                                u |= @as(u64, @intFromBool(state == 2)) << shift;
+                                x |= @as(u64, @intFromBool(state == 3)) << shift;
+                            }
+                            truths[word] = t;
+                            unknowns[word] = u;
+                            raising[word] = x;
+                        }
+                        for (0..words) |w| {
+                            const n = nulls[w];
+                            truths[w] = (truths[w] & ~n) | (if (null_state == 1) n else 0);
+                            unknowns[w] = (unknowns[w] & ~n) | (if (null_state == 2) n else 0);
+                            raising[w] = (raising[w] & ~n) | (if (null_state == 3) n else 0);
+                        }
+                        for (0..words) |w| {
+                            r.truths[op.dst][w] = truths[w] & act[w];
+                            r.unknowns[op.dst][w] = unknowns[w] & act[w];
+                            raising[w] &= act[w];
+                        }
+                        if (!empty(raising)) {
+                            const lane = firstLane(raising);
+                            const errors = groups.code_errors[@intCast(op.value)];
+                            const code: usize = if (laneBit(nulls, lane)) states.len - 1 else codes[lane];
+                            fail(failure, lane, storedError, .{errors[code]});
+                        }
+                    },
                     .constant => {
                         @memset(r.values[op.dst][0..count], op.value);
                         r.nulls[op.dst] = @splat(0);
@@ -1726,61 +1878,41 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         collectLanes(r, start, gather, act, groups);
                     },
                     .dim_probe => {
-                        const map = groups.dim_map;
+                        const span: u64 = groups.dim_present.len - 1;
                         const low = groups.dim_low;
                         var keys: [block_rows]i64 = undefined;
                         var key_nulls: Mask = undefined;
                         stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &keys, &key_nulls)
                             else loadColumn(table, op.column, start, count, &keys, &key_nulls);
-                        const len: u64 = map.len;
-                        for (keys[0..count], r.dim_slots[0..count]) |key, *slot| {
-                            const index: u64 = @bitCast(key -% low);
-                            slot.* = if (index < len) map[@intCast(index)] else 0;
+                        for (keys[0..count], r.dim_index[0..count]) |key, *index| {
+                            const offset: u64 = @bitCast(key -% low);
+                            index.* = @intCast(if (offset < span) offset else span);
                         }
                         // A NULL key names no row.
                         for (0..words) |w| {
                             var bits = key_nulls[w] & countMask(count)[w];
                             while (bits != 0) {
-                                r.dim_slots[w * 64 + @ctz(bits)] = 0;
+                                r.dim_index[w * 64 + @ctz(bits)] = @intCast(span);
                                 bits &= bits - 1;
                             }
                         }
                         // An inner join keeps only facts with a dimension row.
                         if (op.value == 1) {
+                            const present = groups.dim_present;
                             var found: Mask = @splat(0);
-                            for (r.dim_slots[0..count], 0..) |slot, i| found[i / 64] |= @as(u64, @intFromBool(slot != 0)) << @intCast(i % 64);
+                            for (r.dim_index[0..count], 0..) |index, i| found[i / 64] |= @as(u64, present[index]) << @intCast(i % 64);
                             for (0..words) |w| r.truths[base_reg][w] &= found[w];
                         }
                     },
                     .dim_load => {
-                        const dim = groups.dim.?;
-                        const out = r.values[op.dst][0..count];
-                        const slots = r.dim_slots[0..count];
-                        const view = S.scanColumn(dim, op.column);
-                        // Slot 0 (no row) reads slot 0's value and is NULL below.
-                        switch (view.width) {
-                            inline 1, 2, 4 => |width| {
-                                const stored = switch (width) {
-                                    1 => view.bytes,
-                                    2 => view.wide16(),
-                                    else => view.wide32(),
-                                };
-                                for (slots, out) |slot, *z| z.* = view.base +% @as(i64, stored[slot -| 1]);
-                            },
-                            else => {
-                                const raw = view.raw();
-                                for (slots, out) |slot, *z| z.* = raw[slot -| 1];
-                            },
-                        }
+                        const values = groups.dim_values[op.column];
+                        const flags = groups.dim_nulls[op.column];
+                        const indexes = r.dim_index[0..count];
+                        for (indexes, r.values[op.dst][0..count]) |index, *z| z.* = values[index];
                         var nulls: Mask = @splat(0);
-                        const nullable = dim.summary.columns[op.column].nonnull != dim.summary.rows;
-                        const bit = @as(u64, 1) << @intCast(op.column);
-                        for (slots, 0..) |slot, i| {
-                            const missing = slot == 0 or (nullable and dim.scan_nonnull[slot -| 1] & bit == 0);
-                            nulls[i / 64] |= @as(u64, @intFromBool(missing)) << @intCast(i % 64);
-                        }
+                        for (indexes, 0..) |index, i| nulls[i / 64] |= @as(u64, flags[index]) << @intCast(i % 64);
                         r.nulls[op.dst] = nulls;
-                        stats.column_bytes += count * @as(usize, view.width);
+                        stats.column_bytes += count * @sizeOf(i64);
                     },
                     .top_k => {
                         if (failure.lane < block_rows) continue;
@@ -2283,6 +2415,74 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 swapEntries(program, groups, 0, size);
                 siftDown(program, groups, 0, size);
             }
+        }
+
+        fn storedError(code: u16) Error!void {
+            return @errorCast(@errorFromInt(code));
+        }
+
+        /// A dictionary column's codes for the lanes (by slot when gathered).
+        fn loadCodes(table: *const S.Table, column: u16, start: usize, count: usize, gather: bool, slots: []const u32, out: *[block_rows]i64, nulls: *Mask) usize {
+            const view = S.textCodes(table, column).?;
+            if (gather) {
+                for (slots, out[0..count]) |slot, *lane| lane.* = view.codes[slot];
+                nulls.* = @splat(0);
+                const bit = @as(u64, 1) << @intCast(column);
+                for (slots, 0..) |slot, i| {
+                    if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                }
+            } else {
+                for (view.codes[start..][0..count], out[0..count]) |code, *lane| lane.* = code;
+                nulls.* = nullWords(table, column, start, count);
+            }
+            return count * 2;
+        }
+
+        /// Fills each code predicate's states: every dictionary entry, and a
+        /// NULL value, evaluated once by the row path's evaluator with the
+        /// row holding that text (work-free: it stands in for per-row work the
+        /// row path charges, and the dictionary has at most rows / 8 entries).
+        /// Null when a dictionary is gone (the statement keeps its path).
+        pub fn codeTables(program: *const Program, source: []const u8, pool: *const Ast.Pool, table: *const S.Table, session: ?*const Session,
+            groups: *Groups, bytes: []u8) ?usize {
+            var quiet: Session = undefined;
+            const active = quietSession(session, &quiet) orelse &value_module.default_session;
+            var used: usize = 0;
+            for (program.code_preds[0..program.code_count], 0..) |pred, index| {
+                const view = S.textCodes(table, pred.column) orelse return null;
+                const entries = view.count + 1;
+                // u16 errors first (2-byte aligned), then the states.
+                used = (used + 1) & ~@as(usize, 1);
+                if (used + entries * 3 > bytes.len) return null;
+                const errors: [*]u16 = @ptrCast(@alignCast(bytes.ptr + used));
+                used += entries * 2;
+                const states = bytes[used..][0..entries];
+                used += entries;
+                var row: E.Row = @splat(.null_value);
+                // Literals decode from the statement text.
+                var ctx: E.Context = .{ .source = source, .pool = pool, .session = active, .row = &row };
+                for (0..entries) |code| {
+                    row[pred.column] = if (code < view.count) (E.textCell(view.text(code)) catch return null) else .null_value;
+                    errors[code] = 0;
+                    if (E.truth(&ctx, pred.node)) |truth| {
+                        states[code] = if (truth) |value| @intFromBool(value) else 2;
+                    } else |err| {
+                        states[code] = 3;
+                        errors[code] = @intFromError(err);
+                    }
+                }
+                groups.code_states[index] = states;
+                groups.code_errors[index] = errors[0..entries];
+                var single: i32 = -1;
+                var others = true;
+                for (states[0 .. entries - 1], 0..) |state, code| {
+                    if (state == 1 and single == -1) {
+                        single = @intCast(code);
+                    } else if (state != 0) others = false;
+                }
+                groups.code_single[index] = if (others and states[entries - 1] != 3) single else -1;
+            }
+            return used;
         }
 
         fn internalError() Error!void {
