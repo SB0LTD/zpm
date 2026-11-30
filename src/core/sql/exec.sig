@@ -43,6 +43,9 @@ pub fn Exec(comptime config: types.Config) type {
         pub const work_refs = work_rows * 4 * (config.relations + 4);
         const integer_topk_capacity = if (config.external_workspace) 256 else types.workRows(config);
         const absent: u32 = 0xffffffff;
+        /// projectedDimensionMap memo markers (never cell indices).
+        const unresolved_label: u32 = 0xfffffffe;
+        const present_label: u32 = 0xfffffffd;
         const group_relation = B.group_relation;
 
         /// Row handles in Work.refs: cell offsets of materialized rows, or
@@ -66,11 +69,61 @@ pub fn Exec(comptime config: types.Config) type {
         const Cache = struct {
             valid: bool = false,
             rows: List = .{},
-            hash: enum(u8) { none, built, unusable } = .none,
+            hash: enum(u8) { none, built, sorted, unusable } = .none,
             table: JH.Table = .{},
             has_null: bool = false,
-            memo: enum(u8) { none, built, unusable } = .none,
+            memo: enum(u8) { none, built, parted, unusable } = .none,
             memo_keys: JH.Keys = .{},
+            /// A decorrelated block (binder Plan.decor, planner lane):
+            /// `built` holds its rows for the statement in `rows`, hashed
+            /// by their key columns in `table`; `per_key` runs the written
+            /// form for each outer row instead (`limited`: because the
+            /// keyed rows did not fit the workspace; `rescans` counts the
+            /// runs that then read the block's tables whole).
+            decor: enum(u8) { none, built, parted, per_key } = .none,
+            /// A block with one range correlation (Plan.range, planner
+            /// lane). EXISTS: the smallest and the largest key, two cells
+            /// at `range_keys`, `range_count` keys seen. An aggregate:
+            /// the `range_count` keys sorted, two references each, at
+            /// `range_keys`, and the aggregates' running values, one
+            /// record per position, at `range_states`.
+            range: enum(u8) { none, built, unusable } = .none,
+            range_keys: u32 = 0,
+            range_count: u32 = 0,
+            range_states: u32 = 0,
+            /// Class mode (`parted`, planner lane): the block's keys are
+            /// split into `parts` classes, by range of a single integer
+            /// key (`part_low`, `part_span`) or by key hash; the rows of
+            /// class `part` are the ones held, in the reserved cells and
+            /// references `part_cells` / `part_refs` (low, high).
+            parts: u32 = 0,
+            part: u32 = 0xffffffff,
+            part_ranged: bool = false,
+            part_low: i64 = 0,
+            part_span: u64 = 0,
+            part_cells: [2]u32 = .{ 0, 0 },
+            part_refs: [2]u32 = .{ 0, 0 },
+            limited: bool = false,
+            rescans: u32 = 0,
+            /// The one row an aggregating block yields over no input,
+            /// computed on first need (`no_row`: HAVING rejects it).
+            empty: enum(u8) { unknown, row, no_row } = .unknown,
+            empty_row: u32 = 0,
+            /// The cell offset of the block's written form (decorPerKey),
+            /// once copied.
+            written: bool = false,
+            written_at: u32 = 0,
+            /// A correlated block's rows by the values of the enclosing
+            /// columns it reads (binder Plan.params): an open-addressed
+            /// table of entry cell offsets at `keyed_slots`. `closed`
+            /// keeps answering but takes no new entry.
+            keyed: enum(u8) { none, open, closed, unusable } = .none,
+            keyed_slots: u32 = 0,
+            keyed_mask: u32 = 0,
+            keyed_used: u32 = 0,
+            keyed_cells: u32 = 0,
+            keyed_hits: u32 = 0,
+            keyed_runs: u32 = 0,
         };
 
         const Mark = struct { cells: usize, refs: usize };
@@ -138,9 +191,69 @@ pub fn Exec(comptime config: types.Config) type {
             hashed_in_lists: usize = 0,
             memo_builds: usize = 0,
             memo_probes: usize = 0,
+            /// Table memos rebuilt for one class of keys (planner lane).
+            memo_passes: usize = 0,
+            /// Fact scans split across lanes, and the helper lanes they used.
+            lane_scans: usize = 0,
+            lane_helpers: usize = 0,
+            /// Dimension key maps resolved on lanes.
+            lane_maps: usize = 0,
+            /// Dense NULL-free folds into narrow per-key totals.
+            narrow_folds: usize = 0,
+            /// Dimension maps built from committed projections (no probes per key).
+            projected_maps: usize = 0,
+            /// Bytes of narrow scan columns the dense kernels read (rows x widths).
+            scan_bytes: usize = 0,
+            /// ORDER BY ... LIMIT k finished through a k-row heap.
+            top_rows: usize = 0,
+            /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
+            compact_folds: usize = 0,
+            /// Decorrelated blocks (planner lane): keyed results built,
+            /// their probes, and runs of a block's written form for one
+            /// outer row.
+            decor_builds: usize = 0,
+            decor_probes: usize = 0,
+            decor_rescans: usize = 0,
+            /// Runs of a decorrelated block for one class of its keys
+            /// (class mode, planner lane).
+            decor_passes: usize = 0,
+            /// Blocks with a range correlation sorted once, and outer rows
+            /// answered from them by binary search (planner lane).
+            range_builds: usize = 0,
+            range_probes: usize = 0,
+            /// First joins driven from the second item (planner lane).
+            reverse_joins: usize = 0,
+            /// Joined rows grouped by hashed key instead of a sort, and
+            /// grouped joins folded while their second table was read
+            /// (planner lane).
+            hash_groups: usize = 0,
+            fold_groups: usize = 0,
+            /// Of the hash groups: those fed by the join as it ran.
+            sink_groups: usize = 0,
+            /// Blocks read one class of a subquery's keys at a time.
+            class_orders: usize = 0,
+            /// Equi-join stages run in passes over a part of their inner
+            /// rows, and the passes (two rounds of the classes each), and
+            /// IN lists searched sorted because their hash table did not
+            /// fit (planner lane).
+            partition_joins: usize = 0,
+            partition_passes: usize = 0,
+            sorted_in_lists: usize = 0,
+            /// Correlated blocks answered from their key memo, and their
+            /// runs with a memo open.
+            keyed_hits: usize = 0,
+            keyed_runs: usize = 0,
         };
         pub const ReadStats = struct {
             projected_filter_scans: usize = 0,
+            /// Projected filters whose output came from the narrow columns by slot.
+            projected_filter_slots: usize = 0,
+            /// Bytes of narrow scan columns the projected filter and its slot
+            /// projection read.
+            scan_bytes: usize = 0,
+            /// Bytes the slot projection wrote into result rows: a tag and one
+            /// 8-byte value per cell (versus a whole Cell copied from a version row).
+            result_cell_bytes: usize = 0,
             projected_filter_rows: usize = 0,
             projected_topk_scans: usize = 0,
             key_probes: usize = 0,
@@ -151,7 +264,99 @@ pub fn Exec(comptime config: types.Config) type {
             /// Ordered index walks (B11 wave 5) and the entries they read.
             index_scans: usize = 0,
             index_entries: usize = 0,
+            lane_scans: usize = 0,
+            lane_helpers: usize = 0,
         };
+
+        /// One lane of an intra-query scan: `lane` is in [0, lanes).
+        pub const LaneTask = *const fn (arg: *anyopaque, lane: usize, lanes: usize) void;
+
+        /// Intra-query scan lanes, installed by the owner of a reader's
+        /// workspace (Work.lanes). `run` calls task(arg, 0, lanes) on the
+        /// calling thread and task(arg, lane, lanes) for every lane in
+        /// [1, lanes) on helper threads it grants, at most `wanted` and
+        /// possibly none, and returns `lanes` only after every lane returned.
+        /// Lanes read statement-immutable table data and write lane-private
+        /// scratch; only lane 0 (the statement's thread) touches the session,
+        /// the workspace allocator or statistics. The hook's owner keeps the
+        /// shared data stable (its read gate) for the whole call. `helpers`
+        /// bounds the request; the grant follows the owner's CPU policy.
+        pub const LaneHook = struct {
+            ptr: *anyopaque,
+            helpers: usize,
+            run: *const fn (ptr: *anyopaque, wanted: usize, task: LaneTask, arg: *anyopaque) usize,
+        };
+        pub const max_scan_lanes: usize = 16;
+        /// Rows one lane claims at a time, and the rows a lane must have
+        /// before a scan asks for it.
+        pub const lane_chunk_rows: usize = 16384;
+        pub const lane_min_rows: usize = 4 * lane_chunk_rows;
+
+        /// Runs a chunked scan of slots [0, rows) on lane 0 plus up to
+        /// `helpers` granted lanes. K supplies `begin(lane)`, preparing a
+        /// helper lane's private state, and `range(lane, chunk, start, end) bool`
+        /// over 64-aligned starts; false stops every lane and fails with
+        /// WorkspaceCapacity so the caller can retain ordinary SQL. Lane 0
+        /// charges every scanned slot to the statement's work control, so
+        /// cancellation and work limits keep their meaning.
+        fn LaneJob(comptime K: type) type {
+            return struct {
+                kernel: *K,
+                session: *const value_module.Session,
+                rows: usize,
+                chunk_rows: usize,
+                chunks: usize,
+                next: usize = 0,
+                done: usize = 0,
+                charged: usize = 0,
+                stop: u32 = 0,
+                kernel_failed: u32 = 0,
+                failure: ?Error = null,
+                const Job = @This();
+                fn task(raw: *anyopaque, lane: usize, lanes: usize) void {
+                    _ = lanes;
+                    const job: *Job = @ptrCast(@alignCast(raw));
+                    if (lane != 0) job.kernel.begin(lane);
+                    while (@atomicLoad(u32, &job.stop, .acquire) == 0) {
+                        const chunk = @atomicRmw(usize, &job.next, .Add, 1, .monotonic);
+                        if (chunk >= job.chunks) break;
+                        const start = chunk * job.chunk_rows;
+                        const end = @min(start + job.chunk_rows, job.rows);
+                        if (!job.kernel.range(lane, chunk, start, end)) {
+                            @atomicStore(u32, &job.kernel_failed, 1, .release);
+                            @atomicStore(u32, &job.stop, 1, .release);
+                            break;
+                        }
+                        const total = @atomicRmw(usize, &job.done, .Add, end - start, .monotonic) + (end - start);
+                        if (lane == 0) {
+                            job.session.checkpoints(total - job.charged) catch |err| {
+                                job.failure = err;
+                                @atomicStore(u32, &job.stop, 1, .release);
+                                break;
+                            };
+                            job.charged = total;
+                        }
+                    }
+                }
+            };
+        }
+
+        /// Drives a LaneJob: lane 0 on the calling thread, helpers through
+        /// `hook` when granted. Returns the number of lanes that ran.
+        fn driveLanes(comptime K: type, kernel: *K, session: *const value_module.Session, hook: ?LaneHook,
+            rows: usize, helpers: usize, chunk_rows: usize) Error!usize {
+            const Job = LaneJob(K);
+            var job: Job = .{ .kernel = kernel, .session = session, .rows = rows, .chunk_rows = chunk_rows,
+                .chunks = (rows + chunk_rows - 1) / chunk_rows };
+            var lanes: usize = 1;
+            if (helpers != 0 and job.chunks > 1 and hook != null) {
+                lanes = hook.?.run(hook.?.ptr, @min(helpers, job.chunks - 1), &Job.task, &job);
+            } else Job.task(&job, 0, 1);
+            if (job.failure) |err| return err;
+            if (@atomicLoad(u32, &job.kernel_failed, .acquire) != 0) return error.WorkspaceCapacity;
+            try session.checkpoints(@atomicLoad(usize, &job.done, .acquire) - job.charged);
+            return lanes;
+        }
 
         /// The statement's query workspace (design §4.9): caller-owned,
         /// uninitialized until a statement writes it. Scratch grows from the
@@ -175,6 +380,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Row locks of locking plans (B12 wave 7, ddl-compat); set by
             /// the Database with `views`.
             row_locker: ?RowLockHook = null,
+            /// Helper lanes for large fact scans; kept across resets. Null
+            /// runs every scan on the statement's thread.
+            lanes: ?LaneHook = null,
             /// RETURNING rows of data-modifying WITH entries (B11), held at
             /// the top of the workspace across resets until the statement ends.
             pinned_cells: usize = 0,
@@ -193,10 +401,58 @@ pub fn Exec(comptime config: types.Config) type {
             floor_refs: usize = 0,
             top_refs: usize = 0,
             floor_values: usize = 0,
+            /// Contracts only (kept across resets): correlated blocks run
+            /// as written for every outer row, with no keyed result and no
+            /// key memo (the table memo of PERF-02 stays). The oracle the
+            /// planner lane is checked against
+            /// (tests/test_sql_decorrelate.sig).
+            written_only: bool = false,
+            /// Which part of the workspace last refused an allocation
+            /// (types.Limit: cells, references, or the result's rows), for
+            /// the message of a statement that fails for want of room.
+            limit: types.Limit = .none,
+            /// What the innermost stage that met the refusal was holding
+            /// (types.Held; set as the error leaves that stage).
+            holding: types.Held = .none,
+            /// For Limit.matched_rows: how many fit. For work_rescans: how
+            /// many outer rows were served.
+            limit_count: usize = 0,
+            /// For Limit.work_fit: what did not fit (a literal).
+            fit: []const u8 = "",
+            /// Room set aside for decorrelated blocks in class mode
+            /// (planner lane, Exec.decorPartOpen): a quarter of the
+            /// workspace that was free when the first one entered it, a
+            /// quarter of which each of up to four blocks of the statement
+            /// uses for the one class of rows it holds.
+            part_cells: [2]usize = .{ 0, 0 },
+            part_refs: [2]usize = .{ 0, 0 },
+            part_blocks: u8 = 0,
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
                 return if (self.value_region.len != 0) self.value_region else &self.value_backing;
+            }
+
+            /// 54000 from the query workspace: which part was short is
+            /// recorded for the statement's message (Database.limitFailure
+            /// names it, what was held and the option that raises it).
+            pub fn short(self: *Work, limit: types.Limit) Error {
+                self.limit = limit;
+                self.holding = .none;
+                return error.WorkspaceCapacity;
+            }
+
+            /// Likewise, from a list of the workspace that holds `count`.
+            pub fn shortOf(self: *Work, limit: types.Limit, count: usize) Error {
+                self.limit_count = count;
+                return self.short(limit);
+            }
+
+            /// A workspace refusal of the single-table path that named no
+            /// part is its one list: the rows it matched (selectMode).
+            pub fn matched(self: *Work, err: Error) Error {
+                if (err == error.WorkspaceCapacity and self.limit == .none) self.limit = .matched_rows;
+                return err;
             }
 
             fn setupValues(self: *Work, session: *const value_module.Session) value_module.Session {
@@ -213,12 +469,24 @@ pub fn Exec(comptime config: types.Config) type {
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
                 self.stream_stats = .{};
                 self.read_stats = .{};
+                self.limit = .none;
+                self.holding = .none;
+                self.part_blocks = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
                 for (&self.cache) |*entry| {
                     entry.valid = false;
                     entry.hash = .none;
                     entry.memo = .none;
+                    entry.decor = .none;
+                    entry.limited = false;
+                    entry.range = .none;
+                    entry.parts = 0;
+                    entry.part_ranged = false;
+                    entry.rescans = 0;
+                    entry.empty = .unknown;
+                    entry.written = false;
+                    entry.keyed = .none;
                 }
             }
         };
@@ -310,9 +578,103 @@ pub fn Exec(comptime config: types.Config) type {
             /// their table (PERF-02): only for a query statement, whose rows
             /// are all computed before anything is written.
             memo_allowed: bool = false,
+            /// What the statement's expression pool holds (poolState).
+            pool_state: PoolState = .unknown,
+            /// The running block's operators may be replayed (repeatable).
+            repeat: bool = false,
+            /// The written form of a decorrelated block while it runs for
+            /// one outer row: a plan copy standing for plan `alias_id`.
+            alias: ?*const B.Plan = null,
+            alias_id: usize = 0,
+            /// The root block when every subquery it evaluates has been
+            /// settled into a literal for this run (settle), else none.
+            settled_root: u16 = none,
+            /// The block whose join is running, and the class filter of a
+            /// decorrelated block being run for one class of its keys
+            /// (planner lane; decorPartBuild).
+            joining: ?*const B.Plan = null,
+            gate: ?Gate = null,
+            /// The groups of a grouped block whose join's rows go straight
+            /// into them as its last stage yields them (planner lane;
+            /// sinkGroup).
+            sink: ?Sink = null,
+            /// A block asked to be run again one class of a subquery's
+            /// keys at a time (planner lane; wantOrder, classOrdered).
+            reorder: ?Reorder = null,
+
+            /// `plain`: no subquery and only repeatable functions (every
+            /// operator may be replayed); `sublinks`: subqueries, only
+            /// repeatable functions; `effects`: a function whose calls
+            /// cannot be repeated or moved (volatile, a routine).
+            const PoolState = enum(u8) { unknown, plain, sublinks, effects };
+
+            fn poolState(self: *Query) PoolState {
+                if (self.pool_state == .unknown) {
+                    var state: PoolState = .plain;
+                    for (self.pool.nodes[0..self.pool.len]) |node| {
+                        if (node.kind == .function) {
+                            if (ast.canRepeatFunction(node.func)) continue;
+                            state = .effects;
+                            break;
+                        }
+                        if (node.kind == .scalar_subquery or node.kind == .exists_subquery or node.kind == .in_subquery) state = .sublinks;
+                    }
+                    self.pool_state = state;
+                }
+                return self.pool_state;
+            }
 
             fn mark(self: *const Query) Mark {
                 return .{ .cells = self.work.cell_low, .refs = self.work.ref_low };
+            }
+
+            /// Helper lanes worth requesting for a scan over `rows` slots.
+            fn laneHelpers(self: *const Query, rows: usize) usize {
+                const hook = self.work.lanes orelse return 0;
+                return @min(@min(hook.helpers, max_scan_lanes - 1), (rows / lane_min_rows) -| 1);
+            }
+
+            /// Helpers that also fit `bytes` of private state each in at most
+            /// half of the remaining cell scratch.
+            fn laneHelpersFor(self: *const Query, rows: usize, bytes: usize) usize {
+                const wanted = self.laneHelpers(rows);
+                if (wanted == 0) return 0;
+                const cells_each = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + 1;
+                return @min(wanted, (self.work.cell_high - self.work.cell_low) / 2 / cells_each);
+            }
+
+            /// Private, Cell-aligned state for helper lanes 1..helpers, each
+            /// `bytes` long. Lanes initialize their own state in `begin`.
+            fn laneStates(self: *Query, helpers: usize, bytes: usize) Error![*]u8 {
+                if (helpers == 0) return @ptrCast(&self.work.cells[self.work.cell_low]);
+                const stride = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                const at = try self.cells(stride * helpers);
+                return @ptrCast(&self.work.cells[at]);
+            }
+
+            /// Base pointers of the workspace arrays, inline or external.
+            fn cellBase(self: *const Query) [*]V.Cell {
+                return if (comptime config.external_workspace) self.work.cells.ptr else &self.work.cells;
+            }
+            fn refBase(self: *const Query) [*]u32 {
+                return if (comptime config.external_storage) self.work.refs.ptr else &self.work.refs;
+            }
+
+            fn laneStride(bytes: usize) usize {
+                return (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) * @sizeOf(V.Cell);
+            }
+
+            fn runLanes(self: *Query, comptime K: type, kernel: *K, rows: usize, helpers: usize) Error!usize {
+                return self.runLanesChunked(K, kernel, rows, helpers, lane_chunk_rows);
+            }
+
+            fn runLanesChunked(self: *Query, comptime K: type, kernel: *K, rows: usize, helpers: usize, chunk_rows: usize) Error!usize {
+                const lanes = try driveLanes(K, kernel, self.session, self.work.lanes, rows, helpers, chunk_rows);
+                if (lanes > 1) {
+                    self.work.stream_stats.lane_scans += 1;
+                    self.work.stream_stats.lane_helpers += lanes - 1;
+                }
+                return lanes;
             }
 
             fn release(self: *Query, at: Mark) void {
@@ -323,7 +685,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn cells(self: *Query, count: usize) Error!u32 {
                 try self.session.checkpoint();
                 const work = self.work;
-                if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+                if (work.cell_high - work.cell_low < count) return work.short(.work_cells);
                 const at = work.cell_low;
                 work.cell_low += count;
                 return @intCast(at);
@@ -331,7 +693,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn refs(self: *Query, count: usize) Error!u32 {
                 const work = self.work;
-                if (work.ref_high - work.ref_low < count) return error.WorkspaceCapacity;
+                if (work.ref_high - work.ref_low < count) return work.short(.work_refs);
                 const at = work.ref_low;
                 work.ref_low += count;
                 return @intCast(at);
@@ -359,7 +721,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn persist(self: *Query, list: List, width: usize) Error!List {
                 const work = self.work;
                 const cell_count = @as(usize, list.count) * width;
-                if (work.cell_high - work.cell_low < cell_count or work.ref_high - work.ref_low < list.count) return error.WorkspaceCapacity;
+                if (work.cell_high - work.cell_low < cell_count or work.ref_high - work.ref_low < list.count) return work.short(if (work.cell_high - work.cell_low < cell_count) .work_cells else .work_refs);
                 work.cell_high -= cell_count;
                 work.ref_high -= list.count;
                 const out: List = .{ .start = @intCast(work.ref_high), .count = list.count };
@@ -374,7 +736,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn concatPersistent(self: *Query, a: List, b: List) Error!List {
                 const work = self.work;
                 const total = @as(usize, a.count) + b.count;
-                if (work.ref_high - work.ref_low < total) return error.WorkspaceCapacity;
+                if (work.ref_high - work.ref_low < total) return work.short(.work_refs);
                 work.ref_high -= total;
                 const out: List = .{ .start = @intCast(work.ref_high), .count = @intCast(total) };
                 @memcpy(work.refs[out.start..][0..a.count], self.handles(a));
@@ -1018,9 +1380,25 @@ pub fn Exec(comptime config: types.Config) type {
             // ---- FROM items and joins ----------------------------------
 
             fn sourceRows(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
+                return self.sourceRowsBody(source, outer, synchronize_scan, source_index, predicate) catch |err| self.heldBy(.rows, err);
+            }
+
+            fn sourceRowsBody(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
                 if (source.sample_method != 0) return self.sampledRows(source, outer);
                 if (source.table) |index| {
                     const table = &self.tables[index];
+                    if (source.key != none) {
+                        // WHERE fixes the primary key (binder sourceKey):
+                        // the item is that one row, or no row.
+                        var list: List = .{ .start = @intCast(self.work.ref_low) };
+                        var ctx = self.context(outer);
+                        const key = try E.eval(&ctx, source.key);
+                        self.work.read_stats.key_probes += 1;
+                        if (key != .null_value) if (S.lookupKeyAt(table, &key, self.snap)) |slot| if (S.visibleAt(table, slot, self.snap)) |version| {
+                            try self.push(&list, version);
+                        };
+                        return list;
+                    }
                     if (indexedSource(table, source)) if (try self.indexRows(source, table, outer)) |list| return list;
                     var list: List = .{ .start = @intCast(self.work.ref_low) };
                     var scan = S.PhysicalScan.init(table, synchronize_scan and self.session.synchronize_seqscans);
@@ -1048,7 +1426,14 @@ pub fn Exec(comptime config: types.Config) type {
                     } else try hook.rows(hook.ptr, view, &sink);
                     return sink.list;
                 }
-                return self.run(source.plan, outer);
+                return self.blockRows(source.plan, outer);
+            }
+
+            /// The rows of a FROM item's block for the enclosing row in
+            /// `outer`: a decorrelated LATERAL block answers by key.
+            fn blockRows(self: *Query, plan_id: u16, outer: ?*const E.Context) Error!List {
+                if (self.plans.items[plan_id].decor.count != 0) return self.decorRows(plan_id, outer orelse return error.InternalError);
+                return self.run(plan_id, outer);
             }
 
             fn indexedSource(table: *const S.Table, source: *const B.Source) bool {
@@ -1284,8 +1669,20 @@ pub fn Exec(comptime config: types.Config) type {
                 return !self.availableWithin(id, first, stage, require_infallible) or (try E.truth(ctx, id)) == true;
             }
 
-            fn joinKeep(self: *const Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
-                if (last) return keep(ctx, id, null);
+            fn joinKeep(self: *Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
+                if (last) {
+                    // A block run for one class of its keys keeps the
+                    // complete rows of that class only.
+                    if (self.gate) |*gate| if (gate.plan == self.joining and !try self.gatePass(gate, ctx)) return false;
+                    if (!try keep(ctx, id, null)) return false;
+                    // A grouped block's complete row goes into its group
+                    // here and is not kept as a tuple (sinkGroup).
+                    if (self.sink) |sink| if (sink.plan == self.joining) {
+                        try self.groupAdd(sink.plan, ctx, sink.groups);
+                        return false;
+                    };
+                    return true;
+                }
                 return !early or try self.earlyKeep(ctx, id, stage, false);
             }
 
@@ -1311,18 +1708,32 @@ pub fn Exec(comptime config: types.Config) type {
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
             fn join(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
+                return self.joinFrom(p, outer, null);
+            }
+
+            /// The join, continued after `start` when it holds the tuples
+            /// of the first two items already (reverseStart).
+            fn joinFrom(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
+                return self.joinFromBody(p, outer, start) catch |err| self.heldBy(.join, err);
+            }
+
+            fn joinFromBody(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
                 if (p.general_join) return self.joinGeneral(p, outer);
+                const enclosing = self.joining;
+                self.joining = p;
+                defer self.joining = enclosing;
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 if (p.source_count == 0) {
                     const kept = try keep(&ctx, p.where, null);
                     return .{ .start = @intCast(self.work.ref_low), .count = @intFromBool(kept), .width = 0 };
                 }
-                var current: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 1, .width = 0 };
+                var current: Tuples = start orelse .{ .start = @intCast(self.work.ref_low), .count = 1, .width = 0 };
                 var early = self.earlyAvailable(p.where, p.source_count - 1) and self.prefixJoinsSafe(p);
                 for (p.sources[0..p.source_count]) |source| if (source.join == .left or source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
+                    if (start != null and stage < 2) continue;
                     const last = stage + 1 == p.source_count;
                     // An ordered index probe (B11 wave 5) needs the index's
                     // tree; without it the inner table is scanned.
@@ -1343,19 +1754,38 @@ pub fn Exec(comptime config: types.Config) type {
                     if (!probing and stage != 0 and current.count >= 2 and @as(u64, current.count) * rows.count >= JH.min_pairs) hashed: {
                         const keys = self.hashJoinKeys(p, source, stage) orelse break :hashed;
                         const before_build = self.mark();
-                        var build = (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) orelse break :hashed;
                         const visit: JoinVisit = .{ .p = p, .source = source, .rows = rows, .stage = stage, .last = last, .early = early, .tracks = tracks, .matched = matched, .current = current, .index = 0 };
-                        if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
-                            current = joined;
+                        if (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) |built| {
+                            const build = built;
+                            if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
+                                current = joined;
+                                continue;
+                            } else |err| {
+                                // The build's references can leave too
+                                // little room for the stage's output:
+                                // release them and join again, when nothing
+                                // in the statement can observe a rerun.
+                                if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                                // Rows the stage handed to a sink are in
+                                // their groups: the sink's caller starts
+                                // over, not this stage.
+                                if (last) if (self.sink) |sink| if (sink.plan == p) return err;
+                                self.release(before_build);
+                                if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
+                            }
+                        }
+                        // The inner rows fit neither hashed nor sorted, or
+                        // not beside the output: the stage runs in passes
+                        // over a part of them at a time (planner lane),
+                        // unless a second evaluation could be observed.
+                        if (self.repeatable()) {
+                            // The passes count and then place the stage's
+                            // rows: a sink receives them afterwards.
+                            const held = self.sink;
+                            self.sink = null;
+                            defer self.sink = held;
+                            current = try self.partitionedStage(keys, visit, &ctx, &tuple_rows);
                             continue;
-                        } else |err| {
-                            // The build's references can leave too little
-                            // room for the output the nested loop would
-                            // still fit: release them and join again, when
-                            // nothing in the statement can observe a rerun.
-                            if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
-                            self.release(before_build);
-                            if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
                         }
                     }
                     var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(stage + 1) };
@@ -1416,6 +1846,587 @@ pub fn Exec(comptime config: types.Config) type {
                     current = next;
                 }
                 return current;
+            }
+
+            // ---- an equi-join in passes (planner lane) --------------------
+
+            /// The class of a key hash among `parts`: from bits the hash
+            /// table's buckets do not use.
+            fn partOf(code: u64, parts: usize) usize {
+                return @intCast((((code ^ (code >> 29)) *% 0x9e3779b97f4a7c15) >> 40) % parts);
+            }
+
+            fn workspaceShort(self: *Query, comptime what: []const u8) Error {
+                self.work.fit = what;
+                return self.work.short(.work_fit);
+            }
+
+            /// A stage that ends in a workspace refusal says what it was
+            /// holding, for the statement's message; the innermost stage's
+            /// answer stands (the place that refuses clears it, Work.short).
+            fn heldBy(self: *Query, what: types.Held, err: Error) Error {
+                if (err == error.WorkspaceCapacity and self.work.holding == .none) self.work.holding = what;
+                return err;
+            }
+
+            /// An equi-join stage whose inner rows fit the workspace
+            /// neither hashed nor sorted by key, or not beside the stage's
+            /// output. It ran as a nested loop: every pair of rows, the
+            /// product of its inputs. Here it runs in passes. The inner
+            /// rows are split into `parts` classes by key hash; a pass
+            /// hashes one class, as many rows as fit, and probes it with
+            /// the outer tuples whose key falls in the same class. Equal
+            /// keys share a class, so every pair the join has is met in
+            /// exactly one pass: the work is parts x (outer + inner) and
+            /// the memory one class.
+            ///
+            /// The stage's output keeps the nested loop's order: outer
+            /// tuples in their order, each with its matches in the inner
+            /// rows' scan order (later stages, an ORDER BY's ties and a
+            /// LIMIT see that order). All the matches of an outer tuple
+            /// come from one pass, so a first round counts them per outer
+            /// tuple, the counts become positions, and a second round
+            /// writes each outer tuple's rows where they belong. ON and
+            /// the WHERE conjuncts are evaluated once per round, which the
+            /// caller has checked nothing can observe.
+            ///
+            /// Only what cannot be held at all fails, with 54000 naming
+            /// the workspace: the output itself, or the inner rows of one
+            /// key (a class is halved until it fits, down to one key).
+            noinline fn partitionedStage(self: *Query, keys: JH.Keys, base: JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows) Error!Tuples {
+                const m: usize = base.current.count;
+                const n: usize = base.rows.count;
+                const width: u32 = @intCast(base.stage + 1);
+                const counts = self.refs(m) catch |err| return if (err == error.WorkspaceCapacity) self.workspaceShort("a join's row counts") else err;
+                var parts: usize = 2;
+                self.work.stream_stats.partition_joins += 1;
+                // Round one: how many rows each outer tuple yields.
+                const first = self.mark();
+                while (true) {
+                    if (self.partitionRound(keys, base, ctx, tuple_rows, counts, null, parts)) |_| break else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        if (parts > 2 * n) return self.workspaceShort("a join's inner rows of one key");
+                        parts *= 2;
+                        self.release(first);
+                    }
+                }
+                self.release(first);
+                var total: usize = 0;
+                for (self.work.refs[counts..][0..m]) |*count| {
+                    const rows = count.*;
+                    count.* = @intCast(total);
+                    total += rows;
+                }
+                // Round two: each outer tuple's rows at their position.
+                const at = self.refs(total * width) catch |err| return if (err == error.WorkspaceCapacity) self.workspaceShort("a join's result") else err;
+                const second = self.mark();
+                while (true) {
+                    if (self.partitionRound(keys, base, ctx, tuple_rows, counts, at, parts)) |_| break else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        if (parts > 2 * n) return self.workspaceShort("a join's result and the inner rows of one key");
+                        parts *= 2;
+                        self.release(second);
+                    }
+                }
+                self.release(second);
+                var out: Tuples = .{ .start = at, .count = @intCast(total), .width = width };
+                // RIGHT and FULL joins: the inner rows no pass matched.
+                if (base.tracks) for (self.handles(base.rows), 0..) |handle, position| {
+                    if (self.work.refs[base.matched + position] != 0) continue;
+                    for (0..base.stage) |slot| ctx.tuple[slot] = null;
+                    ctx.tuple[base.stage] = self.rowOf(base.source, handle, &tuple_rows[base.stage]);
+                    if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early)) try self.emit(&out, base.current, null, handle);
+                };
+                return out;
+            }
+
+            /// One round of passes: for every class, its inner rows hashed
+            /// and probed by the outer tuples of the class. `place` null:
+            /// the rows of outer tuple i are counted into counts[i];
+            /// otherwise they are written at place + counts[i] tuples.
+            noinline fn partitionRound(self: *Query, keys: JH.Keys, base: JoinVisit, ctx: *E.Context, tuple_rows: *TupleRows, counts: u32, place: ?u32, parts: usize) Error!void {
+                const p = base.p;
+                const stage = base.stage;
+                const width: usize = stage + 1;
+                const outer_join = base.source.join == .left or base.source.join == .full;
+                const top = self.mark();
+                for (0..parts) |class| {
+                    self.release(top);
+                    self.work.stream_stats.partition_passes += 1;
+                    // The class's inner rows, in scan order; for RIGHT and
+                    // FULL joins also where each stands among all of them.
+                    var part: List = .{ .start = @intCast(self.work.ref_low) };
+                    for (self.handles(base.rows)) |handle| {
+                        try self.session.checkpoint();
+                        ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                        const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
+                        if (partOf(code, parts) == class) try self.push(&part, handle);
+                    }
+                    const count: usize = part.count;
+                    var visit = base;
+                    visit.rows = part;
+                    var positions: u32 = 0;
+                    if (base.tracks) {
+                        positions = try self.refs(count);
+                        visit.matched = try self.refs(count);
+                        @memset(self.work.refs[visit.matched..][0..count], 0);
+                        var found: usize = 0;
+                        for (self.handles(base.rows), 0..) |handle, position| {
+                            ctx.tuple[stage] = self.rowOf(base.source, handle, &tuple_rows[stage]);
+                            const code = (try keyCode(ctx, keys.build[0..keys.count])) orelse continue;
+                            if (partOf(code, parts) != class) continue;
+                            self.work.refs[positions + found] = @intCast(position);
+                            found += 1;
+                        }
+                    }
+                    const table_at = try self.refs(JH.Table.refsNeeded(count));
+                    const build: JoinBuild = .{ .keys = keys, .table = JH.Table.init(self.work.refs[0..], table_at, count), .count = part.count };
+                    var position = count;
+                    while (position != 0) {
+                        position -= 1;
+                        ctx.tuple[stage] = self.rowOf(base.source, self.work.refs[part.start + position], &tuple_rows[stage]);
+                        if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                            build.table.insert(self.work.refs[0..], @intCast(position), code);
+                        } else build.table.skip(self.work.refs[0..], @intCast(position));
+                    }
+                    const scratch = self.mark();
+                    for (0..base.current.count) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, ctx, tuple_rows, base.current, index);
+                        // An outer tuple without a key matches nothing; it
+                        // is handled with the first class.
+                        const code = try keyCode(ctx, keys.probe[0..keys.count]);
+                        if ((if (code) |hash| partOf(hash, parts) else 0) != class) continue;
+                        visit.index = index;
+                        var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(width) };
+                        const any = try self.joinCandidates(&build, &visit, ctx, tuple_rows, &next);
+                        if (!any and outer_join) {
+                            ctx.tuple[stage] = null;
+                            if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, index, absent);
+                        }
+                        if (place) |at| {
+                            const to = at + self.work.refs[counts + index] * width;
+                            @memcpy(self.work.refs[to..][0 .. next.count * width], self.work.refs[next.start..][0 .. next.count * width]);
+                        } else self.work.refs[counts + index] = next.count;
+                        self.release(scratch);
+                    }
+                    if (base.tracks) for (0..count) |local| {
+                        if (self.work.refs[visit.matched + local] != 0) self.work.refs[base.matched + self.work.refs[positions + local]] = 1;
+                    };
+                }
+                self.release(top);
+            }
+
+            // ---- the driving side of the first join (planner lane) -------
+
+            /// Rows of the larger table that one row of the smaller one
+            /// must stand for before the first join is driven from the
+            /// smaller: a probe through the primary key and the general
+            /// operators after it cost about that many scanned rows.
+            const reverse_ratio: u64 = 64;
+
+            /// A join of the first two items that the binder found
+            /// reversible (Source.reverse) may be driven from the second
+            /// item when that table has at most an eighth of the first
+            /// table's row slots. Not when the first item has a cheaper
+            /// path of its own (a key, an index), nor for a block that runs
+            /// per outer row (its memo serves it).
+            fn reverseCandidate(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
+                if (p.source_count < 2 or p.general_join) return false;
+                const first = &p.sources[0];
+                if (first.reverse == none or first.key != none or p.locking or p.carry or outer != null or p.correlated) return false;
+                const big = &self.tables[first.table orelse return false];
+                const small = &self.tables[p.sources[1].table orelse return false];
+                if (indexedSource(big, first)) return false;
+                return @as(u64, small.row_high) * 8 <= big.row_high;
+            }
+
+            const SlotOrder = struct {
+                refs: [*]const u32,
+                base: u32,
+
+                pub fn order(self: *const SlotOrder, a: u32, b: u32) Error!i8 {
+                    const x = self.refs[self.base + a * 3];
+                    const y = self.refs[self.base + b * 3];
+                    return if (x < y) -1 else if (x > y) 1 else 0;
+                }
+            };
+
+            /// The tuples of the first two items, driven from the second,
+            /// when few enough of its rows pass the WHERE conjuncts over it
+            /// alone (one for every `reverse_ratio` row slots of the first
+            /// table); null otherwise, and the join runs as written. Each
+            /// such row probes the first table's primary key; the pairs
+            /// that pass ON and the WHERE conjuncts over both are put in
+            /// the order the written join yields them: the first table's
+            /// rows in heap order, each with its matches in the second
+            /// item's scan order (a stable sort by row slot). Reading the
+            /// smaller table and probing the larger one's key visits fewer
+            /// rows than reading the larger table, whichever was written
+            /// first.
+            noinline fn reverseStart(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?Tuples {
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                const table = &self.tables[first.table.?];
+                const last = p.source_count == 2;
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                const rows = try self.sourceRows(second, outer, false, 1, none);
+                // The second item's rows that its own conjuncts keep.
+                const kept: u32 = @intCast(self.work.ref_low);
+                var kept_count: u32 = 0;
+                for (self.handles(rows)) |handle| {
+                    try self.session.checkpoint();
+                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    if (!try self.earlyKeepWithin(&ctx, p.where, 1, 1, false)) continue;
+                    self.work.refs[try self.refs(1)] = handle;
+                    kept_count += 1;
+                }
+                if (@as(u64, kept_count) * reverse_ratio > table.row_high) return null;
+                self.work.stream_stats.reverse_joins += 1;
+                const pairs: u32 = @intCast(self.work.ref_low);
+                var count: u32 = 0;
+                for (0..kept_count) |index| {
+                    try self.session.checkpoint();
+                    const handle = self.work.refs[kept + index];
+                    ctx.tuple[0] = null;
+                    ctx.tuple[1] = self.rowOf(second, handle, &tuple_rows[1]);
+                    const key = try E.eval(&ctx, first.reverse);
+                    if (key == .null_value) continue;
+                    self.work.stream_stats.probes += 1;
+                    const slot = S.lookupKeyAt(table, &key, self.snap) orelse continue;
+                    const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                    ctx.tuple[0] = S.borrowVersionRow(table, version, &tuple_rows[0]);
+                    if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
+                    if (!try self.joinKeep(&ctx, p.where, 1, last, true)) continue;
+                    const at = try self.refs(3);
+                    self.work.refs[at] = slot;
+                    self.work.refs[at + 1] = version;
+                    self.work.refs[at + 2] = handle;
+                    count += 1;
+                }
+                const order = try self.refs(@as(usize, count) * 2);
+                for (0..count) |index| self.work.refs[order + index] = @intCast(index);
+                const sorter: SlotOrder = .{ .refs = self.work.refs[0..].ptr, .base = pairs };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..count], self.work.refs[order + count ..][0..count], &sorter);
+                const start = try self.refs(@as(usize, count) * 2);
+                for (0..count) |index| {
+                    const pair = pairs + self.work.refs[order + index] * 3;
+                    self.work.refs[start + index * 2] = self.work.refs[pair + 1];
+                    self.work.refs[start + index * 2 + 1] = self.work.refs[pair + 2];
+                }
+                return .{ .start = start, .count = count, .width = 2 };
+            }
+
+            // ---- grouping joined rows by hash (planner lane) --------------
+
+            /// Group records of a grouped block, found by hashed key (the
+            /// record streamGroup keeps: the keys, the aggregate results,
+            /// then the aggregate states). Their number follows the groups,
+            /// not the rows grouped.
+            const Groups = struct {
+                buckets: u32,
+                tickets: u32,
+                slots: usize,
+                capacity: usize,
+                record_cells: usize,
+                /// Groups the first table has room for (groupsStart).
+                first: usize = 64,
+                count: usize = 0,
+                /// A record or a larger table did not fit (and nothing
+                /// else failed): the caller may group another way.
+                full: bool = false,
+            };
+
+            /// A table for the groups of at most `rows` input rows. It
+            /// starts small and grows with the groups (groupsGrow), so its
+            /// size follows them and not the input or the workspace.
+            fn groupsOpen(self: *Query, p: *const B.Plan, rows: usize) Error!Groups {
+                const record_cells = p.key_count + p.agg_count + accumulatorCells(p.agg_count);
+                _ = self;
+                // Nothing is taken before the first group: a block whose
+                // sources need the whole workspace first still reads them.
+                return .{ .buckets = 0, .tickets = 0, .slots = 0, .capacity = 0, .record_cells = record_cells, .first = @min(@max(rows, 1), 64) };
+            }
+
+            fn groupsStart(self: *Query, groups: *Groups) Error!void {
+                const capacity = groups.first;
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const buckets = try self.refs(slots);
+                @memset(self.work.refs[buckets..][0..slots], absent);
+                groups.tickets = try self.refs(capacity);
+                groups.buckets = buckets;
+                groups.slots = slots;
+                groups.capacity = capacity;
+            }
+
+            fn groupCode(self: *const Query, p: *const B.Plan, at: u32) usize {
+                var code: usize = 2166136261;
+                for (0..p.key_count) |column| {
+                    const key = &self.work.cells[at + column];
+                    const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+                    code = (code ^ hash) *% 16777619;
+                }
+                return code;
+            }
+
+            /// Four times the room: a new table at the top of the scratch
+            /// references, the records where they are. Only callers that
+            /// keep no growing reference list of their own while they add
+            /// groups use these tables.
+            fn groupsGrow(self: *Query, p: *const B.Plan, groups: *Groups) Error!void {
+                const capacity = groups.capacity * 4;
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const buckets = try self.refs(slots);
+                @memset(self.work.refs[buckets..][0..slots], absent);
+                const tickets = try self.refs(capacity);
+                for (0..groups.count) |index| {
+                    const at = self.work.refs[groups.tickets + index];
+                    var bucket = self.groupCode(p, at) & (slots - 1);
+                    while (self.work.refs[buckets + bucket] != absent) bucket = (bucket + 1) & (slots - 1);
+                    self.work.refs[buckets + bucket] = at;
+                    self.work.refs[tickets + index] = at;
+                }
+                groups.buckets = buckets;
+                groups.tickets = tickets;
+                groups.slots = slots;
+                groups.capacity = capacity;
+            }
+
+            /// Adds the row in `ctx` to its group: the record of its key
+            /// values, created with empty aggregate states on first sight.
+            fn groupAdd(self: *Query, p: *const B.Plan, ctx: *E.Context, groups: *Groups) Error!void {
+                var computed: [config.columns]V.Cell = undefined;
+                var keys: [config.columns]*const V.Cell = undefined;
+                var code: usize = 2166136261;
+                for (p.keys[0..p.key_count], 0..) |key, column| {
+                    keys[column] = try E.evalRef(ctx, key, &computed[column]);
+                    // V.hash rejects NULL; NULL keys are one group.
+                    const hash: usize = if (keys[column].* == .null_value) 0x9e3779b9 else V.hash(keys[column]);
+                    code = (code ^ hash) *% 16777619;
+                }
+                const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                if (groups.slots == 0) self.groupsStart(groups) catch |err| {
+                    groups.full = err == error.WorkspaceCapacity;
+                    return err;
+                };
+                var bucket = code & (groups.slots - 1);
+                var at: u32 = undefined;
+                while (true) {
+                    try self.session.checkpoint();
+                    const found = self.work.refs[groups.buckets + bucket];
+                    if (found == absent) {
+                        if (groups.count == groups.capacity) {
+                            self.groupsGrow(p, groups) catch |err| {
+                                groups.full = err == error.WorkspaceCapacity;
+                                return err;
+                            };
+                            bucket = code & (groups.slots - 1);
+                            continue;
+                        }
+                        at = self.cells(groups.record_cells) catch |err| {
+                            groups.full = err == error.WorkspaceCapacity;
+                            return err;
+                        };
+                        for (keys[0..p.key_count], 0..) |key, column| self.work.cells[at + column] = key.*;
+                        for (self.accumulators(at + states_at, p.agg_count)) |*state| state.* = .{};
+                        self.work.refs[groups.tickets + groups.count] = at;
+                        self.work.refs[groups.buckets + bucket] = at;
+                        groups.count += 1;
+                        break;
+                    }
+                    var equal = true;
+                    for (keys[0..p.key_count], 0..) |key, column| {
+                        if (V.compare(key, &self.work.cells[found + column]) != 0) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if (equal) {
+                        at = found;
+                        break;
+                    }
+                    bucket = (bucket + 1) & (groups.slots - 1);
+                }
+                try self.addAggregates(p, ctx, self.accumulators(at + states_at, p.agg_count));
+            }
+
+            /// The groups' rows in key order, the order the sorted grouping
+            /// operator yields them, HAVING applied.
+            fn groupsRows(self: *Query, p: *const B.Plan, groups: *const Groups, outer: ?*const E.Context) Error!List {
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                if (groups.count == 0) return out;
+                const scratch = try self.refs(groups.count);
+                const tickets = self.work.refs[groups.tickets..][0..groups.count];
+                const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
+                const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                for (tickets) |at| try self.projectGroup(p, at, self.accumulators(at + states_at, p.agg_count), outer, &out);
+                self.work.stream_stats.groups += groups.count;
+                return out;
+            }
+
+            /// Whether grouped block `p` can keep one record per group
+            /// while its rows pass once (the conditions streamGroup has):
+            /// GROUP BY keys, aggregates with a fixed-size state and no
+            /// DISTINCT, nothing a second evaluation could change, and no
+            /// LIMIT that stops the sorted operator after its first groups.
+            fn hashGroupable(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or p.key_count == 0 or !self.repeatable() or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
+                if (p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
+                return true;
+            }
+
+            /// Groups joined tuples. The sorted operator (group) evaluates
+            /// every tuple's keys into the workspace and sorts the tuples:
+            /// n keys held and n log n comparisons. A block that qualifies
+            /// keeps a record per group instead and reads each tuple once,
+            /// in the same order, so every aggregate sees its inputs as the
+            /// sorted operator hands them over (it sorts stably). When the
+            /// records do not fit, the sorted operator runs.
+            fn groupTuples(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                if (tuples.count >= 2 and !self.work.written_only and self.hashGroupable(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    if (self.hashGroup(p, tuples, outer)) |rows| return rows else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        self.release(at);
+                        self.work.stream_stats = stats;
+                    }
+                }
+                return self.group(p, tuples, outer);
+            }
+
+            noinline fn hashGroup(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                var groups = try self.groupsOpen(p, tuples.count);
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    try self.groupAdd(p, &ctx, &groups);
+                }
+                self.work.stream_stats.hash_groups += 1;
+                return self.groupsRows(p, &groups, outer);
+            }
+
+            /// Types whose equal values are the same value: a group's key,
+            /// a minimum or a maximum of such a type does not depend on
+            /// which of its rows came first. (A numeric keeps its scale, a
+            /// float its zero's sign, a bpchar its trailing blanks.)
+            fn identical(ty: ast.Type) bool {
+                return switch (ty) {
+                    .int2, .int4, .int8, .boolean, .text, .name, .varchar, .oid, .date, .timestamp, .timestamptz, .time, .uuid, .bytea => true,
+                    else => false,
+                };
+            }
+
+            /// Whether the join of grouped block `p` may be folded from its
+            /// second table (foldGroup): two base tables joined on the
+            /// first one's primary key (binder Source.fold), neither read
+            /// through a key or an index, keys of types whose equal values
+            /// are the same value, and aggregates whose result does not
+            /// depend on the order of their inputs: counts, integer and
+            /// numeric sums and averages, extremes of such types, boolean
+            /// and bitwise folds. (A float sum rounds by order.)
+            fn foldCandidate(self: *const Query, p: *const B.Plan) bool {
+                if (self.work.written_only or p.source_count != 2 or p.general_join or p.correlated or !self.hashGroupable(p)) return false;
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                if (first.fold == none or first.key != none or second.key != none or second.probe != none or second.index_probe != none) return false;
+                const kept = &self.tables[first.table orelse return false];
+                const read = &self.tables[second.table orelse return false];
+                if (indexedSource(kept, first) or indexedSource(read, second)) return false;
+                return self.orderFree(p);
+            }
+
+            /// Whether grouped block `p` yields the same rows whatever the
+            /// order its input rows arrive in: keys of types whose equal
+            /// values are the same value, and aggregates that cannot tell
+            /// (counts, integer and numeric sums and averages, extremes
+            /// of such types, boolean and bitwise folds).
+            fn orderFree(self: *const Query, p: *const B.Plan) bool {
+                for (p.keys[0..p.key_count]) |key| if (!identical(self.pool.nodes[key].ty)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count, .count_star, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => {},
+                        .sum, .avg => if (!value_module.integral(agg.arg_ty) and agg.arg_ty != .numeric) return false,
+                        .min, .max => if (!identical(agg.arg_ty)) return false,
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
+            /// A grouped join of two tables on the first one's primary
+            /// key, `first.pk = f(second)`, folded while the second table
+            /// is read. The join's rows are the pairs that pass ON, and for
+            /// a LEFT JOIN each first-table row without a pair, NULL
+            /// extended. The key is unique, so a second-table row pairs
+            /// with at most the one first-table row its key names: reading
+            /// the second table once and probing the primary key meets
+            /// every pair exactly once, and the first-table rows no pair
+            /// marked are the NULL-extended ones. Each row that passes
+            /// WHERE goes straight into its group. Nothing the size of the
+            /// join is kept: a bit per first-table row slot and a record
+            /// per group. The rows reach their groups in another order
+            /// than the written join's, which the aggregates admitted
+            /// (foldCandidate) cannot tell.
+            noinline fn foldGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                const first = &p.sources[0];
+                const second = &p.sources[1];
+                const kept = &self.tables[first.table.?];
+                const read = &self.tables[second.table.?];
+                const left = second.join == .left;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                var groups = try self.groupsOpen(p, @as(usize, read.row_high) + kept.row_high);
+                const words: usize = if (left) (@as(usize, kept.row_high) + 31) / 32 else 0;
+                const matched = try self.refs(words);
+                @memset(self.work.refs[matched..][0..words], 0);
+                var scan = S.PhysicalScan.init(read, false);
+                while (scan.next(read, read.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(read, slot, self.snap) orelse continue;
+                        ctx.tuple[0] = null;
+                        ctx.tuple[1] = self.rowOf(second, version, &tuple_rows[1]);
+                        ctx.row = null;
+                        const key = try E.eval(&ctx, first.fold);
+                        if (key == .null_value) continue;
+                        self.work.stream_stats.dimension_probes += 1;
+                        const pair = S.lookupVersionAt(kept, &key, self.snap) orelse continue;
+                        ctx.tuple[0] = S.borrowVersionRow(kept, pair, &tuple_rows[0]);
+                        if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
+                        if (left) {
+                            const kept_slot = kept.versions[pair].rowSlot();
+                            self.work.refs[matched + kept_slot / 32] |= @as(u32, 1) << @intCast(kept_slot % 32);
+                        }
+                        if (!try keep(&ctx, p.where, null)) continue;
+                        try self.groupAdd(p, &ctx, &groups);
+                    }
+                }
+                if (left) {
+                    ctx.tuple[1] = null;
+                    var rest = S.PhysicalScan.init(kept, false);
+                    while (rest.next(kept, kept.row_high)) |range| {
+                        for (range.start..range.end) |slot| {
+                            try self.session.checkpoint();
+                            if (self.work.refs[matched + slot / 32] & (@as(u32, 1) << @intCast(slot % 32)) != 0) continue;
+                            const version = S.visibleAt(kept, slot, self.snap) orelse continue;
+                            ctx.tuple[0] = S.borrowVersionRow(kept, version, &tuple_rows[0]);
+                            if (!try keep(&ctx, p.where, null)) continue;
+                            try self.groupAdd(p, &ctx, &groups);
+                        }
+                    }
+                }
+                self.work.stream_stats.fold_groups += 1;
+                return self.finish(p, try self.groupsRows(p, &groups, outer));
             }
 
             // ---- hash joins and subquery memos (PERF-01/02) --------------
@@ -1625,12 +2636,995 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Index of a plan of this statement in `plans`.
             fn planIndexOf(self: *const Query, p: *const B.Plan) ?usize {
+                if (self.alias == p) return self.alias_id;
                 const base = @intFromPtr(&self.plans.items[0]);
                 const at = @intFromPtr(p);
                 if (at < base) return null;
                 const index = (at - base) / @sizeOf(B.Plan);
                 if (index >= self.plans.len or &self.plans.items[index] != p) return null;
                 return index;
+            }
+
+            // ---- decorrelated blocks (planner lane) ----------------------
+
+            /// The rows of decorrelated block `plan_id` (binder Plan.decor)
+            /// for the enclosing row in `outer`: the rows whose key columns
+            /// equal the outer key values. The block runs once per
+            /// statement and its rows stay at the persistent top of the
+            /// workspace, hashed by key (decorBuild); each outer row costs
+            /// one probe. A NULL key on either side equals nothing. A key
+            /// without rows yields no row, or the one row over no input of
+            /// an aggregate without GROUP BY. Handles are cell offsets of
+            /// rows `p.width` wide whose first `p.count` cells are the
+            /// block's output.
+            noinline fn decorRows(self: *Query, plan_id: u16, outer: *const E.Context) Error!List {
+                const p = &self.plans.items[plan_id];
+                const cache = &self.work.cache[plan_id];
+                if (cache.decor == .none) try self.decorBuild(plan_id, p, cache);
+                if (cache.decor == .per_key) {
+                    // The keyed rows did not fit and the first outer row
+                    // found neither an index nor room for the table memo:
+                    // from here on the block runs for one class of its
+                    // keys at a time instead of whole per outer row.
+                    if (!(cache.limited and cache.memo != .built and cache.rescans != 0 and cache.parts == 0 and partable(p) and self.decorPartOpen(p, cache))) return self.decorPerKey(plan_id, p, cache, outer);
+                    // The enclosing block, when the order of its rows
+                    // cannot be seen, starts over and reads them one class
+                    // at a time.
+                    if (self.wantOrder(plan_id)) return error.WorkspaceCapacity;
+                }
+                var ctx = self.context(outer);
+                self.work.stream_stats.decor_probes += 1;
+                const count: usize = p.decor.count;
+                var scratch: [B.decor_capacity]V.Cell = undefined;
+                var values: [B.decor_capacity]*const V.Cell = undefined;
+                var code: ?u64 = JH.seed;
+                for (0..count) |index| {
+                    values[index] = try E.evalRef(&ctx, p.decor.outer[index], &scratch[index]);
+                    if (code) |seen| code = JHP.cellCode(seen, values[index]);
+                }
+                // Class mode: the rows held are those of one class of keys;
+                // a key of another class has the block run for its class.
+                // A class that does not fit halves (twice the classes).
+                if (cache.decor == .parted) if (code) |wanted| {
+                    while (true) {
+                        const class = partClass(cache, values[0], wanted);
+                        if (class == cache.part) break;
+                        if (self.decorPartBuild(plan_id, p, cache, class)) |_| break else |err| switch (err) {
+                            error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                            error.WorkspaceCapacity => if (cache.parts < part_limit) {
+                                cache.parts *= 2;
+                            } else {
+                                // Not even one key's class fits: the
+                                // written form runs per outer row, with
+                                // the room back when no other block uses
+                                // it and nothing was kept below it since.
+                                cache.decor = .per_key;
+                                cache.limited = true;
+                                const work = self.work;
+                                if (work.part_blocks == 1 and work.cell_high == work.part_cells[0] and work.ref_high == work.part_refs[0]) {
+                                    work.cell_high = work.part_cells[1];
+                                    work.ref_high = work.part_refs[1];
+                                    work.part_blocks = 0;
+                                }
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                            // The written form decides any other outcome.
+                            else => {
+                                cache.decor = .per_key;
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                        }
+                    }
+                };
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                if (code) |wanted| {
+                    const slots = self.work.refs[0..];
+                    var position = cache.table.head(slots, wanted);
+                    while (position != JH.absent) : (position = cache.table.next(slots, position, wanted)) {
+                        try self.session.checkpoint();
+                        const handle = slots[cache.rows.start + position];
+                        const keys = self.work.cells[handle + p.decor.column ..][0..count];
+                        var equal = true;
+                        for (keys, values[0..count]) |*key, value| {
+                            if (E.compareOp(.eq, value, key) != true) {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        if (equal) try self.push(&list, handle);
+                    }
+                }
+                if (list.count == 0 and p.decor.empty_group) {
+                    if (try self.decorEmpty(p, cache)) |handle| try self.push(&list, handle);
+                }
+                return list;
+            }
+
+            /// Runs a decorrelated block once and hashes its rows by key.
+            /// The keyed run reads rows no outer row may ever ask for, so
+            /// it cannot decide that the statement fails: when it fails on
+            /// a row, does not fit the workspace, or may not run at all (a
+            /// data-modifying statement, a locking block, a function whose
+            /// calls cannot be moved), the block's written form runs for
+            /// each outer row instead (decorPerKey).
+            noinline fn decorBuild(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
+                cache.decor = .per_key;
+                if (self.work.written_only or !self.memo_allowed or p.carry or p.locking or self.poolState() == .effects) return;
+                const at = self.mark();
+                defer self.release(at);
+                if (self.decorKeyed(plan_id, p, cache)) |_| {
+                    cache.decor = .built;
+                    self.work.stream_stats.decor_builds += 1;
+                } else |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    error.WorkspaceCapacity => cache.limited = true,
+                    else => {},
+                }
+            }
+
+            // ---- a range correlation (planner lane) -----------------------
+            //
+            // A block whose one reference to its enclosing block is `inner
+            // column op outer column`, op an ordering comparison, sees for
+            // an outer value v the inner rows whose key is below (or
+            // above) v: a prefix, or a suffix, of the inner rows sorted by
+            // key. The block's rows are read once without that conjunct,
+            // sorted by key, and the aggregates are folded along the
+            // order, their states kept per position. An outer row then
+            // costs a binary search: outer x log(inner) instead of outer
+            // keys x inner rows. EXISTS needs the smallest and the largest
+            // key only. The build decides no error and no capacity
+            // failure: when it cannot run or does not fit, the block runs
+            // per distinct key as before (keyedRows).
+
+            /// The rows of range block `plan_id` for the outer row in
+            /// `outer`, or null when the block is not served this way.
+            noinline fn rangeRows(self: *Query, plan_id: u16, p: *const B.Plan, outer: *const E.Context) Error!?List {
+                const cache = &self.work.cache[plan_id];
+                if (cache.range == .none) try self.rangeBuild(p, cache);
+                if (cache.range != .built) return null;
+                self.work.stream_stats.range_probes += 1;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var scratch: V.Cell = undefined;
+                const value = try E.evalRef(&ctx, p.range.outer, &scratch);
+                const n: usize = cache.range_count;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                const below = p.range.op < 2;
+                if (p.range.exists) {
+                    // Some key is below v when the smallest is; above v
+                    // when the largest is.
+                    if (n == 0 or value.* == .null_value) return list;
+                    const bound = &self.work.cells[cache.range_keys + @intFromBool(!below)];
+                    const order = V.compare(bound, value);
+                    const holds = switch (p.range.op) {
+                        0 => order < 0,
+                        1 => order <= 0,
+                        2 => order > 0,
+                        else => order >= 0,
+                    };
+                    if (holds) try self.push(&list, cache.range_keys);
+                    return list;
+                }
+                // Keys strictly below v, or up to v: the first position
+                // whose key is not.
+                const slots = self.work.refs[0..];
+                var position: usize = if (below) 0 else n;
+                if (value.* != .null_value) {
+                    const wanted = rangeBits(value) orelse return null;
+                    const strict = p.range.op == 0 or p.range.op == 3;
+                    var low: usize = 0;
+                    var high: usize = n;
+                    while (low < high) {
+                        try self.session.checkpoint();
+                        const middle = low + (high - low) / 2;
+                        const key = getBits(slots, cache.range_keys + middle * 2);
+                        if (key < wanted or (!strict and key == wanted)) low = middle + 1 else high = middle;
+                    }
+                    position = low;
+                }
+                // The aggregates' states at that position, as the fold of
+                // the rows below (or above) it would have left them.
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                var record: usize = cache.range_states + position * width;
+                var states: [config.columns]Accumulator = undefined;
+                for (p.aggs[0..p.agg_count], states[0..p.agg_count], 0..) |*agg, *state, index| {
+                    state.* = .{};
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => state.count = @intCast(if (below) position else n - position),
+                        .count => state.count = slots[record],
+                        .sum, .avg => {
+                            state.count = slots[record];
+                            const sum = getWide(slots, record + 1);
+                            if (agg.kind == .sum and agg.ty == .int8) state.integer = @intCast(sum) else state.wide = sum;
+                        },
+                        else => {
+                            state.count = slots[record];
+                            if (state.count != 0) state.value = rangeCell(agg.arg_ty, getBits(slots, record + 1));
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+                const at = try self.cells(p.agg_count);
+                try self.projectGroup(p, at, states[0..p.agg_count], outer, &list);
+                return list;
+            }
+
+            /// References one position's running value of `agg` takes: a
+            /// count, a count and a 128-bit sum, a count and an extreme.
+            fn rangeWidth(agg: *const B.Agg) usize {
+                return switch (agg.kind) {
+                    .count_star => 0,
+                    .count => 1,
+                    .sum, .avg => 5,
+                    else => 3,
+                };
+            }
+
+            /// A key or an extreme as 64 bits: integers, dates, timestamps.
+            fn rangeBits(cell: *const V.Cell) ?i64 {
+                return switch (cell.*) {
+                    .integer => |bits| bits,
+                    .date => |bits| bits,
+                    .timestamp => |bits| bits,
+                    .timestamptz => |bits| bits,
+                    else => null,
+                };
+            }
+
+            fn rangeCell(ty: ast.Type, bits: i64) V.Cell {
+                return switch (ty) {
+                    .date => .{ .date = @intCast(bits) },
+                    .timestamp => .{ .timestamp = bits },
+                    .timestamptz => .{ .timestamptz = bits },
+                    else => .{ .integer = bits },
+                };
+            }
+
+            fn putBits(slots: []u32, at: usize, bits: i64) void {
+                const raw: u64 = @bitCast(bits);
+                slots[at] = @truncate(raw);
+                slots[at + 1] = @truncate(raw >> 32);
+            }
+
+            fn getBits(slots: []const u32, at: usize) i64 {
+                return @bitCast(@as(u64, slots[at]) | (@as(u64, slots[at + 1]) << 32));
+            }
+
+            fn putWide(slots: []u32, at: usize, value: i128) void {
+                const raw: u128 = @bitCast(value);
+                for (0..4) |part| slots[at + part] = @truncate(raw >> @intCast(32 * part));
+            }
+
+            fn getWide(slots: []const u32, at: usize) i128 {
+                var raw: u128 = 0;
+                for (0..4) |part| raw |= @as(u128, slots[at + part]) << @intCast(32 * part);
+                return @bitCast(raw);
+            }
+
+            const RangeValue = struct { count: u32 = 0, sum: i128 = 0, bits: i64 = 0 };
+
+            /// Writes the running values of the required aggregates as
+            /// position record `at`.
+            fn rangeStore(self: *Query, p: *const B.Plan, at: usize, running: []const RangeValue) void {
+                const slots = self.work.refs[0..];
+                var record = at;
+                for (p.aggs[0..p.agg_count], running, 0..) |*agg, *value, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => {},
+                        .count => slots[record] = value.count,
+                        .sum, .avg => {
+                            slots[record] = value.count;
+                            putWide(slots, record + 1, value.sum);
+                        },
+                        else => {
+                            slots[record] = value.count;
+                            putBits(slots, record + 1, value.bits);
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+            }
+
+            /// Whether every aggregate of block `p` has a running value
+            /// that fits a few references per position and folds to the
+            /// same result in any order of its inputs (the fold runs in
+            /// key order, the written form in scan order): counts, sums
+            /// and averages of integers, extremes of integers, dates and
+            /// timestamps.
+            fn rangeAggregates(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or p.key_count != 0 or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    if (agg.distinct) return false;
+                    switch (agg.kind) {
+                        .count, .count_star => {},
+                        .sum, .avg => if (!value_module.integral(agg.arg_ty)) return false,
+                        .min, .max => switch (agg.arg_ty) {
+                            .int2, .int4, .int8, .date, .timestamp, .timestamptz => {},
+                            else => return false,
+                        },
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
+            noinline fn rangeBuild(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                cache.range = .unusable;
+                if (self.work.written_only or !self.memo_allowed or p.carry or p.locking or self.poolState() == .effects) return;
+                if (!p.range.exists and !self.rangeAggregates(p)) return;
+                const at = self.mark();
+                defer self.release(at);
+                // The block without its range conjunct reads no outer row.
+                const term: *ast.Node = @constCast(&self.pool.nodes[p.range.term]);
+                const written = term.*;
+                term.* = .{ .kind = .bool_literal, .ty = .boolean, .boolean = true, .constant = true, .next = written.next };
+                defer term.* = written;
+                if (self.rangeKeyed(p, cache)) |_| {
+                    cache.range = .built;
+                    self.work.stream_stats.range_builds += 1;
+                } else |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => {},
+                }
+            }
+
+            fn rangeKeyed(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                const tuples = try self.join(p, null);
+                var ctx = self.context(null);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                const work = self.work;
+                const n: usize = tuples.count;
+                if (p.range.exists) {
+                    // The smallest and the largest key that is not NULL.
+                    var least: V.Cell = .null_value;
+                    var most: V.Cell = .null_value;
+                    var seen: u32 = 0;
+                    for (0..n) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                        const key = try E.eval(&ctx, p.range.inner);
+                        if (key == .null_value) continue;
+                        if (seen == 0 or V.compare(&key, &least) < 0) least = key;
+                        if (seen == 0 or V.compare(&key, &most) > 0) most = key;
+                        seen += 1;
+                    }
+                    if (work.cell_high - work.cell_low < 2) return error.WorkspaceCapacity;
+                    work.cell_high -= 2;
+                    work.cells[work.cell_high] = least;
+                    work.cells[work.cell_high + 1] = most;
+                    cache.range_keys = @intCast(work.cell_high);
+                    cache.range_count = seen;
+                    return;
+                }
+                const keys = try self.cells(n);
+                for (0..n) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.work.cells[keys + index] = try E.eval(&ctx, p.range.inner);
+                }
+                const order = try self.refs(n);
+                for (0..n) |index| self.work.refs[order + index] = @intCast(index);
+                const scratch = try self.refs(n);
+                const sorter: KeySorter = .{ .query = self, .base = keys, .width = 1, .count = 1 };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
+                // NULL keys sort first and are below or above nothing.
+                var nulls: usize = 0;
+                while (nulls < n and self.work.cells[keys + self.work.refs[order + nulls]] == .null_value) nulls += 1;
+                const kept = n - nulls;
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                // Two references a key, one record a position (kept + 1).
+                const needed = kept * 2 + (kept + 1) * width;
+                if (work.ref_high - work.ref_low < needed) return error.WorkspaceCapacity;
+                work.ref_high -= needed;
+                const slots = work.refs[0..];
+                const sorted: usize = work.ref_high;
+                const records: usize = sorted + kept * 2;
+                for (0..kept) |index| {
+                    putBits(slots, sorted + index * 2, rangeBits(&work.cells[keys + slots[order + nulls + index]]) orelse return error.InternalError);
+                }
+                var running: [config.columns]RangeValue = undefined;
+                for (running[0..p.agg_count]) |*value| value.* = .{};
+                const below = p.range.op < 2;
+                // Below: record j holds the first j rows. Above: record j
+                // holds the rows from j on.
+                self.rangeStore(p, records + (if (below) 0 else kept) * width, running[0..p.agg_count]);
+                for (0..kept) |step| {
+                    try self.session.checkpoint();
+                    const index = if (below) step else kept - 1 - step;
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, slots[order + nulls + index]);
+                    for (p.aggs[0..p.agg_count], running[0..p.agg_count], 0..) |*agg, *value, which| {
+                        if (!p.aggregate_required[which] or agg.kind == .count_star) continue;
+                        if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
+                        var scratch_cell: V.Cell = undefined;
+                        const input = try E.evalRef(&ctx, agg.arg, &scratch_cell);
+                        if (input.* == .null_value) continue;
+                        switch (agg.kind) {
+                            .count => {},
+                            .sum, .avg => {
+                                value.sum += input.integer;
+                                // A bigint sum fails on a prefix that
+                                // overflows; whether one does depends on
+                                // the order, so the written form decides.
+                                if (agg.kind == .sum and agg.ty == .int8 and (value.sum > 0x7fffffffffffffff or value.sum < -0x8000000000000000)) return error.NumericValueOutOfRange;
+                            },
+                            else => {
+                                const bits = rangeBits(input) orelse return error.InternalError;
+                                if (value.count == 0 or (agg.kind == .min and bits < value.bits) or (agg.kind == .max and bits > value.bits)) value.bits = bits;
+                            },
+                        }
+                        value.count += 1;
+                    }
+                    self.rangeStore(p, records + (if (below) index + 1 else index) * width, running[0..p.agg_count]);
+                }
+                cache.range_keys = @intCast(sorted);
+                cache.range_count = @intCast(kept);
+                cache.range_states = @intCast(records);
+            }
+
+            // ---- a keyed block in class mode (planner lane) ---------------
+            //
+            // When the keyed rows of a decorrelated block do not fit the
+            // workspace, and its written form found neither an index nor
+            // room for the table memo, the block is run for a class of its
+            // keys at a time and holds that class's rows only. An outer row whose key
+            // falls in another class has the block run again for that
+            // class, into the same room. A single integer key is classed
+            // by range, so outer rows that arrive in key order (a scan of
+            // a table loaded in key order) meet each class once: the work
+            // is classes x the block's cost, in the memory of one class.
+            // Outer rows in another order cost one run per change of class
+            // and still answer; nothing fails but a class of one key that
+            // does not fit, or the block's own scratch.
+
+            const Gate = struct { plan: *const B.Plan, cache: *const Cache, part: u32 };
+            const no_part: u32 = 0xffffffff;
+            /// Classes a block may be split into before its written form
+            /// runs per outer row instead.
+            const part_limit: u32 = 1 << 16;
+
+            /// Whether block `p` can run for one class of its keys: its
+            /// rows all pass the last stage of joinFrom, where the class
+            /// is judged.
+            fn partable(p: *const B.Plan) bool {
+                return p.set_op == .none and p.values == none and p.function == none and !p.general_join and p.source_count != 0 and
+                    p.window_count == 0 and p.grouping_sets == none and !p.rollup and p.unnest_column == none and
+                    p.limit_expr == none and p.offset_expr == none;
+            }
+
+            /// Key `index` of a decorrelated block as an expression over
+            /// its joined row (a grouped block's hidden key outputs name
+            /// its trailing GROUP BY keys).
+            fn decorKey(self: *const Query, p: *const B.Plan, index: usize) u16 {
+                const target = p.targets[p.decor.column + index];
+                return if (p.grouped) p.keys[self.pool.nodes[target].column] else target;
+            }
+
+            /// Blocks of one statement that may be in class mode at once.
+            const part_blocks = 4;
+
+            /// Gives `cache` its room for one class of rows. The first
+            /// block of a statement to ask sets a quarter of the free
+            /// workspace aside (the rest stays scratch for the blocks'
+            /// runs, which list their tables' rows); each block gets a
+            /// quarter of that. False when four blocks hold one already.
+            fn partSlot(self: *Query, cache: *Cache) bool {
+                const work = self.work;
+                if (work.part_blocks == part_blocks) return false;
+                if (work.part_blocks == 0) {
+                    const cell_room = (work.cell_high - work.cell_low) / 4;
+                    const ref_room = (work.ref_high - work.ref_low) / 4;
+                    work.part_cells = .{ work.cell_high - cell_room, work.cell_high };
+                    work.part_refs = .{ work.ref_high - ref_room, work.ref_high };
+                    work.cell_high -= cell_room;
+                    work.ref_high -= ref_room;
+                }
+                const slot: usize = work.part_blocks;
+                const cell_share = (work.part_cells[1] - work.part_cells[0]) / part_blocks;
+                const ref_share = (work.part_refs[1] - work.part_refs[0]) / part_blocks;
+                cache.part_cells = .{ @intCast(work.part_cells[0] + slot * cell_share), @intCast(work.part_cells[0] + (slot + 1) * cell_share) };
+                cache.part_refs = .{ @intCast(work.part_refs[0] + slot * ref_share), @intCast(work.part_refs[0] + (slot + 1) * ref_share) };
+                work.part_blocks += 1;
+                cache.parts = 2;
+                cache.part = no_part;
+                cache.part_ranged = false;
+                return true;
+            }
+
+            /// Classes by range when the one key is an integer column of a
+            /// base table whose bounds are known (`key`), probed by an
+            /// integer (`probe`).
+            fn partRange(self: *const Query, cache: *Cache, table: ?*const S.Table, key: u16, probe: u16) void {
+                const column = &self.pool.nodes[key];
+                const bounded = table orelse return;
+                if (column.kind != .column or !value_module.integral(column.ty) or !value_module.integral(self.pool.nodes[probe].ty)) return;
+                const bounds = bounded.integer_bounds[column.column];
+                if (!bounds.known or bounds.high < bounds.low) return;
+                cache.part_ranged = true;
+                cache.part_low = bounds.low;
+                cache.part_span = @intCast(@as(i128, bounds.high) - bounds.low + 1);
+            }
+
+            /// The class of the key the expressions `ids` have in `ctx`;
+            /// null when one is NULL.
+            fn keysClass(cache: *const Cache, ctx: *const E.Context, ids: []const u16) Error!?u32 {
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (ids, 0..) |id, index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, id, &scratch);
+                    code = JHP.cellCode(code, cell) orelse return null;
+                    if (index == 0 and cache.part_ranged) first = cell.*;
+                }
+                return partClass(cache, &first, code);
+            }
+
+            /// Enters class mode for a decorrelated block.
+            fn decorPartOpen(self: *Query, p: *const B.Plan, cache: *Cache) bool {
+                if (!self.partSlot(cache)) return false;
+                if (p.decor.count == 1) {
+                    const id = self.decorKey(p, 0);
+                    const key = &self.pool.nodes[id];
+                    if (key.kind == .column and key.level == 0 and key.relation < p.source_count) {
+                        self.partRange(cache, if (p.sources[key.relation].table) |index| &self.tables[index] else null, id, p.decor.outer[0]);
+                    }
+                }
+                cache.decor = .parted;
+                return true;
+            }
+
+            // ---- a table memo in class mode (planner lane) ----------------
+            //
+            // The table memo of a correlated single-table block (PERF-02)
+            // lists every row of the table and hashes them by key. When
+            // that does not fit, the memo holds the rows of one class of
+            // keys and is rebuilt, by one scan of the table, when an outer
+            // row brings a key of another class: the same classes and the
+            // same room as a keyed block's.
+
+            /// The memo of `cache` holds the class of the outer row's key
+            /// (true), or class mode is given up (false).
+            noinline fn memoPart(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, outer: ?*const E.Context) Error!bool {
+                var ctx = self.context(outer);
+                ctx.row = null;
+                const keys = &cache.memo_keys;
+                while (true) {
+                    // A NULL key finds nothing in any class.
+                    const class = (try keysClass(cache, &ctx, keys.probe[0..keys.count])) orelse return true;
+                    if (class == cache.part) return true;
+                    if (try self.memoPartBuild(cache, source, table, &ctx, class)) return true;
+                    if (cache.parts >= part_limit) {
+                        cache.memo = .unusable;
+                        return false;
+                    }
+                    cache.parts *= 2;
+                }
+            }
+
+            /// Lists and hashes the table's rows of class `class` in the
+            /// memo's room. False when they do not fit.
+            fn memoPartBuild(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, ctx: *E.Context, class: u32) Error!bool {
+                cache.part = no_part;
+                self.work.stream_stats.memo_passes += 1;
+                const slots = self.work.refs[0..];
+                const low: usize = cache.part_refs[0];
+                const room: usize = cache.part_refs[1] - cache.part_refs[0];
+                const keys = &cache.memo_keys;
+                var row_scratch: S.VersionRowScratch = undefined;
+                var n: usize = 0;
+                var scan = S.PhysicalScan.init(table, false);
+                while (scan.next(table, table.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        ctx.tuple[0] = self.rowOf(source, version, &row_scratch);
+                        if (((try keysClass(cache, ctx, keys.build[0..keys.count])) orelse continue) != class) continue;
+                        if (n == room) return false;
+                        slots[low + n] = version;
+                        n += 1;
+                    }
+                }
+                if (room < n + JH.Table.refsNeeded(n)) return false;
+                const hashed = JH.Table.init(slots, low + n, n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    ctx.tuple[0] = self.rowOf(source, slots[low + position], &row_scratch);
+                    if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                        hashed.insert(slots, @intCast(position), code);
+                    } else hashed.skip(slots, @intCast(position));
+                }
+                cache.rows = .{ .start = @intCast(low), .count = @intCast(n) };
+                cache.table = hashed;
+                cache.part = class;
+                return true;
+            }
+
+            /// The class of a key: `value` is its first cell, `code` its hash.
+            fn partClass(cache: *const Cache, value: *const V.Cell, code: u64) u32 {
+                return partClassOf(cache, cache.parts, value, code);
+            }
+
+            /// The same among `parts` classes. Twice the classes split
+            /// each class in two (ranges halve; a hash class c becomes c
+            /// and c + parts), so a finer class lies within one coarser.
+            fn partClassOf(cache: *const Cache, parts: u32, value: *const V.Cell, code: u64) u32 {
+                if (cache.part_ranged and value.* == .integer) {
+                    const key = value.integer;
+                    if (key <= cache.part_low) return 0;
+                    const offset: u128 = @intCast(@as(i128, key) - cache.part_low);
+                    if (offset >= cache.part_span) return parts - 1;
+                    return @intCast(offset * parts / cache.part_span);
+                }
+                return @intCast(partOf(code, parts));
+            }
+
+            /// Whether the joined row in `ctx` belongs to the class being
+            /// built. A row with a NULL key answers no outer row.
+            fn gatePass(self: *const Query, gate: *const Gate, ctx: *E.Context) Error!bool {
+                const p = gate.plan;
+                ctx.row = null;
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (0..p.decor.count) |index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, self.decorKey(p, index), &scratch);
+                    code = JHP.cellCode(code, cell) orelse return false;
+                    if (index == 0 and gate.cache.part_ranged) first = cell.*;
+                }
+                return partClass(gate.cache, &first, code) == gate.part;
+            }
+
+            /// Runs the block for class `class` of its keys and hashes the
+            /// rows into the reserved room, in place of the class held.
+            noinline fn decorPartBuild(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache, class: u32) Error!void {
+                cache.part = no_part;
+                const at = self.mark();
+                defer self.release(at);
+                const saved = self.gate;
+                defer self.gate = saved;
+                self.gate = .{ .plan = p, .cache = cache, .part = class };
+                self.work.stream_stats.decor_passes += 1;
+                const list = try self.run(plan_id, null);
+                const work = self.work;
+                const n: usize = list.count;
+                const table_refs = JH.Table.refsNeeded(n);
+                if (@as(usize, cache.part_cells[1] - cache.part_cells[0]) < n * p.width or @as(usize, cache.part_refs[1] - cache.part_refs[0]) < n + table_refs) return error.WorkspaceCapacity;
+                const slots = work.refs[0..];
+                const rows: List = .{ .start = @intCast(cache.part_refs[1] - n), .count = list.count };
+                for (self.handles(list), 0..) |offset, index| {
+                    const to = cache.part_cells[0] + index * p.width;
+                    for (0..p.width) |column| work.cells[to + column] = work.cells[offset + column];
+                    slots[rows.start + index] = @intCast(to);
+                }
+                const hashed = JH.Table.init(slots, cache.part_refs[0], n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    const keys = work.cells[slots[rows.start + position] + p.decor.column ..][0..p.decor.count];
+                    var code: ?u64 = JH.seed;
+                    for (keys) |*key| {
+                        if (code) |seen| code = JHP.cellCode(seen, key);
+                    }
+                    if (code) |known| hashed.insert(slots, @intCast(position), known) else hashed.skip(slots, @intCast(position));
+                }
+                try self.session.checkpoints(n);
+                cache.rows = rows;
+                cache.table = hashed;
+                cache.part = class;
+            }
+
+            fn decorKeyed(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
+                const list = try self.run(plan_id, null);
+                const work = self.work;
+                const n: usize = list.count;
+                const table_refs = JH.Table.refsNeeded(n);
+                // Rows, their handles and the table, or nothing.
+                if (work.cell_high - work.cell_low < n * p.width or work.ref_high - work.ref_low < n + table_refs) return error.WorkspaceCapacity;
+                const rows = try self.persist(list, p.width);
+                work.ref_high -= table_refs;
+                const slots = work.refs[0..];
+                const hashed = JH.Table.init(slots, work.ref_high, n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    const keys = work.cells[slots[rows.start + position] + p.decor.column ..][0..p.decor.count];
+                    var code: ?u64 = JH.seed;
+                    for (keys) |*key| {
+                        if (code) |seen| code = JHP.cellCode(seen, key);
+                    }
+                    if (code) |known| hashed.insert(slots, @intCast(position), known) else hashed.skip(slots, @intCast(position));
+                }
+                try self.session.checkpoints(n);
+                cache.rows = rows;
+                cache.table = hashed;
+            }
+
+            /// The one row an aggregating block without GROUP BY yields over
+            /// no input (COUNT 0, the other aggregates NULL), computed once
+            /// and kept at the persistent top; null when HAVING rejects it.
+            noinline fn decorEmpty(self: *Query, p: *const B.Plan, cache: *Cache) Error!?u32 {
+                if (cache.empty == .unknown) {
+                    const at = self.mark();
+                    defer self.release(at);
+                    var out: List = .{ .start = @intCast(self.work.ref_low) };
+                    const group_row = try self.cells(p.key_count + p.agg_count);
+                    for (0..p.key_count) |column| self.work.cells[group_row + column] = .null_value;
+                    const input: Tuples = .{ .start = 0, .count = 0, .width = @intCast(p.source_count) };
+                    for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                        self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, input, 0, 0, 0, null) else .null_value;
+                    }
+                    var group_ctx = self.context(null);
+                    group_ctx.tuple[group_relation] = self.row(group_row);
+                    if (try keep(&group_ctx, p.having, null)) try self.projectRow(p, &group_ctx, &out);
+                    if (out.count == 0) {
+                        cache.empty = .no_row;
+                    } else {
+                        const kept = try self.persist(out, p.width);
+                        cache.empty_row = self.work.refs[kept.start];
+                        cache.empty = .row;
+                    }
+                }
+                return if (cache.empty == .row) cache.empty_row else null;
+            }
+
+            /// Outer rows for which a correlated block may read its tables
+            /// whole after its keyed rows (or its memo) did not fit the
+            /// workspace; the next one fails the statement (54000).
+            pub const decor_rescans: u32 = 16;
+
+            /// One more run of a correlated block over its whole input
+            /// because nothing keyed fits the workspace. The cost of such
+            /// runs grows with outer rows times inner rows, so only
+            /// `decor_rescans` of them are allowed; then the statement
+            /// fails with the limit named instead of slowing down silently.
+            fn countRescan(self: *Query, cache: *Cache) Error!void {
+                if (cache.rescans == decor_rescans) {
+                    self.work.limit_count = decor_rescans;
+                    return self.work.short(.work_rescans);
+                }
+                cache.rescans += 1;
+                self.work.stream_stats.decor_rescans += 1;
+            }
+
+            /// The written form of a decorrelated block for one outer row:
+            /// a copy of the plan with the written WHERE (and its index
+            /// path), kept at the persistent top for the statement, run as
+            /// the correlated block it was written as. Its rows are the
+            /// rows of this outer row's key, so the hidden key columns
+            /// need no check.
+            noinline fn decorPerKey(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache, outer: *const E.Context) Error!List {
+                comptime {
+                    if (@alignOf(B.Plan) > @alignOf(V.Cell)) @compileError("SQL workspace must align plan copies");
+                }
+                if (!cache.written) {
+                    const work = self.work;
+                    const size = (@sizeOf(B.Plan) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    if (work.cell_high - work.cell_low < size) return work.short(.work_cells);
+                    work.cell_high -= size;
+                    const written: *B.Plan = @ptrCast(@alignCast(&work.cells[work.cell_high]));
+                    written.* = p.*;
+                    written.where = p.decor.where;
+                    written.correlated = true;
+                    written.self_contained = false;
+                    written.decor = .{};
+                    if (p.source_count == 1) written.sources[0].index = p.decor.index;
+                    cache.written_at = @intCast(work.cell_high);
+                    cache.written = true;
+                }
+                const written: *const B.Plan = @ptrCast(@alignCast(&self.work.cells[cache.written_at]));
+                if (cache.limited and cache.memo != .built and cache.memo != .parted) {
+                    try self.countRescan(cache);
+                } else self.work.stream_stats.decor_rescans += 1;
+                const saved = self.alias;
+                const saved_id = self.alias_id;
+                self.alias = written;
+                self.alias_id = plan_id;
+                defer {
+                    self.alias = saved;
+                    self.alias_id = saved_id;
+                }
+                var list = try self.core(written, outer);
+                if (list.count == 0 and p.decor.empty_group) {
+                    list = .{ .start = @intCast(self.work.ref_low) };
+                    if (try self.decorEmpty(p, cache)) |handle| try self.push(&list, handle);
+                }
+                return list;
+            }
+
+            // ---- correlated blocks by key (planner lane) -----------------
+
+            const null_cell: V.Cell = .null_value;
+
+            /// The cell of enclosing column `param` for a block that the
+            /// context `ctx` asks for (level 1 is `ctx` itself), read as
+            /// E.columnRef reads a column node.
+            fn paramCell(ctx: *const E.Context, param: B.Param) ?*const V.Cell {
+                var owner = ctx;
+                var level = param.level;
+                while (level > 1) : (level -= 1) owner = owner.outer orelse return null;
+                if (owner.row) |single| if (param.relation == 0) return &single[param.column];
+                const base = owner.tuple[param.relation] orelse return &null_cell;
+                return &base[param.column];
+            }
+
+            /// Whether two cells hold one value in one representation, for
+            /// the types the key memo keys by (null: another type). SQL
+            /// equality is not enough: a block may show the difference
+            /// between values that compare equal (1.0 and 1.00, 0 and -0).
+            fn sameCell(a: *const V.Cell, b: *const V.Cell) ?bool {
+                if (@as(V.CellTag, a.*) != @as(V.CellTag, b.*)) return false;
+                return switch (a.*) {
+                    .null_value => true,
+                    .integer => |x| x == b.integer,
+                    .boolean => |x| x == b.boolean,
+                    .date => |x| x == b.date,
+                    .timestamp => |x| x == b.timestamp,
+                    .timestamptz => |x| x == b.timestamptz,
+                    .time => |x| x == b.time,
+                    .float8 => |x| @as(u64, @bitCast(x)) == @as(u64, @bitCast(b.float8)),
+                    .text => |*x| blk: {
+                        const left = x.slice();
+                        const right = b.text.slice();
+                        if (left.len != right.len) break :blk false;
+                        for (left, right) |l, r| if (l != r) break :blk false;
+                        break :blk true;
+                    },
+                    else => null,
+                };
+            }
+
+            /// A correlated block's rows for the row in `ctx`, computed
+            /// once per distinct value of the enclosing columns it reads
+            /// (binder Plan.params): with the statement's snapshot and no
+            /// function whose calls cannot be repeated, its rows are a
+            /// function of those values. The rows of each value stay at
+            /// the persistent top, found through a table keyed by the
+            /// exact representation of the values. The memo is an economy,
+            /// never a need: it takes a bounded share of the free
+            /// workspace and closes when that is used; values it does not
+            /// hold run the block as written (a probe costs far less than
+            /// a run, so a closed memo keeps answering).
+            noinline fn keyedRows(self: *Query, plan_id: u16, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const cache = &self.work.cache[plan_id];
+                if (cache.keyed == .none) self.keyedOpen(p, cache);
+                if (cache.keyed == .unusable) return self.run(plan_id, ctx);
+                const count: usize = p.param_count;
+                var values: [B.param_capacity]*const V.Cell = undefined;
+                var code: u64 = JH.seed;
+                for (p.params[0..count], 0..) |param, index| {
+                    const cell = paramCell(ctx, param) orelse {
+                        cache.keyed = .unusable;
+                        return self.run(plan_id, ctx);
+                    };
+                    if (sameCell(cell, cell) == null) {
+                        cache.keyed = .unusable;
+                        return self.run(plan_id, ctx);
+                    }
+                    values[index] = cell;
+                    code = JH.mix(code, if (cell.* == .null_value) 0x9e3779b9 else V.hash(cell));
+                }
+                const slots = self.work.refs[cache.keyed_slots..][0 .. @as(usize, cache.keyed_mask) + 1];
+                var at: u32 = @as(u32, @truncate(code)) & cache.keyed_mask;
+                while (slots[at] != absent) : (at = (at + 1) & cache.keyed_mask) {
+                    const entry = slots[at];
+                    var same = true;
+                    for (values[0..count], 0..) |value, index| {
+                        if (sameCell(value, &self.work.cells[entry + index]) != true) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (!same) continue;
+                    cache.keyed_hits += 1;
+                    self.work.stream_stats.keyed_hits += 1;
+                    const header: u64 = @bitCast(self.work.cells[entry + count].integer);
+                    return .{ .start = @intCast(header >> 32), .count = @truncate(header) };
+                }
+                const list = try self.run(plan_id, ctx);
+                cache.keyed_runs += 1;
+                self.work.stream_stats.keyed_runs += 1;
+                if (cache.keyed == .open) self.keyedStore(p, cache, values[0..count], at, list);
+                return list;
+            }
+
+            /// Opens the key memo of a block: a slot table at the
+            /// persistent top (at most 1/16 of the free references and
+            /// 65536 slots, half of them used) and a budget of 1/8 of the
+            /// free cells for its entries.
+            fn keyedOpen(self: *Query, p: *const B.Plan, cache: *Cache) void {
+                cache.keyed = .unusable;
+                if (self.work.written_only or !self.memo_allowed or p.param_count == 0 or p.param_count == B.param_overflow or p.carry or p.locking or
+                    p.function != none or self.poolState() == .effects) return;
+                const work = self.work;
+                const free_refs = work.ref_high - work.ref_low;
+                var size: usize = 16;
+                if (free_refs / 16 < size) return;
+                while (size < 65536 and size * 2 <= free_refs / 16) size *= 2;
+                work.ref_high -= size;
+                @memset(work.refs[work.ref_high..][0..size], absent);
+                cache.keyed_slots = @intCast(work.ref_high);
+                cache.keyed_mask = @intCast(size - 1);
+                cache.keyed_used = 0;
+                cache.keyed_hits = 0;
+                cache.keyed_runs = 0;
+                cache.keyed_cells = @intCast(@min((work.cell_high - work.cell_low) / 8, 0x7fffffff));
+                cache.keyed = .open;
+            }
+
+            /// Keeps `list` as the rows of the block for `values` in free
+            /// slot `slot`; closes the memo when the table is half full or
+            /// the entry does not fit its budget or the workspace.
+            fn keyedStore(self: *Query, p: *const B.Plan, cache: *Cache, values: []const *const V.Cell, slot: u32, list: List) void {
+                const work = self.work;
+                const entry_cells = values.len + 1;
+                const need = entry_cells + @as(usize, list.count) * p.width;
+                if ((@as(usize, cache.keyed_used) + 1) * 2 > @as(usize, cache.keyed_mask) + 1 or need > cache.keyed_cells or
+                    work.cell_high - work.cell_low < need or work.ref_high - work.ref_low < list.count)
+                {
+                    cache.keyed = .closed;
+                    return;
+                }
+                const rows = self.persist(list, p.width) catch {
+                    cache.keyed = .closed;
+                    return;
+                };
+                work.cell_high -= entry_cells;
+                const entry = work.cell_high;
+                for (values, 0..) |value, index| work.cells[entry + index] = value.*;
+                work.cells[entry + values.len] = .{ .integer = @bitCast((@as(u64, rows.start) << 32) | rows.count) };
+                work.refs[cache.keyed_slots + slot] = @intCast(entry);
+                cache.keyed_used += 1;
+                cache.keyed_cells -= @intCast(need);
+            }
+
+            /// The memo of a correlated single-table block, built on first
+            /// need; null when the plan does not qualify or the memo does
+            /// not fit. core() asks before the block's operators take
+            /// workspace of their own (a streamed group holds most of it
+            /// while it reads its input), and `counted` then charges a
+            /// run that must scan the table to the rescan limit.
+            noinline fn memoReady(self: *Query, p: *const B.Plan, outer: ?*const E.Context, counted: bool) Error!?*Cache {
+                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
+                const source = &p.sources[0];
+                const table_index = source.table orelse return null;
+                if (source.sample_method != 0 or source.lateral or source.key != none) return null;
+                const table = &self.tables[table_index];
+                if (indexedSource(table, source)) return null;
+                const plan_id = self.planIndexOf(p) orelse return null;
+                const cache = &self.work.cache[plan_id];
+                if (cache.memo == .none) {
+                    cache.memo = .unusable;
+                    var keys: JH.Keys = .{};
+                    if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
+                    if (!try self.buildMemo(cache, source, table, keys, outer)) {
+                        cache.limited = true;
+                        // Not all its rows fit hashed: a class of keys at
+                        // a time (memoPart). The written form of a
+                        // decorrelated block has its own class mode.
+                        if (cache.parts == 0 and self.alias != p and self.partSlot(cache)) {
+                            cache.memo_keys = keys;
+                            if (keys.count == 1) self.partRange(cache, table, keys.build[0], keys.probe[0]);
+                            cache.memo = .parted;
+                            if (self.wantOrder(@intCast(plan_id))) return error.WorkspaceCapacity;
+                        }
+                    }
+                }
+                if (cache.memo == .built) return cache;
+                if (cache.memo == .parted and try self.memoPart(cache, source, table, outer)) return cache;
+                // The memo did not fit: this run scans the table (the
+                // written form of a decorrelated block counts its own).
+                if (counted and cache.limited and self.alias != p) try self.countRescan(cache);
+                return null;
             }
 
             /// The hash memo of a correlated single-table subquery (PERF-02):
@@ -1642,21 +3636,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// conjuncts must be unable to fail). Null when the plan does not
             /// qualify or the memo does not fit in the workspace.
             noinline fn memoRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
-                if (!self.memo_allowed or !p.correlated or outer == null or p.source_count != 1 or p.general_join or p.where == none) return null;
-                const source = &p.sources[0];
-                const table_index = source.table orelse return null;
-                if (source.sample_method != 0 or source.lateral) return null;
-                const table = &self.tables[table_index];
-                if (indexedSource(table, source)) return null;
-                const plan_id = self.planIndexOf(p) orelse return null;
-                const cache = &self.work.cache[plan_id];
-                if (cache.memo == .unusable) return null;
-                if (cache.memo == .none) {
-                    cache.memo = .unusable;
-                    var keys: JH.Keys = .{};
-                    if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
-                    if (!try self.buildMemo(cache, source, table, keys, outer)) return null;
-                }
+                const cache = (try self.memoReady(p, outer, false)) orelse return null;
                 var ctx = self.context(outer);
                 ctx.row = null;
                 var list: List = .{ .start = @intCast(self.work.ref_low) };
@@ -1719,14 +3699,71 @@ pub fn Exec(comptime config: types.Config) type {
             /// True on a match, false on none; null when the table cannot
             /// be used (small list, unhashable value or no room): the linear
             /// scan then decides, with identical results.
+            /// Heap sort of cell handles by V.compare (NULLs first), in
+            /// place: no reference beyond the handles themselves.
+            fn sortCells(self: *Query, items: []u32) Error!void {
+                const values = self.work.cells;
+                var end = items.len;
+                var start = end / 2;
+                while (end > 1) {
+                    if (start > 0) {
+                        start -= 1;
+                    } else {
+                        end -= 1;
+                        const swap = items[0];
+                        items[0] = items[end];
+                        items[end] = swap;
+                    }
+                    var parent = start;
+                    while (parent * 2 + 1 < end) {
+                        try self.session.checkpoint();
+                        var child = parent * 2 + 1;
+                        if (child + 1 < end and V.compare(&values[items[child]], &values[items[child + 1]]) < 0) child += 1;
+                        if (V.compare(&values[items[parent]], &values[items[child]]) >= 0) break;
+                        const swap = items[parent];
+                        items[parent] = items[child];
+                        items[child] = swap;
+                        parent = child;
+                    }
+                }
+            }
+
+            /// `value` among the sorted list of `cache`.
+            fn sortedMembership(self: *Query, cache: *const Cache, value: *const V.Cell) Error!bool {
+                const items = self.work.refs[cache.rows.start..][0..cache.rows.count];
+                var low: usize = 0;
+                var high: usize = items.len;
+                while (low < high) {
+                    try self.session.checkpoint();
+                    const middle = low + (high - low) / 2;
+                    if (V.compare(&self.work.cells[items[middle]], value) < 0) low = middle + 1 else high = middle;
+                }
+                while (low < items.len and V.compare(&self.work.cells[items[low]], value) == 0) : (low += 1) {
+                    if (E.compareOp(.eq, value, &self.work.cells[items[low]]) == true) return true;
+                }
+                return false;
+            }
+
             fn hashedMembership(self: *Query, cache: *Cache, value: *const V.Cell) Error!?bool {
                 if (cache.hash == .unusable or !JHP.hashableTag(value.*)) return null;
+                if (cache.hash == .sorted) return try self.sortedMembership(cache, value);
                 const slots = self.work.refs[0..];
                 if (cache.hash == .none) {
                     cache.hash = .unusable;
                     const n: usize = cache.rows.count;
                     const work = self.work;
-                    if (n < 8 or work.ref_high - work.ref_low < JH.Table.refsNeeded(n)) return null;
+                    if (n < 8) return null;
+                    if (work.ref_high - work.ref_low < JH.Table.refsNeeded(n)) {
+                        // No room for the table: the list's handles are
+                        // sorted by value where they are (planner lane)
+                        // and searched, instead of read whole per value.
+                        // Membership does not depend on their order.
+                        try self.sortCells(slots[cache.rows.start..][0..n]);
+                        cache.has_null = work.cells[slots[cache.rows.start]] == .null_value;
+                        cache.hash = .sorted;
+                        self.work.stream_stats.sorted_in_lists += 1;
+                        return try self.sortedMembership(cache, value);
+                    }
                     work.ref_high -= JH.Table.refsNeeded(n);
                     const hashed = JH.Table.init(slots, work.ref_high, n);
                     var has_null = false;
@@ -1790,7 +3827,7 @@ pub fn Exec(comptime config: types.Config) type {
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
                     if (end < next or end > last) return error.UnsupportedStatement;
-                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end);
+                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end, first);
                     next = end + 1;
                 }
                 return current;
@@ -1835,10 +3872,20 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Joins the operand of items j..end (the item's join kind and
             /// condition) to `left`.
-            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize) Error!Tuples {
+            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize, first: usize) Error!Tuples {
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
                 const lateral = source.lateral and end == j;
+                // WHERE conjuncts over the items before a LATERAL item are
+                // judged before it runs for a left tuple: a tuple they
+                // reject yields no row of the result, whatever the item
+                // returns. That holds for the outermost join list when no
+                // RIGHT or FULL join can null-extend the left items (a
+                // conjunct such as `x IS NULL` could accept those rows).
+                var filtered = lateral and first == 0 and p.where != none;
+                if (filtered) for (p.sources[0..p.source_count]) |item| {
+                    if (item.join == .right or item.join == .full) filtered = false;
+                };
                 // Every operand row is produced before the first output
                 // tuple, so the output stays one contiguous workspace range.
                 var lists: u32 = 0;
@@ -1847,7 +3894,24 @@ pub fn Exec(comptime config: types.Config) type {
                     lists = try self.refs(@as(usize, left.count) * 2);
                     for (0..left.count) |index| {
                         self.setTuple(p, ctx, tuple_rows, left, index);
-                        const rows = try self.run(source.plan, ctx);
+                        if (filtered and !try self.earlyKeepWithin(ctx, p.where, 0, j - 1, false)) {
+                            self.work.refs[lists + index * 2] = @intCast(self.work.ref_low);
+                            self.work.refs[lists + index * 2 + 1] = 0;
+                            continue;
+                        }
+                        // A run of the item as written leaves its scratch
+                        // below its rows: the rows move to the persistent
+                        // top and the scratch is released, so the item can
+                        // run for every left tuple (a keyed block's rows
+                        // are there already).
+                        const child = &self.plans.items[source.plan];
+                        const before = self.mark();
+                        var rows = try self.blockRows(source.plan, ctx);
+                        const keyed = child.decor.count != 0 and self.work.cache[source.plan].decor == .built;
+                        if (!keyed and !child.carry and !child.locking and child.function == none) {
+                            rows = try self.persist(rows, child.width);
+                            self.release(before);
+                        }
                         self.work.refs[lists + index * 2] = rows.start;
                         self.work.refs[lists + index * 2 + 1] = rows.count;
                     }
@@ -1912,6 +3976,10 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn project(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                return self.projectBody(p, tuples, outer) catch |err| self.heldBy(.output, err);
+            }
+
+            fn projectBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
@@ -2049,6 +4117,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// (NULLs equal) is one group. Without GROUP BY there is exactly
             /// one group, even over no rows.
             fn group(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                return self.groupBody(p, tuples, outer) catch |err| self.heldBy(.groups, err);
+            }
+
+            fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 const n = tuples.count;
@@ -2157,12 +4229,20 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn streamEligible(p: *const B.Plan) bool {
+                return streamShape(p, false);
+            }
+
+            /// `left`: a LEFT JOIN through a unique key qualifies too. It
+            /// also yields one row per fact row, the matching one or
+            /// NULLs, and streams row by row (planner lane); the operators
+            /// that read a join as an inner one keep to streamEligible.
+            fn streamShape(p: *const B.Plan, left: bool) bool {
                 if (!p.grouped or p.source_count == 0 or p.sources[0].table == null) return false;
                 // Each later input contributes at most one visible row through
                 // its unique primary key. Other join shapes retain the general
                 // operator; no fanout-sized state is hidden in this path.
                 for(p.sources[1..p.source_count]) |source| {
-                    if(source.join!=.inner or source.table==null or source.probe==none) return false;
+                    if((source.join!=.inner and !(left and source.join==.left)) or source.table==null or source.probe==none) return false;
                 }
                 // Integral COUNT(DISTINCT) may use exact caller-backed bitmap
                 // states. Other types/aggregates keep the general operator.
@@ -2173,6 +4253,13 @@ pub fn Exec(comptime config: types.Config) type {
                     if (p.key_count != 0 or (p.limit == 0 and p.offset == 0)) return false;
                 }
                 return true;
+            }
+
+            /// Whether a streamed block joins a later item with LEFT JOIN
+            /// (streamShape).
+            fn outerStream(p: *const B.Plan) bool {
+                for (p.sources[1..p.source_count]) |source| if (source.join == .left) return true;
+                return false;
             }
 
             /// A bound column input can be borrowed for this synchronous step;
@@ -2519,24 +4606,102 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.finish(p, out);
             }
 
-            const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool };
-            fn compactPredicates(pool: *const Ast.Pool, id: u16, table: *const S.Table, out: []CompactPredicate, used: *usize) bool {
+            /// `presence`: consult the block presence filter first (equality
+            /// only). Scans turn it off for a predicate whose filter rarely
+            /// rejects a block: the check then only costs its own reads.
+            /// A list predicate (`list_count != 0`): `column IN (items)` with
+            /// op .eq, `column NOT IN (items)` with op .ne; the items are int
+            /// literals linked by `next` from `list_head` in `pool`, and a NULL
+            /// column value keeps no row either way. `value` is the first item.
+            const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true,
+                list_head: u16 = 0, list_count: u8 = 0, pool: ?*const Ast.Pool = null };
+            /// Longer IN lists keep expression evaluation (the binder's index list capacity).
+            const max_list_items = 16;
+
+            /// An integer list predicate's items contain `value`.
+            fn listHas(pool: *const Ast.Pool, head: u16, count: u8, value: i128) bool {
+                var item = head;
+                for (0..count) |_| {
+                    const node = &pool.nodes[item];
+                    if (node.integer == value) return true;
+                    item = node.next;
+                }
+                return false;
+            }
+
+            /// An integer operand known for this execution: an int literal, or a
+            /// prepared-statement parameter whose bound value is an integer.
+            /// Anything else (NULL, other types, casts) keeps evaluation.
+            fn integerOperand(node: *const ast.Node, session: ?*const value_module.Session) ?i64 {
+                if (node.kind == .int_literal) return node.integer;
+                if (node.kind != .param) return null;
+                const active = session orelse return null;
+                const raw = active.params orelse return null;
+                if (node.integer < 1 or node.integer > config.statement_parameters) return null;
+                const values: *const [config.statement_parameters]V.Cell = @ptrCast(@alignCast(raw));
+                const cell = values[@intCast(node.integer - 1)];
+                return if (cell == .integer) cell.integer else null;
+            }
+
+            /// Items of an integer IN list over a level-0 integral column of
+            /// the scanned relation, or null when the list does not qualify.
+            fn integerList(pool: *const Ast.Pool, node: *const ast.Node) ?u8 {
+                const column = &pool.nodes[node.a];
+                if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
+                var count: usize = 0;
+                var item = node.b;
+                while (item != none) : (item = pool.nodes[item].next) {
+                    if (pool.nodes[item].kind != .int_literal) return null;
+                    count += 1;
+                    if (count > max_list_items) return null;
+                }
+                return if (count == 0) null else @intCast(count);
+            }
+
+            /// Presence rejections per predicate over the first blocks of a scan.
+            const PresenceProbe = struct {
+                checked: [config.predicates]u16 = @splat(0),
+                rejected: [config.predicates]u16 = @splat(0),
+                const window = 64;
+                /// After `window` checks, keep the filter only if it rejected at
+                /// least one block in eight.
+                fn note(probe: *PresenceProbe, predicates: []CompactPredicate, index: usize, rejected: bool) void {
+                    if (!predicates[index].presence or predicates[index].op != .eq) return;
+                    probe.checked[index] += 1;
+                    probe.rejected[index] += @intFromBool(rejected);
+                    if (probe.checked[index] == window and probe.rejected[index] * 8 < window) predicates[index].presence = false;
+                }
+            };
+            fn compactPredicates(pool: *const Ast.Pool, id: u16, table: *const S.Table, out: []CompactPredicate, used: *usize, session: ?*const value_module.Session) bool {
                 if (id == none) return true;
                 const node = &pool.nodes[id];
-                if (node.kind == .and_op) return compactPredicates(pool, node.a, table, out, used) and compactPredicates(pool, node.b, table, out, used);
-                if (node.kind != .binary or used.* == out.len) return false;
+                if (node.kind == .and_op) return compactPredicates(pool, node.a, table, out, used, session) and compactPredicates(pool, node.b, table, out, used, session);
+                if (used.* == out.len) return false;
+                if (node.kind == .in_list) {
+                    // x IN (k1, ...) and x NOT IN (k1, ...) over int literals: an
+                    // OR of equality masks, or an AND of inequality masks.
+                    const count = integerList(pool, node) orelse return false;
+                    const column = &pool.nodes[node.a];
+                    out[used.*] = .{ .column = column.column, .op = if (node.negated) .ne else .eq, .value = pool.nodes[node.b].integer,
+                        .nonnull = table.summary.columns[column.column].nonnull == table.summary.rows,
+                        .list_head = node.b, .list_count = count, .pool = pool };
+                    used.* += 1;
+                    return true;
+                }
+                if (node.kind != .binary) return false;
                 switch (node.op) { .eq, .ne, .lt, .le, .gt, .ge => {}, else => return false }
                 var a = &pool.nodes[node.a];
                 var b = &pool.nodes[node.b];
                 var op = node.op;
-                if (b.kind == .column and a.kind == .int_literal) {
+                if (b.kind == .column and (a.kind == .int_literal or a.kind == .param)) {
                     const temp = a; a = b; b = temp;
                     op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
                 }
                 // Computed, volatile, nullable literal and correlated inputs
                 // retain expression evaluation and its normal error behavior.
-                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty) or b.kind != .int_literal) return false;
-                out[used.*] = .{ .column = a.column, .op = op, .value = b.integer,
+                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
+                const literal = integerOperand(b, session) orelse return false;
+                out[used.*] = .{ .column = a.column, .op = op, .value = literal,
                     .nonnull = table.summary.columns[a.column].nonnull == table.summary.rows };
                 used.* += 1;
                 return true;
@@ -2545,8 +4710,10 @@ pub fn Exec(comptime config: types.Config) type {
             inline fn compactKeep(table: *const S.Table, slot: usize, predicates: []const CompactPredicate) bool {
                 for (predicates) |predicate| {
                     if (!predicate.nonnull and table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(predicate.column)) == 0) return false;
-                    const value = table.scan_values[@as(usize, predicate.column) * table.rows.len + slot];
-                    const keep_row = switch (predicate.op) {
+                    const value = S.scanValue(table, predicate.column, slot);
+                    const keep_row = if (predicate.list_count != 0)
+                        listHas(predicate.pool.?, predicate.list_head, predicate.list_count, value) == (predicate.op == .eq)
+                    else switch (predicate.op) {
                         .eq => value == predicate.value, .ne => value != predicate.value,
                         .lt => value < predicate.value, .le => value <= predicate.value,
                         .gt => value > predicate.value, .ge => value >= predicate.value,
@@ -2573,52 +4740,168 @@ pub fn Exec(comptime config: types.Config) type {
                 return mask;
             }
 
-            fn comparisonMask(comptime op: ast.Op, table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, stats:?*StreamStats) u64 {
-                if(comptime S.presence_enabled and op==.eq) if(!S.blockMayContain(table,predicate.column,start,count,predicate.value)) {
-                    if(stats) |value| value.presence_rejected_blocks+=1;
-                    return 0;
+            /// A comparison of a narrow column's stored offsets: `none`/`all`
+            /// when the literal lies outside the column's range.
+            const OffsetTest = struct { outcome: enum { none, all, compare }, op: ast.Op, offset: u64 };
+
+            /// Rewrites `value op literal` as `offset op' k` for a narrow column
+            /// (value = base + offset, offset in [0, cap]). Raw columns keep it.
+            fn offsetTest(column: S.ScanColumn, op: ast.Op, literal: i64) OffsetTest {
+                if (column.width >= 8) return .{ .outcome = .compare, .op = op, .offset = @bitCast(literal) };
+                const cap: i128 = S.widthCap(column.width);
+                const k = @as(i128, literal) - column.base;
+                const below = k < 0;
+                const above = k > cap;
+                const at: u64 = if (below or above) 0 else @intCast(k);
+                return switch (op) {
+                    .eq => if (below or above) .{ .outcome = .none, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    .ne => if (below or above) .{ .outcome = .all, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    .lt => if (k <= 0) .{ .outcome = .none, .op = op, .offset = 0 } else if (above) .{ .outcome = .all, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    .le => if (below) .{ .outcome = .none, .op = op, .offset = 0 } else if (k >= cap) .{ .outcome = .all, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    .gt => if (below) .{ .outcome = .all, .op = op, .offset = 0 } else if (k >= cap) .{ .outcome = .none, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    .ge => if (k <= 0) .{ .outcome = .all, .op = op, .offset = 0 } else if (above) .{ .outcome = .none, .op = op, .offset = 0 } else .{ .outcome = .compare, .op = op, .offset = at },
+                    else => unreachable,
                 };
-                const base = @as(usize,predicate.column) * table.rows.len + start;
+            }
+
+            /// Bit i set when stored element `start + i` of `values` passes
+            /// `op k`, for `count` <= 64 elements. Vector code on LLVM; the
+            /// scalar loop elsewhere and for the tail.
+            inline fn offsetMask(comptime T: type, comptime op: ast.Op, values: [*]const T, start: usize, count: usize, k: T) u64 {
                 var mask: u64 = 0;
                 var i: usize = 0;
-                // Preserve a scalar implementation for native/codegen backends
-                // that do not lower packed vector comparisons yet.
                 if (comptime builtin.zig_backend == .stage2_llvm) {
-                  const rhs: @Vector(8,i64) = @splat(predicate.value);
-                  while (i + 8 <= count) : (i += 8) {
-                    const values: @Vector(8,i64) = table.scan_values[base+i..][0..8].*;
-                    const matched = switch(op) {
-                        .eq => values == rhs, .ne => values != rhs,
-                        .lt => values < rhs, .le => values <= rhs,
-                        .gt => values > rhs, .ge => values >= rhs,
-                        else => unreachable,
-                    };
-                    var bits: u8 = @bitCast(matched);
-                    if (!predicate.nonnull) {
-                        const flags: @Vector(8,u64) = table.scan_nonnull[start+i..][0..8].*;
-                        const bit: @Vector(8,u64) = @splat(@as(u64,1) << @intCast(predicate.column));
-                        const zero: @Vector(8,u64) = @splat(0);
-                        bits &= @as(u8,@bitCast((flags & bit) != zero));
+                    const lanes = 64 / @sizeOf(T);
+                    const Bits = switch (lanes) { 64 => u64, 32 => u32, 16 => u16, 8 => u8, else => unreachable };
+                    const rhs: @Vector(lanes, T) = @splat(k);
+                    while (i + lanes <= count) : (i += lanes) {
+                        const chunk: @Vector(lanes, T) = values[start + i ..][0..lanes].*;
+                        const matched = switch (op) {
+                            .eq => chunk == rhs, .ne => chunk != rhs,
+                            .lt => chunk < rhs, .le => chunk <= rhs,
+                            .gt => chunk > rhs, .ge => chunk >= rhs,
+                            else => unreachable,
+                        };
+                        var bits: Bits = @bitCast(matched);
+                        if (comptime builtin.cpu.arch.endian() == .big) bits = @bitReverse(bits);
+                        mask |= @as(u64, bits) << @intCast(i);
                     }
-                    if (comptime builtin.cpu.arch.endian() == .big) bits = @bitReverse(bits);
-                    mask |= @as(u64,bits) << @intCast(i);
-                  }
                 }
                 while (i < count) : (i += 1) {
-                    const value = table.scan_values[base+i];
-                    const matched = switch(op) {
-                        .eq => value == predicate.value, .ne => value != predicate.value,
-                        .lt => value < predicate.value, .le => value <= predicate.value,
-                        .gt => value > predicate.value, .ge => value >= predicate.value,
+                    const value = values[start + i];
+                    const matched = switch (op) {
+                        .eq => value == k, .ne => value != k,
+                        .lt => value < k, .le => value <= k,
+                        .gt => value > k, .ge => value >= k,
                         else => unreachable,
                     };
-                    const valid = predicate.nonnull or table.scan_nonnull[start+i] & (@as(u64,1) << @intCast(predicate.column)) != 0;
-                    mask |= @as(u64,@intFromBool(matched and valid)) << @intCast(i);
+                    mask |= @as(u64, @intFromBool(matched)) << @intCast(i);
+                }
+                return mask;
+            }
+
+            fn nonnullMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
+                var mask: u64 = 0;
+                const bit = @as(u64, 1) << @intCast(column);
+                for (0..count) |i| mask |= @as(u64, @intFromBool(table.scan_nonnull[start + i] & bit != 0)) << @intCast(i);
+                return mask;
+            }
+
+            fn comparisonMask(comptime op: ast.Op, table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
+                if(comptime S.presence_enabled and op==.eq) if(predicate.presence and !S.blockMayContain(table,predicate.column,start,count,predicate.value)) {
+                    if(rejected) |value| value.*+=1;
+                    return 0;
+                };
+                const column = S.scanColumn(table, predicate.column);
+                const valid: u64 = if (predicate.nonnull) (if (count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(count)) - 1)
+                    else nonnullMask(table, start, count, predicate.column);
+                const t = offsetTest(column, op, predicate.value);
+                return valid & switch (t.outcome) {
+                    .none => 0,
+                    .all => ~@as(u64, 0),
+                    .compare => switch (column.width) {
+                        1 => offsetMask(u8, op, column.bytes, start, count, @intCast(t.offset)),
+                        2 => offsetMask(u16, op, column.wide16(), start, count, @intCast(t.offset)),
+                        4 => offsetMask(u32, op, column.wide32(), start, count, @intCast(t.offset)),
+                        else => offsetMask(i64, op, column.raw(), start, count, @bitCast(t.offset)),
+                    },
+                };
+            }
+
+            /// The rows of a 64-slot block that pass `predicate`.
+            /// `rejected` counts blocks the presence filter rejects.
+            fn predicateMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
+                if (predicate.list_count != 0) return listMask(table, start, count, predicate, rejected);
+                return switch (predicate.op) {
+                    .eq => comparisonMask(.eq, table, start, count, predicate, rejected),
+                    .ne => comparisonMask(.ne, table, start, count, predicate, rejected),
+                    .lt => comparisonMask(.lt, table, start, count, predicate, rejected),
+                    .le => comparisonMask(.le, table, start, count, predicate, rejected),
+                    .gt => comparisonMask(.gt, table, start, count, predicate, rejected),
+                    .ge => comparisonMask(.ge, table, start, count, predicate, rejected),
+                    else => unreachable,
+                };
+            }
+
+            /// IN: the OR of each item's equality mask; NOT IN: the AND of each
+            /// item's inequality mask. Every item mask already excludes NULL
+            /// column values. An IN list consults the block presence filter
+            /// once for all its items.
+            fn listMask(table: *const S.Table, start: usize, count: usize, predicate: CompactPredicate, rejected: ?*usize) u64 {
+                const pool = predicate.pool.?;
+                const in_list = predicate.op == .eq;
+                if (comptime S.presence_enabled) if (in_list and predicate.presence) {
+                    var item = predicate.list_head;
+                    const may_contain = for (0..predicate.list_count) |_| {
+                        if (S.blockMayContain(table, predicate.column, start, count, pool.nodes[item].integer)) break true;
+                        item = pool.nodes[item].next;
+                    } else false;
+                    if (!may_contain) {
+                        if (rejected) |value| value.* += 1;
+                        return 0;
+                    }
+                };
+                var single = predicate;
+                single.list_count = 0;
+                single.presence = false;
+                var mask: u64 = if (in_list) 0 else ~@as(u64, 0);
+                var item = predicate.list_head;
+                for (0..predicate.list_count) |_| {
+                    single.value = pool.nodes[item].integer;
+                    if (in_list) mask |= comparisonMask(.eq, table, start, count, single, null) else mask &= comparisonMask(.ne, table, start, count, single, null);
+                    item = pool.nodes[item].next;
                 }
                 return mask;
             }
 
             fn sparseComparisonMask(table: *const S.Table, start: usize, selected_mask: u64, predicate: CompactPredicate) u64 {
+                if (predicate.list_count == 0) {
+                    // One offset test for the block; each selected row reads
+                    // its stored offset at the column's width.
+                    const column = S.scanColumn(table, predicate.column);
+                    var eligible = selected_mask;
+                    if (!predicate.nonnull) {
+                        const bit = @as(u64, 1) << @intCast(predicate.column);
+                        var remaining = selected_mask;
+                        while (remaining != 0) {
+                            const index = @ctz(remaining);
+                            remaining &= remaining - 1;
+                            if (table.scan_nonnull[start + index] & bit == 0) eligible &= ~(@as(u64, 1) << @intCast(index));
+                        }
+                    }
+                    const t = offsetTest(column, predicate.op, predicate.value);
+                    switch (t.outcome) {
+                        .none => return 0,
+                        .all => return eligible,
+                        .compare => {},
+                    }
+                    return switch (column.width) {
+                        1 => sparseOffsets(u8, column.bytes + start, eligible, t),
+                        2 => sparseOffsets(u16, column.wide16() + start, eligible, t),
+                        4 => sparseOffsets(u32, column.wide32() + start, eligible, t),
+                        else => sparseOffsets(i64, column.raw() + start, eligible, t),
+                    };
+                }
                 const single = [_]CompactPredicate{predicate};
                 var remaining = selected_mask;
                 var matched: u64 = 0;
@@ -2626,6 +4909,27 @@ pub fn Exec(comptime config: types.Config) type {
                     const bit = @ctz(remaining);
                     remaining &= remaining - 1;
                     if (compactKeep(table, start + bit, &single)) matched |= @as(u64, 1) << @intCast(bit);
+                }
+                return matched;
+            }
+
+            /// The eligible of a block whose stored element passes the
+            /// offset test (raw i64 for width 8).
+            fn sparseOffsets(comptime T: type, values: [*]const T, eligible: u64, t: OffsetTest) u64 {
+                const k: T = if (T == i64) @bitCast(t.offset) else @intCast(t.offset);
+                var remaining = eligible;
+                var matched: u64 = 0;
+                while (remaining != 0) {
+                    const index = @ctz(remaining);
+                    remaining &= remaining - 1;
+                    const value = values[index];
+                    const passes = switch (t.op) {
+                        .eq => value == k, .ne => value != k,
+                        .lt => value < k, .le => value <= k,
+                        .gt => value > k, .ge => value >= k,
+                        else => unreachable,
+                    };
+                    matched |= @as(u64, @intFromBool(passes)) << @intCast(index);
                 }
                 return matched;
             }
@@ -2639,15 +4943,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return sparseComparisonMask(table, start, selected_mask, predicate);
                 }
                 const stats = &self.work.stream_stats;
-                return selected_mask & switch (predicate.op) {
-                    .eq => comparisonMask(.eq, table, start, count, predicate, stats),
-                    .ne => comparisonMask(.ne, table, start, count, predicate, stats),
-                    .lt => comparisonMask(.lt, table, start, count, predicate, stats),
-                    .le => comparisonMask(.le, table, start, count, predicate, stats),
-                    .gt => comparisonMask(.gt, table, start, count, predicate, stats),
-                    .ge => comparisonMask(.ge, table, start, count, predicate, stats),
-                    else => unreachable,
-                };
+                return selected_mask & predicateMask(table, start, count, predicate, &stats.presence_rejected_blocks);
             }
 
             const CompactFold = struct {
@@ -2659,15 +4955,15 @@ pub fn Exec(comptime config: types.Config) type {
                 inline fn add(self: *const CompactFold, slot: usize) void {
                     const table = self.table;
                     const bucket: usize = if (!self.grouped) 0 else if (!self.key_nonnull and table.scan_nonnull[slot] & (@as(u64,1) << @intCast(self.domain.column)) == 0) self.domain.span
-                        else @intCast(@as(i128,table.scan_values[@as(usize,self.domain.column)*table.rows.len+slot])-self.domain.base);
+                        else @intCast(@as(i128,S.scanValue(table,self.domain.column,slot))-self.domain.base);
                     if (self.presence_count == null) self.present[bucket] = true;
                     if (self.fused) {
                         self.counts[self.count_index][bucket] += 1;
-                        self.totals[self.sum_index][bucket] += table.scan_values[@as(usize,self.transitions[self.sum_index].column)*table.rows.len+slot];
+                        self.totals[self.sum_index][bucket] += S.scanValue(table,self.transitions[self.sum_index].column,slot);
                     } else for (self.transitions,0..) |item,i| {
                         if (item.kind != .count_star and !self.nonnull[i] and table.scan_nonnull[slot] & (@as(u64,1) << @intCast(item.column)) == 0) continue;
                         self.counts[i][bucket] += 1;
-                        if (item.kind == .sum_integer or item.kind == .sum_wide) self.totals[i][bucket] += table.scan_values[@as(usize,item.column)*table.rows.len+slot];
+                        if (item.kind == .sum_integer or item.kind == .sum_wide) self.totals[i][bucket] += S.scanValue(table,item.column,slot);
                     }
                 }
             };
@@ -2708,7 +5004,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const domain: DenseDomain = if (p.key_count == 0) .{ .column = 0, .base = 0, .span = 0 } else self.denseDomain(p, table, 4097) orelse return null;
                 var predicates: [config.predicates]CompactPredicate = undefined;
                 var predicate_count: usize = 0;
-                if (!compactPredicates(self.pool, p.where, table, &predicates, &predicate_count)) return null;
+                if (!compactPredicates(self.pool, p.where, table, &predicates, &predicate_count, self.session)) return null;
                 const size = domain.span + 1;
                 var present: [4097]bool = undefined;
                 var counts: [4][4097]i64 = undefined;
@@ -2738,15 +5034,11 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoints(count);
                     var mask=liveMask(table,start,count,dense);
                     visited+=@popCount(mask);
-                    for (predicates[0..predicate_count]) |predicate| mask &= switch(predicate.op) {
-                        .eq=>comparisonMask(.eq,table,start,count,predicate,&self.work.stream_stats),.ne=>comparisonMask(.ne,table,start,count,predicate,&self.work.stream_stats),
-                        .lt=>comparisonMask(.lt,table,start,count,predicate,&self.work.stream_stats),.le=>comparisonMask(.le,table,start,count,predicate,&self.work.stream_stats),
-                        .gt=>comparisonMask(.gt,table,start,count,predicate,&self.work.stream_stats),.ge=>comparisonMask(.ge,table,start,count,predicate,&self.work.stream_stats),
-                        else=>unreachable,
-                    };
+                    for (predicates[0..predicate_count]) |predicate| mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
                     if (fused and p.key_count!=0 and key_nonnull) {
-                        const keys=table.scan_values[@as(usize,domain.column)*table.rows.len+start..][0..count];
-                        const values=table.scan_values[@as(usize,transitions[sum_index].column)*table.rows.len+start..][0..count];
+                        var key_block:[64]i64=undefined;var value_block:[64]i64=undefined;
+                        const keys=S.scanColumn(table,domain.column).block(start,key_block[0..count]);
+                        const values=S.scanColumn(table,transitions[sum_index].column).block(start,value_block[0..count]);
                         const full:u64=if(count==64) ~@as(u64,0) else (@as(u64,1)<<@intCast(count))-1;
                         if(mask==full) countSumDense(keys,values,&counts[count_index],&totals[sum_index],domain.base)
                         else countSumMasked(keys,values,&counts[count_index],&totals[sum_index],domain.base,mask);
@@ -2833,6 +5125,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return true;
             }
             fn prefixCanReject(table:*const S.Table,predicate:CompactPredicate) bool {
+                if(predicate.list_count!=0) return true;
                 const bounds=table.integer_bounds[predicate.column];
                 if(!bounds.known) return true;
                 // Bounds include pending/aborted inserts too. Proving that
@@ -2933,7 +5226,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const node=&self.pool.nodes[id];
                 if(node.kind==.and_op) return self.collectCascade(node.a,first,table,cursor) and self.collectCascade(node.b,first,table,cursor);
                 var predicates:[2]CompactPredicate=undefined;var used:usize=0;
-                if(!compactPredicates(self.pool,id,table,&predicates,&used)) {
+                if(!compactPredicates(self.pool,id,table,&predicates,&used,self.session)) {
                     used=0;if(!self.datePredicates(id,table,&predicates,&used)) return false;
                 }
                 if(used>cursor.cascade.len-cursor.cascade_count) return false;
@@ -2959,7 +5252,7 @@ pub fn Exec(comptime config: types.Config) type {
                         var first=p.where;
                         while(self.pool.nodes[first].kind==.and_op) first=self.pool.nodes[first].a;
                         var predicate:[1]CompactPredicate=undefined;var used:usize=0;
-                        if(self.prefixJoinsSafe(p) and compactPredicates(self.pool,first,table,&predicate,&used) and used==1 and predicate[0].nonnull and prefixCanReject(table,predicate[0])) {
+                        if(self.prefixJoinsSafe(p) and compactPredicates(self.pool,first,table,&predicate,&used,self.session) and used==1 and predicate[0].nonnull and prefixCanReject(table,predicate[0])) {
                             cursor.prefix=predicate[0];
                             _=self.collectCascade(p.where,first,table,cursor);
                         }
@@ -2985,7 +5278,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const column=@ctz(columns);
                         const bit=@as(u64,1)<<@intCast(column);
                         if(nonnull&bit!=0) {
-                            const value=table.scan_values[@as(usize,column)*table.rows.len+slot];
+                            const value=S.scanValue(table,column,slot);
                             cursor.row[column]=if(table.columns[column].data_type==.date) .{.date=@intCast(value)} else .{.integer=value};
                         } else cursor.row[column]=.null_value;
                         columns&=columns-1;
@@ -3013,15 +5306,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const visible=@popCount(mask);
                             self.work.stream_stats.rows+=visible;
                             try self.session.checkpoints(visible);
-                            mask &= switch(predicate.op) {
-                                .eq=>comparisonMask(.eq,table,start,count,predicate,&self.work.stream_stats),
-                                .ne=>comparisonMask(.ne,table,start,count,predicate,&self.work.stream_stats),
-                                .lt=>comparisonMask(.lt,table,start,count,predicate,&self.work.stream_stats),
-                                .le=>comparisonMask(.le,table,start,count,predicate,&self.work.stream_stats),
-                                .gt=>comparisonMask(.gt,table,start,count,predicate,&self.work.stream_stats),
-                                .ge=>comparisonMask(.ge,table,start,count,predicate,&self.work.stream_stats),
-                                else=>unreachable,
-                            };
+                            mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
@@ -3052,12 +5337,19 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();
                         var key_value:V.Cell=undefined;
                         const key=try E.evalRef(ctx,source.probe,&key_value);
-                        if(key.*==.null_value) continue :scan;
+                        // A LEFT JOIN keeps the row, NULL-extended, when
+                        // its key is NULL, names no row or fails ON.
+                        const outer_join=source.join==.left;
+                        ctx.tuple[stage]=null;
+                        if(key.*==.null_value) {if(outer_join) continue;continue :scan;}
                         const dimension=&self.tables[source.table.?];
                         self.work.stream_stats.dimension_probes+=1;
-                        const visible=S.lookupVersionAt(dimension,key,self.snap) orelse continue :scan;
+                        const visible=S.lookupVersionAt(dimension,key,self.snap) orelse {if(outer_join) continue;continue :scan;};
                         ctx.tuple[stage]=S.borrowVersionRow(dimension,visible,&cursor.version_rows[stage]);
-                        if(source.on!=none and (try E.truth(ctx,source.on))!=true) continue :scan;
+                        if(source.on!=none and (try E.truth(ctx,source.on))!=true) {
+                            if(!outer_join) continue :scan;
+                            ctx.tuple[stage]=null;continue;
+                        }
                         if(stage+1<p.source_count and early and !try self.earlyKeep(ctx,p.where,stage,require_infallible)) continue :scan;
                     }
                     if(try keep(ctx,p.where,null)) return true;
@@ -3098,12 +5390,602 @@ pub fn Exec(comptime config: types.Config) type {
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op) return self.factorPredicates(node.a,table,out,used) and self.factorPredicates(node.b,table,out,used);
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
-                if(!compactPredicates(self.pool,id,table,&leaf,&count)) {
+                if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
                 }
                 if(count>out.len-used.*) return false;
                 @memcpy(out[used.*..][0..count],leaf[0..count]);used.*+=count;return true;
             }
+
+            /// Dense, NULL-free, unfiltered folds keyed by one integral column:
+            /// a row count and one i64 total per SUM channel for every key of
+            /// the admitted domain, processed column at a time in blocks.
+            /// Callers prove every subset sum fits i64.
+            const NarrowFold = struct {
+                key: S.ScanColumn,
+                low: i64,
+                span: usize,
+                sums: [config.columns]S.ScanColumn = undefined,
+                sum_count: usize = 0,
+                main: [*]i64,
+                shadow: [*]u8,
+                lane_bytes: usize,
+                bytes: [max_scan_lanes]usize = @splat(0),
+                const block_rows = 1024;
+                fn words(fold: *const NarrowFold) usize {
+                    return fold.span * (1 + fold.sum_count);
+                }
+                fn lane(fold: *const NarrowFold, index: usize) [*]i64 {
+                    return if (index == 0) fold.main else @ptrCast(@alignCast(fold.shadow + (index - 1) * fold.lane_bytes));
+                }
+                fn begin(fold: *NarrowFold, index: usize) void {
+                    @memset(fold.lane(index)[0..fold.words()], 0);
+                }
+                fn range(fold: *NarrowFold, index: usize, _: usize, start: usize, end: usize) bool {
+                    const state = fold.lane(index);
+                    const rows = state[0..fold.span];
+                    var buckets: [block_rows]u32 = undefined;
+                    var values: [block_rows]i64 = undefined;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count = @min(block_rows, end - block);
+                        // The admitted bounds prove every offset in [0, span).
+                        fold.key.indexes(block, fold.low, buckets[0..count]);
+                        fold.bytes[index] += @as(usize, count) * fold.key.width;
+                        for (buckets[0..count]) |bucket| rows[bucket] += 1;
+                        for (fold.sums[0..fold.sum_count], 0..) |column, channel| {
+                            const totals = state[(1 + channel) * fold.span ..][0..fold.span];
+                            for (buckets[0..count], column.block(block, values[0..count])) |bucket, value| totals[bucket] += value;
+                            fold.bytes[index] += @as(usize, count) * column.width;
+                        }
+                    }
+                    return true;
+                }
+            };
+
+            /// Runs a NarrowFold over every slot of `table` on lanes and leaves
+            /// the merged counts and totals in the returned lane-0 state.
+            fn narrowFold(self: *Query, table: *const S.Table, key_column: u16, low: i64, span: usize, sum_columns: []const u16) Error![]i64 {
+                var fold: NarrowFold = .{ .key = S.scanColumn(table, key_column), .low = low, .span = span,
+                    .main = undefined, .shadow = undefined, .lane_bytes = 0 };
+                for (sum_columns) |column| {
+                    fold.sums[fold.sum_count] = S.scanColumn(table, column);
+                    fold.sum_count += 1;
+                }
+                const bytes = fold.words() * @sizeOf(i64);
+                fold.lane_bytes = laneStride(bytes);
+                const main_at = try self.cells(fold.lane_bytes / @sizeOf(V.Cell));
+                fold.main = @ptrCast(@alignCast(&self.work.cells[main_at]));
+                fold.begin(0);
+                const helpers = self.laneHelpersFor(table.scan_high, fold.lane_bytes);
+                fold.shadow = try self.laneStates(helpers, fold.lane_bytes);
+                const lanes = try self.runLanes(NarrowFold, &fold, table.scan_high, helpers);
+                self.work.stream_stats.narrow_folds += 1;
+                for (fold.bytes[0..lanes]) |bytes_read| self.work.stream_stats.scan_bytes += bytes_read;
+                const merged = fold.main[0..fold.words()];
+                for (1..lanes) |index| for (merged, fold.lane(index)[0..fold.words()]) |*into, add| {
+                    into.* += add;
+                };
+                return merged;
+            }
+
+            const FactLaneStats = struct { rows: usize = 0, selected: usize = 0, sparse: usize = 0, rejected: usize = 0 };
+
+            /// refineFactorMask for scan lanes: counters go to lane statistics.
+            fn laneRefineMask(table: *const S.Table, start: usize, count: usize, selected_mask: u64,
+                predicate: CompactPredicate, lane_stats: *FactLaneStats) u64 {
+                if (@popCount(selected_mask) <= 4) {
+                    lane_stats.sparse += 1;
+                    return sparseComparisonMask(table, start, selected_mask, predicate);
+                }
+                var rejected: usize = 0;
+                const matched = selected_mask & predicateMask(table, start, count, predicate, &rejected);
+                lane_stats.rejected += rejected;
+                return matched;
+            }
+
+            /// The fact fold of factorGroup over a range of slots, into one
+            /// lane's (rows, channel count, i128 total) states per join key.
+            const FactorScan = struct {
+                table: *const S.Table,
+                predicates: []const CompactPredicate,
+                transitions: []const Transition,
+                columns: [config.columns]S.ScanColumn = undefined,
+                bits: [config.columns]u64 = undefined,
+                key: S.ScanColumn,
+                key_bit: u64,
+                key_nonnull: bool,
+                dense: bool,
+                low: u64,
+                stride: usize,
+                bytes: usize,
+                main: [*]u8,
+                shadow: [*]u8,
+                lane_bytes: usize,
+                stats: [max_scan_lanes]FactLaneStats = @splat(.{}),
+                fn lane(scan: *const FactorScan, index: usize) [*]u8 {
+                    return if (index == 0) scan.main else scan.shadow + (index - 1) * scan.lane_bytes;
+                }
+                fn begin(scan: *FactorScan, index: usize) void {
+                    @memset(scan.lane(index)[0..scan.bytes], 0);
+                }
+                fn range(scan: *FactorScan, index: usize, _: usize, start: usize, end: usize) bool {
+                    const states = scan.lane(index);
+                    const table = scan.table;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += 64) {
+                        const count = @min(@as(usize, 64), end - block);
+                        var mask = liveMask(table, block, count, scan.dense);
+                        lane_stats.rows += @popCount(mask);
+                        for (scan.predicates) |predicate| {
+                            if (mask == 0) break;
+                            mask = laneRefineMask(table, block, count, mask, predicate, &lane_stats);
+                        }
+                        while (mask != 0) {
+                            const slot = block + @ctz(mask);
+                            mask &= mask - 1;
+                            const flags = table.scan_nonnull[slot];
+                            if (!scan.key_nonnull and flags & scan.key_bit == 0) continue;
+                            const at = states + @as(usize, @intCast(@as(u64, @bitCast(scan.key.get(slot))) -% scan.low)) * scan.stride;
+                            factorRows(at).* += 1;
+                            lane_stats.selected += 1;
+                            for (scan.transitions, factorStates(at, scan.transitions.len), 0..) |transition, *state, channel| {
+                                if (transition.kind != .count_star and flags & scan.bits[channel] == 0) continue;
+                                state.count += 1;
+                                if (transition.kind == .sum_integer or transition.kind == .sum_wide) state.total += scan.columns[channel].get(slot);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            };
+
+            const RecordLaneStats = struct { rows: usize = 0, grouped: usize = 0, distinct: usize = 0, bytes: usize = 0 };
+
+            /// Shifts a lane's view of contiguous dimension records: lane 0
+            /// writes the records themselves, helper lane i a private copy of
+            /// the record region at `shadow_from + (i-1) * region_cells`.
+            /// The unsigned type of a narrow scan width (1, 2 or 4 bytes).
+            fn WidthType(comptime width: comptime_int) type {
+                return switch (width) {
+                    1 => u8,
+                    2 => u16,
+                    4 => u32,
+                    else => @compileError("narrow widths are 1, 2 or 4 bytes"),
+                };
+            }
+            fn recordDelta(region_from: usize, region_cells: usize, shadow_from: usize, index: usize) usize {
+                return if (index == 0) 0 else shadow_from + (index - 1) * region_cells - region_from;
+            }
+
+            /// The fact fold of dimensionDistinctGroup over a range of slots.
+            const DistinctScan = struct {
+                table: *const S.Table,
+                transitions: []const Transition,
+                columns: [config.columns]S.ScanColumn = undefined,
+                /// Nonnull bit to test per channel; 0 when always present.
+                bits: [config.columns]u64 = undefined,
+                distinct: [config.columns]bool = undefined,
+                domains: [config.columns]DistinctDomain = undefined,
+                /// The column's published hull lies inside the DISTINCT domain.
+                inside: [config.columns]bool = @splat(false),
+                key: S.ScanColumn,
+                key_bit: u64,
+                key_nonnull: bool,
+                dense: bool,
+                low: u64,
+                mapping: [*]const u32,
+                cells: [*]V.Cell,
+                state_offset: usize,
+                seen_offset: usize,
+                region_from: usize,
+                region_cells: usize,
+                shadow_from: usize,
+                /// No channel input can be NULL.
+                all_present: bool = false,
+                stats: [max_scan_lanes]RecordLaneStats = @splat(.{}),
+                /// Compact fold (dense, one DISTINCT channel inside its domain,
+                /// at most two SUMs): each lane adds into dense arrays indexed
+                /// by record ordinal -- rows, i128 totals, then the DISTINCT
+                /// bitmaps -- flushed into the records after the scan, like the
+                /// oracle loop. 0 cells per lane: off.
+                compact_cells: usize = 0,
+                compact_from: usize = 0,
+                compact_records: usize = 0,
+                compact_words: usize = 0,
+                compact_channel: usize = 0,
+                compact_sums: [2]usize = undefined,
+                compact_sum_count: usize = 0,
+                /// Join index -> record ordinal, or `absent`.
+                ordinals: [*]const u32 = undefined,
+                fn delta(scan: *const DistinctScan, index: usize) usize {
+                    return recordDelta(scan.region_from, scan.region_cells, scan.shadow_from, index);
+                }
+                fn compactBase(scan: *const DistinctScan, index: usize) [*]u8 {
+                    return @ptrCast(&scan.cells[scan.compact_from + index * scan.compact_cells]);
+                }
+                fn compactTotalsAt(records: usize) usize {
+                    return (records * @sizeOf(i64) + 15) / 16 * 16;
+                }
+                fn compactSeenAt(records: usize) usize {
+                    return compactTotalsAt(records) + 2 * records * @sizeOf(i128);
+                }
+                fn compactBytes(records: usize, words: usize) usize {
+                    return compactSeenAt(records) + records * words * @sizeOf(u64);
+                }
+                fn compactRange(scan: *DistinctScan, index: usize, start: usize, end: usize, comptime n: usize) bool {
+                    const block_rows = 1024;
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]i64 = @ptrCast(@alignCast(base));
+                    var totals: [n][*]i128 = undefined;
+                    inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                    const seen: [*]u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const ordinals = scan.ordinals;
+                    const domain = scan.domains[scan.compact_channel];
+                    const members = scan.columns[scan.compact_channel];
+                    var keys: [block_rows]u32 = undefined;
+                    var positions: [block_rows]u32 = undefined;
+                    var values: [n][block_rows]i64 = undefined;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count: usize = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
+                        members.indexes(block, domain.base, positions[0..count]);
+                        lane_stats.bytes += count * (@as(usize, scan.key.width) + members.width);
+                        var columns: [n][]const i64 = undefined;
+                        inline for (0..n) |k| {
+                            const column = scan.columns[scan.compact_sums[k]];
+                            columns[k] = column.block(block, values[k][0..count]);
+                            lane_stats.bytes += count * column.width;
+                        }
+                        var kept: usize = 0;
+                        for (keys[0..count], positions[0..count], 0..) |key, position, row_index| {
+                            const ordinal: usize = ordinals[key];
+                            if (ordinal == absent) continue;
+                            rows[ordinal] += 1;
+                            seen[ordinal * words + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            inline for (0..n) |k| totals[k][ordinal] += columns[k][row_index];
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        lane_stats.distinct += kept;
+                    }
+                    return true;
+                }
+                /// compactRange with the key and DISTINCT columns read in place
+                /// at their stored widths (no decoded index blocks).
+                fn compactTyped(scan: *DistinctScan, index: usize, start: usize, end: usize, comptime K: type, comptime M: type, comptime n: usize) bool {
+                    const block_rows = 1024;
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]i64 = @ptrCast(@alignCast(base));
+                    var totals: [n][*]i128 = undefined;
+                    inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                    const seen: [*]u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const ordinals = scan.ordinals;
+                    const domain = scan.domains[scan.compact_channel];
+                    const members = scan.columns[scan.compact_channel];
+                    const keys: [*]const K = @ptrCast(@alignCast(scan.key.bytes));
+                    const key_shift: u32 = @truncate(@as(u64, @bitCast(scan.key.base)) -% scan.low);
+                    const positions: [*]const M = @ptrCast(@alignCast(members.bytes));
+                    const member_shift: u32 = @truncate(@as(u64, @bitCast(members.base)) -% @as(u64, @bitCast(domain.base)));
+                    var values: [n][block_rows]i64 = undefined;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count: usize = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        lane_stats.bytes += count * (@sizeOf(K) + @sizeOf(M));
+                        var columns: [n][]const i64 = undefined;
+                        inline for (0..n) |k| {
+                            const column = scan.columns[scan.compact_sums[k]];
+                            columns[k] = column.block(block, values[k][0..count]);
+                            lane_stats.bytes += count * column.width;
+                        }
+                        var kept: usize = 0;
+                        for (keys[block..][0..count], positions[block..][0..count], 0..) |key, member, row_index| {
+                            const ordinal: usize = ordinals[@as(u32, key) +% key_shift];
+                            if (ordinal == absent) continue;
+                            const position: u32 = @as(u32, member) +% member_shift;
+                            rows[ordinal] += 1;
+                            seen[ordinal * words + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            inline for (0..n) |k| totals[k][ordinal] += columns[k][row_index];
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        lane_stats.distinct += kept;
+                    }
+                    return true;
+                }
+                /// Adds one lane's compact arrays into the records.
+                fn compactFlush(scan: *const DistinctScan, index: usize, record_cells: usize) void {
+                    const base = scan.compactBase(index);
+                    const records = scan.compact_records;
+                    const rows: [*]const i64 = @ptrCast(@alignCast(base));
+                    const seen: [*]const u64 = @ptrCast(@alignCast(base + compactSeenAt(records)));
+                    const words = scan.compact_words;
+                    const domain = scan.domains[scan.compact_channel];
+                    const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                    for (0..records) |ordinal| {
+                        const count = rows[ordinal];
+                        if (count == 0) continue;
+                        const record = scan.region_from + ordinal * record_cells;
+                        const state = cell_bytes + (record + scan.state_offset) * @sizeOf(V.Cell);
+                        factorRows(state).* += count;
+                        for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, k| {
+                            const lane_totals: [*]const i128 = @ptrCast(@alignCast(base + compactTotalsAt(records) + k * records * @sizeOf(i128)));
+                            const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + factor_header + channel * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total")));
+                            total.* += lane_totals[ordinal];
+                        }
+                        const into: [*]u64 = @ptrCast(@alignCast(cell_bytes + (record + scan.seen_offset) * @sizeOf(V.Cell)));
+                        for (into[domain.offset..][0..words], seen[ordinal * words ..][0..words]) |*word, add| word.* |= add;
+                    }
+                }
+                /// Every slot live and every input present: resolve records
+                /// for a block first, then fold one channel at a time.
+                fn denseMode(scan: *const DistinctScan) bool {
+                    return scan.dense and scan.key_nonnull and scan.all_present;
+                }
+                /// Every slot live and every input present: resolve record
+                /// states for a block first, then fold one channel at a time.
+                /// Non-DISTINCT counts equal the record's rows here and are
+                /// set once after the scan (denseCounts).
+                /// One DISTINCT channel whose hull lies inside its domain and at
+                /// most two SUM channels: one pass per block resolves each row's
+                /// record, counts it, sets its DISTINCT bit and adds its sums.
+                fn fusedRange(scan: *DistinctScan, index: usize, start: usize, end: usize, distinct_channel: usize, comptime n: usize, sums: [n]usize) bool {
+                    const block_rows = 1024;
+                    const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                    const state_shift = (scan.delta(index) + scan.state_offset) * @sizeOf(V.Cell);
+                    const seen_shift = (scan.seen_offset - scan.state_offset) * @sizeOf(V.Cell);
+                    const domain = scan.domains[distinct_channel];
+                    const members = scan.columns[distinct_channel];
+                    var keys: [block_rows]u32 = undefined;
+                    var positions: [block_rows]u32 = undefined;
+                    var values: [n][block_rows]i64 = undefined;
+                    var at: [n]usize = undefined;
+                    inline for (0..n) |k| at[k] = factor_header + sums[k] * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total");
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count: usize = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
+                        members.indexes(block, domain.base, positions[0..count]);
+                        lane_stats.bytes += count * (@as(usize, scan.key.width) + members.width);
+                        var columns: [n][]const i64 = undefined;
+                        inline for (0..n) |k| {
+                            columns[k] = scan.columns[sums[k]].block(block, values[k][0..count]);
+                            lane_stats.bytes += count * scan.columns[sums[k]].width;
+                        }
+                        var kept: usize = 0;
+                        for (keys[0..count], positions[0..count], 0..) |key, position, row_index| {
+                            const record = scan.mapping[key];
+                            if (record == absent) continue;
+                            const state = cell_bytes + @as(usize, record) * @sizeOf(V.Cell) + state_shift;
+                            factorRows(state).* += 1;
+                            const seen: [*]u64 = @ptrCast(@alignCast(state + seen_shift));
+                            seen[domain.offset + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            inline for (0..n) |k| {
+                                const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + at[k]));
+                                total.* += columns[k][row_index];
+                            }
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        lane_stats.distinct += kept;
+                    }
+                    return true;
+                }
+                fn denseRange(scan: *DistinctScan, index: usize, start: usize, end: usize) bool {
+                    {
+                        var distinct_channel: ?usize = null;
+                        var sums: [2]usize = undefined;
+                        var sum_count: usize = 0;
+                        var fusable = true;
+                        for (scan.transitions, 0..) |item, channel| {
+                            if (scan.distinct[channel]) {
+                                if (distinct_channel != null or !scan.inside[channel]) fusable = false;
+                                distinct_channel = channel;
+                            } else if (item.kind == .sum_integer or item.kind == .sum_wide) {
+                                if (sum_count == 2) fusable = false else {
+                                    sums[sum_count] = channel;
+                                    sum_count += 1;
+                                }
+                            }
+                        }
+                        if (fusable) if (distinct_channel) |channel| switch (sum_count) {
+                            0 => return scan.fusedRange(index, start, end, channel, 0, .{}),
+                            1 => return scan.fusedRange(index, start, end, channel, 1, .{sums[0]}),
+                            else => return scan.fusedRange(index, start, end, channel, 2, .{ sums[0], sums[1] }),
+                        };
+                    }
+                    const block_rows = 1024;
+                    const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                    const state_shift = (scan.delta(index) + scan.state_offset) * @sizeOf(V.Cell);
+                    const seen_shift = (scan.seen_offset - scan.state_offset) * @sizeOf(V.Cell);
+                    var states: [block_rows][*]u8 = undefined;
+                    var offsets: [block_rows]u16 = undefined;
+                    var keys: [block_rows]u32 = undefined;
+                    var values: [block_rows]i64 = undefined;
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += block_rows) {
+                        const count = @min(block_rows, end - block);
+                        lane_stats.rows += count;
+                        var kept: usize = 0;
+                        scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
+                        lane_stats.bytes += @as(usize, count) * scan.key.width;
+                        for (keys[0..count], 0..) |key, offset| {
+                            const record = scan.mapping[key];
+                            if (record == absent) continue;
+                            states[kept] = cell_bytes + @as(usize, record) * @sizeOf(V.Cell) + state_shift;
+                            offsets[kept] = @intCast(offset);
+                            kept += 1;
+                        }
+                        lane_stats.grouped += kept;
+                        for (states[0..kept]) |state| factorRows(state).* += 1;
+                        if (kept == count) {
+                            // Every key mapped: row i is state i, no offsets.
+                            if (!scan.fullBlock(states[0..count], block, &lane_stats, &values, &keys)) return false;
+                            continue;
+                        }
+                        for (scan.transitions, 0..) |item, channel| {
+                            if (scan.distinct[channel] or item.kind == .sum_integer or item.kind == .sum_wide) {} else continue;
+                            const column = scan.columns[channel].block(block, values[0..count]);
+                            lane_stats.bytes += @as(usize, count) * scan.columns[channel].width;
+                            if (scan.distinct[channel]) {
+                                lane_stats.distinct += kept;
+                                const domain = scan.domains[channel];
+                                const low: u64 = @bitCast(domain.base);
+                                for (states[0..kept], offsets[0..kept]) |state, offset| {
+                                    // Unsigned offsets reject values on both sides of the domain.
+                                    const position = @as(u64, @bitCast(column[offset])) -% low;
+                                    if (position >= domain.span) return false;
+                                    const seen: [*]u64 = @ptrCast(@alignCast(state + seen_shift));
+                                    seen[domain.offset + @as(usize, @intCast(position / 64))] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                                }
+                                continue;
+                            }
+                            if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                            const at = factor_header + channel * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total");
+                            for (states[0..kept], offsets[0..kept]) |state, offset| {
+                                const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + at));
+                                total.* += column[offset];
+                            }
+                        }
+                    }
+                    return true;
+                }
+                /// A dense block whose every key has a record: the channels read
+                /// row i into state i. DISTINCT positions come straight from the
+                /// stored offsets when the column's hull lies inside its domain
+                /// (checked once per scan), else per row as before.
+                fn fullBlock(scan: *DistinctScan, states: []const [*]u8, block: usize, lane_stats: *RecordLaneStats,
+                    values: *[1024]i64, positions: *[1024]u32) bool {
+                    const count = states.len;
+                    const seen_shift = (scan.seen_offset - scan.state_offset) * @sizeOf(V.Cell);
+                    for (scan.transitions, 0..) |item, channel| {
+                        const column = scan.columns[channel];
+                        if (scan.distinct[channel]) {
+                            lane_stats.bytes += count * column.width;
+                            lane_stats.distinct += count;
+                            const domain = scan.domains[channel];
+                            if (scan.inside[channel]) {
+                                column.indexes(block, domain.base, positions[0..count]);
+                                for (states, positions[0..count]) |state, position| {
+                                    const seen: [*]u64 = @ptrCast(@alignCast(state + seen_shift));
+                                    seen[domain.offset + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                                }
+                                continue;
+                            }
+                            const low: u64 = @bitCast(domain.base);
+                            for (states, column.block(block, values[0..count])) |state, value| {
+                                const position = @as(u64, @bitCast(value)) -% low;
+                                if (position >= domain.span) return false;
+                                const seen: [*]u64 = @ptrCast(@alignCast(state + seen_shift));
+                                seen[domain.offset + @as(usize, @intCast(position / 64))] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                            }
+                            continue;
+                        }
+                        if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                        lane_stats.bytes += count * column.width;
+                        const at = factor_header + channel * @sizeOf(FactorAggregate) + @offsetOf(FactorAggregate, "total");
+                        for (states, column.block(block, values[0..count])) |state, value| {
+                            const total: *align(@alignOf(FactorAggregate)) i128 = @ptrCast(@alignCast(state + at));
+                            total.* += value;
+                        }
+                    }
+                    return true;
+                }
+                /// After a dense scan every non-DISTINCT channel counted every row.
+                fn denseCounts(scan: *const DistinctScan, records: []const u32) void {
+                    for (records) |record| {
+                        const bytes: [*]u8 = @ptrCast(&scan.cells[@as(usize, record) + scan.state_offset]);
+                        const rows = factorRows(bytes).*;
+                        for (factorStates(bytes, scan.transitions.len), 0..) |*state, channel| {
+                            if (!scan.distinct[channel]) state.count = rows;
+                        }
+                    }
+                }
+                fn begin(scan: *DistinctScan, index: usize) void {
+                    if (scan.compact_cells != 0) {
+                        @memset(scan.compactBase(index)[0 .. scan.compact_cells * @sizeOf(V.Cell)], 0);
+                        return;
+                    }
+                    const bytes: [*]u8 = @ptrCast(&scan.cells[scan.region_from + scan.delta(index)]);
+                    @memset(bytes[0 .. scan.region_cells * @sizeOf(V.Cell)], 0);
+                }
+                fn range(scan: *DistinctScan, index: usize, _: usize, start: usize, end: usize) bool {
+                    if (scan.compact_cells != 0) {
+                        switch (scan.key.width) {
+                            inline 1, 2, 4 => |key_width| switch (scan.columns[scan.compact_channel].width) {
+                                inline 1, 2, 4 => |member_width| switch (scan.compact_sum_count) {
+                                    inline 0, 1, 2 => |n| return scan.compactTyped(index, start, end, WidthType(key_width), WidthType(member_width), n),
+                                    else => {},
+                                },
+                                else => {},
+                            },
+                            else => {},
+                        }
+                    }
+                    if (scan.compact_cells != 0) return switch (scan.compact_sum_count) {
+                        0 => scan.compactRange(index, start, end, 0),
+                        1 => scan.compactRange(index, start, end, 1),
+                        else => scan.compactRange(index, start, end, 2),
+                    };
+                    if (scan.denseMode()) return scan.denseRange(index, start, end);
+                    const table = scan.table;
+                    const shift = scan.delta(index);
+                    var lane_stats = scan.stats[index];
+                    defer scan.stats[index] = lane_stats;
+                    var block = start;
+                    while (block < end) : (block += 64) {
+                        const count = @min(@as(usize, 64), end - block);
+                        var selected = liveMask(table, block, count, scan.dense);
+                        lane_stats.rows += @popCount(selected);
+                        while (selected != 0) {
+                            const slot = block + @ctz(selected);
+                            selected &= selected - 1;
+                            const flags = table.scan_nonnull[slot];
+                            if (!scan.key_nonnull and flags & scan.key_bit == 0) continue;
+                            const record = scan.mapping[@intCast(@as(u64, @bitCast(scan.key.get(slot))) -% scan.low)];
+                            if (record == absent) continue;
+                            const base = @as(usize, record) + shift;
+                            const bytes: [*]u8 = @ptrCast(&scan.cells[base + scan.state_offset]);
+                            factorRows(bytes).* += 1;
+                            lane_stats.grouped += 1;
+                            const seen: [*]align(@alignOf(V.Cell)) u64 = @ptrCast(&scan.cells[base + scan.seen_offset]);
+                            for (scan.transitions, factorStates(bytes, scan.transitions.len), 0..) |item, *channel, channel_index| {
+                                if (flags & scan.bits[channel_index] != scan.bits[channel_index]) continue;
+                                if (scan.distinct[channel_index]) {
+                                    lane_stats.distinct += 1;
+                                    const domain = scan.domains[channel_index];
+                                    const value = @as(i128, scan.columns[channel_index].get(slot)) - domain.base;
+                                    if (value < 0 or value >= domain.span) return false;
+                                    const position: usize = @intCast(value);
+                                    seen[domain.offset + position / 64] |= @as(u64, 1) << @as(u6, @intCast(position % 64));
+                                    continue;
+                                }
+                                channel.count += 1;
+                                if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += scan.columns[channel_index].get(slot);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            };
 
             /// Distribute direct fact aggregates over non-throwing unique-key
             /// inner joins. All admission/proof failures retain ordinary SQL.
@@ -3151,25 +6033,74 @@ pub fn Exec(comptime config: types.Config) type {
                 const tickets=try self.refs(span);var groups:usize=0;
                 const key_nonnull=table.summary.columns[join_key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
-                var start:usize=0;
-                while(start<table.scan_high):(start+=64) {
-                    const count=@min(@as(usize,64),table.scan_high-start);try self.session.checkpoints(count);
-                    var mask=liveMask(table,start,count,dense);self.work.stream_stats.rows+=@popCount(mask);
-                    for(predicates[0..predicate_count]) |predicate| {
-                        if(mask==0) break;
-                        mask = self.refineFactorMask(table, start, count, mask, predicate);
+                // Dense NULL-free facts without predicates fold column at a time
+                // into narrow per-key totals before taking the channel layout.
+                var narrow = predicate_count == 0 and dense and key_nonnull;
+                var sum_columns: [config.columns]u16 = undefined;
+                var sum_count: usize = 0;
+                if (narrow) for (transitions[0..p.agg_count]) |transition| {
+                    if (transition.kind == .count_star) continue;
+                    if (table.summary.columns[transition.column].nonnull != table.summary.rows) {
+                        narrow = false;
+                        break;
                     }
-                    while(mask!=0) {
-                        const i=@ctz(mask);mask&=mask-1;const slot=start+i;const flags=table.scan_nonnull[slot];
-                        if(!key_nonnull and flags&(@as(u64,1)<<@intCast(join_key.column))==0) continue;
-                        const key=table.scan_values[@as(usize,join_key.column)*table.rows.len+slot];
-                        const at=partial+@as(usize,@intCast(@as(i128,key)-bounds.low))*stride;
-                        factorRows(at).*+=1;self.work.stream_stats.factor_selected_rows+=1;
-                        for(transitions[0..p.agg_count],factorStates(at,p.agg_count)) |transition,*state| {
-                            if(transition.kind==.count_star) {state.count+=1;continue;}
-                            if(flags&(@as(u64,1)<<@intCast(transition.column))==0) continue;
-                            state.count+=1;
-                            if(transition.kind==.sum_integer or transition.kind==.sum_wide) state.total+=table.scan_values[@as(usize,transition.column)*table.rows.len+slot];
+                    if (transition.kind == .count) continue;
+                    if (!sumPrefixesFitI64(table, transition.column)) {
+                        narrow = false;
+                        break;
+                    }
+                    sum_columns[sum_count] = transition.column;
+                    sum_count += 1;
+                };
+                // The narrow totals must leave the admitted group scratch intact.
+                if (narrow and (span * (1 + sum_count) * @sizeOf(i64) / @sizeOf(V.Cell) + 2) * 2 > self.work.cell_high - self.work.cell_low) narrow = false;
+                if (narrow) {
+                    const totals = try self.narrowFold(table, join_key.column, bounds.low, span, sum_columns[0..sum_count]);
+                    for (0..span) |key_index| {
+                        const rows = totals[key_index];
+                        if (rows == 0) continue;
+                        const at = partial + key_index * stride;
+                        factorRows(at).* = rows;
+                        var channel: usize = 0;
+                        for (transitions[0..p.agg_count], factorStates(at, p.agg_count)) |transition, *state| {
+                            state.count = rows;
+                            if (transition.kind == .sum_integer or transition.kind == .sum_wide) {
+                                state.total = totals[(1 + channel) * span + key_index];
+                                channel += 1;
+                            }
+                        }
+                    }
+                    self.work.stream_stats.rows += table.scan_high;
+                    self.work.stream_stats.factor_selected_rows += table.scan_high;
+                } else {
+                    var factor_scan: FactorScan = .{ .table = table, .predicates = predicates[0..predicate_count], .transitions = transitions[0..p.agg_count],
+                        .key = S.scanColumn(table, join_key.column), .key_bit = @as(u64, 1) << @intCast(join_key.column),
+                        .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(bounds.low), .stride = stride, .bytes = bytes, .main = partial,
+                        .shadow = undefined, .lane_bytes = laneStride(bytes) };
+                    for (transitions[0..p.agg_count], 0..) |transition, index| {
+                        factor_scan.columns[index] = S.scanColumn(table, transition.column);
+                        factor_scan.bits[index] = if (transition.kind == .count_star) 0 else @as(u64, 1) << @intCast(transition.column);
+                    }
+                    const helpers = self.laneHelpersFor(table.scan_high, factor_scan.lane_bytes);
+                    factor_scan.shadow = try self.laneStates(helpers, factor_scan.lane_bytes);
+                    const lanes = try self.runLanes(FactorScan, &factor_scan, table.scan_high, helpers);
+                    for (0..lanes) |index| {
+                        const lane_stats = factor_scan.stats[index];
+                        self.work.stream_stats.rows += lane_stats.rows;
+                        self.work.stream_stats.factor_selected_rows += lane_stats.selected;
+                        self.work.stream_stats.factor_sparse_predicates += lane_stats.sparse;
+                        self.work.stream_stats.presence_rejected_blocks += lane_stats.rejected;
+                        if (index == 0) continue;
+                        const add = factor_scan.lane(index);
+                        for (0..span) |key_index| {
+                            const from = add + key_index * stride;
+                            if (factorRows(from).* == 0) continue;
+                            const into = partial + key_index * stride;
+                            factorRows(into).* += factorRows(from).*;
+                            for (factorStates(into, p.agg_count), factorStates(from, p.agg_count)) |*state, value| {
+                                state.count += value.count;
+                                state.total += value.total;
+                            }
                         }
                     }
                 }
@@ -3234,7 +6165,13 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             const NestedInput=enum {none,key,rows,total};
-            const NestedPredicate=struct {input:NestedInput,op:ast.Op,value:i64};
+            /// `list_count != 0`: input IN (items) with op .eq, NOT IN with .ne.
+            const NestedPredicate=struct {input:NestedInput,op:ast.Op,value:i64,list_head:u16=0,list_count:u8=0,pool:?*const Ast.Pool=null};
+            fn nestedPasses(predicate:NestedPredicate,input:i128) bool {
+                if(predicate.list_count!=0) return listHas(predicate.pool.?,predicate.list_head,predicate.list_count,input)==(predicate.op==.eq);
+                return switch(predicate.op){.eq=>input==predicate.value,.ne=>input!=predicate.value,.lt=>input<predicate.value,
+                    .le=>input<=predicate.value,.gt=>input>predicate.value,.ge=>input>=predicate.value,else=>unreachable};
+            }
             const NestedAggregate=struct {total:i128 align(@alignOf(V.Cell))=0,extreme:i128 align(@alignOf(V.Cell))=0,count:i64=0};
             fn nestedStates(bytes:[*]u8,count:usize) []NestedAggregate {
                 const pointer:[*]NestedAggregate=@ptrCast(@alignCast(bytes+factor_header));return pointer[0..count];
@@ -3254,7 +6191,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for(0..config.expr_depth) |_| {
                     const node=self.pool.nodes[id];
                     if(node.kind==.cast and node.ty==.numeric and node.typmod<0) {id=node.a;continue;}
-                    return if(node.kind==.int_literal) node.integer else null;
+                    return integerOperand(&node,self.session);
                 }
                 return null;
             }
@@ -3262,7 +6199,20 @@ pub fn Exec(comptime config: types.Config) type {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op) return self.nestedPredicates(node.a,outputs,out,used) and self.nestedPredicates(node.b,outputs,out,used);
-                if(node.kind!=.binary or used.*==out.len) return false;
+                if(used.*==out.len) return false;
+                if(node.kind==.in_list) {
+                    const input=self.nestedInput(node.a,outputs);if(input==.none) return false;
+                    var count:usize=0;var item=node.b;
+                    while(item!=none):(item=self.pool.nodes[item].next) {
+                        if(self.pool.nodes[item].kind!=.int_literal) return false;
+                        count+=1;if(count>max_list_items) return false;
+                    }
+                    if(count==0) return false;
+                    out[used.*]=.{.input=input,.op=if(node.negated) .ne else .eq,.value=self.pool.nodes[node.b].integer,
+                        .list_head=node.b,.list_count=@intCast(count),.pool=self.pool};
+                    used.*+=1;return true;
+                }
+                if(node.kind!=.binary) return false;
                 var op=node.op;switch(op){.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return false}
                 var input=self.nestedInput(node.a,outputs);var literal=self.nestedLiteral(node.b);
                 if(input==.none or literal==null) {
@@ -3274,6 +6224,302 @@ pub fn Exec(comptime config: types.Config) type {
             }
             fn nestedValue(input:NestedInput,key:i64,bucket:*const NarrowBucket) i128 {
                 return switch(input){.key=>key,.rows=>bucket.rows,.total=>bucket.total,.none=>unreachable};
+            }
+
+            /// The consumer side of nestedFactorGroup from the dimension's
+            /// committed projection: one sequential pass over the dimension's
+            /// slots meets every producer key it holds (a primary key matches at
+            /// most one slot), with its group keys from narrow or dictionary
+            /// columns. No probe or version row per key. Null when the ON
+            /// clause or a group key needs version rows.
+            fn projectedNestedGroups(self: *Query, p: *const B.Plan, partial: []const NarrowBucket, low: i64, predicates: []const NestedPredicate,
+                dimension: *const S.Table, inputs: []const NestedInput, state_cells: usize, stride: usize,
+                buckets: u32, slots: usize, tickets: u32) Error!?usize {
+                if (comptime !S.compact_enabled) return null;
+                if (p.key_count == 0 or p.key_count > 4 or p.source_count != 2) return null;
+                const pk = dimension.primary_column orelse return null;
+                if (!self.currentProjection(dimension) or !keyColumn(dimension, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
+                var key_columns: [4]u16 = undefined;
+                var codes: [4]?S.TextCodes = @splat(null);
+                for (p.keys[0..p.key_count], 0..) |id, index| {
+                    const key = self.pool.nodes[id];
+                    if (key.kind != .column or key.level != 0 or key.relation != 1 or key.column >= dimension.column_count) return null;
+                    switch (dimension.columns[key.column].data_type) {
+                        .integer, .integer32, .smallint, .oid, .date => {},
+                        .text, .varchar => codes[index] = S.textCodes(dimension, key.column) orelse return null,
+                        else => return null,
+                    }
+                    key_columns[index] = key.column;
+                }
+                // One group key from a dictionary: a group per code, no hashing per key.
+                var code_groups: u32 = 0;
+                if (p.key_count == 1) if (codes[0]) |view| {
+                    code_groups = try self.refs(@max(view.count, 1));
+                    @memset(self.work.refs[code_groups..][0..@max(view.count, 1)], absent);
+                };
+                const key_values = S.scanColumn(dimension, pk);
+                const dense = dimension.summary.rows == @as(i64, @intCast(dimension.scan_high));
+                var groups: usize = 0;
+                var key_cells: [4]V.Cell = undefined;
+                var block: usize = 0;
+                while (block < dimension.scan_high) : (block += 64) {
+                    const count = @min(@as(usize, 64), dimension.scan_high - block);
+                    try self.session.checkpoints(count);
+                    var live = liveMask(dimension, block, count, dense);
+                    slots_loop: while (live != 0) {
+                        const slot = block + @ctz(live);
+                        live &= live - 1;
+                        const key_value = key_values.get(slot);
+                        const offset = @as(i128, key_value) - low;
+                        if (offset < 0 or offset >= partial.len) continue;
+                        const value = &partial[@intCast(offset)];
+                        if (value.rows == 0) continue;
+                        self.work.stream_stats.nested_factor_keys += 1;
+                        for (predicates) |predicate| {
+                            if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :slots_loop;
+                        }
+                        var group_at: u32 = absent;
+                        const cached = code_groups != 0 and dimension.scan_nonnull[slot] & (@as(u64, 1) << @intCast(key_columns[0])) != 0;
+                        if (cached) group_at = self.work.refs[code_groups + codes[0].?.codes[slot]];
+                        if (group_at == absent) {
+                            for (key_columns[0..p.key_count], 0..) |column, index| {
+                                key_cells[index] = if (dimension.scan_nonnull[slot] & (@as(u64, 1) << @intCast(column)) == 0) .null_value
+                                    else if (codes[index]) |view| .{ .text = V.Text.fromValueBytes(view.text(view.codes[slot])) }
+                                    else slotCell(dimension, column, slot);
+                            }
+                            var hash: usize = 2166136261;
+                            for (key_cells[0..p.key_count]) |*cell| hash = (hash ^ (if (cell.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(cell))) *% 16777619;
+                            var bucket = hash & (slots - 1);
+                            while (true) : (bucket = (bucket + 1) & (slots - 1)) {
+                                try self.session.checkpoint();
+                                self.work.stream_stats.probes += 1;
+                                const found = self.work.refs[buckets + bucket];
+                                if (found == absent) {
+                                    group_at = try self.cells(p.key_count + p.agg_count + state_cells);
+                                    for (key_cells[0..p.key_count], 0..) |cell, column| self.work.cells[group_at + column] = cell;
+                                    const bytes: [*]u8 = @ptrCast(&self.work.cells[group_at + p.key_count + p.agg_count]);
+                                    @memset(bytes[0..stride], 0);
+                                    self.work.refs[buckets + bucket] = group_at;
+                                    self.work.refs[tickets + groups] = group_at;
+                                    groups += 1;
+                                    break;
+                                }
+                                var equal = true;
+                                for (key_cells[0..p.key_count], 0..) |*cell, column| if (V.compare(cell, &self.work.cells[found + column]) != 0) {
+                                    equal = false;
+                                    break;
+                                };
+                                if (equal) {
+                                    group_at = found;
+                                    break;
+                                }
+                            }
+                            if (cached) self.work.refs[code_groups + codes[0].?.codes[slot]] = group_at;
+                        }
+                        const bytes: [*]u8 = @ptrCast(&self.work.cells[group_at + p.key_count + p.agg_count]);
+                        factorRows(bytes).* += 1;
+                        for (p.aggs[0..p.agg_count], inputs, nestedStates(bytes, p.agg_count)) |agg, input, *state| {
+                            if (agg.kind == .count_star or agg.kind == .count) {
+                                state.count += 1;
+                                continue;
+                            }
+                            const scalar = nestedValue(input, key_value, value);
+                            if (agg.kind == .min or agg.kind == .max) state.extreme = if (state.count == 0) scalar else if (agg.kind == .min) @min(state.extreme, scalar) else @max(state.extreme, scalar)
+                            else state.total += scalar;
+                            state.count += 1;
+                        }
+                    }
+                }
+                self.work.stream_stats.projected_maps += 1;
+                return groups;
+            }
+
+            /// The consumer side of nestedFactorGroup on lanes: each producer
+            /// key's predicates, unique-key probe, ON test and group key tuple,
+            /// interned in lane-private dictionaries. `assign` receives
+            /// (lane << 16 | lane group) per kept key.
+            const NestedMapLanes = struct {
+                dimension: *const S.Table,
+                pool: *const Ast.Pool,
+                snap: storage.Snapshot,
+                context: E.Context,
+                on: u16,
+                group_keys: []const u16,
+                probe_column: u16,
+                low: i64,
+                partial: [*]const NarrowBucket,
+                predicates: []const NestedPredicate,
+                assign: [*]u32,
+                dictionaries: [*]u8,
+                dictionary_bytes: usize,
+                labels: [*]V.Cell,
+                prefetch: [config.columns + 1]u16 = undefined,
+                prefetch_count: usize = 0,
+                kept: [max_scan_lanes]usize = @splat(0),
+                probes: [max_scan_lanes]usize = @splat(0),
+                fn dictionary(scan: *const NestedMapLanes, index: usize) *LaneDictionary {
+                    return @ptrCast(@alignCast(scan.dictionaries + index * scan.dictionary_bytes));
+                }
+                fn laneLabels(scan: *const NestedMapLanes, index: usize) [*]V.Cell {
+                    return scan.labels + index * lane_labels * scan.group_keys.len;
+                }
+                fn begin(scan: *NestedMapLanes, index: usize) void {
+                    const lane = scan.dictionary(index);
+                    @memset(&lane.slots, 0);
+                    lane.count = 0;
+                }
+                fn range(scan: *NestedMapLanes, index: usize, _: usize, start: usize, end: usize) bool {
+                    const lane = scan.dictionary(index);
+                    const labels = scan.laneLabels(index);
+                    const width = scan.group_keys.len;
+                    var ctx = scan.context;
+                    var producer_cells: [config.columns]V.Cell = undefined;
+                    var dimension_row: S.VersionRowScratch = undefined;
+                    var key_cells: [config.columns]*const V.Cell = undefined;
+                    keys: for (start..end) |key_index| {
+                        scan.assign[key_index] = absent;
+                        if (key_index + prefetch_keys < end and scan.partial[key_index + prefetch_keys].rows != 0)
+                            S.prefetchKey(scan.dimension, @intCast(@as(i128, scan.low) + key_index + prefetch_keys), scan.prefetch[0..scan.prefetch_count]);
+                        const value = &scan.partial[key_index];
+                        if (value.rows == 0) continue;
+                        scan.kept[index] += 1;
+                        const key_value: i64 = @intCast(@as(i128, scan.low) + key_index);
+                        for (scan.predicates) |predicate| {
+                            if (!nestedPasses(predicate, nestedValue(predicate.input, key_value, value))) continue :keys;
+                        }
+                        producer_cells[scan.probe_column] = .{ .integer = key_value };
+                        ctx.row = null;
+                        ctx.tuple[0] = &producer_cells;
+                        scan.probes[index] += 1;
+                        const visible = S.lookupVersionAt(scan.dimension, &producer_cells[scan.probe_column], scan.snap) orelse continue;
+                        ctx.tuple[1] = S.borrowVersionRow(scan.dimension, visible, &dimension_row);
+                        switch (laneTruth(&ctx, scan.pool, scan.on)) {
+                            .yes => {},
+                            .no, .unknown => continue,
+                            .unsupported => return false,
+                        }
+                        var lane_hash: usize = 2166136261;
+                        for (scan.group_keys, 0..) |id, column| {
+                            key_cells[column] = E.columnRef(&ctx, &scan.pool.nodes[id]);
+                            lane_hash = (lane_hash ^ laneHash(key_cells[column])) *% 16777619;
+                        }
+                        var slot = lane_hash & (lane_label_slots - 1);
+                        const local: u32 = probe: while (true) : (slot = (slot + 1) & (lane_label_slots - 1)) {
+                            const entry = lane.slots[slot];
+                            if (entry == 0) {
+                                if (lane.count == lane_labels) return false;
+                                const created: u32 = @intCast(lane.count);
+                                var hash: usize = 2166136261;
+                                for (key_cells[0..width], 0..) |cell, column| {
+                                    labels[created * width + column] = cell.*;
+                                    hash = (hash ^ globalHash(cell)) *% 16777619;
+                                }
+                                lane.hashes[created] = hash;
+                                lane.slots[slot] = created + 1;
+                                lane.count += 1;
+                                break :probe created;
+                            }
+                            for (key_cells[0..width], 0..) |cell, column| {
+                                if (!laneSame(cell, &labels[(entry - 1) * width + column])) continue :probe;
+                            }
+                            break :probe entry - 1;
+                        };
+                        scan.assign[key_index] = @as(u32, @intCast(index)) << 16 | local;
+                    }
+                    return true;
+                }
+            };
+
+            fn laneNestedGroups(self: *Query, p: *const B.Plan, partial: []const NarrowBucket, low: i64, predicates: []const NestedPredicate,
+                probe_column: u16, dimension: *const S.Table, inputs: []const NestedInput, state_cells: usize, stride: usize,
+                buckets: u32, slots: usize, tickets: u32) Error!?usize {
+                if (p.key_count > 4) return null;
+                const span = partial.len;
+                // A key resolves a unique-key probe: several scan rows of work.
+                const helpers = self.laneHelpers(span *| 8);
+                if (span < lane_map_min_keys or span > 0xffffffff) return null;
+                const lanes_wanted = helpers + 1;
+                const dictionary_bytes = laneStride(@sizeOf(LaneDictionary));
+                const lane_cells = lanes_wanted * (dictionary_bytes / @sizeOf(V.Cell) + lane_labels * p.key_count);
+                if (lane_cells > (self.work.cell_high - self.work.cell_low) / 2 or span > (self.work.ref_high - self.work.ref_low) / 2) return null;
+                const at = self.mark();
+                const assign = try self.refs(span);
+                const dictionary_cells = try self.cells(lanes_wanted * dictionary_bytes / @sizeOf(V.Cell));
+                const label_cells = try self.cells(lanes_wanted * lane_labels * p.key_count);
+                var scan: NestedMapLanes = .{ .dimension = dimension, .pool = self.pool, .snap = self.snap, .context = self.context(null),
+                    .on = p.sources[1].on, .group_keys = p.keys[0..p.key_count], .probe_column = probe_column, .low = low,
+                    .partial = partial.ptr, .predicates = predicates, .assign = self.work.refs[assign..].ptr,
+                    .dictionaries = @ptrCast(&self.work.cells[dictionary_cells]), .dictionary_bytes = dictionary_bytes,
+                    .labels = self.work.cells[label_cells..].ptr };
+                if (dimension.primary_column) |column| {
+                    scan.prefetch[0] = @intCast(column);
+                    scan.prefetch_count = 1;
+                }
+                for (p.keys[0..p.key_count]) |id| {
+                    const key = self.pool.nodes[id];
+                    if (key.relation != 1 or key.level != 0) continue;
+                    scan.prefetch[scan.prefetch_count] = key.column;
+                    scan.prefetch_count += 1;
+                }
+                scan.begin(0);
+                const lanes = self.runLanesChunked(NestedMapLanes, &scan, span, helpers, 2048) catch |err| {
+                    if (err != error.WorkspaceCapacity) return err;
+                    self.release(at);
+                    return null;
+                };
+                var groups: usize = 0;
+                var kept: usize = 0;
+                for (0..lanes) |index| {
+                    kept += scan.kept[index];
+                    self.work.stream_stats.dimension_probes += scan.probes[index];
+                    const lane = scan.dictionary(index);
+                    const labels = scan.laneLabels(index);
+                    for (0..lane.count) |local| {
+                        const key_cells = labels[local * p.key_count ..][0..p.key_count];
+                        var bucket = lane.hashes[local] & (slots - 1);
+                        const group_at: u32 = probe: while (true) : (bucket = (bucket + 1) & (slots - 1)) {
+                            try self.session.checkpoint();
+                            self.work.stream_stats.probes += 1;
+                            const found = self.work.refs[buckets + bucket];
+                            if (found == absent) {
+                                const created = try self.cells(p.key_count + p.agg_count + state_cells);
+                                for (key_cells, 0..) |cell, column| self.work.cells[created + column] = cell;
+                                const bytes: [*]u8 = @ptrCast(&self.work.cells[created + p.key_count + p.agg_count]);
+                                @memset(bytes[0..stride], 0);
+                                self.work.refs[buckets + bucket] = created;
+                                self.work.refs[tickets + groups] = created;
+                                groups += 1;
+                                break :probe created;
+                            }
+                            for (key_cells, 0..) |*cell, column| {
+                                if (V.compare(cell, &self.work.cells[found + column]) != 0) continue :probe;
+                            }
+                            break :probe found;
+                        };
+                        lane.slots[local] = group_at;
+                    }
+                }
+                try self.session.checkpoints(kept);
+                self.work.stream_stats.nested_factor_keys += kept;
+                if (lanes > 1) self.work.stream_stats.lane_maps += 1;
+                for (self.work.refs[assign..][0..span], partial, 0..) |entry, *value, index| {
+                    if (entry == absent) continue;
+                    const group_at = scan.dictionary(entry >> 16).slots[entry & 0xffff];
+                    const key_value: i64 = @intCast(@as(i128, low) + index);
+                    const bytes: [*]u8 = @ptrCast(&self.work.cells[group_at + p.key_count + p.agg_count]);
+                    factorRows(bytes).* += 1;
+                    for (p.aggs[0..p.agg_count], inputs[0..p.agg_count], nestedStates(bytes, p.agg_count)) |agg, input, *state| {
+                        if (agg.kind == .count_star or agg.kind == .count) {
+                            state.count += 1;
+                            continue;
+                        }
+                        const scalar = nestedValue(input, key_value, value);
+                        if (agg.kind == .min or agg.kind == .max) state.extreme = if (state.count == 0) scalar else if (agg.kind == .min) @min(state.extreme, scalar) else @max(state.extreme, scalar)
+                        else state.total += scalar;
+                        state.count += 1;
+                    }
+                }
+                return groups;
             }
 
             /// Carry a non-null COUNT/SUM producer directly into a grouped
@@ -3354,34 +6600,95 @@ pub fn Exec(comptime config: types.Config) type {
                 var slots:usize=2;while(slots<span*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);const tickets=try self.refs(span);var groups:usize=0;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));const key_nonnull=table.summary.columns[key.column].nonnull==table.summary.rows;
-                var start:usize=0;
-                while(start<table.scan_high):(start+=64) {
-                    const count=@min(@as(usize,64),table.scan_high-start);try self.session.checkpoints(count);
-                    const keys=table.scan_values[@as(usize,key.column)*table.rows.len+start..][0..count];
-                    const values=table.scan_values[@as(usize,sum_column)*table.rows.len+start..][0..count];
-                    if(dense and key_nonnull) {
-                        self.work.stream_stats.rows+=count;
-                        for(keys,values) |key_value,value| {const bucket=&partial[@intCast(@as(i128,key_value)-bounds.low)];bucket.rows+=1;bucket.total+=value;}
-                    } else {
-                        var mask=liveMask(table,start,count,dense);self.work.stream_stats.rows+=@popCount(mask);
-                        while(mask!=0) {
-                            const i=@ctz(mask);mask&=mask-1;
-                            // A NULL producer key cannot pass this integral PK
-                            // equality join. Its SUM is proven non-throwing above.
-                            if(!key_nonnull and table.scan_nonnull[start+i]&(@as(u64,1)<<@intCast(key.column))==0) continue;
-                            const bucket=&partial[@intCast(@as(i128,keys[i])-bounds.low)];bucket.rows+=1;bucket.total+=values[i];
+                const NestedScan = struct {
+                    table: *const S.Table,
+                    keys: S.ScanColumn,
+                    values: S.ScanColumn,
+                    low: u64,
+                    span: usize,
+                    key_bit: u64,
+                    dense: bool,
+                    key_nonnull: bool,
+                    main: [*]NarrowBucket,
+                    shadow: [*]u8,
+                    stride: usize,
+                    live: [max_scan_lanes]usize = @splat(0),
+                    bytes: [max_scan_lanes]usize = @splat(0),
+                    fn lane(scan: *const @This(), index: usize) [*]NarrowBucket {
+                        return if (index == 0) scan.main else @ptrCast(@alignCast(scan.shadow + (index - 1) * scan.stride));
+                    }
+                    fn begin(scan: *@This(), index: usize) void {
+                        for (scan.lane(index)[0..scan.span]) |*bucket| bucket.* = .{};
+                    }
+                    fn range(scan: *@This(), index: usize, _: usize, start: usize, end: usize) bool {
+                        const buckets_of_lane = scan.lane(index);
+                        if (scan.dense and scan.key_nonnull) {
+                            scan.live[index] += end - start;
+                            var keys: [1024]u32 = undefined;
+                            var values: [1024]i64 = undefined;
+                            var block = start;
+                            while (block < end) : (block += 1024) {
+                                const count = @min(@as(usize, 1024), end - block);
+                                scan.keys.indexes(block, @bitCast(scan.low), keys[0..count]);
+                                scan.bytes[index] += @as(usize, count) * (@as(usize, scan.keys.width) + scan.values.width);
+                                for (keys[0..count], scan.values.block(block, values[0..count])) |key_index, value| {
+                                    const bucket = &buckets_of_lane[key_index];
+                                    bucket.rows += 1;
+                                    bucket.total += value;
+                                }
+                            }
+                            return true;
                         }
+                        var block = start;
+                        while (block < end) : (block += 64) {
+                            const count = @min(@as(usize, 64), end - block);
+                            var mask = liveMask(scan.table, block, count, scan.dense);
+                            scan.live[index] += @popCount(mask);
+                            while (mask != 0) {
+                                const i = @ctz(mask);
+                                mask &= mask - 1;
+                                // A NULL producer key cannot pass this integral PK
+                                // equality join. Its SUM is proven non-throwing above.
+                                if (!scan.key_nonnull and scan.table.scan_nonnull[block + i] & scan.key_bit == 0) continue;
+                                const bucket = &buckets_of_lane[@intCast(@as(u64, @bitCast(scan.keys.get(block + i))) -% scan.low)];
+                                bucket.rows += 1;
+                                bucket.total += scan.values.get(block + i);
+                            }
+                        }
+                        return true;
+                    }
+                };
+                const lane_bytes = laneStride(span * @sizeOf(NarrowBucket));
+                const helpers = self.laneHelpersFor(table.scan_high, lane_bytes);
+                var nested_scan: NestedScan = .{ .table = table, .keys = S.scanColumn(table, key.column),
+                    .values = S.scanColumn(table, sum_column), .low = @bitCast(bounds.low), .span = span,
+                    .key_bit = @as(u64, 1) << @intCast(key.column), .dense = dense, .key_nonnull = key_nonnull,
+                    .main = partial.ptr, .shadow = try self.laneStates(helpers, lane_bytes), .stride = lane_bytes };
+                const lanes = try self.runLanes(NestedScan, &nested_scan, table.scan_high, helpers);
+                for (0..lanes) |index| {
+                    self.work.stream_stats.rows += nested_scan.live[index];
+                    self.work.stream_stats.scan_bytes += nested_scan.bytes[index];
+                    if (index == 0) continue;
+                    for (partial, nested_scan.lane(index)[0..span]) |*bucket, add| {
+                        bucket.rows += add.rows;
+                        bucket.total += add.total;
                     }
                 }
                 var ctx=self.context(outer);var producer_cells:[config.columns]V.Cell=undefined;var key_cells:[config.columns]*const V.Cell=undefined;
                 var dimension_row: S.VersionRowScratch = undefined;
-                for(partial,0..) |*value,index| {
+                var lane_groups: ?usize = null;
+                if (comptime S.compact_enabled) lane_groups = try self.projectedNestedGroups(p, partial, bounds.low, predicates[0..predicate_count],
+                    dimension, inputs[0..p.agg_count], state_cells, stride, buckets, slots, tickets);
+                if (comptime S.compact_enabled) if (lane_groups == null) {
+                    lane_groups = try self.laneNestedGroups(p, partial, bounds.low, predicates[0..predicate_count], probe.column,
+                        dimension, inputs[0..p.agg_count], state_cells, stride, buckets, slots, tickets);
+                };
+                if (lane_groups) |count| groups = count;
+                if (lane_groups == null) { for(partial,0..) |*value,index| {
                     if(value.rows==0) continue;try self.session.checkpoint();self.work.stream_stats.nested_factor_keys+=1;
                     const key_value:i64=@intCast(@as(i128,bounds.low)+index);var keep_key=true;
                     for(predicates[0..predicate_count]) |predicate| {
-                        const input=nestedValue(predicate.input,key_value,value);
-                        const passes=switch(predicate.op){.eq=>input==predicate.value,.ne=>input!=predicate.value,.lt=>input<predicate.value,.le=>input<=predicate.value,.gt=>input>predicate.value,.ge=>input>=predicate.value,else=>unreachable};
-                        if(!passes) {keep_key=false;break;}
+                        if(!nestedPasses(predicate,nestedValue(predicate.input,key_value,value))) {keep_key=false;break;}
                     }
                     if(!keep_key) continue;
                     producer_cells[probe.column]=.{.integer=key_value};ctx.row=null;ctx.tuple[0]=&producer_cells;
@@ -3411,7 +6718,7 @@ pub fn Exec(comptime config: types.Config) type {
                         else state.total+=scalar;
                         state.count+=1;
                     }
-                }
+                }}
                 if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};_=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
@@ -3494,8 +6801,9 @@ pub fn Exec(comptime config: types.Config) type {
                 while(start<table.scan_high):(start+=64) {
                     const count=@min(@as(usize,64),table.scan_high-start);
                     try self.session.checkpoints(count);
-                    const keys=table.scan_values[@as(usize,key_column)*table.rows.len+start..][0..count];
-                    const values=table.scan_values[@as(usize,sum_column)*table.rows.len+start..][0..count];
+                    var key_block:[64]i64=undefined;var value_block:[64]i64=undefined;
+                    const keys=S.scanColumn(table,key_column).block(start,key_block[0..count]);
+                    const values=S.scanColumn(table,sum_column).block(start,value_block[0..count]);
                     if(dense and key_nonnull and sum_nonnull) {
                         visited+=count;
                         for(keys,values) |key_value,value| {
@@ -3585,24 +6893,87 @@ pub fn Exec(comptime config: types.Config) type {
                 const buckets = data[0..span];
                 for (buckets) |*bucket| bucket.* = .{};
 
-                const keys = table.scan_values[@as(usize, key_column) * table.rows.len ..][0..table.scan_high];
-                var sums: [measure_count][]const i64 = undefined;
+                const Scan = struct {
+                    keys: S.ScanColumn,
+                    sums: [measure_count]S.ScanColumn,
+                    low: u64,
+                    span: usize,
+                    main: [*]Bucket,
+                    shadow: [*]u8,
+                    stride: usize,
+                    bytes: [max_scan_lanes]usize = @splat(0),
+                    fn lane(scan: *const @This(), index: usize) [*]Bucket {
+                        return if (index == 0) scan.main else @ptrCast(@alignCast(scan.shadow + (index - 1) * scan.stride));
+                    }
+                    fn begin(scan: *@This(), index: usize) void {
+                        for (scan.lane(index)[0..scan.span]) |*bucket| bucket.* = .{};
+                    }
+                    fn range(scan: *@This(), index: usize, chunk: usize, start: usize, end: usize) bool {
+                        return switch (scan.keys.width) {
+                            inline 1, 2, 4 => |width| scan.typedRange(index, start, end, WidthType(width)),
+                            else => scan.decodedRange(index, chunk, start, end),
+                        };
+                    }
+                    /// The key column read in place at its stored width.
+                    fn typedRange(scan: *@This(), index: usize, start: usize, end: usize, comptime K: type) bool {
+                        const lane_buckets = scan.lane(index);
+                        const keys: [*]const K = @ptrCast(@alignCast(scan.keys.bytes));
+                        const shift: u32 = @truncate(@as(u64, @bitCast(scan.keys.base)) -% scan.low);
+                        var values: [measure_count][1024]i64 = undefined;
+                        var block = start;
+                        while (block < end) : (block += 1024) {
+                            const count = @min(@as(usize, 1024), end - block);
+                            var sums: [measure_count][]const i64 = undefined;
+                            inline for (0..measure_count) |measure| sums[measure] = scan.sums[measure].block(block, values[measure][0..count]);
+                            scan.bytes[index] += @as(usize, count) * @sizeOf(K);
+                            inline for (0..measure_count) |measure| scan.bytes[index] += @as(usize, count) * scan.sums[measure].width;
+                            for (keys[block..][0..count], 0..) |stored, position| {
+                                const bucket = &lane_buckets[@as(u32, stored) +% shift];
+                                bucket.rows += 1;
+                                inline for (0..measure_count) |measure| bucket.totals[measure] += sums[measure][position];
+                            }
+                        }
+                        return true;
+                    }
+                    fn decodedRange(scan: *@This(), index: usize, _: usize, start: usize, end: usize) bool {
+                        const lane_buckets = scan.lane(index);
+                        var keys: [1024]u32 = undefined;
+                        var values: [measure_count][1024]i64 = undefined;
+                        var block = start;
+                        while (block < end) : (block += 1024) {
+                            const count = @min(@as(usize, 1024), end - block);
+                            // The observed key bounds and admitted span prove
+                            // each offset in [0, span), even at int64 endpoints.
+                            scan.keys.indexes(block, @bitCast(scan.low), keys[0..count]);
+                            var sums: [measure_count][]const i64 = undefined;
+                            inline for (0..measure_count) |measure| sums[measure] = scan.sums[measure].block(block, values[measure][0..count]);
+                            scan.bytes[index] += @as(usize, count) * scan.keys.width;
+                            inline for (0..measure_count) |measure| scan.bytes[index] += @as(usize, count) * scan.sums[measure].width;
+                            for (keys[0..count], 0..) |key_index, position| {
+                                const bucket = &lane_buckets[key_index];
+                                bucket.rows += 1;
+                                inline for (0..measure_count) |measure| bucket.totals[measure] += sums[measure][position];
+                            }
+                        }
+                        return true;
+                    }
+                };
+                const lane_bytes = laneStride(span * @sizeOf(Bucket));
+                const helpers = self.laneHelpersFor(table.scan_high, lane_bytes);
+                var scan: Scan = .{ .keys = S.scanColumn(table, key_column), .sums = undefined,
+                    .low = @bitCast(bounds.low), .span = span, .main = data, .shadow = try self.laneStates(helpers, lane_bytes), .stride = lane_bytes };
                 inline for (0..measure_count) |index| {
-                    sums[index] = table.scan_values[@as(usize, measures.columns[index]) * table.rows.len ..][0..table.scan_high];
+                    scan.sums[index] = S.scanColumn(table, measures.columns[index]);
                 }
-                var start: usize = 0;
-                while (start < table.scan_high) : (start += 64) {
-                    const count = @min(@as(usize, 64), table.scan_high - start);
-                    try self.session.checkpoints(count);
-                    self.work.stream_stats.rows += count;
-                    for (keys[start..][0..count], start..) |key_value, slot| {
-                        // The observed key bounds and admitted span prove
-                        // this offset in [0, span), even at int64 endpoints.
-                        const bucket = &buckets[@intCast(@as(u64, @bitCast(key_value)) -% @as(u64, @bitCast(bounds.low)))];
-                        bucket.rows += 1;
-                        inline for (0..measure_count) |index| bucket.totals[index] += sums[index][slot];
+                const lanes = try self.runLanes(Scan, &scan, table.scan_high, helpers);
+                for (scan.bytes[0..lanes]) |bytes_read| self.work.stream_stats.scan_bytes += bytes_read;
+                for (1..lanes) |index| {
+                    for (buckets, scan.lane(index)[0..span]) |*bucket, partial| {
+                        bucket.rows += partial.rows;
+                        inline for (0..measure_count) |measure| bucket.totals[measure] += partial.totals[measure];
                     }
                 }
+                self.work.stream_stats.rows += table.scan_high;
                 var out: List = .{};
                 var groups: usize = 0;
                 for (buckets, 0..) |*bucket, index| {
@@ -3675,12 +7046,12 @@ pub fn Exec(comptime config: types.Config) type {
                         const bit=@ctz(selected);selected&=selected-1;const slot=start+bit;
                         const flags=table.scan_nonnull[slot];
                         const bucket:usize=if(!key_nonnull and flags&(@as(u64,1)<<@intCast(key.column))==0) span
-                            else @intCast(@as(i128,table.scan_values[@as(usize,key.column)*table.rows.len+slot])-bounds.low);
+                            else @intCast(@as(i128,S.scanValue(table,key.column,slot))-bounds.low);
                         const state=partial+bucket*stride;factorRows(state).*+=1;
                         for(transitions[0..p.agg_count],factorStates(state,p.agg_count),0..) |item,*channel,index| {
                             if(item.kind!=.count_star and !nonnull[index] and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
                             channel.count+=1;
-                            if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=table.scan_values[@as(usize,item.column)*table.rows.len+slot];
+                            if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=S.scanValue(table,item.column,slot);
                         }
                     }
                 }
@@ -3707,7 +7078,266 @@ pub fn Exec(comptime config: types.Config) type {
                 return try self.finish(p,out);
             }
 
-            const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize};
+            const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize,first_record:usize};
+
+            const LaneTruth = enum { yes, no, unknown, unsupported };
+            /// ON conditions admitted by factorOn (integral columns, integer
+            /// literals, comparisons, AND/OR) evaluated without the session,
+            /// so scan lanes can test them. Anything else is `unsupported`.
+            fn laneTruth(ctx: *const E.Context, pool: *const Ast.Pool, id: u16) LaneTruth {
+                if (id == none) return .yes;
+                const node = &pool.nodes[id];
+                switch (node.kind) {
+                    .and_op, .or_op => {
+                        const a = laneTruth(ctx, pool, node.a);
+                        const b = laneTruth(ctx, pool, node.b);
+                        if (a == .unsupported or b == .unsupported) return .unsupported;
+                        if (node.kind == .and_op) {
+                            if (a == .no or b == .no) return .no;
+                            return if (a == .unknown or b == .unknown) .unknown else .yes;
+                        }
+                        if (a == .yes or b == .yes) return .yes;
+                        return if (a == .unknown or b == .unknown) .unknown else .no;
+                    },
+                    .binary => {
+                        var values: [2]i64 = undefined;
+                        for ([2]u16{ node.a, node.b }, &values) |operand_id, *value| {
+                            const operand = &pool.nodes[operand_id];
+                            if (operand.kind == .int_literal) {
+                                value.* = operand.integer;
+                                continue;
+                            }
+                            if (operand.kind != .column) return .unsupported;
+                            const cell = E.columnRef(ctx, operand);
+                            switch (cell.*) {
+                                .null_value => return .unknown,
+                                .integer => |integer| value.* = integer,
+                                else => return .unsupported,
+                            }
+                        }
+                        const holds = switch (node.op) {
+                            .eq => values[0] == values[1], .ne => values[0] != values[1],
+                            .lt => values[0] < values[1], .le => values[0] <= values[1],
+                            .gt => values[0] > values[1], .ge => values[0] >= values[1],
+                            else => return .unsupported,
+                        };
+                        return if (holds) .yes else .no;
+                    },
+                    else => return .unsupported,
+                }
+            }
+
+            /// Lane-private label identity: exact bytes for text (no collation
+            /// work per key), the SQL comparison for other values. Labels that
+            /// SQL compares equal still meet when the statement's thread interns
+            /// lane labels with the ordinary hash and comparison.
+            fn laneHash(cell: *const V.Cell) usize {
+                switch (cell.*) {
+                    .null_value => return 0x9e3779b9,
+                    .text => |*text| {
+                        const bytes = text.slice();
+                        var hash: u64 = (@as(u64, bytes.len) +% 0x9E3779B97F4A7C15) *% 0xff51afd7ed558ccd;
+                        var at: usize = 0;
+                        while (at + 8 <= bytes.len) : (at += 8) {
+                            const word: u64 = @bitCast(bytes[at..][0..8].*);
+                            hash = (hash ^ word) *% 0xc4ceb9fe1a85ec53;
+                            hash ^= hash >> 29;
+                        }
+                        var tail: u64 = 0;
+                        for (bytes[at..], 0..) |byte, shift| tail |= @as(u64, byte) << @intCast(shift * 8);
+                        hash = (hash ^ tail) *% 0xff51afd7ed558ccd;
+                        return @truncate(hash ^ (hash >> 32));
+                    },
+                    else => return V.hash(cell),
+                }
+            }
+            fn laneSame(a: *const V.Cell, b: *const V.Cell) bool {
+                if (a.* == .text and b.* == .text) return bytesEqual(a.text.slice(), b.text.slice());
+                if (a.* == .null_value or b.* == .null_value) return a.* == .null_value and b.* == .null_value;
+                return V.compare(a, b) == 0;
+            }
+            fn bytesEqual(a: []const u8, b: []const u8) bool {
+                if (a.len != b.len) return false;
+                for (a, b) |x, y| if (x != y) return false;
+                return true;
+            }
+            fn globalHash(cell: *const V.Cell) usize {
+                return if (cell.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(cell);
+            }
+
+            /// Labels one lane may intern before the map falls back to the
+            /// sequential dictionary.
+            const lane_labels: usize = 1024;
+            /// Keys between a dimension row prefetch and its probe.
+            const prefetch_keys: usize = 12;
+            /// Key spans below this keep the statement's own dictionary loop.
+            const lane_map_min_keys: usize = 4096;
+            const lane_label_slots: usize = 2048;
+            const LaneDictionary = struct {
+                slots: [lane_label_slots]u32,
+                hashes: [lane_labels]usize,
+                count: usize,
+            };
+
+            /// Resolves each key's unique-key dimension chain and label on
+            /// lanes, interning labels in small lane-private dictionaries. The
+            /// shared mapping receives (lane << 16 | lane label) per key; the
+            /// statement's thread then interns every lane label once.
+            const MapLanes = struct {
+                tables: *const [config.tables]S.Table,
+                pool: *const Ast.Pool,
+                sources: []const B.Source,
+                snap: storage.Snapshot,
+                context: E.Context,
+                label: ast.Node,
+                join_column: u16,
+                low: i64,
+                mapping: [*]u32,
+                dictionaries: [*]u8,
+                dictionary_bytes: usize,
+                labels: [*]V.Cell,
+                prefetch: [2]u16 = undefined,
+                prefetch_count: usize = 0,
+                probes: [max_scan_lanes]usize = @splat(0),
+                fn dictionary(scan: *const MapLanes, index: usize) *LaneDictionary {
+                    return @ptrCast(@alignCast(scan.dictionaries + index * scan.dictionary_bytes));
+                }
+                fn laneLabels(scan: *const MapLanes, index: usize) [*]V.Cell {
+                    return scan.labels + index * lane_labels;
+                }
+                fn begin(scan: *MapLanes, index: usize) void {
+                    const lane = scan.dictionary(index);
+                    @memset(&lane.slots, 0);
+                    lane.count = 0;
+                }
+                fn range(scan: *MapLanes, index: usize, _: usize, start: usize, end: usize) bool {
+                    const lane = scan.dictionary(index);
+                    const labels = scan.laneLabels(index);
+                    var ctx = scan.context;
+                    var fact: [config.columns]V.Cell = undefined;
+                    var tuple_rows: TupleRows = undefined;
+                    var probes: usize = 0;
+                    defer scan.probes[index] += probes;
+                    const first = &scan.tables[scan.sources[1].table.?];
+                    keys: for (start..end) |key_index| {
+                        // Fat version rows make every probe a cache miss;
+                        // request the row a few keys ahead.
+                        if (key_index + prefetch_keys < end) S.prefetchKey(first, @intCast(@as(i128, scan.low) + key_index + prefetch_keys), scan.prefetch[0..scan.prefetch_count]);
+                        fact[scan.join_column] = .{ .integer = @intCast(@as(i128, scan.low) + key_index) };
+                        ctx.row = null;
+                        ctx.tuple[0] = &fact;
+                        for (scan.sources[1..], 1..) |source, stage| {
+                            const key = if (stage == 1) &fact[scan.join_column] else E.columnRef(&ctx, &scan.pool.nodes[source.probe]);
+                            if (key.* == .null_value) continue :keys;
+                            probes += 1;
+                            const dimension = &scan.tables[source.table.?];
+                            const visible = S.lookupVersionAt(dimension, key, scan.snap) orelse continue :keys;
+                            ctx.tuple[stage] = S.borrowVersionRow(dimension, visible, &tuple_rows[stage]);
+                            switch (laneTruth(&ctx, scan.pool, source.on)) {
+                                .yes => {},
+                                .no, .unknown => continue :keys,
+                                .unsupported => return false,
+                            }
+                        }
+                        const value = E.columnRef(&ctx, &scan.label);
+                        var slot = laneHash(value) & (lane_label_slots - 1);
+                        const local: u32 = while (true) : (slot = (slot + 1) & (lane_label_slots - 1)) {
+                            const entry = lane.slots[slot];
+                            if (entry == 0) {
+                                if (lane.count == lane_labels) return false;
+                                const created: u32 = @intCast(lane.count);
+                                labels[created] = value.*;
+                                lane.hashes[created] = globalHash(value);
+                                lane.slots[slot] = created + 1;
+                                lane.count += 1;
+                                break created;
+                            }
+                            if (laneSame(value, &labels[entry - 1])) break entry - 1;
+                        };
+                        scan.mapping[key_index] = @as(u32, @intCast(index)) << 16 | local;
+                    }
+                    return true;
+                }
+            };
+
+            /// The lane form of dimensionMap. Null when the chain needs SQL
+            /// evaluation on the statement's thread, no lanes are granted, or a
+            /// lane meets more labels than its dictionary holds.
+            fn laneDimensionMap(self: *Query, p: *const B.Plan, label_id: u16, join_column: u16, keys: S.IntegerBounds,
+                key_span: usize, capacity: usize, record_cells: usize, mapping: u32, buckets: u32, slots: usize, dictionary: u32) Error!?DimensionMap {
+                // A key resolves a unique-key chain: several scan rows of work.
+                const helpers = self.laneHelpers(key_span *| 8);
+                if (key_span < lane_map_min_keys or key_span > 0xffffffff) return null;
+                for (p.sources[2..p.source_count]) |source| if (self.pool.nodes[source.probe].kind != .column) return null;
+                const lanes_wanted = helpers + 1;
+                const dictionary_bytes = laneStride(@sizeOf(LaneDictionary));
+                const lane_cells = lanes_wanted * (dictionary_bytes / @sizeOf(V.Cell) + lane_labels);
+                // Keep at least half of the scratch for records and the scan.
+                if (lane_cells > (self.work.cell_high - self.work.cell_low) / 2) return null;
+                const at = self.mark();
+                const dictionary_cells = try self.cells(lanes_wanted * dictionary_bytes / @sizeOf(V.Cell));
+                const label_cells = try self.cells(lanes_wanted * lane_labels);
+                var scan: MapLanes = .{ .tables = self.tables, .pool = self.pool, .sources = p.sources[0..p.source_count], .snap = self.snap,
+                    .context = self.context(null), .label = self.pool.nodes[label_id], .join_column = join_column, .low = keys.low,
+                    .mapping = self.work.refs[mapping..].ptr, .dictionaries = @ptrCast(&self.work.cells[dictionary_cells]),
+                    .dictionary_bytes = dictionary_bytes, .labels = self.work.cells[label_cells..].ptr };
+                const first = &self.tables[p.sources[1].table.?];
+                if (first.primary_column) |column| {
+                    scan.prefetch[0] = @intCast(column);
+                    scan.prefetch_count = 1;
+                }
+                const label = self.pool.nodes[label_id];
+                if (label.relation == 1 and label.level == 0) {
+                    scan.prefetch[scan.prefetch_count] = label.column;
+                    scan.prefetch_count += 1;
+                }
+                scan.begin(0);
+                const lanes = self.runLanesChunked(MapLanes, &scan, key_span, helpers, 2048) catch |err| {
+                    if (err != error.WorkspaceCapacity) return err;
+                    @memset(self.work.refs[mapping..][0..key_span], absent);
+                    self.release(at);
+                    return null;
+                };
+                // Intern each lane label once; the translation reuses the
+                // lane dictionaries' slot arrays, which are no longer needed.
+                const first_record = self.work.cell_low;
+                var group_ids: usize = 0;
+                for (0..lanes) |index| {
+                    const lane = scan.dictionary(index);
+                    const labels = scan.laneLabels(index);
+                    self.work.stream_stats.dimension_probes += scan.probes[index];
+                    for (0..lane.count) |local| {
+                        const value = &labels[local];
+                        var bucket = lane.hashes[local] & (slots - 1);
+                        const record: u32 = while (true) : (bucket = (bucket + 1) & (slots - 1)) {
+                            try self.session.checkpoint();
+                            self.work.stream_stats.probes += 1;
+                            const found = self.work.refs[buckets + bucket];
+                            if (found == absent) {
+                                if (group_ids == capacity) return error.WorkspaceCapacity;
+                                const record = try self.cells(record_cells);
+                                self.work.cells[record] = value.*;
+                                const bytes: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
+                                @memset(bytes[0 .. (record_cells - 1) * @sizeOf(V.Cell)], 0);
+                                self.work.refs[dictionary + group_ids] = record;
+                                self.work.refs[buckets + bucket] = record;
+                                group_ids += 1;
+                                break record;
+                            }
+                            if (V.compare(value, &self.work.cells[found]) == 0) break found;
+                        };
+                        lane.slots[local] = record;
+                    }
+                }
+                try self.session.checkpoints(key_span);
+                self.work.stream_stats.dimension_group_keys += key_span;
+                if (lanes > 1) self.work.stream_stats.lane_maps += 1;
+                for (self.work.refs[mapping..][0..key_span]) |*entry| {
+                    if (entry.* == absent) continue;
+                    entry.* = scan.dictionary(entry.* >> 16).slots[entry.* & 0xffff];
+                }
+                return .{ .mapping = mapping, .dictionary = dictionary, .groups = group_ids, .first_record = first_record };
+            }
             const DateKeys = struct {
                 days: u32,
                 values: u32,
@@ -3748,6 +7378,180 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 return true;
             }
+            /// The table's committed projection is exactly this statement's view.
+            fn currentProjection(self: *const Query, table: *const S.Table) bool {
+                return S.hasCompactScan(table) and self.committed_only and table.summary.valid and table.summary.rows >= 0 and
+                    table.summary.csn <= self.snap.csn and table.scan_high == table.row_high;
+            }
+
+            fn keyColumn(table: *const S.Table, column: usize) bool {
+                return switch (table.columns[column].data_type) {
+                    .integer, .integer32, .smallint, .oid => true,
+                    else => false,
+                };
+            }
+
+            fn columnNode(node: ast.Node, relation: usize, column: usize) bool {
+                return node.kind == .column and node.level == 0 and node.relation == relation and node.column == column;
+            }
+
+            /// A dimension source's ON adds nothing to its unique-key probe:
+            /// absent, or `pk = probe` in either order.
+            fn onIsProbe(self: *const Query, source: B.Source, pk: usize, stage: usize) bool {
+                if (source.on == none) return true;
+                const node = self.pool.nodes[source.on];
+                if (node.kind != .binary or node.op != .eq) return false;
+                const probe = self.pool.nodes[source.probe];
+                if (probe.kind != .column) return false;
+                const a = self.pool.nodes[node.a];
+                const b = self.pool.nodes[node.b];
+                return (columnNode(a, stage, pk) and columnNode(b, probe.relation, probe.column) and b.level == probe.level) or
+                    (columnNode(b, stage, pk) and columnNode(a, probe.relation, probe.column) and a.level == probe.level);
+            }
+
+            /// Finds or creates the contiguous record of a label (dimensionMap's interning).
+            fn internLabel(self: *Query, value: *const V.Cell, capacity: usize, record_cells: usize, buckets: u32, slots: usize,
+                dictionary: u32, group_ids: *usize) Error!u32 {
+                var bucket = (if (value.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(value)) & (slots - 1);
+                while (true) : (bucket = (bucket + 1) & (slots - 1)) {
+                    try self.session.checkpoint();
+                    self.work.stream_stats.probes += 1;
+                    const found = self.work.refs[buckets + bucket];
+                    if (found == absent) {
+                        if (group_ids.* == capacity) return error.WorkspaceCapacity;
+                        const record = try self.cells(record_cells);
+                        self.work.cells[record] = value.*;
+                        const bytes: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
+                        @memset(bytes[0 .. (record_cells - 1) * @sizeOf(V.Cell)], 0);
+                        self.work.refs[dictionary + group_ids.*] = record;
+                        self.work.refs[buckets + bucket] = record;
+                        group_ids.* += 1;
+                        return record;
+                    }
+                    if (V.compare(value, &self.work.cells[found]) == 0) return found;
+                }
+            }
+
+            /// dimensionMap from committed projections: one sequential pass
+            /// over the first dimension's slots (its key, label and next-key
+            /// columns, narrow or dictionary-coded) instead of a unique-key
+            /// probe and a version-row read per fact key. A second dimension is
+            /// probed once per distinct key of the first one's join column.
+            /// Null when a column or ON clause needs version rows.
+            fn projectedDimensionMap(self: *Query, p: *const B.Plan, label_id: u16, keys: S.IntegerBounds, key_span: usize,
+                capacity: usize, record_cells: usize, mapping: u32, buckets: u32, slots: usize, dictionary: u32) Error!?DimensionMap {
+                if (comptime !S.compact_enabled) return null;
+                if (p.source_count != 2 and p.source_count != 3) return null;
+                const first = &self.tables[p.sources[1].table orelse return null];
+                const pk = first.primary_column orelse return null;
+                if (!self.currentProjection(first) or !keyColumn(first, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
+                const label = self.pool.nodes[label_id];
+                if (label.kind != .column or label.level != 0 or label.relation == 0 or label.relation >= p.source_count) return null;
+                var second: ?*const S.Table = null;
+                var second_probe: usize = 0;
+                if (p.source_count == 3) {
+                    const source = p.sources[2];
+                    const dimension = &self.tables[source.table orelse return null];
+                    const second_pk = dimension.primary_column orelse return null;
+                    const probe = self.pool.nodes[source.probe];
+                    if (probe.kind != .column or probe.level != 0 or probe.relation != 1 or !keyColumn(first, probe.column) or
+                        !keyColumn(dimension, second_pk) or !self.onIsProbe(source, second_pk, 2)) return null;
+                    second = dimension;
+                    second_probe = probe.column;
+                }
+                // The first dimension's label column comes from its projection.
+                var codes: ?S.TextCodes = null;
+                if (label.relation == 1) {
+                    if (label.column >= first.column_count) return null;
+                    switch (first.columns[label.column].data_type) {
+                        .integer, .integer32, .smallint, .oid, .date => {},
+                        .text, .varchar => codes = S.textCodes(first, label.column) orelse return null,
+                        else => return null,
+                    }
+                }
+                // Second keys resolve once each over the probe column's hull.
+                var memo: u32 = 0;
+                var memo_low: i64 = 0;
+                var memo_span: usize = 0;
+                if (second != null) {
+                    const hull = first.scan_codec[second_probe];
+                    if (!hull.known) return null;
+                    const span = @as(i128, hull.high) - hull.low + 1;
+                    if (span > 65536) return null;
+                    memo_low = hull.low;
+                    memo_span = @intCast(span);
+                    memo = try self.refs(memo_span);
+                    @memset(self.work.refs[memo..][0..memo_span], unresolved_label);
+                }
+                var code_records: u32 = 0;
+                if (codes) |view| {
+                    code_records = try self.refs(@max(view.count, 1));
+                    @memset(self.work.refs[code_records..][0..@max(view.count, 1)], absent);
+                }
+                const first_record = self.work.cell_low;
+                var group_ids: usize = 0;
+                const key_values = S.scanColumn(first, pk);
+                const dense = first.summary.rows == @as(i64, @intCast(first.scan_high));
+                const label_bit = @as(u64, 1) << @intCast(label.column);
+                const probe_bit = @as(u64, 1) << @intCast(second_probe);
+                var tuple_row: S.VersionRowScratch = undefined;
+                var block: usize = 0;
+                while (block < first.scan_high) : (block += 64) {
+                    const count = @min(@as(usize, 64), first.scan_high - block);
+                    try self.session.checkpoints(count);
+                    var live = liveMask(first, block, count, dense);
+                    while (live != 0) {
+                        const slot = block + @ctz(live);
+                        live &= live - 1;
+                        const offset = @as(i128, key_values.get(slot)) - keys.low;
+                        if (offset < 0 or offset >= key_span) continue;
+                        var record: u32 = absent;
+                        if (second) |dimension| {
+                            if (first.scan_nonnull[slot] & probe_bit == 0) continue;
+                            const at = memo + @as(usize, @intCast(@as(i128, S.scanValue(first, second_probe, slot)) - memo_low));
+                            if (self.work.refs[at] == unresolved_label) {
+                                self.work.stream_stats.dimension_probes += 1;
+                                const probe_key: V.Cell = .{ .integer = S.scanValue(first, second_probe, slot) };
+                                const visible = S.lookupVersionAt(dimension, &probe_key, self.snap);
+                                self.work.refs[at] = if (visible == null) absent else if (label.relation == 2) blk: {
+                                    const value = S.borrowVersionRow(dimension, visible.?, &tuple_row)[label.column];
+                                    break :blk try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
+                                } else present_label;
+                            }
+                            record = self.work.refs[at];
+                            if (record == absent) continue;
+                        }
+                        if (label.relation == 1) {
+                            if (first.scan_nonnull[slot] & label_bit == 0) {
+                                const value: V.Cell = .null_value;
+                                record = try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
+                            } else if (codes) |view| {
+                                const code = view.codes[slot];
+                                record = self.work.refs[code_records + code];
+                                if (record == absent) {
+                                    const value: V.Cell = .{ .text = V.Text.fromValueBytes(view.text(code)) };
+                                    record = try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
+                                    self.work.refs[code_records + code] = record;
+                                }
+                            } else {
+                                const value = slotCell(first, label.column, slot);
+                                record = try self.internLabel(&value, capacity, record_cells, buckets, slots, dictionary, &group_ids);
+                            }
+                        }
+                        self.work.refs[mapping + @as(usize, @intCast(offset))] = record;
+                    }
+                }
+                self.work.stream_stats.dimension_group_keys += key_span;
+                self.work.stream_stats.projected_maps += 1;
+                return .{ .mapping = mapping, .dictionary = dictionary, .groups = group_ids, .first_record = first_record };
+            }
+
+            /// A projected integral or DATE value as the Cell its version row holds.
+            fn slotCell(table: *const S.Table, column: usize, slot: usize) V.Cell {
+                const value = S.scanValue(table, column, slot);
+                return if (table.columns[column].data_type == .date) .{ .date = @intCast(value) } else .{ .integer = value };
+            }
+
             /// Inputs have already proven unique-key, nonthrowing dependencies
             /// in source order. Mapping cells own their label and zeroed payload.
             fn dimensionMap(self:*Query,p:*const B.Plan,label_id:u16,join_column:u16,keys:S.IntegerBounds,
@@ -3756,6 +7560,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var slots:usize=2;while(slots<capacity*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);
                 const dictionary=try self.refs(capacity);var group_ids:usize=0;
+                if (try self.projectedDimensionMap(p, label_id, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |projected| return projected;
+                if (try self.laneDimensionMap(p, label_id, join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
+                const first_record=self.work.cell_low;
                 var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
                 var tuple_rows: TupleRows = undefined;
                 const label=self.pool.nodes[label_id];
@@ -3790,7 +7597,58 @@ pub fn Exec(comptime config: types.Config) type {
                         bucket=(bucket+1)&(slots-1);
                     }
                 }
-                return .{.mapping=mapping,.dictionary=dictionary,.groups=group_ids};
+                return .{.mapping=mapping,.dictionary=dictionary,.groups=group_ids,.first_record=first_record};
+            }
+
+            /// Admits the compact DISTINCT fold: a dense scan with one DISTINCT
+            /// channel inside its domain and at most two SUMs, records laid out
+            /// contiguously, and per-lane arrays that fit half of the remaining
+            /// cell scratch. Returns the helper lanes, or null for the record
+            /// path. Builds the join-index -> record-ordinal map.
+            fn compactDistinct(self: *Query, scan: anytype, mapping_at: usize, span: usize, records_to: usize, record_cells: usize) Error!?usize {
+                if (!scan.denseMode() or record_cells == 0) return null;
+                var channel: ?usize = null;
+                var sum_count: usize = 0;
+                for (scan.transitions, 0..) |item, index| {
+                    if (scan.distinct[index]) {
+                        if (channel != null or !scan.inside[index]) return null;
+                        channel = index;
+                    } else if (item.kind == .sum_integer or item.kind == .sum_wide) {
+                        if (sum_count == 2) return null;
+                        scan.compact_sums[sum_count] = index;
+                        sum_count += 1;
+                    }
+                }
+                const distinct_channel = channel orelse return null;
+                const region = records_to - scan.region_from;
+                if (region == 0 or region % record_cells != 0) return null;
+                const records = region / record_cells;
+                const words = scan.domains[distinct_channel].words;
+                const bytes = @TypeOf(scan.*).compactBytes(records, words);
+                const lane_cells = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (self.work.ref_high - self.work.ref_low < span) return null;
+                if (self.work.cell_high - self.work.cell_low < 2 * lane_cells) return null;
+                const ordinals_at = try self.refs(span);
+                const ordinals = self.work.refs[ordinals_at..][0..span];
+                for (self.work.refs[mapping_at..][0..span], ordinals) |record, *ordinal| {
+                    if (record == absent) {
+                        ordinal.* = absent;
+                        continue;
+                    }
+                    if (record < scan.region_from or (record - scan.region_from) % record_cells != 0) return null;
+                    ordinal.* = @intCast((record - scan.region_from) / record_cells);
+                }
+                const helpers = self.laneHelpersFor(scan.table.scan_high, lane_cells * @sizeOf(V.Cell));
+                scan.compact_from = try self.cells(lane_cells * (1 + helpers));
+                scan.compact_cells = lane_cells;
+                scan.compact_records = records;
+                scan.compact_words = words;
+                scan.compact_channel = distinct_channel;
+                scan.compact_sum_count = sum_count;
+                scan.ordinals = ordinals.ptr;
+                // Lane 0 starts here; helpers clear their own arrays in begin.
+                scan.begin(0);
+                return helpers;
             }
 
             /// Exact distinct membership belongs to final dimension labels, not
@@ -3826,37 +7684,70 @@ pub fn Exec(comptime config: types.Config) type {
                 const capacity=@min(span,@min(available_cells/output_sum[0],(available_refs-span)/8));if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
                 const map=try self.dimensionMap(p,p.keys[0],join_key.column,keys,span,capacity,record_cells);
+                const records_to=self.work.cell_low;
                 const key_nonnull=table.summary.columns[join_key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
                 var nonnull:[config.columns]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
-                var start:usize=0;
-                while(start<table.scan_high):(start+=64) {
-                    const count=@min(@as(usize,64),table.scan_high-start);try self.session.checkpoints(count);
-                    var selected=liveMask(table,start,count,dense);self.work.stream_stats.rows+=@popCount(selected);
-                    while(selected!=0) {
-                        const bit=@ctz(selected);selected&=selected-1;const slot=start+bit;const flags=table.scan_nonnull[slot];
-                        if(!key_nonnull and flags&(@as(u64,1)<<@intCast(join_key.column))==0) continue;
-                        const key:usize=@intCast(@as(i128,table.scan_values[@as(usize,join_key.column)*table.rows.len+slot])-keys.low);
-                        const record=self.work.refs[map.mapping+key];if(record==absent) continue;
-                        const bytes:[*]u8=@ptrCast(&self.work.cells[record+1+p.agg_count]);factorRows(bytes).*+=1;
-                        self.work.stream_stats.dimension_group_rows+=1;
-                        const seen=self.distinctWords(record+@as(u32,@intCast(record_base)),distinct.words);
-                        for(transitions[0..p.agg_count],factorStates(bytes,p.agg_count),p.aggs[0..p.agg_count],0..) |item,*channel,agg,index| {
-                            if(item.kind!=.count_star and !nonnull[index] and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
-                            if(agg.distinct) {
-                                try self.session.checkpoint();const domain=distinct.domains[index];
-                                const value=@as(i128,table.scan_values[@as(usize,item.column)*table.rows.len+slot])-domain.base;
-                                if(value<0 or value>=domain.span) return error.WorkspaceCapacity;
-                                const position:usize=@intCast(value);const mask=@as(u64,1)<<@as(u6,@intCast(position%64));
-                                seen[domain.offset+position/64] |= mask;
-                                continue;
-                            }
-                            channel.count+=1;
-                            if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=table.scan_values[@as(usize,item.column)*table.rows.len+slot];
-                        }
+                var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = S.scanColumn(table, join_key.column),
+                    .key_bit = @as(u64, 1) << @intCast(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
+                    .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = 1 + @as(usize, p.agg_count),
+                    .seen_offset = record_base, .region_from = map.first_record, .region_cells = records_to - map.first_record, .shadow_from = 0 };
+                for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
+                    distinct_scan.columns[index] = S.scanColumn(table, item.column);
+                    distinct_scan.bits[index] = if (item.kind == .count_star or nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
+                    distinct_scan.distinct[index] = agg.distinct;
+                    distinct_scan.domains[index] = distinct.domains[index];
+                    if (agg.distinct) {
+                        // Every published value inside the bitmap domain: no per-row range check.
+                        const codec = table.scan_codec[item.column];
+                        const domain = distinct.domains[index];
+                        distinct_scan.inside[index] = codec.known and domain.span <= 0xffffffff and codec.low >= domain.base and
+                            @as(i128, codec.high) - domain.base < domain.span;
                     }
                 }
+                distinct_scan.all_present = for (distinct_scan.bits[0..p.agg_count]) |bit| {
+                    if (bit != 0) break false;
+                } else true;
+                var helpers: usize = 0;
+                if (try self.compactDistinct(&distinct_scan, map.mapping, span, records_to, record_cells)) |lane_helpers| {
+                    helpers = lane_helpers;
+                } else {
+                    helpers = self.laneHelpersFor(table.scan_high, distinct_scan.region_cells * @sizeOf(V.Cell));
+                    if (helpers != 0) distinct_scan.shadow_from = try self.cells(distinct_scan.region_cells * helpers);
+                }
+                const lanes = try self.runLanes(DistinctScan, &distinct_scan, table.scan_high, helpers);
+                if (distinct_scan.compact_cells != 0) self.work.stream_stats.compact_folds += 1;
+                var distinct_updates: usize = 0;
+                for (0..lanes) |index| {
+                    const lane_stats = distinct_scan.stats[index];
+                    self.work.stream_stats.rows += lane_stats.rows;
+                    self.work.stream_stats.dimension_group_rows += lane_stats.grouped;
+                    self.work.stream_stats.scan_bytes += lane_stats.bytes;
+                    distinct_updates += lane_stats.distinct;
+                    if (distinct_scan.compact_cells != 0) {
+                        distinct_scan.compactFlush(index, record_cells);
+                        continue;
+                    }
+                    if (index == 0) continue;
+                    const delta = distinct_scan.delta(index);
+                    for (self.work.refs[map.dictionary..][0..map.groups]) |record| {
+                        const into: [*]u8 = @ptrCast(&self.work.cells[record + 1 + p.agg_count]);
+                        const from: [*]u8 = @ptrCast(&self.work.cells[record + delta + 1 + p.agg_count]);
+                        if (factorRows(from).* == 0) continue;
+                        factorRows(into).* += factorRows(from).*;
+                        for (factorStates(into, p.agg_count), factorStates(from, p.agg_count)) |*state, add| {
+                            state.count += add.count;
+                            state.total += add.total;
+                        }
+                        const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct.words);
+                        const more = self.distinctWords(@intCast(record + delta + record_base), distinct.words);
+                        for (seen, more) |*word, extra| word.* |= extra;
+                    }
+                }
+                if (distinct_scan.denseMode()) distinct_scan.denseCounts(self.work.refs[map.dictionary..][0..map.groups]);
+                // Each distinct membership update is charged as before.
+                try self.session.checkpoints(distinct_updates);
                 if(map.groups>1) {
                     const scratch=try self.refs(map.groups);const sorter:GroupSorter=.{.query=self,.width=1};
                     _=try sort_module.mergeSort(self.work.refs[map.dictionary..][0..map.groups],self.work.refs[scratch..][0..map.groups],&sorter);
@@ -3903,6 +7794,7 @@ pub fn Exec(comptime config: types.Config) type {
             };
             const DimensionScan = struct {
                 mapping: u32,
+                key_span: usize = 0,
                 join_low: i64,
                 fact_low: i64,
                 fact_span: usize,
@@ -3910,6 +7802,10 @@ pub fn Exec(comptime config: types.Config) type {
                 join_nonnull: bool,
                 fact_nonnull: bool,
                 channel_nonnull: []const bool,
+                records_from: usize,
+                records_to: usize,
+                buckets: usize,
+                record_cells: usize,
             };
 
             fn sumPrefixesFitI64(table: *const S.Table, column: u16) bool {
@@ -3954,7 +7850,499 @@ pub fn Exec(comptime config: types.Config) type {
                 try self.push(records, at);
             }
 
+            /// The fact fold of dimensionGroup over a range of slots. Formatted
+            /// date keys are resolved before the scan; lanes only read them.
+            fn DimensionLanes(comptime format_dates: bool, comptime Aggregate: type, comptime all_nonnull: bool) type {
+                return struct {
+                    const Scan = @This();
+                    table: *const S.Table,
+                    channels: []const Transition,
+                    columns: [config.columns]S.ScanColumn = undefined,
+                    /// Nonnull bit to test per channel; 0 when always present.
+                    bits: [config.columns]u64 = undefined,
+                    join: S.ScanColumn,
+                    join_bit: u64,
+                    join_nonnull: bool,
+                    fact: S.ScanColumn,
+                    fact_bit: u64,
+                    fact_nonnull: bool,
+                    dense: bool,
+                    join_low: u64,
+                    fact_low: u64,
+                    fact_span: usize,
+                    stride: usize,
+                    mapping: [*]const u32,
+                    days: [*]const u32,
+                    cells: [*]V.Cell,
+                    region_from: usize,
+                    region_cells: usize,
+                    shadow_from: usize = 0,
+                    stats: [max_scan_lanes]RecordLaneStats = @splat(.{}),
+                    /// Compact fold (dense, NULL-free, join and fact keys of 1 or 2
+                    /// bytes, at most two SUMs): each lane adds into arrays indexed
+                    /// by group = record ordinal x buckets + fact value -- rows,
+                    /// then one total array per SUM, the oracle loop's layout --
+                    /// added into the records once after the scan. 0 cells: off.
+                    compact_cells: usize = 0,
+                    compact_from: usize = 0,
+                    groups: usize = 0,
+                    compact_sums: [2]usize = undefined,
+                    compact_sum_count: usize = 0,
+                    /// Join index -> record ordinal x buckets, or `absent`.
+                    group_of: [*]const u32 = undefined,
+                    const Total = @FieldType(Aggregate, "total");
+                    fn delta(scan: *const Scan, index: usize) usize {
+                        return recordDelta(scan.region_from, scan.region_cells, scan.shadow_from, index);
+                    }
+                    fn begin(scan: *Scan, index: usize) void {
+                        if (scan.compact_cells != 0) {
+                            @memset(scan.compactBase(index)[0 .. scan.compact_cells * @sizeOf(V.Cell)], 0);
+                            return;
+                        }
+                        const bytes: [*]u8 = @ptrCast(&scan.cells[scan.region_from + scan.delta(index)]);
+                        @memset(bytes[0 .. scan.region_cells * @sizeOf(V.Cell)], 0);
+                    }
+                    fn compactBase(scan: *const Scan, index: usize) [*]u8 {
+                        return @ptrCast(&scan.cells[scan.compact_from + index * scan.compact_cells]);
+                    }
+                    fn compactTotalsAt(groups: usize) usize {
+                        return (groups * @sizeOf(i64) + 15) / 16 * 16;
+                    }
+                    fn compactBytes(groups: usize) usize {
+                        return compactTotalsAt(groups) + 2 * groups * @sizeOf(Total);
+                    }
+                    fn compactTyped(scan: *Scan, index: usize, start: usize, end: usize, comptime J: type, comptime F: type, comptime n: usize) bool {
+                        const block_rows = 1024;
+                        const base = scan.compactBase(index);
+                        const groups = scan.groups;
+                        const rows: [*]i64 = @ptrCast(@alignCast(base));
+                        var totals: [n][*]Total = undefined;
+                        inline for (0..n) |k| totals[k] = @ptrCast(@alignCast(base + compactTotalsAt(groups) + k * groups * @sizeOf(Total)));
+                        const joins: [*]const J = @ptrCast(@alignCast(scan.join.bytes));
+                        const join_shift: u32 = @truncate(@as(u64, @bitCast(scan.join.base)) -% scan.join_low);
+                        const facts: [*]const F = @ptrCast(@alignCast(scan.fact.bytes));
+                        const fact_shift: u32 = @truncate(@as(u64, @bitCast(scan.fact.base)) -% scan.fact_low);
+                        const group_of = scan.group_of;
+                        const days = scan.days;
+                        var values: [n][block_rows]i64 = undefined;
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count: usize = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            lane_stats.bytes += count * (@sizeOf(J) + @sizeOf(F));
+                            var columns: [n][]const i64 = undefined;
+                            inline for (0..n) |k| {
+                                const column = scan.columns[scan.compact_sums[k]];
+                                columns[k] = column.block(block, values[k][0..count]);
+                                lane_stats.bytes += count * column.width;
+                            }
+                            // Two passes: the block's groups from the key lookups
+                            // alone, then the adds. Keeping the lookups out of the
+                            // read-modify-write loop matters on AMD Zen 3/4 (1.4x
+                            // the oracle loop there, against 1.8-2.7x in one pass).
+                            var slots: [block_rows]u32 = undefined;
+                            for (joins[block..][0..count], facts[block..][0..count], slots[0..count]) |join_stored, fact_stored, *slot| {
+                                const first = group_of[@as(u32, join_stored) +% join_shift];
+                                const fact_offset: u32 = @as(u32, fact_stored) +% fact_shift;
+                                const value: u32 = if (format_dates) blk: {
+                                    const resolved = days[fact_offset];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_offset;
+                                slot.* = if (first == absent) absent else first + value;
+                            }
+                            var kept: usize = 0;
+                            for (slots[0..count], 0..) |slot, position| {
+                                if (slot == absent) continue;
+                                rows[slot] += 1;
+                                inline for (0..n) |k| totals[k][slot] += columns[k][position];
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                        }
+                        return true;
+                    }
+                    fn compactRange(scan: *Scan, index: usize, start: usize, end: usize) bool {
+                        switch (scan.join.width) {
+                            inline 1, 2 => |join_width| switch (scan.fact.width) {
+                                inline 1, 2 => |fact_width| switch (scan.compact_sum_count) {
+                                    inline 0, 1, 2 => |n| return scan.compactTyped(index, start, end, WidthType(join_width), WidthType(fact_width), n),
+                                    else => unreachable,
+                                },
+                                else => unreachable,
+                            },
+                            else => unreachable,
+                        }
+                    }
+                    /// Adds one lane's compact arrays into the records (main copy).
+                    fn compactFlush(scan: *const Scan, index: usize, records_from: usize, record_cells: usize, buckets: usize) void {
+                        const base = scan.compactBase(index);
+                        const groups = scan.groups;
+                        const rows: [*]const i64 = @ptrCast(@alignCast(base));
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        for (0..groups) |slot| {
+                            const count = rows[slot];
+                            if (count == 0) continue;
+                            const ordinal = slot / buckets;
+                            const value = slot % buckets;
+                            const state = cell_bytes + (records_from + ordinal * record_cells + 1) * @sizeOf(V.Cell) + value * scan.stride;
+                            factorRows(state).* += count;
+                            for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, k| {
+                                const lane_totals: [*]const Total = @ptrCast(@alignCast(base + compactTotalsAt(groups) + k * groups * @sizeOf(Total)));
+                                const total: *align(@alignOf(Aggregate)) Total = @ptrCast(@alignCast(state + factorHeader(Aggregate) + channel * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total")));
+                                total.* += lane_totals[slot];
+                            }
+                        }
+                    }
+                    /// Every slot live and every input present: resolve group
+                    /// states for a block first, then fold one column at a time.
+                    /// Every channel either counts rows or sums one column: one pass
+                    /// per block resolves each row's state and adds into it.
+                    fn fusedRange(scan: *Scan, index: usize, start: usize, end: usize, comptime n: usize, sums: [n]usize) bool {
+                        const block_rows = 1024;
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        const shift = scan.delta(index) + 1;
+                        var joins: [block_rows]u32 = undefined;
+                        var facts: [block_rows]u32 = undefined;
+                        var values: [n][block_rows]i64 = undefined;
+                        var at: [n]usize = undefined;
+                        inline for (0..n) |k| at[k] = factorHeader(Aggregate) + sums[k] * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total");
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count: usize = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            scan.join.indexes(block, @bitCast(scan.join_low), joins[0..count]);
+                            scan.fact.indexes(block, @bitCast(scan.fact_low), facts[0..count]);
+                            lane_stats.bytes += count * (@as(usize, scan.join.width) + scan.fact.width);
+                            var columns: [n][]const i64 = undefined;
+                            inline for (0..n) |k| {
+                                columns[k] = scan.columns[sums[k]].block(block, values[k][0..count]);
+                                lane_stats.bytes += count * scan.columns[sums[k]].width;
+                            }
+                            var kept: usize = 0;
+                            for (joins[0..count], facts[0..count], 0..) |join_index, fact_offset, position| {
+                                const record = scan.mapping[join_index];
+                                if (record == absent) continue;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = scan.days[fact_offset];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_offset;
+                                const state = cell_bytes + (@as(usize, record) + shift) * @sizeOf(V.Cell) + value * scan.stride;
+                                factorRows(state).* += 1;
+                                inline for (0..n) |k| {
+                                    const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at[k]));
+                                    total.* += columns[k][position];
+                                }
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                        }
+                        return true;
+                    }
+                    /// fusedRange with the join and fact columns read in place at
+                    /// their stored widths (no decoded index blocks).
+                    fn fusedTyped(scan: *Scan, index: usize, start: usize, end: usize, comptime J: type, comptime F: type,
+                        comptime n: usize, sums: [n]usize) bool {
+                        const block_rows = 1024;
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        const shift = scan.delta(index) + 1;
+                        const joins: [*]const J = @ptrCast(@alignCast(scan.join.bytes));
+                        const join_shift: u32 = @truncate(@as(u64, @bitCast(scan.join.base)) -% scan.join_low);
+                        const facts: [*]const F = @ptrCast(@alignCast(scan.fact.bytes));
+                        const fact_shift: u32 = @truncate(@as(u64, @bitCast(scan.fact.base)) -% scan.fact_low);
+                        const mapping = scan.mapping;
+                        const days = scan.days;
+                        const stride = scan.stride;
+                        var values: [n][block_rows]i64 = undefined;
+                        var at: [n]usize = undefined;
+                        inline for (0..n) |k| at[k] = factorHeader(Aggregate) + sums[k] * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total");
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count: usize = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            lane_stats.bytes += count * (@sizeOf(J) + @sizeOf(F));
+                            var columns: [n][]const i64 = undefined;
+                            inline for (0..n) |k| {
+                                columns[k] = scan.columns[sums[k]].block(block, values[k][0..count]);
+                                lane_stats.bytes += count * scan.columns[sums[k]].width;
+                            }
+                            var kept: usize = 0;
+                            for (joins[block..][0..count], facts[block..][0..count], 0..) |join_stored, fact_stored, position| {
+                                const record = mapping[@as(u32, join_stored) +% join_shift];
+                                if (record == absent) continue;
+                                const fact_offset: u32 = @as(u32, fact_stored) +% fact_shift;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = days[fact_offset];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_offset;
+                                const state = cell_bytes + (@as(usize, record) + shift) * @sizeOf(V.Cell) + value * stride;
+                                factorRows(state).* += 1;
+                                inline for (0..n) |k| {
+                                    const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at[k]));
+                                    total.* += columns[k][position];
+                                }
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                        }
+                        return true;
+                    }
+                    fn denseRange(scan: *Scan, index: usize, start: usize, end: usize) bool {
+                        var sums: [2]usize = undefined;
+                        var sum_count: usize = 0;
+                        for (scan.channels, 0..) |item, channel| {
+                            if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                            if (sum_count == 2) {
+                                sum_count = 3;
+                                break;
+                            }
+                            sums[sum_count] = channel;
+                            sum_count += 1;
+                        }
+                        // Join and fact keys of 1 or 2 bytes: read in place.
+                        if (sum_count <= 2) switch (scan.join.width) {
+                            inline 1, 2 => |join_width| switch (scan.fact.width) {
+                                inline 1, 2 => |fact_width| switch (sum_count) {
+                                    0 => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 0, .{}),
+                                    1 => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 1, .{sums[0]}),
+                                    else => return scan.fusedTyped(index, start, end, WidthType(join_width), WidthType(fact_width), 2, .{ sums[0], sums[1] }),
+                                },
+                                else => {},
+                            },
+                            else => {},
+                        };
+                        switch (sum_count) {
+                            0 => return scan.fusedRange(index, start, end, 0, .{}),
+                            1 => return scan.fusedRange(index, start, end, 1, .{sums[0]}),
+                            2 => return scan.fusedRange(index, start, end, 2, .{ sums[0], sums[1] }),
+                            else => {},
+                        }
+                        const block_rows = 1024;
+                        const cell_bytes: [*]u8 = @ptrCast(scan.cells);
+                        const shift = scan.delta(index) + 1;
+                        var states: [block_rows][*]u8 = undefined;
+                        var offsets: [block_rows]u16 = undefined;
+                        var joins: [block_rows]u32 = undefined;
+                        var facts: [block_rows]u32 = undefined;
+                        var values: [block_rows]i64 = undefined;
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += block_rows) {
+                            const count = @min(block_rows, end - block);
+                            lane_stats.rows += count;
+                            var kept: usize = 0;
+                            scan.join.indexes(block, @bitCast(scan.join_low), joins[0..count]);
+                            scan.fact.indexes(block, @bitCast(scan.fact_low), facts[0..count]);
+                            lane_stats.bytes += @as(usize, count) * (@as(usize, scan.join.width) + scan.fact.width);
+                            for (joins[0..count], facts[0..count], 0..) |join_index, fact_offset, offset| {
+                                const record = scan.mapping[join_index];
+                                if (record == absent) continue;
+                                const fact_index: usize = fact_offset;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = scan.days[fact_index];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_index;
+                                states[kept] = cell_bytes + (@as(usize, record) + shift) * @sizeOf(V.Cell) + value * scan.stride;
+                                offsets[kept] = @intCast(offset);
+                                kept += 1;
+                            }
+                            lane_stats.grouped += kept;
+                            for (states[0..kept]) |state| factorRows(state).* += 1;
+                            for (scan.channels, 0..) |item, channel| {
+                                if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                                const column = scan.columns[channel].block(block, values[0..count]);
+                                lane_stats.bytes += @as(usize, count) * scan.columns[channel].width;
+                                const at = factorHeader(Aggregate) + channel * @sizeOf(Aggregate) + @offsetOf(Aggregate, "total");
+                                if (kept == count) {
+                                    // Every key mapped: row i is state i.
+                                    for (states[0..count], column) |state, value| {
+                                        const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at));
+                                        total.* += value;
+                                    }
+                                    continue;
+                                }
+                                for (states[0..kept], offsets[0..kept]) |state, offset| {
+                                    const total: *align(@alignOf(Aggregate)) @FieldType(Aggregate, "total") = @ptrCast(@alignCast(state + at));
+                                    total.* += column[offset];
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    fn range(scan: *Scan, index: usize, _: usize, start: usize, end: usize) bool {
+                        if (scan.compact_cells != 0) return scan.compactRange(index, start, end);
+                        if (all_nonnull and scan.dense) return scan.denseRange(index, start, end);
+                        const table = scan.table;
+                        const shift = scan.delta(index) + 1;
+                        var lane_stats = scan.stats[index];
+                        defer scan.stats[index] = lane_stats;
+                        var block = start;
+                        while (block < end) : (block += 64) {
+                            const count = @min(@as(usize, 64), end - block);
+                            var selected = liveMask(table, block, count, scan.dense);
+                            lane_stats.rows += @popCount(selected);
+                            while (selected != 0) {
+                                const slot = block + @ctz(selected);
+                                selected &= selected - 1;
+                                const flags = if (all_nonnull) 0 else table.scan_nonnull[slot];
+                                if (!all_nonnull and !scan.join_nonnull and flags & scan.join_bit == 0) continue;
+                                const record = scan.mapping[@intCast(@as(u64, @bitCast(scan.join.get(slot))) -% scan.join_low)];
+                                if (record == absent) continue;
+                                const has_key = all_nonnull or scan.fact_nonnull or flags & scan.fact_bit != 0;
+                                const fact_index: usize = if (has_key) @intCast(@as(u64, @bitCast(scan.fact.get(slot))) -% scan.fact_low) else scan.fact_span - 1;
+                                const value: usize = if (format_dates) blk: {
+                                    const resolved = scan.days[fact_index];
+                                    if (resolved == absent) return false;
+                                    break :blk resolved;
+                                } else fact_index;
+                                const partial: [*]u8 = @ptrCast(&scan.cells[@as(usize, record) + shift]);
+                                const state = partial + value * scan.stride;
+                                factorRows(state).* += 1;
+                                lane_stats.grouped += 1;
+                                for (scan.channels, factorStatesFor(Aggregate, state, scan.channels.len), 0..) |item, *channel, channel_index| {
+                                    if (!all_nonnull and flags & scan.bits[channel_index] != scan.bits[channel_index]) continue;
+                                    // Every channel counts exactly the group's rows when its inputs are present.
+                                    if (!all_nonnull) channel.count += 1;
+                                    if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += scan.columns[channel_index].get(slot);
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                };
+            }
+
+            /// Formats every day of the admitted domain before a lane scan, so
+            /// lanes never evaluate SQL. Any failure keeps the lazy order.
+            fn resolveDateKeys(self: *Query, keys: *DateKeys, input: *const DimensionTransitions, scan: DimensionScan) bool {
+                var date_values: [config.columns]V.Cell = undefined;
+                var date_context = self.context(null);
+                for (0..scan.fact_span) |index| {
+                    if (self.work.refs[keys.days + index] != absent) continue;
+                    const null_bucket = index == scan.fact_span - 1;
+                    if (null_bucket and scan.fact_nonnull) continue;
+                    const value: V.Cell = if (null_bucket) .null_value else .{ .date = @intCast(@as(i128, scan.fact_low) + index) };
+                    _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, &date_values) catch return false;
+                }
+                return true;
+            }
+
+            /// Admits the compact dimension fold: dense facts, join and fact keys
+            /// of 1 or 2 bytes, at most two SUM channels, contiguous records and
+            /// at most 2^20 groups whose per-lane arrays fit half of the
+            /// remaining cell scratch. Returns the helper lanes, or null.
+            fn compactDimension(self: *Query, comptime Lanes: type, lanes_scan: *Lanes, scan: DimensionScan) Error!?usize {
+                if (!lanes_scan.dense or scan.record_cells == 0 or scan.key_span == 0 or scan.buckets == 0) return null;
+                if (lanes_scan.join.width > 2 or lanes_scan.fact.width > 2) return null;
+                var sum_count: usize = 0;
+                for (lanes_scan.channels, 0..) |item, channel| {
+                    if (item.kind != .sum_integer and item.kind != .sum_wide) continue;
+                    if (sum_count == 2) return null;
+                    lanes_scan.compact_sums[sum_count] = channel;
+                    sum_count += 1;
+                }
+                const region = scan.records_to - scan.records_from;
+                if (region == 0 or region % scan.record_cells != 0) return null;
+                const records = region / scan.record_cells;
+                const groups_wide = @as(u128, records) * scan.buckets;
+                if (groups_wide > 1 << 20) return null;
+                const groups: usize = @intCast(groups_wide);
+                const lane_cells = (Lanes.compactBytes(groups) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (self.work.ref_high - self.work.ref_low < scan.key_span) return null;
+                if (self.work.cell_high - self.work.cell_low < 2 * lane_cells) return null;
+                const group_at = try self.refs(scan.key_span);
+                const group_of = self.work.refs[group_at..][0..scan.key_span];
+                for (self.work.refs[scan.mapping..][0..scan.key_span], group_of) |record, *first| {
+                    if (record == absent) {
+                        first.* = absent;
+                        continue;
+                    }
+                    if (record < scan.records_from or (record - scan.records_from) % scan.record_cells != 0) return null;
+                    first.* = @intCast((record - scan.records_from) / scan.record_cells * scan.buckets);
+                }
+                const helpers = self.laneHelpersFor(lanes_scan.table.scan_high, lane_cells * @sizeOf(V.Cell));
+                lanes_scan.compact_from = try self.cells(lane_cells * (1 + helpers));
+                lanes_scan.compact_cells = lane_cells;
+                lanes_scan.groups = groups;
+                lanes_scan.compact_sum_count = sum_count;
+                lanes_scan.group_of = group_of.ptr;
+                lanes_scan.begin(0);
+                return helpers;
+            }
+
             noinline fn scanDimensionGroups(self: *Query, comptime format_dates: bool, comptime Aggregate: type,
+                comptime all_nonnull: bool, table: *const S.Table, input: *const DimensionTransitions, scan: DimensionScan,
+                formatted_keys: *DateKeys) Error!void {
+                // A domain much larger than the fact table keeps lazy formatting.
+                if (format_dates and (scan.fact_span * 4 > table.scan_high or !self.resolveDateKeys(formatted_keys, input, scan)))
+                    return self.scanDimensionGroupsLazy(format_dates, Aggregate, all_nonnull, table, input, scan, formatted_keys);
+                const Lanes = DimensionLanes(format_dates, Aggregate, all_nonnull);
+                const join_column = input.join_column;
+                const fact_column = input.fact_key.column;
+                var lanes_scan: Lanes = .{ .table = table, .channels = input.channels,
+                    .join = S.scanColumn(table, join_column), .join_bit = @as(u64, 1) << @intCast(join_column),
+                    .join_nonnull = scan.join_nonnull, .fact = S.scanColumn(table, fact_column),
+                    .fact_bit = @as(u64, 1) << @intCast(fact_column), .fact_nonnull = scan.fact_nonnull,
+                    .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .join_low = @bitCast(scan.join_low),
+                    .fact_low = @bitCast(scan.fact_low), .fact_span = scan.fact_span, .stride = scan.stride,
+                    .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.refBase(),
+                    .cells = self.cellBase(), .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
+                for (input.channels, 0..) |item, index| {
+                    lanes_scan.columns[index] = S.scanColumn(table, item.column);
+                    lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
+                }
+                var helpers: usize = 0;
+                const compact = if (all_nonnull) try self.compactDimension(Lanes, &lanes_scan, scan) else null;
+                if (compact) |lane_helpers| {
+                    helpers = lane_helpers;
+                } else {
+                    helpers = self.laneHelpersFor(table.scan_high, lanes_scan.region_cells * @sizeOf(V.Cell));
+                    if (helpers != 0) lanes_scan.shadow_from = try self.cells(lanes_scan.region_cells * helpers);
+                }
+                const lanes = try self.runLanes(Lanes, &lanes_scan, table.scan_high, helpers);
+                for (0..lanes) |index| {
+                    self.work.stream_stats.rows += lanes_scan.stats[index].rows;
+                    self.work.stream_stats.dimension_group_rows += lanes_scan.stats[index].grouped;
+                    self.work.stream_stats.scan_bytes += lanes_scan.stats[index].bytes;
+                }
+                if (compact != null) {
+                    self.work.stream_stats.compact_folds += 1;
+                    for (0..lanes) |index| lanes_scan.compactFlush(index, scan.records_from, scan.record_cells, scan.buckets);
+                } else if (lanes > 1) {
+                    // Records are contiguous [records_from, records_to): a label
+                    // Cell followed by its bucket states, record_cells apart.
+                    var record = scan.records_from;
+                    while (record + scan.record_cells <= scan.records_to) : (record += scan.record_cells) {
+                        const into: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
+                        for (1..lanes) |index| {
+                            const from: [*]u8 = @ptrCast(&self.work.cells[record + lanes_scan.delta(index) + 1]);
+                            for (0..scan.buckets) |bucket| {
+                                const add = from + bucket * scan.stride;
+                                const rows = factorRows(add).*;
+                                if (rows == 0) continue;
+                                const state = into + bucket * scan.stride;
+                                factorRows(state).* += rows;
+                                for (factorStatesFor(Aggregate, state, input.channels.len), factorStatesFor(Aggregate, add, input.channels.len)) |*channel, delta| {
+                                    channel.count += delta.count;
+                                    channel.total += delta.total;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            noinline fn scanDimensionGroupsLazy(self: *Query, comptime format_dates: bool, comptime Aggregate: type,
                 comptime all_nonnull: bool, table: *const S.Table, input: *const DimensionTransitions, scan: DimensionScan,
                 formatted_keys: *DateKeys) Error!void {
                 const join_column = input.join_column;
@@ -3974,12 +8362,12 @@ pub fn Exec(comptime config: types.Config) type {
                         const slot = start + bit;
                         const flags = if (all_nonnull) 0 else table.scan_nonnull[slot];
                         if (!all_nonnull and !scan.join_nonnull and flags & (@as(u64, 1) << @intCast(join_column)) == 0) continue;
-                        const key: usize = @intCast(@as(i128, table.scan_values[@as(usize, join_column) * table.rows.len + slot]) - scan.join_low);
+                        const key: usize = @intCast(@as(i128, S.scanValue(table, join_column, slot)) - scan.join_low);
                         const record = self.work.refs[scan.mapping + key];
                         if (record == absent) continue;
                         const partial: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
                         const has_key = all_nonnull or scan.fact_nonnull or flags & (@as(u64, 1) << @intCast(fact_key.column)) != 0;
-                        const scalar = if (has_key) table.scan_values[@as(usize, fact_key.column) * table.rows.len + slot] else 0;
+                        const scalar = if (has_key) S.scanValue(table, fact_key.column, slot) else 0;
                         const fact_index: usize = if (has_key) @intCast(@as(i128, scalar) - scan.fact_low) else scan.fact_span - 1;
                         const value = if (format_dates) blk: {
                             const cached = self.work.refs[formatted_keys.days + fact_index];
@@ -3994,7 +8382,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (!all_nonnull and !scan.channel_nonnull[index] and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
                             // Every channel counts exactly the group's rows when its inputs are present.
                             if (!all_nonnull) channel.count += 1;
-                            if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += table.scan_values[@as(usize, item.column) * table.rows.len + slot];
+                            if (item.kind == .sum_integer or item.kind == .sum_wide) channel.total += S.scanValue(table, item.column, slot);
                         }
                     }
                 }
@@ -4084,6 +8472,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
                 const map=try self.dimensionMap(p,p.keys[dimension_position],join_column,keys,key_span,capacity,1+state_cells);
+                const records_to=self.work.cell_low;
                 var formatted_keys: DateKeys = undefined;
                 if (format_dates) {
                     formatted_keys = .{ .days = try self.refs(fact_span), .values = try self.cells(fact_span), .buckets = try self.refs(date_slots), .slots = date_slots };
@@ -4101,8 +8490,9 @@ pub fn Exec(comptime config: types.Config) type {
                 // The same committed snapshot guards the summary and compact
                 // columns. Row holes still require the ordinary live mask.
                 const scan: DimensionScan = .{
-                    .mapping = map.mapping, .join_low = keys.low, .fact_low = facts.low, .fact_span = fact_span, .stride = stride,
+                    .mapping = map.mapping, .key_span = key_span, .join_low = keys.low, .fact_low = facts.low, .fact_span = fact_span, .stride = stride,
                     .join_nonnull = join_nonnull, .fact_nonnull = fact_nonnull, .channel_nonnull = nonnull[0..channel_count],
+                    .records_from = map.first_record, .records_to = records_to, .buckets = fact_span, .record_cells = 1 + state_cells,
                 };
                 if (all_nonnull) {
                     try self.scanDimensionGroups(format_dates, Aggregate, true, table, input, scan, &formatted_keys);
@@ -4202,7 +8592,8 @@ pub fn Exec(comptime config: types.Config) type {
             fn streamGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const table = &self.tables[p.sources[0].table.?];
                 const compact_scan = S.hasCompactScan(table);
-                if (compact_scan) {
+                const outer_stream = outerStream(p);
+                if (compact_scan and !outer_stream) {
                     if(comptime config.dimension_distinct_groups and S.compact_enabled) {
                         const at=self.mark();const stats=self.work.stream_stats;
                         if(self.dimensionDistinctGroup(p,outer,table)) |result| {if(result) |rows| return rows;} else |err| {
@@ -4235,7 +8626,8 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
                 }
-                const early=p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
+                // WHERE is judged on the complete row of an outer join.
+                const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
                 var cursor:StreamCursor=.{};
                 self.prepareStreamCursor(p,&cursor,early);
                 if (p.key_count == 0) {
@@ -4481,6 +8873,14 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn numericOf(self: *Query, value: i128) Error!V.Cell {
+                if (comptime config.numeric_digits >= 39) {
+                    // |i128| < 10^39 always fits: build what numeric_in would
+                    // parse from the decimal text (scale 0, no negative zero)
+                    // without formatting and reparsing every group's sum.
+                    var number: numeric_module.Numeric = .{ .negative = value < 0 };
+                    number.setCoef(@abs(value));
+                    return .{ .numeric = number };
+                }
                 var digits: [48]u8 = undefined;
                 var index: usize = digits.len;
                 var magnitude: u128 = if (value < 0) @intCast(-value) else @intCast(value);
@@ -4814,7 +9214,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (list.count < 2 or keys.len == 0) return;
                 const at = self.mark();
                 defer self.release(at);
-                const scratch = try self.refs(list.count);
+                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
                 const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
                 _ = try sort_module.mergeSort(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
             }
@@ -4914,9 +9314,46 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// ORDER BY, DISTINCT / DISTINCT ON (first row of each run of
             /// equal values, NULLs equal), OFFSET and LIMIT.
+            /// Stable order on input positions: equal keys keep input order.
+            const StableRowSorter = struct {
+                rows: RowSorter,
+                handles: [*]const u32,
+                pub fn order(self: *const StableRowSorter, a: u32, b: u32) Error!i8 {
+                    const result = try self.rows.order(self.handles[a], self.handles[b]);
+                    if (result != 0) return result;
+                    return if (a < b) -1 else if (a > b) 1 else 0;
+                }
+            };
+
+            /// ORDER BY ... LIMIT k with k much smaller than the input: keep the
+            /// k first rows of the stable order in a heap (one comparison per
+            /// rejected row) and sort only those. Same rows, same order as a
+            /// full stable sort followed by OFFSET/LIMIT.
+            fn topRows(self: *Query, list: *List, keys: []const B.SortKey, wanted: usize) Error!bool {
+                if (keys.len == 0 or wanted == 0 or wanted > 256 or list.count <= wanted * 4) return false;
+                const at = self.mark();
+                defer self.release(at);
+                const items = self.handles(list.*);
+                const heap = try self.refs(wanted);
+                const scratch = try self.refs(wanted);
+                const sorter: StableRowSorter = .{ .rows = .{ .query = self, .keys = keys.ptr, .key_count = keys.len }, .handles = items.ptr };
+                var used: usize = 0;
+                for (0..items.len) |position| try sort_module.offerTopK(self.work.refs[heap..][0..wanted], &used, @intCast(position), &sorter);
+                const kept = self.work.refs[heap..][0..used];
+                _ = try sort_module.mergeSort(kept, self.work.refs[scratch..][0..used], &sorter);
+                // Heap positions name rows; write their handles in order.
+                for (kept, 0..) |position, index| self.work.refs[scratch + index] = items[position];
+                @memcpy(items[0..used], self.work.refs[scratch..][0..used]);
+                list.count = @intCast(used);
+                self.work.stream_stats.top_rows += 1;
+                return true;
+            }
+
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
-                try self.sortRows(list, p.order[0..p.order_count]);
+                const rows_wanted = p.offset +| p.limit;
+                if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted))))
+                    try self.sortRows(list, p.order[0..p.order_count]);
                 if (p.distinct != .none and list.count > 1) {
                     const items = self.handles(list);
                     var kept: u32 = 1;
@@ -5794,21 +10231,65 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.windowOutput(p,rows,outer);
             }
 
+            /// A block's operators may be replayed when nothing they
+            /// evaluate has an effect or needs the workspace mid-operator:
+            /// no volatile function in the statement and no subquery in
+            /// this block or the blocks it reads (planner lane; a subquery
+            /// elsewhere in the statement does not run while this block's
+            /// operators do).
             fn core(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                const saved = self.repeat;
+                defer self.repeat = saved;
+                // A refusal recorded before this block started was
+                // recovered from: it words no later one.
+                self.work.limit = .none;
+                self.work.holding = .none;
+                self.repeat = switch (self.poolState()) {
+                    .plain => true,
+                    .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
+                    else => false,
+                };
+                // A block run for one class of its keys: the join filters
+                // the class, so no operator that reads a table otherwise.
+                if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
+                if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
+                const rows = try self.coreBlock(p, outer);
+                // Nor does one the block recovered from by itself.
+                self.work.limit = .none;
+                self.work.holding = .none;
+                return rows;
+            }
+
+            fn coreBlock(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 if (p.locking or p.carry) return self.lockedRows(p, outer);
                 if (p.unnest_column != none and !p.grouped) {
                     const tuples = try self.join(p, outer);
                     return self.finish(p, try self.project(p, tuples, outer));
                 }
-                if(p.window_count!=0) return self.windowCore(p,outer);
-                if (p.grouping_sets != none) return self.groupingSets(p, outer);
+                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
+                if (p.grouping_sets != none) return self.groupingSets(p, outer) catch |err| self.heldBy(.groups, err);
                 if(p.rollup) {
                     if(comptime config.dimension_group_ids and S.compact_enabled) if(streamEligible(p) and self.repeatable() and !self.collectingPlan(p)) {
                         if (try self.tryDimensionGroup(.rollup, p, outer, &self.tables[p.sources[0].table.?])) |rows| return rows;
                     };
-                    return self.groupingRollup(p,outer);
+                    return self.groupingRollup(p, outer) catch |err| self.heldBy(.groups, err);
                 }
                 if (try self.indexAggregates(p, outer)) |rows| return self.finish(p, rows);
+                // The driving item is one row by its primary key: the join
+                // from it is all the plan reads (the scan operators below
+                // would read the item whole).
+                if (p.source_count != 0 and p.sources[0].key != none and !p.general_join) return self.joinedRows(p, outer);
+                // Likewise when the first join is better driven from a much
+                // smaller second table through the first one's primary key.
+                if (self.reverseCandidate(p, outer)) {
+                    const at = self.mark();
+                    if (try self.reverseStart(p, outer)) |start| {
+                        const tuples = try self.joinFrom(p, outer, start);
+                        const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
+                        return self.finish(p, rows);
+                    }
+                    self.release(at);
+                }
                if (self.streamProjectionEligible(p, outer)) return self.streamProjection(p);
                 if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(self.repeatable()) {
                     const at=self.mark();const stats=self.work.stream_stats;
@@ -5817,6 +10298,23 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);self.work.stream_stats=stats;
                     }
                 };
+                // A grouped join on the first table's primary key folds its
+                // rows into their groups while the second table is read
+                // (planner lane). It decides no error: the written join
+                // runs when it fails or its groups do not fit.
+                if (self.foldCandidate(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    const reads = self.work.read_stats;
+                    if (self.foldGroup(p, outer)) |rows| return rows else |err| switch (err) {
+                        error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                        else => {
+                            self.release(at);
+                            self.work.stream_stats = stats;
+                            self.work.read_stats = reads;
+                        },
+                    }
+                }
                 // An indexed FROM item reads its rows through join(). A
                 // streamable aggregate whose index rows overflow the
                 // workspace streams over a scan instead (B11 wave 5). Over a
@@ -5824,7 +10322,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // than an index range materializes its rows, only an
                 // equality lookup takes the index first.
                 const indexed = p.source_count == 1 and p.sources[0].table != null and indexedSource(&self.tables[p.sources[0].table.?], &p.sources[0]);
-                const streamable = streamEligible(p) and self.repeatable() and !self.collectingPlan(p);
+                const streamable = streamShape(p, !self.work.written_only) and self.repeatable() and !self.collectingPlan(p);
                 const lookup = indexed and ((p.sources[0].index.eq_count != 0 and !p.sources[0].index.ranged and p.sources[0].index.list == none) or p.sources[0].index.primary_list != none);
                 if (indexed and streamable and (lookup or !S.hasCompactScan(&self.tables[p.sources[0].table.?]))) {
                     const at = self.mark();
@@ -5845,7 +10343,7 @@ pub fn Exec(comptime config: types.Config) type {
                         // cardinality. Preserve queries that fit the existing
                         // workspace by retrying that operator only when replay
                         // cannot repeat volatile functions or subquery effects.
-                        if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                        if (err != error.WorkspaceCapacity or !self.repeatable()) return self.heldBy(.groups, err);
                         self.release(at);
                         self.work.stream_stats = stats;
                         // ExecutionControl remains charged for the attempted
@@ -6017,7 +10515,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (self.carries(c.left, versions)) return self.rebuildRow(c.left, versions, outer);
                     return self.rebuildRow(c.right, versions, outer);
                 }
-                if (c.function != none or c.values != none or c.correlated) return error.SerializationFailure;
+                if (c.function != none or c.values != none or c.correlated or c.decor.count != 0) return error.SerializationFailure;
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 var cursor: usize = 0;
@@ -6049,13 +10547,193 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn joinedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                // A grouped block whose aggregates keep fixed-size states
+                // groups its join's rows as they are produced: nothing the
+                // size of the join is held.
+                if (!self.work.written_only and self.sinkable(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    const reads = self.work.read_stats;
+                    // Null: the groups themselves did not fit. The join
+                    // runs again for the sorted operator. Any other
+                    // failure is the statement's (a source that does not
+                    // fit must not be read a second time half kept).
+                    if (try self.sinkGroup(p, outer)) |rows| return self.finish(p, rows);
+                    self.release(at);
+                    if (self.reorderOf(p)) {
+                        // A subquery of this block went into class mode
+                        // and the order of the block's rows cannot be
+                        // seen: they are read one class at a time.
+                        const sub = self.reorder.?.sub;
+                        self.reorder = null;
+                        if (try self.classOrdered(p, outer, sub)) |rows| return self.finish(p, rows);
+                        self.release(at);
+                    }
+                    self.work.stream_stats = stats;
+                    self.work.read_stats = reads;
+                }
                 const tuples = try self.join(p, outer);
-                const rows = if (p.grouped) try self.group(p, tuples, outer) else try self.project(p, tuples, outer);
+                const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                 return self.finish(p, rows);
             }
 
+            const Sink = struct { plan: *const B.Plan, groups: *Groups };
+            const Reorder = struct { block: *const B.Plan, sub: u16 };
+
+            fn reorderOf(self: *const Query, p: *const B.Plan) bool {
+                return if (self.reorder) |want| want.block == p else false;
+            }
+
+            /// Called when subquery `plan_id` enters class mode. In class
+            /// mode an outer row whose key is of another class than the
+            /// one held costs a run of the subquery, so the order the
+            /// outer rows arrive in decides the cost. When the block that
+            /// is evaluating the subquery reads one base table and feeds
+            /// an aggregation that cannot tell the order of its rows
+            /// (orderFree), that order is free: the block asks to start
+            /// over and read its rows one class at a time (classOrdered).
+            /// True when it did; the caller then fails the run under way.
+            fn wantOrder(self: *Query, plan_id: u16) bool {
+                if (self.reorder != null) return false;
+                const sink = self.sink orelse return false;
+                const block = self.joining orelse return false;
+                if (sink.plan != block or block.source_count != 1 or block.general_join or block.correlated) return false;
+                const source = &block.sources[0];
+                if (source.table == null or source.lateral or source.sample_method != 0) return false;
+                if (self.gate) |gate| if (gate.plan == block) return false;
+                if (!self.orderFree(block)) return false;
+                self.reorder = .{ .block = block, .sub = plan_id };
+                return true;
+            }
+
+            /// Block `p` (one base table, an order-free aggregation) read
+            /// one class of subquery `sub`'s keys at a time: for each
+            /// class, the rows whose key for the subquery falls in it are
+            /// judged by WHERE and added to their groups, so the subquery
+            /// builds each class once however the table's rows are
+            /// ordered. The work is classes x (the block's rows + the
+            /// subquery's cost). When the subquery halves its classes
+            /// meanwhile, the class under way is finished (its rows then
+            /// alternate between two halves) and the passes go on over
+            /// the finer classes. Null: the groups did not fit.
+            noinline fn classOrdered(self: *Query, p: *const B.Plan, outer: ?*const E.Context, sub: u16) Error!?List {
+                const child = &self.plans.items[sub];
+                const cache = &self.work.cache[sub];
+                const source = &p.sources[0];
+                var groups = try self.groupsOpen(p, if (p.key_count == 0) 1 else self.tables[source.table.?].row_high);
+                const rows = try self.sourceRows(source, outer, false, 0, none);
+                const ids: []const u16 = if (child.decor.count != 0) child.decor.outer[0..child.decor.count] else cache.memo_keys.probe[0..cache.memo_keys.count];
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                self.work.stream_stats.class_orders += 1;
+                // The first rows are read in table order until the subquery
+                // has built a class: only then is it known how many
+                // classes it needs (it halves them until one fits).
+                const all = self.handles(rows);
+                var settled: usize = 0;
+                while (settled < all.len and cache.part == no_part) : (settled += 1) {
+                    try self.session.checkpoint();
+                    ctx.tuple[0] = self.rowOf(source, all[settled], &tuple_rows[0]);
+                    ctx.row = null;
+                    if (!try keep(&ctx, p.where, null)) continue;
+                    self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                }
+                var class: u32 = 0;
+                while (class < cache.parts) {
+                    const parts = cache.parts;
+                    for (all[settled..]) |handle| {
+                        try self.session.checkpoint();
+                        ctx.tuple[0] = self.rowOf(source, handle, &tuple_rows[0]);
+                        ctx.row = null;
+                        // The subquery's key for this row, as the subquery
+                        // will read it; a NULL key asks nothing and goes
+                        // with the first class.
+                        var inner = self.context(&ctx);
+                        inner.row = null;
+                        var code: ?u64 = JH.seed;
+                        var first: V.Cell = .null_value;
+                        for (ids, 0..) |id, index| {
+                            var scratch: V.Cell = undefined;
+                            const cell = try E.evalRef(&inner, id, &scratch);
+                            if (code) |seen| code = JHP.cellCode(seen, cell);
+                            if (index == 0 and cache.part_ranged) first = cell.*;
+                        }
+                        if ((if (code) |known| partClassOf(cache, parts, &first, known) else 0) != class) continue;
+                        if (!try keep(&ctx, p.where, null)) continue;
+                        self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                    }
+                    class = (class + 1) * (cache.parts / parts);
+                }
+                if (p.key_count == 0 and groups.count == 0) {
+                    self.groupsStart(&groups) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    const empty = self.cells(groups.record_cells) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    for (self.accumulators(empty + @as(u32, @intCast(p.agg_count)), p.agg_count)) |*state| state.* = .{};
+                    self.work.refs[groups.tickets] = empty;
+                    groups.count = 1;
+                }
+                self.work.stream_stats.hash_groups += 1;
+                return self.groupsRows(p, &groups, outer) catch |err| if (err == error.WorkspaceCapacity) null else err;
+            }
+
+            /// Whether grouped block `p` can take its join's rows one by
+            /// one: hashGroupable's conditions, and also an aggregate
+            /// without GROUP BY (one group, even over no rows).
+            ///
+            /// A block that evaluates subqueries qualifies too: the join
+            /// runs a second time only when the groups themselves did not
+            /// fit, and then every subquery it asked is answered from
+            /// what the first run kept. Not when a function in the
+            /// statement cannot be called again.
+            fn sinkable(self: *Query, p: *const B.Plan) bool {
+                if (!p.grouped or self.poolState() == .effects or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
+                if (p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
+                return true;
+            }
+
+            /// Groups the rows of block `p`'s join while the join runs: its
+            /// last stage hands each complete row that passes WHERE to the
+            /// row's group (joinKeep) instead of keeping a tuple for it,
+            /// in the order the tuples would have had. The memory is the
+            /// groups, whatever the size of the join. Rows a stage could
+            /// not hand over one by one (a parenthesized join tree, a
+            /// stage run in passes, a join driven from its second item)
+            /// come back as tuples and are added afterwards.
+            noinline fn sinkGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                var estimate: usize = 0;
+                for (p.sources[0..p.source_count]) |source| {
+                    estimate +|= if (source.table) |index| @as(usize, self.tables[index].row_high) else 1 << 16;
+                }
+                var groups = self.groupsOpen(p, if (p.key_count == 0) 1 else estimate) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                const held = self.sink;
+                self.sink = .{ .plan = p, .groups = &groups };
+                const joined = self.join(p, outer);
+                self.sink = held;
+                const tuples = joined catch |err| return if (groups.full or self.reorderOf(p)) null else err;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                }
+                if (p.key_count == 0 and groups.count == 0) {
+                    // No GROUP BY: the one group exists over no rows too.
+                    self.groupsStart(&groups) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    const empty = self.cells(groups.record_cells) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    for (self.accumulators(empty + @as(u32, @intCast(p.agg_count)), p.agg_count)) |*state| state.* = .{};
+                    self.work.refs[groups.tickets] = empty;
+                    groups.count = 1;
+                }
+                self.work.stream_stats.hash_groups += 1;
+                self.work.stream_stats.sink_groups += 1;
+                // The groups' rows not fitting is the groups not fitting:
+                // every source is read, nothing is half kept.
+                return self.groupsRows(p, &groups, outer) catch |err| if (err == error.WorkspaceCapacity) null else err;
+            }
+
             fn repeatable(self: *const Query) bool {
-                return repeatablePool(self.pool);
+                return self.repeat;
             }
 
             /// The ordered index (with a tree, not partial) whose first key
@@ -6181,7 +10859,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn setOperation(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const left = try self.run(p.left, outer);
                 const right = try self.run(p.right, outer);
-                const rows = if (p.set_op == .@"union" and p.set_all) try self.concat(left, right) else try self.combine(p.set_op, p.set_all, left, right, p.count);
+                const rows = (if (p.set_op == .@"union" and p.set_all) self.concat(left, right) else self.combine(p.set_op, p.set_all, left, right, p.count)) catch |err| return self.heldBy(.set_operation, err);
                 return self.finish(p, rows);
             }
 
@@ -6215,6 +10893,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// until a step adds nothing (UNION drops rows already present);
             /// a non-terminating recursion ends in WorkspaceCapacity.
             fn materializeCte(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
+                return self.materializeCteBody(id, outer) catch |err| self.heldBy(.with_query, err);
+            }
+
+            fn materializeCteBody(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
                 const state = &self.work.ctes[id];
                 if (self.plans.ctes[id].dml != B.no_dml) return self.work.dml_rows[self.plans.ctes[id].dml];
                 switch (state.state) {
@@ -6601,6 +11283,10 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
+                return subqueryBody(ptr, ctx, id) catch |err| @as(*Query, @ptrCast(@alignCast(ptr))).heldBy(.subquery, err);
+            }
+
+            fn subqueryBody(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
                 try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
                 const n = &self.pool.nodes[id];
@@ -6609,12 +11295,19 @@ pub fn Exec(comptime config: types.Config) type {
                 const at = self.mark();
                 defer self.release(at);
                 var list: List = undefined;
-                if (p.correlated) {
-                    list = try self.run(plan_id, ctx);
+                if (p.decor.count != 0) {
+                    list = try self.decorRows(plan_id, ctx);
+                } else if (p.correlated) {
+                    list = if (p.range.term != none) (try self.rangeRows(plan_id, p, ctx)) orelse try self.keyedRows(plan_id, p, ctx) else try self.keyedRows(plan_id, p, ctx);
                 } else {
                     const cache = &self.work.cache[plan_id];
                     if (!cache.valid) {
-                        const rows = try self.run(plan_id, ctx);
+                        // Nothing in an uncorrelated block reads the row
+                        // that asks for it: it runs as a block of its own,
+                        // as a WITH query does, and keeps every operator a
+                        // WITH query has. A routine in the statement may
+                        // pass its frame through the context instead.
+                        const rows = try self.run(plan_id, if (self.poolState() == .effects) ctx else null);
                         cache.rows = try self.persist(rows, p.count);
                         cache.valid = true;
                     }
@@ -6639,7 +11332,7 @@ pub fn Exec(comptime config: types.Config) type {
                         // Uncorrelated `=` membership probes a hash table
                         // (PERF-02): a match, else NULL when the list holds
                         // a NULL, else no match, as the scan below decides.
-                        if (!p.correlated and n.op == .eq and n.input_ctype != .indeterminate) {
+                        if (!p.correlated and p.decor.count == 0 and n.op == .eq and n.input_ctype != .indeterminate) {
                             if (try self.hashedMembership(&self.work.cache[plan_id], &value)) |found| {
                                 if (found) return .{ .boolean = !n.negated };
                                 if (self.work.cache[plan_id].has_null) return .null_value;
@@ -6705,9 +11398,23 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Runs the plan `root` and writes its rows into `result`.
         pub fn runQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, work: *Work, committed_only: bool) Error!void {
-            const list = try executeQuery(tables, source, pool, plans, root, snap, session, work, committed_only);
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
+            // A root block that is a single-table SELECT in everything but
+            // its spelling runs as one (binder simpleTwin, planner lane),
+            // once the subqueries its WHERE compares are literals.
+            if (plans.twin_root == root and (literal or plans.constant_root != root)) {
+                work.reset();
+                return selectMode(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work, null, plans.twin_skip) catch |err| work.matched(err);
+            }
+            const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
-            if (list.count > result.rows.len) return error.RowCapacity;
+            if (list.count > result.rows.len) {
+                work.limit = .result_rows;
+                work.holding = .none;
+                return error.RowCapacity;
+            }
             result.clear(0);
             result.command = .select;
             result.column_count = p.count;
@@ -6774,11 +11481,122 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         fn executeQuery(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool) Error!List {
+            var settled: Settled = .{};
+            defer settled.restore(pool);
+            const literal = try settle(tables, source, pool, plans, root, snap, session, work, committed_only, &settled);
+            return executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
+        }
+
+        fn executeSettled(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, literal: bool) Error!List {
+            work.reset();
+            const active = work.setupValues(session);
+            var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true, .settled_root = if (literal) root else none };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            return runner.run(root, null);
+        }
+
+        // ---- statement constants (planner lane) ----------------------------
+
+        /// Expression nodes rewritten for one run of a statement, and what
+        /// they held: restored when the run ends, whatever its outcome, so
+        /// the bound statement is what the binder left for the next run.
+        const Settled = struct {
+            ids: [2 * B.constant_capacity]u16 = undefined,
+            saved: [2 * B.constant_capacity]ast.Node = undefined,
+            count: usize = 0,
+
+            fn set(self: *Settled, pool: *const Ast.Pool, id: u16, node: ast.Node) void {
+                const slot: *ast.Node = @constCast(&pool.nodes[id]);
+                self.ids[self.count] = id;
+                self.saved[self.count] = slot.*;
+                self.count += 1;
+                slot.* = node;
+            }
+
+            fn restore(self: *Settled, pool: *const Ast.Pool) void {
+                while (self.count != 0) {
+                    self.count -= 1;
+                    const slot: *ast.Node = @constCast(&pool.nodes[self.ids[self.count]]);
+                    slot.* = self.saved[self.count];
+                }
+            }
+        };
+
+        /// The integer bound that makes `column op bound` equal
+        /// `column::numeric op value` for every integer: floor for > and
+        /// <=, ceiling for >= and <. Null for NaN, infinities and values
+        /// outside bigint.
+        fn integerBound(op: ast.Op, value: *const numeric_module.Numeric) ?i64 {
+            if (value.special != .finite) return null;
+            const ceiling = switch (op) {
+                .gt, .le => false,
+                .ge, .lt => true,
+                else => return null,
+            };
+            const whole = Io.Numerics.directedInteger(value, ceiling) catch return null;
+            return Io.Numerics.toInt(&whole, -9223372036854775808, 9223372036854775807) catch null;
+        }
+
+        /// Evaluates the root block's statement constants (binder
+        /// rootConstants) and rewrites each into an integer literal for
+        /// this run: an uncorrelated scalar subquery has one value under
+        /// the statement's snapshot, so the block may read it as the
+        /// literal and run exactly as it would with the literal written
+        /// out. True when every subquery the root block evaluates is now a
+        /// literal. A subquery that fails here, or yields NULL or a value
+        /// with no integer form, is left as it is: the block decides when
+        /// (and whether) it is evaluated, as before.
+        fn settle(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, plans: *const B.Plans, root: u16, snap: storage.Snapshot, session: *const value_module.Session, work: *Work, committed_only: bool, settled: *Settled) Error!bool {
+            if (plans.constant_root != root or plans.constant_count == 0 or work.written_only) return false;
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true };
             runner.hook = .{ .ptr = &runner, .run = Query.subquery };
-            return runner.run(root, null);
+            if (runner.poolState() == .effects) return false;
+            const ctx = runner.context(null);
+            var every = true;
+            for (plans.constants[0..plans.constant_count]) |constant| {
+                const sub = pool.nodes[constant.node];
+                const cell = Query.subquery(&runner, &ctx, constant.node) catch |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => {
+                        every = false;
+                        continue;
+                    },
+                };
+                var literal: ast.Node = .{ .kind = .int_literal, .ty = sub.ty, .constant = true, .next = sub.next };
+                if (constant.compare == none) {
+                    if (cell != .integer) {
+                        every = false;
+                        continue;
+                    }
+                    literal.integer = cell.integer;
+                    settled.set(pool, constant.node, literal);
+                    continue;
+                }
+                // `column::numeric op subquery`: the integer bound on the
+                // column itself (the operator mirrored when the subquery
+                // is the left operand).
+                var comparison = pool.nodes[constant.compare];
+                const op: ast.Op = if (!constant.flipped) comparison.op else switch (comparison.op) {
+                    .lt => .gt,
+                    .le => .ge,
+                    .gt => .lt,
+                    .ge => .le,
+                    else => comparison.op,
+                };
+                const bound = if (cell == .numeric) integerBound(op, &cell.numeric) else null;
+                if (bound == null) {
+                    every = false;
+                    continue;
+                }
+                literal.integer = bound.?;
+                literal.ty = pool.nodes[constant.column].ty;
+                if (constant.flipped) comparison.b = constant.column else comparison.a = constant.column;
+                settled.set(pool, constant.node, literal);
+                settled.set(pool, constant.compare, comparison);
+            }
+            return every and plans.constants_cover;
         }
 
         pub fn rowAt(work: *const Work, list: List, index: usize) [*]const V.Cell {
@@ -6791,7 +11609,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Reserves `count` statement-lifetime cells (RETURNING staging).
         pub fn stageCells(work: *Work, count: usize) Error!usize {
-            if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+            if (work.cell_high - work.cell_low < count) return work.short(.work_cells);
             const at = work.cell_low;
             work.cell_low += count;
             return at;
@@ -6861,24 +11679,56 @@ pub fn Exec(comptime config: types.Config) type {
             return reverse;
         }
 
+        /// The computed sort keys of the two rows a bounded ORDER BY
+        /// compares most (planner lane): the row being offered and the
+        /// worst row kept. Each row's keys are evaluated once, when it is
+        /// offered; a comparison then reads them instead of evaluating
+        /// both rows' expressions again.
+        const KeyMemo = struct {
+            const width = @min(config.columns, 4);
+            const empty: u32 = 0xffffffff;
+            versions: [2]u32 = .{ empty, empty },
+            last: u1 = 0,
+            cells: [2][width]V.Cell = undefined,
+
+            /// The keys of row `version` that are not plain columns,
+            /// evaluated on first sight.
+            fn row(memo: *KeyMemo, sorter: *const Sorter, version: u32) Error!*const [width]V.Cell {
+                for (0..2) |slot| if (memo.versions[slot] == version) {
+                    memo.last = @intCast(slot);
+                    return &memo.cells[slot];
+                };
+                const slot: u1 = 1 - memo.last;
+                memo.versions[slot] = empty;
+                sorter.ctx.row = S.borrowVersionRow(sorter.table, version, sorter.row_scratch);
+                for (sorter.query.order[0..sorter.query.order_count], 0..) |*key, index| {
+                    if (sorter.ctx.pool.nodes[key.expr].kind != .column) memo.cells[slot][index] = try E.eval(sorter.ctx, key.expr);
+                }
+                memo.versions[slot] = version;
+                memo.last = slot;
+                return &memo.cells[slot];
+            }
+        };
+
         const Sorter = struct {
             ctx: *E.Context,
             table: *const S.Table,
             query: *const B.Select,
             row_scratch: *S.VersionRowScratch,
+            memo: ?*KeyMemo = null,
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
                 try self.ctx.session.checkpoint();
-                for (self.query.order[0..self.query.order_count]) |*key| {
+                for (self.query.order[0..self.query.order_count], 0..) |*key, index| {
                     const node = &self.ctx.pool.nodes[key.expr];
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
-                    const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else blk: {
+                    const a: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, left, node.column, &av) else if (self.memo) |memo| &(try memo.row(self, left))[index] else blk: {
                         self.ctx.row = S.borrowVersionRow(self.table, left, self.row_scratch);
                         av = try E.eval(self.ctx, key.expr);
                         break :blk &av;
                     };
-                    const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else blk: {
+                    const b: *const V.Cell = if (node.kind == .column) S.borrowVersionCell(self.table, right, node.column, &bv) else if (self.memo) |memo| &(try memo.row(self, right))[index] else blk: {
                         self.ctx.row = S.borrowVersionRow(self.table, right, self.row_scratch);
                         bv = try E.eval(self.ctx, key.expr);
                         break :blk &bv;
@@ -6951,6 +11801,69 @@ pub fn Exec(comptime config: types.Config) type {
         /// cached ranks. The heap moves only slot IDs; one spare key slot is
         /// recycled on rejection/replacement. NULL placement and stable row-slot
         /// order match Sorter/StableSorter. Keep this stack frame off point reads.
+        /// A stored key that beats the heap root: strictly better, so a later
+        /// slot equal to the root never displaces it (slot order breaks ties).
+        /// Offsets order like their values; width 8 stores the raw i64.
+        inline fn topKBeats(comptime T: type, value: T, root: T, descending: bool) bool {
+            if (T == u64) {
+                const signed: i64 = @bitCast(value);
+                const worst: i64 = @bitCast(root);
+                return if (descending) signed > worst else signed < worst;
+            }
+            return if (descending) value > root else value < root;
+        }
+
+        /// The projected integer top-K over a committed, current, NOT NULL key:
+        /// the key column is read in place at its stored width, and once the
+        /// heap is full a 64-slot block keeps only the slots that beat its
+        /// root before any rank is built.
+        fn projectedTopK(comptime T: type, ctx: *E.Context, table: *const S.Table, column: S.ScanColumn, descending: bool, nulls_first: bool,
+            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats) Error!void {
+            const stored: [*]const T = @ptrCast(@alignCast(column.bytes));
+            const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
+            stats.scan_bytes += table.row_high * @sizeOf(T);
+            var root: T = 0;
+            var block: usize = 0;
+            while (block < table.row_high) : (block += 64) {
+                const block_count = @min(@as(usize, 64), table.row_high - block);
+                try ctx.session.checkpoints(block_count);
+                var live = Query.liveMask(table, block, block_count, dense);
+                if (used.* == count) {
+                    var better: u64 = 0;
+                    if (block_count == 64 and comptime builtin.zig_backend == .stage2_llvm) {
+                        // One data-parallel compare of 64 stored keys with the root.
+                        const Lane = if (T == u64) i64 else T;
+                        const keys: @Vector(64, Lane) = @bitCast(@as(@Vector(64, T), stored[block..][0..64].*));
+                        const worst: @Vector(64, Lane) = @splat(@as(Lane, @bitCast(root)));
+                        const beats: @Vector(64, bool) = if (descending) keys > worst else keys < worst;
+                        better = @bitCast(beats);
+                        if (comptime builtin.cpu.arch.endian() == .big) better = @bitReverse(better);
+                    } else for (stored[block..][0..block_count], 0..) |value, bit| {
+                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending))) << @intCast(bit);
+                    }
+                    live &= better;
+                }
+                while (live != 0) {
+                    const slot = block + @ctz(live);
+                    live &= live - 1;
+                    const value = stored[slot];
+                    const full = used.* == count;
+                    if (full and !topKBeats(T, value, root, descending)) continue;
+                    const decoded: i64 = if (T == u64) @bitCast(value) else column.base +% @as(i64, @intCast(value));
+                    var rank = @as(u64, @bitCast(decoded)) ^ 0x8000000000000000;
+                    if (descending) rank = ~rank;
+                    const candidate: u32 = if (full) spare.* else @intCast(used.*);
+                    const entry = &entries[candidate];
+                    entry.version = @intCast(slot);
+                    entry.ordinal = @intCast(slot + 1);
+                    entry.keys[0] = .{ .rank = rank, .null_rank = nulls_first };
+                    const removed = try sort_module.offerTopKSlot(indices[0..count], used, candidate, sorter);
+                    if (full) spare.* = removed;
+                    if (used.* == count) root = stored[entries[indices[0]].version];
+                }
+            }
+        }
+
         noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
             var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             var keys: [config.columns]IntegerOrder = undefined;
@@ -6967,17 +11880,26 @@ pub fn Exec(comptime config: types.Config) type {
             var used: usize = 0;
             var spare: u32 = @intCast(count);
             const sorter: IntegerSorter = .{ .entries = &entries, .count = query.order_count, .session = ctx.session };
-            const projected_values = if (projected)
-                table.scan_values[keys[0].column * table.rows.len ..][0..table.row_high]
-            else &.{};
-            if (projected) stats.projected_topk_scans += 1;
-            rows: for (0..table.row_high) |slot| {
+            const projected_values: S.ScanColumn = if (projected) S.scanColumn(table, keys[0].column) else undefined;
+            if (projected) {
+                stats.projected_topk_scans += 1;
+                const descending = keys[0].descending;
+                const nulls_first = keys[0].nulls_first;
+                switch (projected_values.width) {
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                }
+            }
+            // The projected scan ran above; the row loop serves the version path.
+            rows: for (0..if (projected) 0 else table.row_high) |slot| {
                 try ctx.session.checkpoint();
                 const full = used == count;
                 var projected_rank: u64 = undefined;
                 const version: u32 = if (projected) blk: {
                     if (table.scan_live[slot] == 0) continue;
-                    projected_rank = @as(u64, @bitCast(projected_values[slot])) ^ 0x8000000000000000;
+                    projected_rank = @as(u64, @bitCast(projected_values.get(slot))) ^ 0x8000000000000000;
                     if (keys[0].descending) projected_rank = ~projected_rank;
                     // Slot order breaks ties in both paths. A later slot
                     // matching the heap root cannot displace it.
@@ -7110,13 +12032,13 @@ pub fn Exec(comptime config: types.Config) type {
         }
 
         fn projectedFilterInputs(pool: *const Ast.Pool, table: *const S.Table, query: *const B.Select,
-            snap: storage.Snapshot, committed_only: bool, predicates: []Query.CompactPredicate) ?usize {
+            snap: storage.Snapshot, committed_only: bool, predicates: []Query.CompactPredicate, session: ?*const value_module.Session) ?usize {
             if (comptime !S.compact_enabled) return null;
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or table.summary.csn > snap.csn or
                 table.scan_high != table.row_high or query.where == none or query.order_count != 0 or
                 query.limit != 0xffffffffffffffff) return null;
             var count: usize = 0;
-            if (!Query.compactPredicates(pool, query.where, table, predicates, &count) or count == 0) return null;
+            if (!Query.compactPredicates(pool, query.where, table, predicates, &count, session) or count == 0) return null;
             for (predicates[0..count]) |predicate| if (!predicate.nonnull) return null;
             return count;
         }
@@ -7128,7 +12050,9 @@ pub fn Exec(comptime config: types.Config) type {
             if (query.key != none or query.lock.strength != .none or query.has_nominal_types or
                 query.count == 0 or query.count > projected_cache_columns or table.row_high < min_scan_rows) return false;
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
-            _ = projectedFilterInputs(pool, table, query, snapshot, true, &predicates) orelse return false;
+            const used = projectedFilterInputs(pool, table, query, snapshot, true, &predicates, null) orelse return false;
+            // The read cache keeps its admitted shapes: single comparisons only.
+            for (predicates[0..used]) |predicate| if (predicate.list_count != 0) return false;
             for (query.targets[0..query.count]) |id| {
                 const node = &pool.nodes[id];
                 if (node.kind != .column or node.level != 0 or node.relation != 0 or
@@ -7138,17 +12062,144 @@ pub fn Exec(comptime config: types.Config) type {
             return true;
         }
 
+        const max_filter_chunks: usize = 1024;
+        const FilterLaneStats = struct { rows: usize = 0, charged: usize = 0, rejected: usize = 0, bytes: usize = 0 };
+
+        /// projectedFilterScan over lanes. Each lane fills its own region of
+        /// caller scratch; chunk records restore the sequential (physical
+        /// scan) order when the regions are concatenated.
+        const FilterLanes = struct {
+            table: *const S.Table,
+            predicates: []const Query.CompactPredicate,
+            snap: storage.Snapshot,
+            /// Emit live slots instead of their visible versions (the
+            /// projection is current, so a live slot is exactly a visible row).
+            slots: bool = false,
+            dense: bool,
+            first: usize,
+            high: usize,
+            out: []u32,
+            region: usize,
+            used: [max_scan_lanes]usize = @splat(0),
+            chunk_lane: [max_filter_chunks]u8 = undefined,
+            chunk_from: [max_filter_chunks]u32 = undefined,
+            chunk_count: [max_filter_chunks]u32 = undefined,
+            stats: [max_scan_lanes]FilterLaneStats = @splat(.{}),
+            fn begin(_: *FilterLanes, _: usize) void {}
+            fn physical(scan: *FilterLanes, index: usize, from: usize, to: usize, lane_stats: *FilterLaneStats) bool {
+                const table = scan.table;
+                const region = scan.out[index * scan.region ..][0..scan.region];
+                var local: [config.predicates]Query.CompactPredicate = undefined;
+                @memcpy(local[0..scan.predicates.len], scan.predicates);
+                const predicates = local[0..scan.predicates.len];
+                var probe: Query.PresenceProbe = .{};
+                var block = from;
+                while (block < to) : (block += 64) {
+                    const count = @min(@as(usize, 64), to - block);
+                    var mask = Query.liveMask(table, block, count, scan.dense);
+                    lane_stats.rows += @popCount(mask);
+                    for (predicates, 0..) |predicate, position| {
+                        const selected = @popCount(mask);
+                        lane_stats.charged += selected;
+                        const sparse = selected <= 8;
+                        lane_stats.bytes += @as(usize, if (sparse) selected else count) * S.scanColumn(table, predicate.column).width;
+                        var rejected: usize = 0;
+                        mask = if (sparse) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &rejected);
+                        lane_stats.rejected += rejected;
+                        if (!sparse) probe.note(predicates, position, rejected != 0);
+                        if (mask == 0) break;
+                    }
+                    while (mask != 0) {
+                        const slot = block + @ctz(mask);
+                        mask &= mask - 1;
+                        const version: u32 = if (scan.slots) @intCast(slot) else S.visibleAt(table, slot, scan.snap) orelse continue;
+                        if (scan.used[index] == region.len) return false;
+                        region[scan.used[index]] = version;
+                        scan.used[index] += 1;
+                    }
+                }
+                return true;
+            }
+            fn range(scan: *FilterLanes, index: usize, chunk: usize, start: usize, end: usize) bool {
+                var lane_stats = scan.stats[index];
+                defer scan.stats[index] = lane_stats;
+                const from = scan.used[index];
+                // Logical positions follow the (possibly synchronized) physical
+                // scan: [first, high) then [0, first). Both are 64-aligned.
+                const a = scan.first + start;
+                const b = scan.first + end;
+                if (a >= scan.high) {
+                    if (!scan.physical(index, a - scan.high, b - scan.high, &lane_stats)) return false;
+                } else if (b <= scan.high) {
+                    if (!scan.physical(index, a, b, &lane_stats)) return false;
+                } else {
+                    if (!scan.physical(index, a, scan.high, &lane_stats)) return false;
+                    if (!scan.physical(index, 0, b - scan.high, &lane_stats)) return false;
+                }
+                scan.chunk_lane[chunk] = @intCast(index);
+                scan.chunk_from[chunk] = @intCast(from);
+                scan.chunk_count[chunk] = @intCast(scan.used[index] - from);
+                return true;
+            }
+        };
+
+        fn laneFilterScan(ctx: *E.Context, table: *const S.Table, predicates: []const Query.CompactPredicate, snap: storage.Snapshot,
+            indices: []u32, scratch: []u32, hook: LaneHook, synchronize_scan: bool, stats: *ReadStats, slots: bool) Error!?usize {
+            const rows = table.row_high;
+            var helpers = @min(@min(hook.helpers, max_scan_lanes - 1), (rows / lane_min_rows) -| 1);
+            // Every lane's region holds the whole result, so a full region is
+            // exactly the sequential scan's WorkspaceCapacity.
+            helpers = @min(helpers, (scratch.len / @max(indices.len, 1)) -| 1);
+            const chunk_rows = @max(lane_chunk_rows, ((rows + max_filter_chunks - 1) / max_filter_chunks + 63) & ~@as(usize, 63));
+            if (helpers == 0 or indices.len == 0 or indices.len > 0xffffffff) return null;
+            const physical = S.PhysicalScan.init(table, synchronize_scan);
+            if (physical.start % 64 != 0) return null;
+            var scan: FilterLanes = .{ .table = table, .predicates = predicates, .snap = snap, .slots = slots,
+                .dense = table.summary.rows >= 0 and @as(u64, @intCast(table.summary.rows)) == table.scan_high,
+                .first = physical.start, .high = rows, .out = scratch, .region = indices.len };
+            const lanes = driveLanes(FilterLanes, &scan, ctx.session, hook, rows, helpers, chunk_rows) catch |err| switch (err) {
+                // A region filled up: the result exceeds the workspace.
+                error.WorkspaceCapacity => return error.WorkspaceCapacity,
+                else => return err,
+            };
+            var charged: usize = 0;
+            for (scan.stats[0..lanes]) |lane_stats| {
+                stats.projected_filter_rows += lane_stats.rows;
+                stats.scan_bytes += lane_stats.bytes;
+                charged += lane_stats.charged;
+            }
+            try ctx.session.checkpoints(charged);
+            if (lanes > 1) {
+                stats.lane_scans += 1;
+                stats.lane_helpers += lanes - 1;
+            }
+            var found: usize = 0;
+            const chunks = (rows + chunk_rows - 1) / chunk_rows;
+            for (0..chunks) |chunk| {
+                const count = scan.chunk_count[chunk];
+                if (count == 0) continue;
+                if (count > indices.len - found) return error.WorkspaceCapacity;
+                const from = @as(usize, scan.chunk_lane[chunk]) * scan.region + scan.chunk_from[chunk];
+                @memcpy(indices[found..][0..count], scratch[from..][0..count]);
+                found += count;
+            }
+            return found;
+        }
+
         /// Filter narrow committed integer columns first; resolve full MVCC
         /// versions only for survivors. Non-null proofs preserve AND's exact
         /// left-to-right short-circuit checkpoint count. Nullable/computed
         /// predicates and old/own-write snapshots keep the canonical path.
         noinline fn projectedFilterScan(ctx:*E.Context,table:*const S.Table,query:*const B.Select,snap:storage.Snapshot,
-            indices:[]u32,committed_only:bool,synchronize_scan:bool,stats:*ReadStats) Error!?usize {
+            indices:[]u32,committed_only:bool,synchronize_scan:bool,stats:*ReadStats,lanes:?LaneHook,scratch:[]u32,slots:bool) Error!?usize {
             var predicates:[config.predicates]Query.CompactPredicate=undefined;
-            const used = projectedFilterInputs(ctx.pool, table, query, snap, committed_only, &predicates) orelse return null;
+            const used = projectedFilterInputs(ctx.pool, table, query, snap, committed_only, &predicates, ctx.session) orelse return null;
             stats.projected_filter_scans+=1;
+            if (slots) stats.projected_filter_slots += 1;
+            if (lanes) |hook| if (try laneFilterScan(ctx, table, predicates[0..used], snap, indices, scratch, hook, synchronize_scan, stats, slots)) |count| return count;
             const dense=table.summary.rows>=0 and @as(u64,@intCast(table.summary.rows))==table.scan_high;
             var found:usize=0;
+            var probe: Query.PresenceProbe = .{};
             var scan = S.PhysicalScan.init(table, synchronize_scan);
             while (scan.next(table, 64)) |range| {
                 const start = range.start;
@@ -7157,30 +12208,52 @@ pub fn Exec(comptime config: types.Config) type {
                 try ctx.session.checkpoints(count);
                 var mask=Query.liveMask(table,start,count,dense);
                 stats.projected_filter_rows+=@popCount(mask);
-                for(predicates[0..used]) |predicate| {
+                for(predicates[0..used],0..) |predicate,position| {
                     // Comparisons borrow their column and evaluate one literal;
                     // subsequent AND terms run only for preceding TRUE rows.
                     const selected = @popCount(mask);
+                    var rejected: usize = 0;
                     try ctx.session.checkpoints(selected);
-                    mask = if (selected <= 8) Query.sparseComparisonMask(table, start, mask, predicate) else mask & switch(predicate.op) {
-                        .eq=>Query.comparisonMask(.eq,table,start,count,predicate,null),
-                        .ne=>Query.comparisonMask(.ne,table,start,count,predicate,null),
-                        .lt=>Query.comparisonMask(.lt,table,start,count,predicate,null),
-                        .le=>Query.comparisonMask(.le,table,start,count,predicate,null),
-                        .gt=>Query.comparisonMask(.gt,table,start,count,predicate,null),
-                        .ge=>Query.comparisonMask(.ge,table,start,count,predicate,null),
-                        else=>unreachable,
-                    };
+                    const sparse = selected <= 8;
+                    stats.scan_bytes += @as(usize, if (sparse) selected else count) * S.scanColumn(table, predicate.column).width;
+                    mask = if (sparse) Query.sparseComparisonMask(table, start, mask, predicate) else mask & Query.predicateMask(table, start, count, predicate, &rejected);
+                    if (!sparse) probe.note(predicates[0..used], position, rejected != 0);
                     if(mask==0) break;
                 }
                 while(mask!=0) {
                     const slot=start+@ctz(mask);mask&=mask-1;
-                    const version=S.visibleAt(table,slot,snap) orelse continue;
+                    const version:u32=if(slots) @intCast(slot) else S.visibleAt(table,slot,snap) orelse continue;
                     if(found==indices.len) return error.WorkspaceCapacity;
                     indices[found]=version;found+=1;
                 }
             }
             return found;
+        }
+
+        /// A projected filter's output can come straight from the narrow
+        /// committed columns: every target is a column of a type the
+        /// projection stores exactly (integers and DATE).
+        fn slotProjection(pool: *const Ast.Pool, table: *const S.Table, query: *const B.Select) bool {
+            if (query.count == 0 or query.has_nominal_types) return false;
+            for (query.targets[0..query.count]) |id| {
+                const node = &pool.nodes[id];
+                if (node.kind != .column or node.level != 0 or node.relation != 0) return false;
+                switch (table.columns[node.column].data_type) {
+                    .integer, .integer32, .smallint, .oid, .date => {},
+                    else => return false,
+                }
+            }
+            return true;
+        }
+
+        /// Writes the Cell a version row holds for a projected value in place
+        /// (tag and value only; the rest of the cell is never read).
+        inline fn setProjectedCell(cell: *V.Cell, table: *const S.Table, view: S.ScanColumn, date: bool, bit: u64, slot: usize) void {
+            if (table.scan_nonnull[slot] & bit == 0) {
+                cell.* = .null_value;
+            } else if (date) {
+                cell.* = .{ .date = @intCast(view.get(slot)) };
+            } else cell.* = .{ .integer = view.get(slot) };
         }
 
         // ---- ordered index paths (B11 wave 5) ------------------------------
@@ -7518,16 +12591,20 @@ pub fn Exec(comptime config: types.Config) type {
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
         pub fn select(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
-            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null);
+            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
         pub fn observeSelect(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
-            try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation);
+            try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
         }
 
-        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype) Error!void {
+        /// `skip`: leading rows of the ordered, limited result that are not
+        /// returned (the OFFSET of a single-table twin, whose `query.limit`
+        /// already counts them: the scan keeps OFFSET + LIMIT rows, never
+        /// the whole input).
+        fn selectMode(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work, observation: anytype, skip: u64) Error!void {
             const observing = @TypeOf(observation) != @TypeOf(null);
             try session.checkpoint();
             var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
@@ -7564,17 +12641,28 @@ pub fn Exec(comptime config: types.Config) type {
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
             const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * config.columns)) else inline_indices.len;
-            if (index_capacity == 0) return error.WorkspaceCapacity;
+            work.limit_count = index_capacity;
+            if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];
             var found: usize = 0;
             var column_order = true;
             for (query.order[0..query.order_count]) |key| column_order = column_order and simple(pool, key.expr);
             const layout_reverse: ?bool = if (!locking and column_order and query.order_count != 0 and query.limit <= indices.len) layoutOrder(table, pool, query) else null;
+            // The same proof for a statement without LIMIT.
+            const stored_reverse: ?bool = if (!locking and column_order and query.order_count != 0 and query.limit == 0xffffffffffffffff and query.key == none) layoutOrder(table, pool, query) else null;
             var ordered = layout_reverse != null;
-            const top_k = !locking and column_order and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
+            // A bounded ORDER BY keeps its LIMIT best rows in a heap. Sort
+            // keys that are expressions qualify when evaluating them again
+            // changes nothing (planner lane): each row's keys are evaluated
+            // once as it is read, so a failing key fails the statement as
+            // it does when every row is collected and sorted.
+            const top_k = !locking and (column_order or repeatablePool(pool)) and query.order_count != 0 and query.limit <= indices.len and (query.limit < table.row_high / 2 or table.row_high > indices.len);
             var row_scratch: S.VersionRowScratch = undefined;
-            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch };
+            var key_memo: KeyMemo = .{};
+            const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
             const stable: StableSorter = .{ .base = &sorter };
+            // `indices` hold live slots of a current projection, not versions.
+            var slot_rows = false;
             if (query.limit != 0) switch (try candidates(&ctx, table, query.key, snap)) {
                 .empty => if (comptime observing) {
                     observation.operation = .primary_lookup;
@@ -7609,6 +12697,27 @@ pub fn Exec(comptime config: types.Config) type {
                         break :scan;
                     }
                   }
+                  // ORDER BY the order the table's rows are stored in (a
+                  // strictly ordered column, layoutOrder) with no LIMIT:
+                  // every row WHERE keeps is returned, in heap order or its
+                  // reverse. The statement is then its ORDER BY-less form,
+                  // read through the same filter scan (planner lane).
+                  if (stored_reverse) |reverse| {
+                    var unordered = query.*;
+                    unordered.order_count = 0;
+                    // Integration: the scan lane's filter scan takes the lane hook, its
+                    // chunk scratch and the slot-projection flag. Lanes restore the
+                    // physical order this branch relies on; an ordered statement never
+                    // projects by slot (as use_slots below requires order_count == 0).
+                    const lane_scratch: []u32 = if (config.external_workspace) work.refs[index_capacity..@max(index_capacity, work.refs.len -| (work.top_refs + work.pinned_refs))] else &.{};
+                    if (try projectedFilterScan(&ctx, table, &unordered, snap, indices, committed_only, false, stats, work.lanes, lane_scratch, false)) |count| {
+                        if (comptime observing) observation.operation = .compact_filter;
+                        found = count;
+                        if (reverse) reverseRun(indices[0..found]);
+                        ordered = true;
+                        break :scan;
+                    }
+                  }
                   if (layout_reverse) |reverse| {
                     if (comptime observing) observation.operation = .ordered_scan;
                     var offset: usize = 0;
@@ -7617,7 +12726,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const slot = if (reverse) table.row_high - 1 - offset else offset;
                         const version = S.visibleAt(table, slot, snap) orelse continue;
                         if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                        if (found == indices.len) return error.WorkspaceCapacity;
+                        if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                         indices[found] = version;
                         found += 1;
                         if (found >= query.limit) break;
@@ -7631,9 +12740,11 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                   }
                    const synchronize_scan = !observing and !locking and query.order_count == 0 and session.synchronize_seqscans;
-                   if(!locking and !top_k) if(try projectedFilterScan(&ctx,table,query,snap,indices,committed_only,synchronize_scan,stats)) |count| {
+                   const want_slots = comptime !observing and !locking and !@hasDecl(@TypeOf(locker), "capture");
+                   const use_slots = want_slots and plain and query.order_count == 0 and slotProjection(pool, table, query);
+                   if(!locking and !top_k) if(try projectedFilterScan(&ctx,table,query,snap,indices,committed_only,synchronize_scan,stats,work.lanes,if (config.external_workspace) work.refs[index_capacity..@max(index_capacity, work.refs.len -| (work.top_refs + work.pinned_refs))] else &.{},use_slots)) |count| {
                     if (comptime observing) observation.operation = .compact_filter;
-                    found=count;break :scan;
+                    found=count;slot_rows=use_slots;break :scan;
                   };
                   if (top_k and query.limit <= integer_topk_capacity and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
@@ -7649,15 +12760,29 @@ pub fn Exec(comptime config: types.Config) type {
                             const version = S.visibleAt(table, slot, snap) orelse continue;
                             if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
                             if (top_k) {
+                                if (sorter.memo) |memo| {
+                                    _ = try memo.row(&sorter, version);
+                                } else if (!column_order) {
+                                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                                    for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
+                                        _ = try E.eval(&ctx, key.expr);
+                                    };
+                                }
                                 try sort_module.offerTopK(indices[0..@intCast(query.limit)], &found, version, &stable);
                             } else {
-                                if (found == indices.len) return error.WorkspaceCapacity;
+                                if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                                 indices[found] = version;
                                 found += 1;
                             }
                             if (!locking and query.order_count == 0 and found >= query.limit) break :ranges;
                         }
                     }
+                    // Heap order (no synchronized start under ORDER BY)
+                    // is the stored order: nothing to sort.
+                    if (!top_k) if (stored_reverse) |reverse| {
+                        if (reverse) reverseRun(indices[0..found]);
+                        ordered = true;
+                    };
                   }
                 },
             };
@@ -7693,14 +12818,16 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 found = kept;
             }
-            const rows: usize = if (query.limit < found) @intCast(query.limit) else found;
-            if (comptime !observing) if (rows > result.rows.len) return error.WorkspaceCapacity;
+            const limited: usize = if (query.limit < found) @intCast(query.limit) else found;
+            const skipped: usize = @intCast(@min(skip, @as(u64, limited)));
+            const rows: usize = limited - skipped;
+            if (comptime !observing) if (rows > result.rows.len) return work.short(.result_rows);
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
-            if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[0..rows]);
+            if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[skipped..][0..rows]);
             if (comptime observing) {
                 // Targets run once per output row, as they would publish.
-                if (!plain) for (indices[0..rows]) |version| {
+                if (!plain) for (indices[skipped..][0..rows]) |version| {
                     ctx.row = S.borrowVersionRow(table, version, &row_scratch);
                     for (query.targets[0..query.count]) |id| _ = try E.eval(&ctx, id);
                 };
@@ -7715,10 +12842,31 @@ pub fn Exec(comptime config: types.Config) type {
             // without room for them they are written in place and a failure
             // publishes no rows.
             const width = query.count;
+            if (slot_rows) {
+                writeHeader(query, result);
+                var views: [types.projectionColumns(config)]S.ScanColumn = undefined;
+                var dates: [types.projectionColumns(config)]bool = undefined;
+                var bits: [types.projectionColumns(config)]u64 = undefined;
+                for (query.targets[0..width], 0..) |id, column| {
+                    const projected = pool.nodes[id].column;
+                    views[column] = S.scanColumn(table, projected);
+                    dates[column] = table.columns[projected].data_type == .date;
+                    bits[column] = @as(u64, 1) << @intCast(projected);
+                    stats.scan_bytes += @as(usize, rows) * views[column].width;
+                    stats.result_cell_bytes += @as(usize, rows) * 16;
+                }
+                for (0..rows) |row_index| {
+                    const slot = indices[row_index];
+                    const cells = &result.rows[row_index].cells;
+                    for (0..width) |column| setProjectedCell(&cells[column], table, views[column], dates[column], bits[column], slot);
+                }
+                result.row_count = rows;
+                return;
+            }
             if (plain) {
                 writeHeader(query, result);
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                     for (query.targets[0..width], 0..) |id, column| result.rows[row_index].cells[column] = cells[pool.nodes[id].column];
                 }
                 result.row_count = rows;
@@ -7732,7 +12880,7 @@ pub fn Exec(comptime config: types.Config) type {
                 work.cell_low = base + rows * width;
                 defer work.cell_low = base;
                 for (0..rows) |row_index| {
-                    const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                    const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                     ctx.row = cells;
                     for (query.targets[0..width], 0..) |id, column| {
                         const n = &pool.nodes[id];
@@ -7747,7 +12895,7 @@ pub fn Exec(comptime config: types.Config) type {
             writeHeader(query, result);
             errdefer result.row_count = 0;
             for (0..rows) |row_index| {
-                const cells = S.borrowVersionRow(table, indices[row_index], &row_scratch);
+                const cells = S.borrowVersionRow(table, indices[skipped + row_index], &row_scratch);
                 ctx.row = cells;
                 for (query.targets[0..width], 0..) |id, column| {
                     const n = &pool.nodes[id];

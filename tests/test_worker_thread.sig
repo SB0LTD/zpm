@@ -1,5 +1,9 @@
 //! Assert ownership, reusable joined workers, contended increments and signals.
+//! Every desktop target has native workers in either link mode (Windows,
+//! Linux with or without libc, macOS with libc), so a regression to a
+//! single-threaded build fails here instead of skipping.
 const std = @import("std");
+const builtin = @import("builtin");
 const workers = @import("worker_thread");
 var mutex: workers.Mutex = .{};
 var signal: workers.Signal = .{};
@@ -14,6 +18,19 @@ fn entry(_: ?*anyopaque) void {
     for (0..20000) |_| { mutex.lock(); count += 1; mutex.unlock(); }
 }
 var deep_sum: std.atomic.Value(u64) = .init(0);
+/// A waiter parked with a long timeout must wake on wakeAll, not on timeout.
+var parked: std.atomic.Value(u32) = .init(0);
+var parked_ready: std.atomic.Value(u32) = .init(0);
+var parked_rounds: std.atomic.Value(u32) = .init(0);
+fn sleeper(_: ?*anyopaque) void {
+    var seen: u32 = 0;
+    while (seen < 50) {
+        _ = parked_ready.fetchAdd(1, .release);
+        while (parked.load(.acquire) == seen) workers.waitForChange(&parked, seen, 10000);
+        seen = parked.load(.acquire);
+        _ = parked_rounds.fetchAdd(1, .release);
+    }
+}
 /// Uses all but 1 MiB of the reserved stack, writing one byte per page. It
 /// overflows unless the worker really received `stack_bytes`.
 fn deep(_: ?*anyopaque) void {
@@ -30,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
     try check(mutex.tryLock());
     try check(!mutex.tryLock());
     mutex.unlock();
+    try check(workers.available == (builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos));
     if (!workers.available) {
         var unavailable: workers.Thread = .{};
         if (unavailable.start(&entry, null)) |_| return error.UnexpectedWorker else |err| try check(err == error.UnsupportedPlatform);
@@ -68,8 +86,26 @@ pub fn main(init: std.process.Init) !void {
         var at: usize = 0;
         while (at < workers.stack_bytes - 1024 * 1024) : (at += 4096) expected += @as(u8, @truncate(at >> 12));
         try check(deep_sum.load(.acquire) == expected);
+        // 50 park/wake rounds with a 10 s timeout: a lost wakeup would cost
+        // 10 s per round, so the whole exchange must finish within 5 s.
+        const io = init.io;
+        const began = std.Io.Timestamp.now(io, .awake);
+        var parker: workers.Thread = .{};
+        try parker.start(&sleeper, null);
+        var round: u32 = 0;
+        while (round < 50) : (round += 1) {
+            while (parked_ready.load(.acquire) <= round) workers.yieldProcessor();
+            // Let the sleeper reach its wait (or not: both orders must work).
+            for (0..round % 4 * 2000) |_| std.atomic.spinLoopHint();
+            parked.store(round + 1, .release);
+            workers.wakeAll(&parked);
+        }
+        try parker.join();
+        const elapsed_ns = began.untilNow(io, .awake).nanoseconds;
+        try check(parked_rounds.load(.acquire) == 50);
+        try check(elapsed_ns < 5 * std.time.ns_per_s);
     }
-    var buffer: [128]u8 = undefined;
-    const message = try std.fmt.bufPrint(&buffer, "PASS native worker ownership/mutex/signal: {d} assertions\n", .{assertions});
+    var buffer: [192]u8 = undefined;
+    const message = try std.fmt.bufPrint(&buffer, "PASS native worker ownership/mutex/signal ({s}, libc={}): {d} assertions\n", .{ workers.backend, builtin.link_libc, assertions });
     try std.Io.File.stdout().writeStreamingAll(init.io, message);
 }

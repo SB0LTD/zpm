@@ -23,7 +23,7 @@ var copy_memory:[1048576]u8 align(64)=undefined;
 var change_record:[65536]u8=undefined;
 var date_before_flush:i64=0;
 fn rejectDateFlush(_: ?*anyopaque,_:[]const u8) anyerror!void {
-    try check(database.tables[0].scan_values[3*database.tables[0].rows.len+4]==date_before_flush);
+    try check(DB.scanValue(&database.tables[0],3,4)==date_before_flush);
     return error.InjectedDateFlushFailure;
 }
 fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("prefix assertion {d} failed\n",.{assertions});return error.StreamPrefixContract;}}
@@ -272,7 +272,7 @@ pub fn main() !void {
     try database.statement(date_writer,date_query,&result,.{});
     try check(database.workspace.query.stream_stats.gathered_rows==0 and DB.compareCells(&result.rows[0].cells[2],&committed_dates.rows[0].cells[2])>0);
     database.abort(date_writer);try dateProjection(n-1);try equalResult(&committed_dates);
-    date_before_flush=database.tables[0].scan_values[3*database.tables[0].rows.len+4];
+    date_before_flush=DB.scanValue(&database.tables[0],3,4);
     var used:usize=0;
     if(database.executeChanges("UPDATE facts SET day=DATE '2200-12-31' WHERE id=4",&result,&change_record,&used,null,rejectDateFlush)) |_| return error.ExpectedFlushFailure
         else |err| try check(err==error.InjectedDateFlushFailure);

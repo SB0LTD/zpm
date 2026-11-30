@@ -31,7 +31,10 @@ fn check(ok: bool) !void {
     }
 }
 
-const Path = enum { none, hash, memo, index, in, list };
+/// `keyed`: a correlated subquery decorrelated by the planner lane (its
+/// keyed rows replace the table memo of PERF-02, which remains for the
+/// shapes the planner leaves as written; tests/test_sql_decorrelate.sig).
+const Path = enum { none, hash, memo, keyed, index, in, list };
 
 const Case = struct { name: []const u8, path: Path, query: []const u8, oracle: []const u8, native: [3]i64 };
 
@@ -91,9 +94,10 @@ fn stats() @TypeOf(db.workspace.query.stream_stats) {
 fn tookPath(path: Path) bool {
     const s = stats();
     return switch (path) {
-        .none => s.hash_joins == 0 and s.sorted_joins == 0 and s.memo_builds == 0 and s.hashed_in_lists == 0,
+        .none => s.hash_joins == 0 and s.sorted_joins == 0 and s.memo_builds == 0 and s.hashed_in_lists == 0 and s.decor_builds == 0,
         .hash => s.hash_joins != 0,
         .memo => s.memo_builds == 1 and s.memo_probes != 0,
+        .keyed => s.decor_builds == 1 and s.decor_probes != 0 and s.memo_builds == 0,
         .index => db.workspace.query.read_stats.index_scans != 0 and s.memo_builds == 0,
         .in => s.hashed_in_lists == 1,
         .list => db.workspace.query.read_stats.index_scans != 0,
@@ -103,7 +107,7 @@ fn tookPath(path: Path) bool {
 fn oracleClean() bool {
     const s = stats();
     return s.hash_joins == 0 and s.sorted_joins == 0 and s.memo_builds == 0 and s.hashed_in_lists == 0 and
-        db.workspace.query.read_stats.index_scans == 0;
+        s.decor_builds == 0 and s.keyed_hits == 0 and db.workspace.query.read_stats.index_scans == 0;
 }
 
 const setup = [_][]const u8{
@@ -136,10 +140,10 @@ const cases = [_]Case{
     .{ .name = "empty inner", .path = .none, .query = "SELECT a.id, e.id FROM a LEFT JOIN e ON a.k = e.k", .oracle = "SELECT a.id, e.id FROM a LEFT JOIN e ON a.k + 0 = e.k", .native = .{ 600, 738508200, 295657431 } },
     .{ .name = "one row inner", .path = .hash, .query = "SELECT a.id, one.id FROM a JOIN one ON a.k = one.k", .oracle = "SELECT a.id, one.id FROM a JOIN one ON a.k + 0 = one.k", .native = .{ 6, 6950918, 2455531 } },
     .{ .name = "one row outer", .path = .none, .query = "SELECT one.id, b.id FROM one JOIN b ON one.k = b.k", .oracle = "SELECT one.id, b.id FROM one JOIN b ON one.k + 0 = b.k", .native = .{ 8, 36218, 2533610 } },
-    .{ .name = "exists", .path = .memo, .query = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)", .oracle = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k + 0)", .native = .{ 546, 671603105, 271194628 } },
-    .{ .name = "not exists", .path = .memo, .query = "SELECT a.id, a.g FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.g > 2)", .oracle = "SELECT a.id, a.g FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k + 0 AND b.g > 2)", .native = .{ 54, 66908395, 25483680 } },
-    .{ .name = "scalar count", .path = .memo, .query = "SELECT a.id, (SELECT count(*) FROM b WHERE b.k = a.k AND b.t IS NOT NULL) FROM a", .oracle = "SELECT a.id, (SELECT count(*) FROM b WHERE b.k = a.k + 0 AND b.t IS NOT NULL) FROM a", .native = .{ 600, 738513146, 290370275 } },
-    .{ .name = "correlated in", .path = .memo, .query = "SELECT a.id, a.g FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.k = a.k)", .oracle = "SELECT a.id, a.g FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.k = a.k + 0)", .native = .{ 5, 8114207, 3250279 } },
+    .{ .name = "exists", .path = .keyed, .query = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)", .oracle = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k + 0)", .native = .{ 546, 671603105, 271194628 } },
+    .{ .name = "not exists", .path = .keyed, .query = "SELECT a.id, a.g FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.g > 2)", .oracle = "SELECT a.id, a.g FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k + 0 AND b.g > 2)", .native = .{ 54, 66908395, 25483680 } },
+    .{ .name = "scalar count", .path = .keyed, .query = "SELECT a.id, (SELECT count(*) FROM b WHERE b.k = a.k AND b.t IS NOT NULL) FROM a", .oracle = "SELECT a.id, (SELECT count(*) FROM b WHERE b.k = a.k + 0 AND b.t IS NOT NULL) FROM a", .native = .{ 600, 738513146, 290370275 } },
+    .{ .name = "correlated in", .path = .keyed, .query = "SELECT a.id, a.g FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.k = a.k)", .oracle = "SELECT a.id, a.g FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.k = a.k + 0)", .native = .{ 5, 8114207, 3250279 } },
     .{ .name = "exists index", .path = .index, .query = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM d WHERE d.k = a.k)", .oracle = "SELECT a.id, a.g FROM a WHERE EXISTS (SELECT 1 FROM d WHERE d.k + 0 = a.k)", .native = .{ 502, 616011991, 250358864 } },
     .{ .name = "in", .path = .in, .query = "SELECT a.id, a.g FROM a WHERE a.k IN (SELECT b.k FROM b)", .oracle = "SELECT a.id, a.g FROM a WHERE a.k IN (SELECT b.k FROM b WHERE a.id = a.id)", .native = .{ 546, 671603105, 271194628 } },
     .{ .name = "not in with nulls", .path = .in, .query = "SELECT a.id, a.g FROM a WHERE a.k NOT IN (SELECT b.k FROM b)", .oracle = "SELECT a.id, a.g FROM a WHERE a.k NOT IN (SELECT b.k FROM b WHERE a.id = a.id)", .native = .{ 0, 0, 0 } },
@@ -187,8 +191,10 @@ fn errors() !void {
     try check(r.rows[0].cells[0].integer == 4589 and oracleClean());
     try run("SELECT count(*) FROM a, b WHERE a.k = b.k AND 10 / (b.g + 1) > 0");
     try check(r.rows[0].cells[0].integer == 4589 and oracleClean());
+    // A correlated subquery is keyed whatever its conjuncts: its keyed run
+    // decides no error (the written form does when the keyed run fails).
     try run("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND 10 / (b.g + 1) > 0)");
-    try check(r.rows[0].cells[0].integer == 546 and oracleClean());
+    try check(r.rows[0].cells[0].integer == 546 and tookPath(.keyed));
     try run("SELECT count(*) FROM a LEFT JOIN b ON a.k = b.k AND 10 / (b.g + 1) > 0");
     try check(oracleClean());
     // A NULL key list makes NOT IN unknown; NULL probes stay NULL.
@@ -314,7 +320,10 @@ pub fn main(init: std.process.Init) !void {
         const seen = try sequence();
         if (!tookPath(case.path)) std.debug.print("{s}: expected path {s}\n", .{ case.name, @tagName(case.path) });
         try check(tookPath(case.path));
+        // The oracle also runs correlated subqueries once per outer row.
+        db.workspace.query.written_only = true;
         try run(case.oracle);
+        db.workspace.query.written_only = false;
         try check(oracleClean());
         if (r.row_count != rows or try sequence() != seen) std.debug.print("{s}: oracle differs ({d} vs {d} rows)\n", .{ case.name, rows, r.row_count });
         try check(r.row_count == rows and try sequence() == seen);

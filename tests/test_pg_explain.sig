@@ -1,4 +1,8 @@
 //! EXPLAIN reports real SELECT observations and uses the normal SQL lifecycle.
+//! Sessions, databases, stores, read contexts and packets (up to 2 MiB
+//! each) live in per-declaration static storage
+//! (`&struct { var static_fixture: T = undefined; }.static_fixture`), so
+//! the contract runs on a 4 MiB stack like RAMSQL's threads (CI gate).
 const std = @import("std");
 const sql = @import("sql");
 const pg = @import("postgres");
@@ -67,18 +71,19 @@ fn canceled(_: ?*anyopaque) Raw.SqlError!void {
 pub fn main() !void {
     const select_key = "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test WHERE id=2";
     const key_result = "[{\"Plan\":{\"Node Type\":\"Primary Key Lookup\",\"Actual Rows\":1,\"Actual Loops\":1}}]";
-    var admin: Store.Connection = .{ .store = &store, .id = 1 };
+    const admin = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    admin.* = .{ .store = &store, .id = 1 };
     defer admin.disconnect();
     try admin.execute("CREATE TABLE explain_test (id INT PRIMARY KEY, value INT)", &result);
     try admin.execute("INSERT INTO explain_test VALUES (1,20),(2,10),(3,30)", &result);
-    try report(&admin, select_key, key_result);
-    try report(&admin, "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM explain_test WHERE id=4",
+    try report(admin, select_key, key_result);
+    try report(admin, "EXPLAIN (ANALYZE, FORMAT JSON) SELECT id FROM explain_test WHERE id=4",
         "[{\"Plan\":{\"Node Type\":\"Primary Key Lookup\",\"Actual Rows\":0,\"Actual Loops\":1}}]");
-    try report(&admin, "EXPLAIN (FORMAT JSON, ANALYZE ON) SELECT id FROM explain_test WHERE value>0",
+    try report(admin, "EXPLAIN (FORMAT JSON, ANALYZE ON) SELECT id FROM explain_test WHERE value>0",
         "[{\"Plan\":{\"Node Type\":\"Table Scan\",\"Actual Rows\":3,\"Actual Loops\":1}}]");
-    try report(&admin, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test ORDER BY value",
+    try report(admin, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test ORDER BY value",
         "[{\"Plan\":{\"Node Type\":\"Sort\",\"Actual Rows\":3,\"Actual Loops\":1}}]");
-    try report(&admin, "EXPLAIN (FORMAT JSON, ANALYZE 1) SELECT id FROM explain_test LIMIT 0",
+    try report(admin, "EXPLAIN (FORMAT JSON, ANALYZE 1) SELECT id FROM explain_test LIMIT 0",
         "[{\"Plan\":{\"Node Type\":\"Limit\",\"Actual Rows\":0,\"Actual Loops\":1}}]");
     try reject(error.UnsupportedStatement, admin.execute("EXPLAIN (FORMAT XML, ANALYZE) SELECT 1", &result));
     // BUFFERS is accepted (B12 wave 7); an unknown option is 42601.
@@ -101,24 +106,26 @@ pub fn main() !void {
     try admin.execute("SELECT nextval('explain_seq')", &result);
     try check(result.rows[0].cells[0].integer == 15);
 
-    var other: Store.Connection = .{ .store = &store, .id = 2 };
+    const other = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    other.* = .{ .store = &store, .id = 2 };
     try admin.beginTransaction();
-    try report(&admin, "EXPLAIN (FORMAT JSON) SELECT id FROM explain_test WHERE id=1 FOR UPDATE", "[{\"Plan\":{\"Node Type\":\"Select Plan\"}}]");
+    try report(admin, "EXPLAIN (FORMAT JSON) SELECT id FROM explain_test WHERE id=1 FOR UPDATE", "[{\"Plan\":{\"Node Type\":\"Select Plan\"}}]");
     try other.execute("UPDATE explain_test SET value=99 WHERE id=1", &result);
     try admin.rollbackTransaction();
     try admin.beginTransaction();
-    try report(&admin, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test WHERE id=1 FOR UPDATE",
+    try report(admin, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test WHERE id=1 FOR UPDATE",
         "[{\"Plan\":{\"Node Type\":\"Lock Rows\",\"Actual Rows\":1,\"Actual Loops\":1}}]");
     try reject(error.WouldBlock, other.execute("UPDATE explain_test SET value=99 WHERE id=1", &result));
     other.disconnect();
     try admin.rollbackTransaction();
     try admin.execute("BEGIN READ ONLY", &result);
-    try report(&admin, "EXPLAIN (FORMAT JSON) SELECT id FROM explain_test WHERE id=1 FOR UPDATE", "[{\"Plan\":{\"Node Type\":\"Select Plan\"}}]");
+    try report(admin, "EXPLAIN (FORMAT JSON) SELECT id FROM explain_test WHERE id=1 FOR UPDATE", "[{\"Plan\":{\"Node Type\":\"Select Plan\"}}]");
     try reject(error.ReadOnlyTransaction, admin.execute("EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test WHERE id=1 FOR UPDATE", &result));
     try admin.rollbackTransaction();
 
     try admin.execute("CREATE ROLE explainer LOGIN", &result);
-    var reader: Store.Connection = .{ .store = &store, .id = 3 };
+    const reader = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    reader.* = .{ .store = &store, .id = 3 };
     defer reader.disconnect();
     try reader.bindAuthenticatedRole("explainer");
     try reject(error.InsufficientPrivilege, reader.execute(select_key, &result));
@@ -126,7 +133,7 @@ pub fn main() !void {
     try admin.execute("GRANT SELECT ON explain_test TO explainer", &result);
     try admin.execute("ALTER TABLE explain_test ENABLE ROW LEVEL SECURITY", &result);
     try admin.execute("CREATE POLICY explain_visible ON explain_test USING (id > 1)", &result);
-    try report(&reader, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test",
+    try report(reader, "EXPLAIN (FORMAT JSON, ANALYZE) SELECT id FROM explain_test",
         "[{\"Plan\":{\"Node Type\":\"Query Plan\",\"Actual Rows\":2,\"Actual Loops\":1}}]");
 
     var control: Raw.ExecutionControl = .{ .poll = &canceled };
@@ -136,9 +143,9 @@ pub fn main() !void {
     store.database.session.control = null;
 
     const startup = "\x00\x00\x00\x15\x00\x03\x00\x00user\x00ramsql\x00\x00";
-    const accepted = try protocol.handle(&admin, startup, &output);
+    const accepted = try protocol.handle(admin, startup, &output);
     try check(accepted.consumed == startup.len and !accepted.close);
-    var simple = try send(&admin, 'Q', select_key ++ "\x00");
+    var simple = try send(admin, 'Q', select_key ++ "\x00");
     const description = "\x00\x01QUERY PLAN\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x72\xff\xff\xff\xff\xff\xff\x00\x00";
     try check(std.mem.eql(u8, try frame(&simple, 'T'), description));
     const data = try frame(&simple, 'D');
@@ -147,13 +154,13 @@ pub fn main() !void {
     _ = try frame(&simple, 'Z');
     try check(simple.len == 0);
 
-    var parsed = try send(&admin, 'P', "\x00" ++ select_key ++ "\x00\x00\x00");
+    var parsed = try send(admin, 'P', "\x00" ++ select_key ++ "\x00\x00\x00");
     try check((try frame(&parsed, '1')).len == 0);
-    var bound = try send(&admin, 'B', "\x00\x00\x00\x00\x00\x00\x00\x00");
+    var bound = try send(admin, 'B', "\x00\x00\x00\x00\x00\x00\x00\x00");
     try check((try frame(&bound, '2')).len == 0);
-    var described = try send(&admin, 'D', "P\x00");
+    var described = try send(admin, 'D', "P\x00");
     try check(std.mem.eql(u8, try frame(&described, 'T'), description));
-    var executed = try send(&admin, 'E', "\x00\x00\x00\x00\x00");
+    var executed = try send(admin, 'E', "\x00\x00\x00\x00\x00");
     try check(std.mem.eql(u8, (try frame(&executed, 'D'))[6..], key_result));
     try check(std.mem.eql(u8, try frame(&executed, 'C'), "EXPLAIN\x00"));
     try check(executed.len == 0);

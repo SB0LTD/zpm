@@ -187,7 +187,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-query-composition", "tests/test_sql_query_composition.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ordered-probes", "tests/test_sql_ordered_probes.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-parameterized-lookup", "tests/test_sql_parameterized_lookup.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-pk-path", "tests/test_sql_pk_path.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-compact-scan", "tests/test_sql_compact_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-workspace", "tests/test_sql_runtime_workspace.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -240,10 +242,23 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try ctx.addDependency(test_all, test_workers);
     _ = try addContract(ctx, test_workers, "contract-worker-thread", "tests/test_worker_thread.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_workers, "contract-rwlock", "tests/test_rwlock.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    const lane_pool_module = try ctx.addModule("lane_pool", "src/platform/lane_pool.sig");
+    try ctx.addImport(lane_pool_module, "worker_thread", "src/platform/worker_thread.sig");
+    _ = try addContract(ctx, test_workers, "contract-lane-pool", "tests/test_lane_pool.sig", &.{
+        importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     const test_parallel=try ctx.addStep("test-parallel-read","Execute independent SQL read contexts over shared storage",&noopStep);
     try ctx.addDependency(test_all,test_parallel);
     _=try addContract(ctx,test_parallel,"contract-parallel-read","tests/test_sql_parallel_read.sig",&.{
         importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
+    _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    // Integration (bench/integration): the planner lane's stored-order filter
+    // scan keeps its order when the scan lane splits it across lanes.
+    _ = try addContract(ctx, test_parallel, "contract-sql-integration-order", "tests/test_sql_integration_order.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-read-messages", "tests/test_sql_read_messages.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
     _ = try addContract(ctx, test_parallel, "contract-detached-temporal-zone", "tests/test_sql_detached_temporal_zone.sig", &.{
         importEntry("sql", "src/core/sql.sig"),
     });
@@ -384,6 +399,25 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // B12 wave 7 executor lane: hash joins, hashed IN, subquery memos and
     // index lists equal the nested loop and native PostgreSQL 18.7.
     _ = try addContract(ctx, test_sql, "contract-sql-executor", "tests/test_sql_executor.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: decorrelated and key-memoized correlated blocks equal
+    // the written form and native PostgreSQL 16, and cost near-linear work.
+    _ = try addContract(ctx, test_sql, "contract-sql-decorrelate", "tests/test_sql_decorrelate.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: equivalent spellings of one query return the same rows
+    // for the same work on the same access path, at two table sizes.
+    _ = try addContract(ctx, test_sql, "contract-sql-equivalent-forms", "tests/test_sql_equivalent_forms.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-limits", "tests/test_sql_limits.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-chains", "tests/test_sql_chains.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: the in-process cost probe (work units and time per
+    // query shape at two table sizes); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sql_planner_bench.sig",
+        .output_name = "sql-planner-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
     // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
     // equals `.{}` for the database, store, read context and sessions.
     _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{

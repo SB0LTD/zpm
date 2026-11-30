@@ -459,9 +459,187 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.current.kind != .end) return error.Syntax;
         }
 
+        /// A capacity refusal, with the limit that was met recorded for
+        /// the message that names it and its option (types.Limit).
+        fn over(self: *Self, limit: types.Limit, err: Error) Error {
+            self.pool.limit = limit;
+            self.pool.limit_error = err;
+            return err;
+        }
+
+        /// A refusal from a list with no option of its own: `what` it
+        /// holds and how many.
+        fn overList(self: *Self, comptime what: []const u8, max: usize, err: Error) Error {
+            self.pool.limit_what = what;
+            self.pool.limit_max = max;
+            return self.over(.fixed, err);
+        }
+
+        /// A chain of AND, or of OR. Both are associative in three-valued
+        /// logic and their operands are evaluated left to right, up to the
+        /// one that decides, however the chain is grouped. A chain of up
+        /// to Ast.chain_run operands is the left-deep tree it always was.
+        /// One operand more and its nodes are relinked into a balanced
+        /// tree (`prefix`), and the operands after it are joined pairwise
+        /// as they come (a binary counter: `stack[i]` holds 2^i of them
+        /// when bit i of `count` is set). So a chain of n operands nests
+        /// about 2 log2 n deep, and an expression's depth counts nesting.
+        const Balance = struct {
+            kind: ast.NodeKind,
+            terms: usize = 1,
+            /// The operators of the left-deep tree, bottom to top.
+            spine: [Ast.chain_run]u16 = undefined,
+            prefix: u16 = none,
+            count: usize = 0,
+            stack: [16]u16 = undefined,
+
+            fn link(self: *Balance, parser: *Self, left: u16, right: u16) Error!u16 {
+                if (self.prefix == none) {
+                    if (self.terms < Ast.chain_run) {
+                        const id = try parser.pool.add(.{ .kind = self.kind, .a = left, .b = right });
+                        self.spine[self.terms - 1] = id;
+                        self.terms += 1;
+                        return id;
+                    }
+                    self.rebalance(parser);
+                }
+                // The operands after the prefix: `left` stands for nothing
+                // until finish joins them.
+                var tree = right;
+                var level: usize = 0;
+                var joined = self.count;
+                while (joined & 1 == 1) : (joined >>= 1) {
+                    tree = try parser.pool.add(.{ .kind = self.kind, .a = self.stack[level], .b = tree });
+                    level += 1;
+                }
+                if (level == self.stack.len) return parser.over(.expr_nodes, error.StatementTooComplex);
+                self.stack[level] = tree;
+                self.count += 1;
+                return right;
+            }
+
+            /// The left-deep tree of chain_run operands becomes a balanced
+            /// one over the same operands in the same order, in its own
+            /// nodes.
+            fn rebalance(self: *Balance, parser: *Self) void {
+                const nodes = &parser.pool.nodes;
+                var items: [Ast.chain_run]u16 = undefined;
+                var n: usize = Ast.chain_run;
+                items[0] = nodes[self.spine[0]].a;
+                for (self.spine[0 .. n - 1], 1..) |id, index| items[index] = nodes[id].b;
+                var free: usize = 0;
+                while (n > 1) {
+                    var out: usize = 0;
+                    var index: usize = 0;
+                    while (index + 1 < n) : (index += 2) {
+                        const id = self.spine[free];
+                        free += 1;
+                        nodes[id].a = items[index];
+                        nodes[id].b = items[index + 1];
+                        nodes[id].depth = @max(nodes[items[index]].depth, nodes[items[index + 1]].depth) + 1;
+                        items[out] = id;
+                        out += 1;
+                    }
+                    if (index < n) {
+                        items[out] = items[index];
+                        out += 1;
+                    }
+                    n = out;
+                }
+                self.prefix = items[0];
+            }
+
+            fn finish(self: *Balance, parser: *Self, left: u16) Error!u16 {
+                if (self.prefix == none) return left;
+                var tree: u16 = none;
+                var level: usize = 0;
+                var joined = self.count;
+                while (joined != 0) : (joined >>= 1) {
+                    if (joined & 1 == 1) tree = if (tree == none) self.stack[level] else try parser.pool.add(.{ .kind = self.kind, .a = self.stack[level], .b = tree });
+                    level += 1;
+                }
+                return parser.pool.add(.{ .kind = self.kind, .a = self.prefix, .b = tree });
+            }
+        };
+
+        /// A chain of binary operators of one precedence (`+ -`, `* / %`,
+        /// `||` and the operators beside it). They are applied as written,
+        /// left to right, so the chain cannot be regrouped. A chain of up
+        /// to Ast.chain_run operands is the left-deep tree it always was.
+        /// One operand more and it is cut into runs of Ast.chain_step
+        /// terms: every run after the first starts from a chain_carry
+        /// leaf that stands for the value of the run before, and the runs
+        /// become the arguments of one `chain` call (ast.Func), evaluated
+        /// in a loop. So a chain of any length nests a run deep.
+        const Runs = struct {
+            terms: usize = 1,
+            /// The operators of the plain tree, bottom to top.
+            spine: [Ast.chain_run]u16 = undefined,
+            /// A node that is no operator of the chain stands in its tree
+            /// (a quantified comparison): it is not cut.
+            mixed: bool = false,
+            cut: bool = false,
+            head: u16 = none,
+            tail: u16 = none,
+
+            /// `node`: the operator over the chain so far (`a`) and its
+            /// right operand.
+            fn link(self: *Runs, parser: *Self, node: ast.Node) Error!u16 {
+                if (!self.cut) {
+                    if (self.terms < Ast.chain_run or self.mixed) {
+                        const id = try parser.pool.add(node);
+                        if (self.terms - 1 < self.spine.len) self.spine[self.terms - 1] = id;
+                        self.terms += 1;
+                        return id;
+                    }
+                    try self.cutPlain(parser);
+                }
+                var next = node;
+                if (self.terms == Ast.chain_step) {
+                    self.append(parser, node.a);
+                    next.a = try parser.pool.add(.{ .kind = .function, .func = .chain_carry });
+                    self.terms = 1;
+                }
+                self.terms += 1;
+                return parser.pool.add(next);
+            }
+
+            fn append(self: *Runs, parser: *Self, run: u16) void {
+                if (self.head == none) self.head = run else parser.pool.nodes[self.tail].next = run;
+                self.tail = run;
+            }
+
+            /// The plain tree of chain_run operands becomes runs: the
+            /// first chain_step operands, then chain_step - 1 after each
+            /// carry. The top run stays open for the operators to come.
+            fn cutPlain(self: *Runs, parser: *Self) Error!void {
+                const nodes = &parser.pool.nodes;
+                const top = Ast.chain_run - 2;
+                var at: usize = Ast.chain_step - 2;
+                var open: usize = Ast.chain_run;
+                while (at < top) : (at += Ast.chain_step - 1) {
+                    self.append(parser, self.spine[at]);
+                    nodes[self.spine[at + 1]].a = try parser.pool.add(.{ .kind = .function, .func = .chain_carry });
+                    open = top - at + 1;
+                }
+                for (self.spine[0 .. top + 1]) |id| nodes[id].depth = @max(nodes[nodes[id].a].depth, nodes[nodes[id].b].depth) + 1;
+                self.terms = open;
+                self.cut = true;
+            }
+
+            fn finish(self: *Runs, parser: *Self, left: u16) Error!u16 {
+                if (self.head == none) return left;
+                parser.pool.nodes[self.tail].next = left;
+                const chain = try parser.pool.add(.{ .kind = .function, .func = .chain, .b = self.head });
+                var run = parser.pool.nodes[self.head].next;
+                while (run != none) : (run = parser.pool.nodes[run].next) try parser.pool.raise(chain, run);
+                return chain;
+            }
+        };
+
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
-            if (self.recursion > config.expr_depth) return error.StatementTooComplex;
+            if (self.recursion > config.expr_depth) return self.over(.expr_depth, error.StatementTooComplex);
             try stack_guard.check();
         }
 
@@ -729,7 +907,7 @@ pub fn Parser(comptime config: types.Config) type {
                     // PostgreSQL: NO INHERIT on a domain CHECK is 42P17.
                     if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) return error.InvalidObjectDefinition;
                 } else return error.Syntax;
-                if (out.count == out.constraints.len) return error.StatementTooComplex;
+                if (out.count == out.constraints.len) return self.overList("constraints in one CREATE DOMAIN", out.constraints.len, error.StatementTooComplex);
                 out.constraints[out.count] = constraint;
                 out.count += 1;
             }
@@ -865,7 +1043,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("ALL")) {
                     out.all = true;
                 } else while (true) {
-                    if (out.count == out.names.len) return error.TableCapacity;
+                    if (out.count == out.names.len) return self.overList("constraint names in one SET CONSTRAINTS", out.names.len, error.TableCapacity);
                     out.names[out.count] = (try self.qualifiedName()).name;
                     out.count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -1048,7 +1226,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.expectSymbol(.lparen);
             while (true) {
-                if (out.count == config.columns) return error.ColumnCapacity;
+                if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
                 var element: Ast.IndexElement = .{};
                 const open_at = self.tokenStart();
                 if (try self.takeSymbol(.lparen)) {
@@ -1106,7 +1284,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("include")) {
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (out.include_count == config.columns) return error.ColumnCapacity;
+                    if (out.include_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.includes[out.include_count] = try self.identifier();
                     out.include_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -1129,7 +1307,7 @@ pub fn Parser(comptime config: types.Config) type {
             out.name = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
-                    if (out.column_count == config.columns) return error.ColumnCapacity;
+                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.columns[out.column_count] = try self.identifier();
                     out.column_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -1211,7 +1389,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("ON");
             out.on = try self.expression();
             while (try self.takeWord("WHEN")) {
-                if (out.when_count == Ast.merge_clauses) return error.StatementTooComplex;
+                if (out.when_count == Ast.merge_clauses) return self.overList("WHEN clauses in one MERGE", Ast.merge_clauses, error.StatementTooComplex);
                 var when: Ast.MergeWhen = .{};
                 if (try self.takeWord("NOT")) {
                     when.matched = false;
@@ -1244,7 +1422,7 @@ pub fn Parser(comptime config: types.Config) type {
                     when.action = .insert;
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
-                            if (when.column_count == config.columns) return error.ColumnCapacity;
+                            if (when.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                             when.columns[when.column_count] = try self.identifier();
                             when.column_count += 1;
                             if (!try self.takeSymbol(.comma)) break;
@@ -1312,8 +1490,8 @@ pub fn Parser(comptime config: types.Config) type {
             return true;
         }
 
-        fn pushAction(out: *Ast.AlterTable, action: Ast.AlterAction) Error!void {
-            if (out.count == out.actions.len) return error.ColumnCapacity;
+        fn pushAction(self: *Self, out: *Ast.AlterTable, action: Ast.AlterAction) Error!void {
+            if (out.count == out.actions.len) return self.over(.columns, error.ColumnCapacity);
             out.actions[out.count] = action;
             out.count += 1;
         }
@@ -1327,12 +1505,12 @@ pub fn Parser(comptime config: types.Config) type {
             out.table = try self.qualifiedName();
             if (try self.takeRaw("rename")) {
                 if (try self.takeWord("TO")) {
-                    try pushAction(&out, .{ .rename_table = try self.identifier() });
+                    try self.pushAction(&out, .{ .rename_table = try self.identifier() });
                 } else {
                     _ = try self.takeRaw("column");
                     const from = try self.identifier();
                     try self.expectWord("TO");
-                    try pushAction(&out, .{ .rename_column = .{ .from = from, .to = try self.identifier() } });
+                    try self.pushAction(&out, .{ .rename_column = .{ .from = from, .to = try self.identifier() } });
                 }
             } else if (self.rawWord("alter")) {
                 try self.advance();
@@ -1342,17 +1520,17 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.expectWord("DEFAULT");
                     const start = self.tokenStart();
                     _ = try self.expression();
-                    try pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
+                    try self.pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
                 } else if (try self.takeWord("DROP")) {
                     try self.expectWord("DEFAULT");
-                    try pushAction(&out, .{ .drop_default = name });
+                    try self.pushAction(&out, .{ .drop_default = name });
                 } else return error.Syntax;
             } else if (try self.takeWord("SET")) {
                 if (try self.takeRaw("schema")) {
-                    try pushAction(&out, .{ .set_schema = try self.identifier() });
-                } else try pushAction(&out, .{ .view_options = try self.viewOptions(false) });
+                    try self.pushAction(&out, .{ .set_schema = try self.identifier() });
+                } else try self.pushAction(&out, .{ .view_options = try self.viewOptions(false) });
             } else if (try self.takeRaw("reset")) {
-                try pushAction(&out, .{ .view_options = try self.viewOptions(true) });
+                try self.pushAction(&out, .{ .view_options = try self.viewOptions(true) });
             } else return error.Syntax;
             try self.finish();
             return out;
@@ -1427,7 +1605,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const table = try self.qualifiedName();
                 var bound: Ast.PartitionBound = .{};
                 try self.partitionBound(&bound);
-                try pushAction(&out, .{ .attach_partition = .{ .table = table, .bound = bound } });
+                try self.pushAction(&out, .{ .attach_partition = .{ .table = table, .bound = bound } });
                 try self.finish();
                 return out;
             }
@@ -1438,7 +1616,7 @@ pub fn Parser(comptime config: types.Config) type {
                 // FINALIZE completes an interrupted concurrent detach, which
                 // never remains pending here.
                 if (self.rawWord("finalize")) return error.UnsupportedStatement;
-                try pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
+                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
                 try self.finish();
                 return out;
             }
@@ -1446,22 +1624,22 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "schema")) {
                 try self.advance();
                 try self.advance();
-                try pushAction(&out, .{ .set_schema = try self.identifier() });
+                try self.pushAction(&out, .{ .set_schema = try self.identifier() });
                 try self.finish();
                 return out;
             }
             if (try self.takeRaw("rename")) {
                 if (try self.takeWord("TO")) {
-                    try pushAction(&out, .{ .rename_table = try self.identifier() });
+                    try self.pushAction(&out, .{ .rename_table = try self.identifier() });
                 } else if (try self.takeWord("CONSTRAINT")) {
                     const from = try self.identifier();
                     try self.expectWord("TO");
-                    try pushAction(&out, .{ .rename_constraint = .{ .from = from, .to = try self.identifier() } });
+                    try self.pushAction(&out, .{ .rename_constraint = .{ .from = from, .to = try self.identifier() } });
                 } else {
                     _ = try self.takeRaw("column");
                     const from = try self.identifier();
                     try self.expectWord("TO");
-                    try pushAction(&out, .{ .rename_column = .{ .from = from, .to = try self.identifier() } });
+                    try self.pushAction(&out, .{ .rename_column = .{ .from = from, .to = try self.identifier() } });
                 }
                 try self.finish();
                 return out;
@@ -1469,7 +1647,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 if (try self.takeRaw("add")) {
                     if (try self.tableConstraint()) |constraint| {
-                        try pushAction(&out, .{ .add_constraint = constraint });
+                        try self.pushAction(&out, .{ .add_constraint = constraint });
                     } else {
                         _ = try self.takeRaw("column");
                         const conditional = try self.ifNotExists();
@@ -1478,8 +1656,8 @@ pub fn Parser(comptime config: types.Config) type {
                         var invalid = false;
                         var has_primary = false;
                         const column = try self.columnDef(false, &invalid, &has_primary, .{ .items = constraints[0..], .count = &constraint_count });
-                        try pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional } });
-                        for (constraints[0..constraint_count]) |constraint| try pushAction(&out, .{ .add_constraint = constraint });
+                        try self.pushAction(&out, .{ .add_column = .{ .column = column, .if_not_exists = conditional } });
+                        for (constraints[0..constraint_count]) |constraint| try self.pushAction(&out, .{ .add_constraint = constraint });
                     }
                 } else if (self.mode == .standard and self.rawWord("alter") and (try self.peek()).isWord("CONSTRAINT")) {
                     try self.advance();
@@ -1503,22 +1681,22 @@ pub fn Parser(comptime config: types.Config) type {
                         } else return error.Syntax;
                     }
                     if (timing.deferrable != 0 or timing.deferred != 0) {
-                        try pushAction(&out, deferral);
+                        try self.pushAction(&out, deferral);
                     } else {
                         const enforced = if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) blk: {
                             try self.advance();
                             try self.advance();
                             break :blk false;
                         } else if (try self.takeRaw("enforced")) true else return error.UnsupportedStatement;
-                        try pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
+                        try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
                     }
                 } else if (self.mode == .standard and try self.takeRaw("validate")) {
                     try self.expectWord("CONSTRAINT");
-                    try pushAction(&out, .{ .validate_constraint = try self.identifier() });
+                    try self.pushAction(&out, .{ .validate_constraint = try self.identifier() });
                 } else if (try self.takeWord("DROP")) {
                     if (try self.takeWord("CONSTRAINT")) {
                         const conditional = try self.ifExists();
-                        try pushAction(&out, .{ .drop_constraint = .{ .if_exists = conditional, .name = try self.identifier() } });
+                        try self.pushAction(&out, .{ .drop_constraint = .{ .if_exists = conditional, .name = try self.identifier() } });
                     } else {
                         _ = try self.takeRaw("column");
                         const conditional = try self.ifExists();
@@ -1526,7 +1704,7 @@ pub fn Parser(comptime config: types.Config) type {
                         // DROP COLUMN ... CASCADE drops dependent views (ddl-alter).
                         const cascade = try self.takeRaw("cascade");
                         if (!cascade) _ = try self.takeRaw("restrict");
-                        try pushAction(&out, .{ .drop_column = .{ .if_exists = conditional, .name = column_name, .cascade = cascade } });
+                        try self.pushAction(&out, .{ .drop_column = .{ .if_exists = conditional, .name = column_name, .cascade = cascade } });
                         if (!try self.takeSymbol(.comma)) break;
                         continue;
                     }
@@ -1535,7 +1713,7 @@ pub fn Parser(comptime config: types.Config) type {
                     _ = try self.takeRaw("column");
                     const name = try self.identifier();
                     if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("type")) {
-                        try pushAction(&out, try self.alterColumnType(name));
+                        try self.pushAction(&out, try self.alterColumnType(name));
                     } else if (self.mode == .standard and try self.takeRaw("add")) {
                         try self.expectWord("GENERATED");
                         const always = try self.takeWord("ALWAYS");
@@ -1555,7 +1733,7 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.sequenceOptions(&identity.options, null);
                             try self.expectSymbol(.rparen);
                         }
-                        try pushAction(&out, action);
+                        try self.pushAction(&out, action);
                     } else if (try self.takeWord("SET")) {
                         if (self.mode == .standard and try self.takeWord("GENERATED")) {
                             const always = try self.takeWord("ALWAYS");
@@ -1563,43 +1741,43 @@ pub fn Parser(comptime config: types.Config) type {
                                 try self.expectWord("BY");
                                 try self.expectWord("DEFAULT");
                             }
-                            try pushAction(&out, .{ .set_generated = .{ .column = name, .always = always } });
+                            try self.pushAction(&out, .{ .set_generated = .{ .column = name, .always = always } });
                         } else if (try self.takeWord("DEFAULT")) {
                             const start = self.tokenStart();
                             _ = try self.expression();
-                            try pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
+                            try self.pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
                         } else if (try self.takeWord("NOT")) {
                             try self.expectWord("NULL");
-                            try pushAction(&out, .{ .set_not_null = name });
+                            try self.pushAction(&out, .{ .set_not_null = name });
                         } else if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("data")) {
                             if (!try self.takeRaw("type")) return error.Syntax;
-                            try pushAction(&out, try self.alterColumnType(name));
+                            try self.pushAction(&out, try self.alterColumnType(name));
                         } else if (self.mode == .standard and self.tokens.dialect == .postgres and (self.rawWord("statistics") or self.rawWord("storage") or self.rawWord("compression"))) {
-                            try pushAction(&out, try self.columnOption(name));
+                            try self.pushAction(&out, try self.columnOption(name));
                         } else if (self.isSymbol(.lparen)) {
                             try self.legacyAttributeOptions(false);
-                            try pushAction(&out, .{ .legacy_attribute_options = name });
+                            try self.pushAction(&out, .{ .legacy_attribute_options = name });
                         } else return error.UnsupportedStatement;
                     } else if (try self.takeRaw("reset")) {
                         try self.legacyAttributeOptions(true);
-                        try pushAction(&out, .{ .legacy_attribute_options = name });
+                        try self.pushAction(&out, .{ .legacy_attribute_options = name });
                     } else if (try self.takeWord("DROP")) {
                         if (try self.takeWord("DEFAULT")) {
-                            try pushAction(&out, .{ .drop_default = name });
+                            try self.pushAction(&out, .{ .drop_default = name });
                         } else if (try self.takeWord("NOT")) {
                             try self.expectWord("NULL");
-                            try pushAction(&out, .{ .drop_not_null = name });
+                            try self.pushAction(&out, .{ .drop_not_null = name });
                         } else if (self.mode == .standard and try self.takeWord("IDENTITY")) {
-                            try pushAction(&out, .{ .drop_identity = .{ .column = name, .if_exists = try self.ifExists() } });
+                            try self.pushAction(&out, .{ .drop_identity = .{ .column = name, .if_exists = try self.ifExists() } });
                         } else if (self.mode == .standard and try self.takeRaw("expression")) {
-                            try pushAction(&out, .{ .drop_expression = .{ .column = name, .if_exists = try self.ifExists() } });
+                            try self.pushAction(&out, .{ .drop_expression = .{ .column = name, .if_exists = try self.ifExists() } });
                         } else return error.UnsupportedStatement;
                     } else if (self.mode == .standard and try self.takeRaw("restart")) {
                         var value: ?i64 = null;
                         if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
                             value = try self.signedInteger();
                         }
-                        try pushAction(&out, .{ .restart_identity = .{ .column = name, .value = value } });
+                        try self.pushAction(&out, .{ .restart_identity = .{ .column = name, .value = value } });
                     } else return error.UnsupportedStatement;
                 } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
@@ -1717,7 +1895,7 @@ pub fn Parser(comptime config: types.Config) type {
             _ = try self.takeWord("TABLE");
             while (true) {
                 const only = try self.takeRaw("only");
-                if (out.count == config.tables) return error.TableCapacity;
+                if (out.count == config.tables) return self.over(.tables, error.TableCapacity);
                 out.tables[out.count] = try self.qualifiedName();
                 out.only[out.count] = only;
                 out.count += 1;
@@ -1787,7 +1965,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeSymbol(.lparen)) {
                     out.explicit_columns = true;
                     while (true) {
-                        if (out.column_count == config.columns) return error.ColumnCapacity;
+                        if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                         out.columns[out.column_count] = try self.identifier();
                         out.column_count += 1;
                         if (!try self.takeSymbol(.comma)) break;
@@ -1912,7 +2090,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (!legacy and !try self.takeSymbol(.lparen)) return error.InvalidParameterValue;
             while (true) {
-                if (copy.force_quote_count == config.columns) return error.ColumnCapacity;
+                if (copy.force_quote_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                 const name = &copy.force_quote_columns[copy.force_quote_count];
                 name.* = .{};
                 const token = self.current;
@@ -2045,7 +2223,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn maintenanceTargets(self: *Self, out: *ast.Maintenance, columns: bool) Error!void {
             if (self.current.kind == .end or self.isSymbol(.semicolon)) return;
             while (true) {
-                if (out.target_count == ast.maintenance_targets) return error.StatementTooComplex;
+                if (out.target_count == ast.maintenance_targets) return self.overList("tables in one maintenance statement", ast.maintenance_targets, error.StatementTooComplex);
                 var target: ast.MaintenanceTarget = .{ .only = try self.takeWord("ONLY") };
                 const ref = try self.qualifiedName();
                 target.schema = ref.schema;
@@ -2055,7 +2233,7 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     target.column_start = out.column_count;
                     while (true) {
-                        if (out.column_count == ast.maintenance_columns) return error.StatementTooComplex;
+                        if (out.column_count == ast.maintenance_columns) return self.overList("columns in one maintenance statement", ast.maintenance_columns, error.StatementTooComplex);
                         out.columns[out.column_count] = try self.identifier();
                         out.column_count += 1;
                         if (!try self.takeSymbol(.comma)) break;
@@ -2494,7 +2672,7 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.SessionCommand = .{ .lock_table = .{} };
             const lock = &out.lock_table;
             while (true) {
-                if (lock.count == config.tables) return error.TableCapacity;
+                if (lock.count == config.tables) return self.over(.tables, error.TableCapacity);
                 const only = try self.takeRaw("only");
                 lock.tables[lock.count] = try self.qualifiedName();
                 _ = try self.takeSymbol(.star);
@@ -2613,7 +2791,7 @@ pub fn Parser(comptime config: types.Config) type {
             const prepare = &out.prepare;
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
-                    if (prepare.count == config.statement_parameters) return error.SessionCapacity;
+                    if (prepare.count == config.statement_parameters) return self.over(.statement_parameters, error.SessionCapacity);
                     const spec = try self.typeName();
                     prepare.types[prepare.count] = spec.ty;
                     prepare.typmods[prepare.count] = spec.typmod;
@@ -3172,8 +3350,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// Constraint list filled by CREATE TABLE or ALTER TABLE ADD.
         const ConstraintSink = struct { items: []Ast.ConstraintDef, count: *usize };
 
-        fn pushConstraint(sink: ConstraintSink, definition: Ast.ConstraintDef) Error!void {
-            if (sink.count.* == sink.items.len) return error.ColumnCapacity;
+        fn pushConstraint(self: *Self, sink: ConstraintSink, definition: Ast.ConstraintDef) Error!void {
+            if (sink.count.* == sink.items.len) return self.over(.table_constraints, error.ColumnCapacity);
             sink.items[sink.count.*] = definition;
             sink.count.* += 1;
         }
@@ -3205,7 +3383,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn keyColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
             try self.expectSymbol(.lparen);
             while (true) {
-                if (out.column_count == config.columns) return error.ColumnCapacity;
+                if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                 out.columns[out.column_count] = try self.identifier();
                 out.column_count += 1;
                 if (!try self.takeSymbol(.comma)) break;
@@ -3293,7 +3471,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (out.column_count == config.columns) return error.ColumnCapacity;
+                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.columns[out.column_count] = try self.identifier();
                     try self.expectWord("WITH");
                     if (try self.takeSymbol(.eq)) {
@@ -3352,7 +3530,7 @@ pub fn Parser(comptime config: types.Config) type {
             out.ref_table = try self.qualifiedName();
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
-                    if (out.ref_count == config.columns) return error.ColumnCapacity;
+                    if (out.ref_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.ref_columns[out.ref_count] = try self.identifier();
                     out.ref_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -3485,23 +3663,23 @@ pub fn Parser(comptime config: types.Config) type {
                     if (name != null) {
                         var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary, .column_count = 1 };
                         definition.columns[0] = column.name;
-                        try pushConstraint(sink, definition);
+                        try self.pushConstraint(sink, definition);
                     }
                 } else if (self.mode == .standard and try self.takeRaw("check")) {
                     var definition = try self.checkConstraint(name);
                     try self.enforceability(&definition);
-                    try pushConstraint(sink, definition);
+                    try self.pushConstraint(sink, definition);
                 } else if (self.mode == .standard and try self.takeRaw("unique")) {
                     var definition: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct(), .column_count = 1 };
                     definition.columns[0] = column.name;
                     try self.deferrability(&definition);
-                    try pushConstraint(sink, definition);
+                    try self.pushConstraint(sink, definition);
                 } else if (self.mode == .standard and try self.takeRaw("references")) {
                     var definition: Ast.ConstraintDef = .{ .name = name, .kind = .foreign, .column_count = 1 };
                     definition.columns[0] = column.name;
                     try self.references(&definition);
                     try self.enforceability(&definition);
-                    try pushConstraint(sink, definition);
+                    try self.pushConstraint(sink, definition);
                 } else if (self.mode == .standard and (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))) {
                     // After an unnamed column PRIMARY KEY: a deferrable
                     // primary key index is outside the subset.
@@ -3544,7 +3722,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (named and (copy.isSymbol(.comma) or copy.isSymbol(.rparen))) {
                             try self.advance();
                             while (true) {
-                                if (out.as_column_count == config.columns) return error.ColumnCapacity;
+                                if (out.as_column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                                 out.as_columns[out.as_column_count] = try self.identifier();
                                 out.as_column_count += 1;
                                 if (!try self.takeSymbol(.comma)) break;
@@ -3599,9 +3777,9 @@ pub fn Parser(comptime config: types.Config) type {
                         if (has_primary) {if(out.if_not_exists) out.invalid_definition=true else return error.InvalidTableDefinition;}
                         has_primary = true;
                     }
-                    try pushConstraint(sink, constraint);
+                    try self.pushConstraint(sink, constraint);
                 } else {
-                    if (out.count == config.columns) return error.ColumnCapacity;
+                    if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.columns[out.count] = try self.columnDef(out.if_not_exists, &out.invalid_definition, &has_primary, sink);
                     out.count += 1;
                 }
@@ -3669,7 +3847,7 @@ pub fn Parser(comptime config: types.Config) type {
             out.kind = .list;
             try self.expectSymbol(.lparen);
             while (true) {
-                if (out.count == out.values.len) return error.ColumnCapacity;
+                if (out.count == out.values.len) return self.overList("values in one partition's IN list", out.values.len, error.ColumnCapacity);
                 out.values[out.count] = try self.expression();
                 out.count += 1;
                 if (!try self.takeSymbol(.comma)) break;
@@ -3693,7 +3871,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
                 while (true) {
-                    if (out.column_count == config.columns) return error.ColumnCapacity;
+                    if (out.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     out.columns[out.column_count] = try self.identifier();
                     out.column_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -3743,7 +3921,7 @@ pub fn Parser(comptime config: types.Config) type {
                 var conflict: Ast.OnConflict = .{};
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
-                        if (conflict.column_count + conflict.expression_count == config.columns) return error.ColumnCapacity;
+                        if (conflict.column_count + conflict.expression_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                         // index_elem: a column, `(expression)` or a call.
                         if (try self.takeSymbol(.lparen)) {
                             conflict.expressions[conflict.expression_count] = try self.expression();
@@ -3807,7 +3985,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn returningTargets(self: *Self, out: *Ast.Returning) Error!void {
             while (true) {
-                if (out.count == config.columns) return error.ColumnCapacity;
+                if (out.count == config.columns) return self.over(.columns, error.ColumnCapacity);
                 var target: Ast.Target = .{};
                 if (try self.takeSymbol(.star)) {
                     target.star = true;
@@ -3867,15 +4045,14 @@ pub fn Parser(comptime config: types.Config) type {
                 for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                 if (out.query != none) {
                     const target = &self.pool.queries[out.query];
-                    if (target.cte_count + block.cte_count > config.ctes) return error.StatementTooComplex;
+                    if (target.cte_count + block.cte_count > config.ctes) {
+                        self.pool.limit = .ctes;
+                        self.pool.limit_error = error.StatementTooComplex;
+                        return error.StatementTooComplex;
+                    }
                     // The statement's WITH list comes first: the query's own
                     // entries may read it.
-                    var index = target.cte_count;
-                    while (index != 0) {
-                        index -= 1;
-                        target.ctes[index + block.cte_count] = target.ctes[index];
-                    }
-                    for (block.ctes[0..block.cte_count], 0..) |cte, position| target.ctes[position] = cte;
+                    target.ctes = try self.pool.cteJoin(block.ctes[0..block.cte_count], target.ctes[0..target.cte_count]);
                     target.cte_count += block.cte_count;
                     target.recursive = target.recursive or block.recursive;
                 } else out.with = with;
@@ -3903,18 +4080,24 @@ pub fn Parser(comptime config: types.Config) type {
         fn query(self: *Self) Error!u16 {
             try self.enter();
             defer self.leave();
-            var ctes: [config.ctes]Ast.Cte = undefined;
+            // The block's WITH queries go to the statement's list as each
+            // is read; here only where they went.
+            var cte_slots: [config.ctes]u16 = undefined;
             var cte_count: usize = 0;
             var recursive = false;
             if (self.mode == .standard and try self.takeWord("WITH")) {
                 self.pool.complex = true;
                 recursive = try self.takeWord("RECURSIVE");
                 while (true) {
-                    if (cte_count == config.ctes) return error.StatementTooComplex;
+                    if (cte_count == config.ctes) {
+                        self.pool.limit = .ctes;
+                        self.pool.limit_error = error.StatementTooComplex;
+                        return error.StatementTooComplex;
+                    }
                     var cte: Ast.Cte = .{ .name = try self.identifier() };
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {
-                            if (cte.column_count == config.columns) return error.ColumnCapacity;
+                            if (cte.column_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                             cte.columns[cte.column_count] = try self.identifier();
                             cte.column_count += 1;
                             if (!try self.takeSymbol(.comma)) break;
@@ -3954,7 +4137,7 @@ pub fn Parser(comptime config: types.Config) type {
                     } else cte.query = try self.query();
                     try self.expectSymbol(.rparen);
                     if (self.mode == .standard) try self.searchCycle(&cte);
-                    ctes[cte_count] = cte;
+                    cte_slots[cte_count] = try self.pool.newCte(&cte);
                     cte_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -3963,7 +4146,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
                     const with = try self.pool.newQuery();
                     const block = &self.pool.queries[with];
-                    block.ctes = ctes;
+                    block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
                     block.cte_count = cte_count;
                     block.recursive = recursive;
                     self.with_dml = with;
@@ -3975,7 +4158,7 @@ pub fn Parser(comptime config: types.Config) type {
             const has_core_limit = self.tokens.dialect == .tds and block.limit_present;
             if (cte_count != 0) {
                 if (block.cte_count != 0) return error.Syntax;
-                block.ctes = ctes;
+                block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
                 block.cte_count = cte_count;
                 block.recursive = recursive;
             }
@@ -3983,7 +4166,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (block.order_count != 0) return error.Syntax;
                 try self.expectWord("BY");
                 while (true) {
-                    if (block.order_count == config.columns) return error.ColumnCapacity;
+                    if (block.order_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
                     if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
                     if (try self.takeWord("NULLS")) {
@@ -4096,7 +4279,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (ref.schema != null) return error.Syntax;
                 const name = ref.name;
                 named = true;
-                if (lock.name_count == ast.lock_names) return error.StatementTooComplex;
+                if (lock.name_count == ast.lock_names) return self.overList("relation names in one locking clause", ast.lock_names, error.StatementTooComplex);
                 lock.names[lock.name_count] = name;
                 lock.name_strength[lock.name_count] = strength;
                 lock.name_wait[lock.name_count] = .block;
@@ -4307,7 +4490,7 @@ pub fn Parser(comptime config: types.Config) type {
                 out.rollup = true;
                 return;
             }
-            if (out.group_count > 64) return error.StatementTooComplex;
+            if (out.group_count > 64) return self.over(.group_keys, error.StatementTooComplex);
             out.grouping_sets = sets;
         }
 
@@ -4332,8 +4515,8 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// Appends `id` as a grouping key and returns its bit.
         fn groupBit(self: *Self, out: *Ast.Select, id: u16) Error!u64 {
-            if (out.group_count == config.columns) return error.ColumnCapacity;
-            if (out.group_count == 64) return error.StatementTooComplex;
+            if (out.group_count == config.columns) return self.over(.columns, error.ColumnCapacity);
+            if (out.group_count == 64) return self.over(.group_keys, error.StatementTooComplex);
             self.pool.nodes[id].next = none;
             out.group[out.group_count] = id;
             out.group_count += 1;
@@ -4374,7 +4557,7 @@ pub fn Parser(comptime config: types.Config) type {
                     var items: [config.columns]u64 = undefined;
                     var count: usize = 0;
                     while (true) {
-                        if (count == config.columns) return error.ColumnCapacity;
+                        if (count == config.columns) return self.over(.columns, error.ColumnCapacity);
                         items[count] = try self.groupingItem(out, simple);
                         count += 1;
                         if (!try self.takeSymbol(.comma)) break;
@@ -4393,7 +4576,7 @@ pub fn Parser(comptime config: types.Config) type {
                         }
                     } else {
                         // PostgreSQL: CUBE is limited to 12 elements (54000).
-                        if (count > 12) return error.ProgramLimitExceeded;
+                        if (count > 12) return self.overList("elements in one CUBE", 12, error.ProgramLimitExceeded);
                         for (0..@as(usize, 1) << @intCast(count)) |subset| {
                             var mask: u64 = 0;
                             for (items[0..count], 0..) |item, bit| {
@@ -4417,7 +4600,7 @@ pub fn Parser(comptime config: types.Config) type {
                         var nested = try self.groupingElement(out, inner, false, simple);
                         while (nested != none) : (nested = self.pool.nodes[nested].next) {
                             total += 1;
-                            if (total > max_grouping_sets) return error.StatementTooComplex;
+                            if (total > max_grouping_sets) return self.over(.grouping_sets, error.StatementTooComplex);
                             try self.appendMask(&head, &last, self.maskOf(nested));
                         }
                         if (!try self.takeSymbol(.comma)) break;
@@ -4445,7 +4628,7 @@ pub fn Parser(comptime config: types.Config) type {
                 var b = right;
                 while (b != none) : (b = self.pool.nodes[b].next) {
                     total += 1;
-                    if (total > max_grouping_sets) return error.StatementTooComplex;
+                    if (total > max_grouping_sets) return self.over(.grouping_sets, error.StatementTooComplex);
                     try self.appendMask(&head, &last, self.maskOf(a) | self.maskOf(b));
                 }
             }
@@ -4467,7 +4650,7 @@ pub fn Parser(comptime config: types.Config) type {
                 var count: usize = 0;
                 var last: u16 = none;
                 while (true) {
-                    if (count == config.columns) return error.ColumnCapacity;
+                    if (count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const item = try self.expression();
                     if (last == none) self.pool.nodes[row].b = item else self.pool.nodes[last].next = item;
                     try self.pool.raise(row, item);
@@ -4520,7 +4703,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("ON")) {
                     try self.expectSymbol(.lparen);
                     while (true) {
-                        if (out.distinct_on_count == config.columns) return error.ColumnCapacity;
+                        if (out.distinct_on_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                         out.distinct_on[out.distinct_on_count] = try self.expression();
                         out.distinct_on_count += 1;
                         if (!try self.takeSymbol(.comma)) break;
@@ -4543,7 +4726,7 @@ pub fn Parser(comptime config: types.Config) type {
             }
             var star = false;
             while (true) {
-                if (out.count == out.targets.len) return error.ColumnCapacity;
+                if (out.count == out.targets.len) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
                 if (try self.takeSymbol(.star)) {
@@ -4689,7 +4872,7 @@ pub fn Parser(comptime config: types.Config) type {
             } else if (try self.takeWord("USING")) {
                 try self.expectSymbol(.lparen);
                 while (true) {
-                    if (item.using_count == config.columns) return error.ColumnCapacity;
+                    if (item.using_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                     item.using[item.using_count] = try self.identifier();
                     item.using_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -4718,7 +4901,7 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn fromItem(self: *Self, out: *Ast.Select, kind: ast.JoinKind) Error!void {
-            if (out.item_count == config.relations) return error.StatementTooComplex;
+            if (out.item_count == config.relations) return self.over(.relations, error.StatementTooComplex);
             var item: Ast.FromItem = .{ .join = kind };
             // LATERAL (B11): the item sees the FROM items before it.
             if (self.mode == .standard and try self.takeWord("LATERAL")) {
@@ -4999,7 +5182,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (wordIs(self.source, word, "xmlforest")) {
                 call.func = .xmlforest;
                 while (true) {
-                    if (count == items.len) return error.StatementTooComplex;
+                    if (count == items.len) return self.overList("arguments in one XML publishing call", items.len, error.StatementTooComplex);
                     items[count] = try self.xmlAttribute();
                     count += 1;
                     if (!try self.takeSymbol(.comma)) break;
@@ -5036,12 +5219,12 @@ pub fn Parser(comptime config: types.Config) type {
                 count = 1;
                 var attributes: usize = 0;
                 while (try self.takeSymbol(.comma)) {
-                    if (count == items.len) return error.StatementTooComplex;
+                    if (count == items.len) return self.overList("arguments in one XML publishing call", items.len, error.StatementTooComplex);
                     if (!pi and count == 1 and self.rawWord("xmlattributes") and lparenNext(try self.peek())) {
                         try self.advance();
                         try self.expectSymbol(.lparen);
                         while (true) {
-                            if (count == items.len) return error.StatementTooComplex;
+                            if (count == items.len) return self.overList("arguments in one XML publishing call", items.len, error.StatementTooComplex);
                             items[count] = try self.xmlAttribute();
                             count += 1;
                             attributes += 1;
@@ -5192,20 +5375,22 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var left = try self.andExpr();
+            var chain: Balance = .{ .kind = .or_op };
             while (try self.takeWord("OR")) {
                 const right = try self.andExpr();
-                left = try self.pool.add(.{ .kind = .or_op, .a = left, .b = right });
+                left = try chain.link(self, left, right);
             }
-            return left;
+            return chain.finish(self, left);
         }
 
         fn andExpr(self: *Self) Error!u16 {
             var left = try self.notExpr();
+            var chain: Balance = .{ .kind = .and_op };
             while (try self.takeWord("AND")) {
                 const right = try self.notExpr();
-                left = try self.pool.add(.{ .kind = .and_op, .a = left, .b = right });
+                left = try chain.link(self, left, right);
             }
-            return left;
+            return chain.finish(self, left);
         }
 
         fn notExpr(self: *Self) Error!u16 {
@@ -5428,6 +5613,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn otherTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (true) {
                 const qualified = self.mode == .standard and self.tokens.dialect == .postgres and
                     self.rawWord("operator") and lparenNext(try self.peek());
@@ -5488,14 +5674,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
                         left = try self.quantified(left, comparison_operator);
+                        runs.mixed = true;
                         continue;
                     }
                 }
                 const right = try self.additive();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right,
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right,
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         fn additive(self: *Self) Error!u16 {
@@ -5504,13 +5691,14 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn additiveTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
                 try self.advance();
                 const right = try self.multiplicative();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         fn multiplicative(self: *Self) Error!u16 {
@@ -5519,13 +5707,14 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
                 try self.advance();
                 const right = try self.atZone();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         /// `x AT TIME ZONE z` binds tighter than `*` and looser than COLLATE.
@@ -6382,13 +6571,13 @@ pub fn Parser(comptime config: types.Config) type {
         fn aggregateOrder(self: *Self, owner: u16) Error!u16 {
             try self.expectWord("ORDER");
             try self.expectWord("BY");
-            if (self.pool.window_len == self.pool.windows.len) return error.StatementTooComplex;
+            if (self.pool.window_len == self.pool.windows.len) return self.over(.windows, error.StatementTooComplex);
             const index = self.pool.window_len;
             self.pool.window_len += 1;
             self.pool.windows[index] = .{};
             const spec = &self.pool.windows[index];
             while (true) {
-                if (spec.order_count == config.columns) return error.ColumnCapacity;
+                if (spec.order_count == config.columns) return self.over(.columns, error.ColumnCapacity);
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
@@ -6409,7 +6598,7 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn windowSpec(self:*Self,owner:u16,allow_bare:bool) Error!u16 {
-            if(self.pool.window_len==self.pool.windows.len) return error.StatementTooComplex;
+            if (self.pool.window_len==self.pool.windows.len) return self.over(.windows, error.StatementTooComplex);
             const index=self.pool.window_len;self.pool.window_len+=1;
             self.pool.windows[index]=.{};const spec=&self.pool.windows[index];
             if(allow_bare and !self.isSymbol(.lparen)) {
@@ -6420,7 +6609,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if(try self.takeWord("PARTITION")) {
                     try self.expectWord("BY");
                     while(true) {
-                        if(spec.partition_count==config.columns) return error.ColumnCapacity;
+                        if (spec.partition_count==config.columns) return self.over(.columns, error.ColumnCapacity);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         spec.partition[spec.partition_count]=item;spec.partition_origin[spec.partition_count]=item;spec.partition_count+=1;
                         if(!try self.takeSymbol(.comma)) break;
@@ -6429,7 +6618,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if(try self.takeWord("ORDER")) {
                     try self.expectWord("BY");
                     while(true) {
-                        if(spec.order_count==config.columns) return error.ColumnCapacity;
+                        if (spec.order_count==config.columns) return self.over(.columns, error.ColumnCapacity);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
                         if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
@@ -7130,7 +7319,7 @@ pub fn Parser(comptime config: types.Config) type {
             var layout: array_module.Subscripts = .{};
             var last = base;
             while (try self.takeSymbol(.lbracket)) {
-                if (layout.count == array_module.max_dims) return error.ProgramLimitExceeded;
+                if (layout.count == array_module.max_dims) return self.overList("dimensions in one array", array_module.max_dims, error.ProgramLimitExceeded);
                 var flag: u3 = 0;
                 var bounds: [2]u16 = .{ none, none };
                 if (!self.isSymbol(.colon)) {

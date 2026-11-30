@@ -189,7 +189,7 @@ pub fn Probes(comptime config: types.Config) type {
         /// A column, through casts that keep its cell unchanged (integer
         /// widening, varchar/text without a length): comparing the casts'
         /// values compares the column's own cells.
-        fn keyColumn(pool: *const Ast.Pool, id: u16) ?u16 {
+        pub fn keyColumn(pool: *const Ast.Pool, id: u16) ?u16 {
             var at = id;
             var depth: usize = 0;
             while (node(pool, at).kind == .cast) : (depth += 1) {

@@ -321,6 +321,11 @@ pub fn Database(comptime config: Config) type {
 
     return struct {
         const Self = @This();
+        /// Point-read step counters of this thread (config.path_stats only).
+        pub const PathStats = S.PathStats;
+        pub fn pathStats() *PathStats {
+            return &S.path_stats;
+        }
         pub const integer_type: DataType = B.integer_type;
         pub const Name = V.Name;
         pub const DatabaseCommand = P.DatabaseCommand;
@@ -353,6 +358,13 @@ pub fn Database(comptime config: Config) type {
         pub const RowRef = S.RowRef;
         pub const StorageStats = S.Stats;
         pub const StorageBacking = S.Backing;
+        /// Narrow committed scan projection (docs/SQL_NARROW_SCAN.md).
+        pub const ScanCodec = S.ScanCodec;
+        pub const ScanColumn = S.ScanColumn;
+        pub const scanColumn = S.scanColumn;
+        pub const scanValue = S.scanValue;
+        pub const TextCodes = S.TextCodes;
+        pub const textCodes = S.textCodes;
         pub const LargeObjectRequest = large_object_command.Request;
         pub const LargeObjectResponse = large_object_command.Response;
         pub const StorageRowSlot = S.RowSlot;
@@ -1420,8 +1432,8 @@ pub fn Database(comptime config: Config) type {
             // Each appended query remembers the view and parent that introduced
             // it. A repeated sibling is legal; a repeated ancestor is recursive
             // expansion (42P17), not generic query-workspace exhaustion.
-            var view_origins: [config.subqueries]u32 = undefined;
-            var view_parents: [config.subqueries]u16 = undefined;
+            var view_origins: [types.queryBlocks(config)]u32 = undefined;
+            var view_parents: [types.queryBlocks(config)]u16 = undefined;
             var tracked_queries: usize = 0;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
@@ -1682,9 +1694,68 @@ pub fn Database(comptime config: Config) type {
                 len: usize,
                 database: *const Self,
                 plan: PrimaryKeyPlan,
+                /// The text binds, but not as a primary-key lookup (a filter
+                /// with one integer parameter, say): remembered so that its
+                /// requests do not parse and bind it once more only to learn
+                /// that again. Only csn, role and settings of `plan` are set.
+                negative: bool = false,
             };
-            cached_primary_key: ?CachedPrimaryKey = null,
+            pub const primary_key_cache_entries = 8;
+            /// Retained PK plans (round 3, server lane): a client that cycles
+            /// through a set of prepared lookups finds each one without
+            /// parsing or binding it again. Fixed capacity, the oldest entry
+            /// replaced first; an entry is revalidated on every use (csn,
+            /// table identity and key type, role and settings), so a schema
+            /// change or any commit re-prepares it.
+            pub const PrimaryKeyCache = struct {
+                entries: [primary_key_cache_entries]CachedPrimaryKey = undefined,
+                len: usize = 0,
+                next: usize = 0,
+            };
+            pub const retained_source_capacity = 1024;
+            const BindingProfile = struct {
+                zone: @FieldType(value_module.Session, "zone"),
+                restricted_relation_kinds: @FieldType(value_module.Session, "restricted_relation_kinds"),
+                xml_document: bool,
+                xml_binary_hex: bool,
+                public_schema_on_path: bool,
+                row_security: bool,
+                synchronize_seqscans: bool,
+                quote_all_identifiers: bool,
+                text_search_config: u8,
+                role: u32,
+                session_role: u32,
+                max_value_bytes: usize,
+            };
+            const Retained = struct {
+                source: [retained_source_capacity]u8 = undefined,
+                len: usize = 0,
+                database: *const Self,
+                snapshot: Snapshot,
+                csn: u64,
+                plan: Plan,
+                profile: BindingProfile,
+                floor_values: usize,
+            };
+            /// The context's own plans, used when the caller lends none.
+            own_primary_keys: PrimaryKeyCache = .{},
+            /// The caller's per-connection plans for the current request.
+            primary_key_cache: ?*PrimaryKeyCache = null,
             primary_key_cache_hits: usize = 0,
+            /// Statements parsed and bound (executable or for Describe):
+            /// zero in a steady state of retained PK plans.
+            prepare_count: usize = 0,
+            /// The last executable plan this context bound (round 3, server
+            /// lane): a request for the same text, at the same csn and
+            /// snapshot, with the same binding-relevant session values, runs
+            /// it again without parsing or binding. Run only reads the AST
+            /// and plans (its scratch is the workspace's query state and the
+            /// value region above the folded constants), so the plan stays
+            /// valid until any other preparation reuses the workspace, which
+            /// drops it.
+            retained: ?Retained = null,
+            /// Requests served from the retained plan.
+            plan_reuses: usize = 0,
             workspace:Workspace=.{},
             session:value_module.Session=.{},
             /// Enum labels of a detached read (domains lane): read-only.
@@ -1701,6 +1772,84 @@ pub fn Database(comptime config: Config) type {
             /// Largest computed value a detached read may build out of line
             /// (bindValueMemory); 0 keeps every value within a text cell.
             max_value_bytes: usize = 0,
+            /// The description of this context's failed statement, as
+            /// the database path gives it: a detached read cannot write the
+            /// database's report, so the binder and the evaluator describe
+            /// their errors here (message, detail, hint, position, the
+            /// names an error carries), capacity refusals are worded here
+            /// (Database.describeLimit), and `errorReport` hands the
+            /// protocol this one. The storage is the database report's
+            /// (Config.message_bytes and the value formatter's scratch), so
+            /// a long message is cut at the same byte on both paths.
+            /// Forgotten when the context's next statement starts.
+            messages: messages.Report = .{},
+            message_storage: [config.message_bytes]u8 = undefined,
+            message_scratch: [Io.format_bytes]u8 = undefined,
+
+            fn messageStorage(self: *Context) void {
+                self.messages.bytes = &self.message_storage;
+                self.messages.scratch = &self.message_scratch;
+                self.messages.positions = true;
+                self.session.report = &self.messages;
+            }
+
+            /// A statement starts on this context: nothing an earlier one
+            /// recorded describes it. The report is forgotten and is the
+            /// session's again (a caller that refills `session` for each
+            /// request drops it from there), and the workspace holds no
+            /// refusal on record (describeLimit words the last one). Every
+            /// entry through which a statement can start comes here, not
+            /// only prepareMode: the retained key plans run without a
+            /// prepare (preparePrimaryKey on a cache hit, probePrimaryKey,
+            /// cachedPrimaryKeyView), and a bound plan can be run or
+            /// described again without one (runWithCache, describeResult).
+            fn statementStarts(self: *Context) void {
+                self.messages.active = false;
+                self.messageStorage();
+                self.workspace.query.limit = .none;
+                self.workspace.query.holding = .none;
+            }
+
+            /// A protocol frame starts on a connection this context serves
+            /// (db_store's Connection.clearMessages). When the caller has
+            /// bound the frame's statement here already, the report is that
+            /// statement's and stays. Otherwise the frame may touch no
+            /// entry of this context at all (Parse, Bind, Close, Sync), and
+            /// what the report holds describes an earlier statement, which
+            /// may have been another connection's: the frame's own error
+            /// must not be worded with it.
+            pub fn frameStarts(self: *Context) void {
+                if (self.prepared == null and self.preparation_error == null) self.messages.active = false;
+            }
+
+            /// Describe an error this context's running statement is ended
+            /// with from outside the engine: the caller's poll (its
+            /// statement timer, a cancel request it received) says why, as
+            /// Database.raiseWith does on the database path. The report is
+            /// this context's own, so the caller needs no ownership of the
+            /// database's.
+            pub fn raiseWith(self: *Context, err: Error) messages.Builder {
+                self.messageStorage();
+                return self.messages.begin(err);
+            }
+
+            /// The description of `err` when this context's statement
+            /// recorded one.
+            pub fn errorReport(self: *const Context, err: anyerror) ?*const messages.Report {
+                return if (self.messages.describes(err)) &self.messages else null;
+            }
+
+            /// The statement's error, after what Database.statement does
+            /// for one that failed: the parser's syntax message, the
+            /// condition's own text and schema name, and the wording of a
+            /// capacity refusal.
+            fn failed(self: *Context, err: Error, result_rows: usize) Error {
+                self.messageStorage();
+                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
+                if (self.database) |db| Self.describeCondition(&self.messages, db, err);
+                Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+                return err;
+            }
 
             /// Value memory of a detached read (value-heap lane, B12 wave 7):
             /// `scratch` is this context's statement value region, where
@@ -1832,6 +1981,13 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
+                self.statementStarts();
+                if (!describe_only and params == null) {
+                    if (try self.reuseRetained(db, source, snapshot)) return;
+                }
+                self.retained = null;
+                const profile_before = if (!describe_only and params == null) self.bindingProfile() else null;
+                self.prepare_count +%= 1;
                 try self.validate(db,source,null);
                 self.prepared=null;
                 self.preparation_error=null;self.database=db;self.source=source;self.snapshot=snapshot;
@@ -1848,8 +2004,79 @@ pub fn Database(comptime config: Config) type {
                 defer if (spills) {
                     self.session.value_bytes = null;
                 };
-                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return err;};
+                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return self.failed(err, 0);};
                 if (spills) work.floor_values = work.values.used;
+                if (!describe_only and params == null) self.retain(db, source, snapshot, profile_before);
+            }
+
+            fn bindingProfile(self: *const Context) ?BindingProfile {
+                const s = &self.session;
+                // Binding that may call back into the session keeps no plan.
+                if (s.resolver.lookup != null or s.params != null or s.engine != null or s.routines != null or
+                    s.routine_frame != null or s.regproc_numeric_output or self.dialect != .postgres) return null;
+                return .{
+                    .zone = s.zone,
+                    .restricted_relation_kinds = s.restricted_relation_kinds,
+                    .xml_document = s.xml_document,
+                    .xml_binary_hex = s.xml_binary_hex,
+                    .public_schema_on_path = s.public_schema_on_path,
+                    .row_security = s.row_security,
+                    .synchronize_seqscans = s.synchronize_seqscans,
+                    .quote_all_identifiers = s.quote_all_identifiers,
+                    .text_search_config = s.text_search_config,
+                    .role = s.role,
+                    .session_role = s.session_role,
+                    .max_value_bytes = s.max_value_bytes,
+                };
+            }
+
+            /// Keep the plan just bound when it can be run again as is: no
+            /// view expansion (its text is the request's), not a PK plan,
+            /// an ordinary snapshot.
+            fn retain(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, profile_before: ?BindingProfile) void {
+                const plan = self.prepared orelse return;
+                if (plan == .primary_key or source.len > retained_source_capacity or snapshot.epoch != 0 or
+                    self.effective.ptr != source.ptr or self.effective.len != source.len) return;
+                // The session as the caller handed it in: binding itself sets
+                // some values (the literal limit), so compare the request's.
+                const profile = profile_before orelse return;
+                self.retained = .{ .len = source.len, .database = db, .snapshot = snapshot, .csn = db.csn, .plan = plan,
+                    .profile = profile, .floor_values = self.workspace.query.floor_values };
+                @memcpy(self.retained.?.source[0..source.len], source);
+            }
+
+            /// Install the retained plan for this request if nothing it was
+            /// bound against has changed. False: prepare as usual.
+            fn reuseRetained(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot) Error!bool {
+                const kept = if (self.retained) |*entry| entry else return false;
+                if (kept.database != db or kept.csn != db.csn or kept.len != source.len or !snapshotMatches(kept.snapshot, snapshot) or
+                    db.detachedReadsBlocked() or !types.same(kept.source[0..kept.len], source)) return false;
+                const profile = self.bindingProfile() orelse return false;
+                if (!std.meta.eql(profile, kept.profile)) return false;
+                try self.validate(db, source, null);
+                // From here the statement is this context's, as on the path
+                // that binds: a cancel or a work limit its checkpoint
+                // consumes ends it. The preparation error makes run()
+                // return it. Left unset, a caller that sees no plan and no
+                // error prepares again (db_store's executeMode), finds the
+                // cancel gone and runs the statement.
+                self.prepared = null;
+                self.preparation_error = null;
+                self.database = db;
+                self.source = source;
+                self.effective = source;
+                self.snapshot = snapshot;
+                self.session.checkpoint() catch |err| {
+                    self.preparation_error = err;
+                    return self.failed(err, 0);
+                };
+                self.prepared = kept.plan;
+                self.workspace.query.floor_values = kept.floor_values;
+                // As prepareBody leaves them for run().
+                self.session.sequences = null;
+                self.session.domains = &self.domain_hook;
+                self.plan_reuses +%= 1;
+                return true;
             }
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
@@ -1864,7 +2091,7 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                const context:B.Context=.{.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
+                const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
                 var bound: B.Bound = undefined;
@@ -1935,6 +2162,8 @@ pub fn Database(comptime config: Config) type {
             /// Replacing database contents ends the binding, even at equal CSN.
             pub fn preparePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) Error!bool {
                 self.last_result_reused = false;
+                // A retained plan is installed below without prepareMode.
+                self.statementStarts();
                 self.prepared = null;
                 self.preparation_error = null;
                 if (comptime config.statement_parameters == 0) return false;
@@ -1943,22 +2172,26 @@ pub fn Database(comptime config: Config) type {
                     .smallint, .integer32, .integer => {},
                     else => return false,
                 }
-                if (self.cached_primary_key) |*cached| {
-                    if (cached.database == db and snapshotMatches(cached.plan.snapshot, snapshot) and
-                        self.primaryKeyTableCurrent(db, &cached.plan) and cached.plan.data_type == parameter and
-                        types.same(cached.source[0..cached.len], source))
-                    {
-                        try self.validate(db, source, null);
-                        try self.session.checkpoint();
-                        self.database = db;
-                        self.source = source;
-                        self.effective = source;
-                        self.snapshot = snapshot;
-                        self.prepared = .{ .primary_key = cached.plan };
-                        self.primary_key_cache_hits +%= 1;
-                        return true;
-                    }
+                if (self.findCachedKey(db, source, snapshot, parameter)) |cached| {
+                    if (cached.negative) return false;
+                    try self.validate(db, source, null);
+                    try self.session.checkpoint();
+                    self.database = db;
+                    self.source = source;
+                    self.effective = source;
+                    self.snapshot = snapshot;
+                    self.prepared = .{ .primary_key = cached.plan };
+                    self.primary_key_cache_hits +%= 1;
+                    return true;
                 }
+                const bound_key = try self.bindPrimaryKey(db, source, snapshot, parameter);
+                if (!bound_key) self.rememberNotKey(db, source, snapshot, parameter);
+                return bound_key;
+            }
+
+            /// Parse and bind `source` as a PK lookup (prepared and retained
+            /// on success). False: it is not one.
+            fn bindPrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) Error!bool {
                 var params: B.Parameters = .{ .count = 1 };
                 params.types[0] = types.typeOfData(parameter);
                 // As with SQL PREPARE, bind types before runtime values exist.
@@ -2004,11 +2237,82 @@ pub fn Database(comptime config: Config) type {
                     .snapshot = snapshot,
                 };
                 self.prepared = .{ .primary_key = plan };
-                if (source.len <= primary_key_source_capacity) {
-                    self.cached_primary_key = .{ .len=source.len, .database=db, .plan=plan };
-                    @memcpy(self.cached_primary_key.?.source[0..source.len], source);
-                }
+                self.rememberKey(db, source, &plan);
                 return true;
+            }
+
+            fn keyCache(self: *Context) *PrimaryKeyCache {
+                return self.primary_key_cache orelse &self.own_primary_keys;
+            }
+
+            fn keyCacheView(self: *const Context) *const PrimaryKeyCache {
+                return self.primary_key_cache orelse &self.own_primary_keys;
+            }
+
+            /// The retained plan for this text and key type, if it is still
+            /// current for `snapshot` (or a current "not a PK lookup").
+            fn findCachedKey(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const CachedPrimaryKey {
+                const cache = self.keyCacheView();
+                for (cache.entries[0..cache.len]) |*cached| {
+                    if (cached.len != source.len or cached.database != db or cached.plan.data_type != parameter or
+                        !types.same(cached.source[0..cached.len], source)) continue;
+                    if (cached.negative) return if (self.keySettingsCurrent(db, &cached.plan)) cached else null;
+                    if (!snapshotMatches(cached.plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, &cached.plan)) return null;
+                    return cached;
+                }
+                return null;
+            }
+
+            /// No commit, role or setting change since `plan` was decided.
+            fn keySettingsCurrent(self: *const Context, db: *const Self, plan: *const PrimaryKeyPlan) bool {
+                return plan.prepared_csn == db.csn and self.session.role == plan.role and self.dialect == .postgres and
+                    self.session.public_schema_on_path == plan.public_schema_on_path and self.session.row_security == plan.row_security and
+                    std.meta.eql(self.session.restricted_relation_kinds, plan.restricted_relation_kinds);
+            }
+
+            /// Remember that `source` is not a PK lookup (until the next
+            /// commit or a role or setting change).
+            fn rememberNotKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) void {
+                var plan: PrimaryKeyPlan = undefined;
+                plan.data_type = parameter;
+                plan.role = self.session.role;
+                plan.public_schema_on_path = self.session.public_schema_on_path;
+                plan.row_security = self.session.row_security;
+                plan.restricted_relation_kinds = self.session.restricted_relation_kinds;
+                plan.prepared_csn = db.csn;
+                plan.snapshot = snapshot;
+                self.rememberKey(db, source, &plan);
+                const cache = self.keyCache();
+                for (cache.entries[0..cache.len]) |*cached| {
+                    if (cached.len == source.len and cached.database == db and cached.plan.data_type == parameter and
+                        types.same(cached.source[0..cached.len], source)) cached.negative = true;
+                }
+            }
+
+            /// Keep a freshly bound plan: in place of a stale one for the
+            /// same text, else in a free entry, else in place of the oldest.
+            fn rememberKey(self: *Context, db: *const Self, source: []const u8, plan: *const PrimaryKeyPlan) void {
+                if (source.len > primary_key_source_capacity) return;
+                const cache = self.keyCache();
+                var at = cache.len;
+                for (cache.entries[0..cache.len], 0..) |*cached, index| {
+                    if (cached.len == source.len and cached.database == db and cached.plan.data_type == plan.data_type and
+                        types.same(cached.source[0..cached.len], source))
+                    {
+                        at = index;
+                        break;
+                    }
+                }
+                if (at == cache.len) {
+                    if (cache.len < primary_key_cache_entries) {
+                        cache.len += 1;
+                    } else {
+                        at = cache.next;
+                        cache.next = (cache.next + 1) % primary_key_cache_entries;
+                    }
+                }
+                cache.entries[at] = .{ .len = source.len, .database = db, .plan = plan.*, .negative = false };
+                @memcpy(cache.entries[at].source[0..source.len], source);
             }
 
             /// An installed plan must match the owned template and parameter
@@ -2059,13 +2363,18 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
 
+            /// The base table a retained PK plan for `source` reads (a lazy
+            /// transaction block records it as an ACCESS SHARE lock).
+            pub fn cachedPrimaryKeyTable(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?usize {
+                const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                return plan.select.table;
+            }
+
             fn cachedKeyPlan(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const PrimaryKeyPlan {
-                const cached = if (self.cached_primary_key) |*entry| entry else return null;
-                const plan = &cached.plan;
-                if (cached.database != db or plan.data_type != parameter or db.detachedReadsBlocked() or
-                    !snapshotMatches(plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, plan) or
-                    !types.same(cached.source[0..cached.len], source)) return null;
-                return plan;
+                if (db.detachedReadsBlocked()) return null;
+                const cached = self.findCachedKey(db, source, snapshot, parameter) orelse return null;
+                if (cached.negative) return null;
+                return &cached.plan;
             }
 
             /// Valid only while the caller retains the read gate and leaves
@@ -2083,6 +2392,7 @@ pub fn Database(comptime config: Config) type {
 
             pub fn cachedPrimaryKeyView(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
                 const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                self.statementStarts();
                 if (plan.select.has_nominal_types) return null;
                 const span = try StorageSpan.of(output);
                 if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(self))) return error.InvalidParameterValue;
@@ -2091,6 +2401,8 @@ pub fn Database(comptime config: Config) type {
                 if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
                 try self.session.checkpoint();
                 const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snapshot);
+                // The caller encodes these cells next: overlap their misses.
+                if (version) |hit| S.prefetchVersion(table, hit, plan.projection[0..plan.select.count]);
                 self.workspace.query.read_stats = .{};
                 self.last_result_reused = false;
                 self.primary_key_cache_hits +%= 1;
@@ -2098,6 +2410,9 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn probePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, plan: *const PrimaryKeyPlan, key: *const Cell, result: *Result) Error!void {
+                // A retained plan runs without prepare: nothing an earlier
+                // statement recorded describes this one.
+                self.statementStarts();
                 try self.validate(db, source, result);
                 if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
@@ -2111,17 +2426,23 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null);
+                return self.runWithCache(result, null) catch |err| self.failed(err, result.rows.len);
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache);
+                return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
             }
 
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
+                // A bound plan can be run again without another prepare:
+                // what its earlier run recorded does not describe this one.
+                // A statement that failed in prepare keeps what prepare
+                // described, and this run returns that error. Either way the
+                // caller may have refilled the session since prepare.
+                if (self.preparation_error == null) self.statementStarts() else self.messageStorage();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
@@ -2293,6 +2614,9 @@ pub fn Database(comptime config: Config) type {
             /// Describe an already bound read without running expressions,
             /// acquiring row locks or touching the database's shared workspace.
             pub fn describeResult(self:*Context,result:*Result) Error!void {
+                // As runWithCache: a Describe served from a plan bound
+                // earlier starts with nothing an earlier run described.
+                if (self.preparation_error == null) self.statementStarts();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
@@ -4168,6 +4492,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            // A refusal an earlier or nested statement recorded words no
+            // later one (limitFailure).
+            self.workspace.query.limit = .none;
+            self.workspace.query.holding = .none;
             // Value-heap lane: a top-level statement opens a heap epoch, and
             // its result keeps no out-of-line handle afterwards.
             if (self.value_heap.enabled()) {
@@ -4183,10 +4511,10 @@ pub fn Database(comptime config: Config) type {
                 defer if (top) {
                     self.session.value_bytes = null;
                 };
-                try self.statementBody(slot, source, result, options);
+                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.rows.len);
                 return VS.ownResult(result);
             }
-            return self.statementBody(slot, source, result, options);
+            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.rows.len);
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -5488,7 +5816,7 @@ pub fn Database(comptime config: Config) type {
             };
             const work = &self.workspace.query;
             const width = list.count;
-            if ((work.cell_high - work.cell_low) / @max(width, 1) < count or work.ref_high - work.ref_low < count) return error.WorkspaceCapacity;
+            if ((work.cell_high - work.cell_low) / @max(width, 1) < count or work.ref_high - work.ref_low < count) return work.short(if (work.ref_high - work.ref_low < count) .work_refs else .work_cells);
             work.cell_high -= count * width;
             work.ref_high -= count;
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
@@ -5527,7 +5855,7 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             };
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
-            if (count > result_capacity) return error.RowCapacity;
+            if (count > result_capacity) return self.resultFull();
             const work = &self.workspace.query;
             var ctx = self.evalContext(source);
             // Subqueries in RETURNING (B11 wave 5) read the statement
@@ -5776,7 +6104,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const schema = &self.schemas[index];
             schema.* = .{ .live = true, .pending_create = true, .creator = slot, .oid = change_log.first_oid + self.oid_counter, .owner = owner, .private_usage = self.dialect == .postgres, .name = name };
             self.oid_counter += 1;
@@ -6308,7 +6636,7 @@ pub fn Database(comptime config: Config) type {
         fn objectInsert(self: *Self, slot: u16, value: *O.Object, fresh_oid: bool, snap: Snapshot) Error!usize {
             const index = try self.allocateObject();
             if (fresh_oid) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 value.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             }
@@ -7874,7 +8202,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
-            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return self.oidsSpent();
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, &object, false, snap);
             self.oid_counter += width;
@@ -8065,7 +8393,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
-            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return self.oidsSpent();
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
@@ -14862,7 +15190,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
             Q.init(seq, change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
             seq.namespace = namespace;
@@ -18720,7 +19048,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
@@ -18769,7 +19097,7 @@ pub fn Database(comptime config: Config) type {
             }
             // Indexes copied by LIKE ... INCLUDING INDEXES take their OIDs.
             for (table.indexes[0..table.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -19170,7 +19498,7 @@ pub fn Database(comptime config: Config) type {
             // CREATE INDEX: OIDs are taken last, so a failed statement
             // leaves the counter as it was (abort restores a tail OID).
             for (copy.indexes[0..copy.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -22935,7 +23263,7 @@ pub fn Database(comptime config: Config) type {
             const space = &self.temp_spaces[index];
             self.temp_space_end = @max(self.temp_space_end, index + 1);
             if (space.oid == 0) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return self.oidsSpent();
                 space.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
                 var number: [20]u8 = undefined;
@@ -24082,7 +24410,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
-            if (step.rows > result.rows.len) return error.RowCapacity;
+            if (step.rows > result.rows.len) return self.resultFull();
             const columns = cursor.column_count;
             result.clear(0);
             result.command = .fetch;
@@ -25198,7 +25526,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn takeOid(self: *Self) Error!u32 {
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const oid = change_log.first_oid + self.oid_counter;
             self.oid_counter += 1;
             return oid;
@@ -28582,13 +28910,117 @@ pub fn Database(comptime config: Config) type {
             return if (self.messages.describes(err)) &self.messages else null;
         }
 
+        /// The statement's error, after wording it when it is a capacity
+        /// refusal no deeper layer described (limitFailure).
+        fn limited(self: *Self, err: Error, result_rows: usize) Error {
+            self.limitFailure(err, result_rows);
+            return err;
+        }
+
+        /// Every object identifier below the row types' range is taken
+        /// (each object ever created took one): 54000, and not the tables
+        /// limit its error would otherwise be worded as.
+        fn oidsSpent(self: *Self) Error {
+            return self.raiseWith(error.TableCapacity).message("the database has no object identifier left for a new object: every object ever created took one (a limit of the engine with no option of its own)", .{}).raise();
+        }
+
+        /// The executor's result does not hold the statement's rows.
+        fn resultFull(self: *Self) Error {
+            self.workspace.query.limit = .result_rows;
+            return error.RowCapacity;
+        }
+
+        /// A statement refused for a capacity (SQLSTATE 54000 or 54001)
+        /// says which limit it met and which option raises it. The place
+        /// that refuses records the limit with one call (types.Limit: the
+        /// parser's and the binder's `over` and `overList` in the parsed
+        /// statement, the executor's Work.short in its workspace, with
+        /// what the stage held); a refusal that recorded none is worded
+        /// from its error. A message a deeper layer already wrote stands.
+        /// Limits are named as the Config fields are: a build option
+        /// unless the server binds it at start (work_rows, result_rows,
+        /// rows_per_table). docs/SQL_CAPACITY.md lists them.
+        fn limitFailure(self: *Self, err: Error, result_rows: usize) void {
+            self.messageStorage();
+            describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+        }
+
+        /// limitFailure for any statement workspace: `pool` and `work` are
+        /// the ones the statement was parsed, bound and run in (a detached
+        /// ReadContext has its own, and records its refusals there), `out`
+        /// a report with storage. Nothing is written when `out` already
+        /// describes `err` or the error is no capacity refusal.
+        pub fn describeLimit(out: *messages.Report, pool: *const A.Pool, work: *const X.Work, err: Error, result_rows: usize, max_work: u64) void {
+            switch (err) {
+                error.StatementTooComplex, error.WorkspaceCapacity, error.ColumnCapacity, error.TableCapacity, error.RowCapacity, error.TextCapacity, error.NameCapacity, error.NumericCapacity, error.IndexCapacity, error.SessionCapacity, error.ProgramLimitExceeded, error.PredicateCapacity, error.QueryWorkLimit => {},
+                else => return,
+            }
+            if (out.describes(err)) return;
+            // A limit recorded with another error (a refusal the statement
+            // recovered from) words no later one.
+            var limit: types.Limit = if (pool.limit_error == err) pool.limit else .none;
+            if (limit == .none and (err == error.WorkspaceCapacity or (err == error.RowCapacity and work.limit == .result_rows))) limit = work.limit;
+            const held = if (err == error.WorkspaceCapacity) work.holding.text() else "";
+            switch (limit) {
+                .none => switch (err) {
+                    // Session slots and PostgreSQL's own program limits
+                    // are of many kinds: a site that knows which says so.
+                    error.SessionCapacity, error.ProgramLimitExceeded, error.IndexCapacity => return,
+                    else => {},
+                },
+                else => {},
+            }
+            const report = out.begin(err);
+            _ = switch (limit) {
+                .expr_nodes => report.message("the statement needs more than {d} expression nodes (the expr_nodes limit, a build option): every operand, operator, list member and VALUES cell is one", .{config.expr_nodes}),
+                .expr_depth => report.message("the statement nests expressions or query blocks deeper than {d} (the expr_depth limit, a build option)", .{config.expr_depth}),
+                .query_blocks => report.message("the statement is written in more than {d} query blocks (twice the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{types.queryBlocks(config)}),
+                .plans => report.message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}),
+                .ctes => report.message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
+                .relations => report.message("a query block has more than {d} FROM items (the relations limit, a build option)", .{config.relations}),
+                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY and USING list, and the aggregates and windows of one query block hold that many", .{config.columns}),
+                .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
+                .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
+                .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
+                .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
+                .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
+                .windows => report.message("the statement has more than {d} window definitions (the columns limit times the subqueries limit, build options)", .{config.columns * config.subqueries}),
+                .group_keys => report.message("GROUP BY has more than 64 keys (a limit of the engine with no option of its own)", .{}),
+                .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
+                .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
+                .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),
+                .work_refs => report.message("the statement needs more than the {d} row references of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.refs.len, held }),
+                .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
+                .work_rescans => report.message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ work.cells.len, work.refs.len, work.limit_count }),
+                .matched_rows => report.message("a single-table query matched more than {d} rows, which it holds until they are ordered and returned (the work_rows limit, the --work-rows server option)", .{work.limit_count}),
+                .result_rows => report.message("the statement returns more than {d} rows at once (the result_rows limit, the --result-rows server option)", .{result_rows}),
+                .none => switch (err) {
+                    error.WorkspaceCapacity => report.message("the statement needs more than the query workspace of {d} value cells and {d} row references{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, work.refs.len, held }),
+                    error.RowCapacity => report.message("a table has no free row slot, or a result no room for another row (rows_per_table, the --rows and --table-rows server options; result_rows, --result-rows, is {d})", .{result_rows}),
+                    error.ColumnCapacity => report.message("a list in the statement is longer than the engine holds there (most lists follow the columns limit, {d}, or the projection_columns limit, {d}; build options)", .{ config.columns, types.projectionColumns(config) }),
+                    error.TableCapacity => report.message("the database has no free table slot that fits, or a list of tables in the statement is full (the tables limit, a build option: {d}); creating a table, and rebuilding one for a new index or column, each take a free slot", .{config.tables}),
+                    error.TextCapacity => report.message("a value or a stored text is too long: a value holds {d} bytes inline (the text_bytes limit, a build option), and the text of a definition has a limit of its own", .{config.text_bytes}),
+                    error.PredicateCapacity => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
+                    error.QueryWorkLimit => report.message("the statement reached the query work limit of {d} units (the --max-query-work server option)", .{max_work}),
+                    error.NameCapacity => report.message("a name is longer than {d} bytes (the name_bytes limit, a build option)", .{config.name_bytes}),
+                    error.NumericCapacity => report.message("a numeric value has more than {d} digits (the numeric_digits limit, a build option)", .{config.numeric_digits}),
+                    else => report.message("the statement is too complex for a list of the engine that has no option of its own (docs/SQL_CAPACITY.md lists them)", .{}),
+                },
+            };
+        }
+
         /// scan.l / gram.y's message for the syntax error the parser
         /// recorded in the statement's node pool.
         fn syntaxFailure(self: *Self, source: []const u8) void {
-            const pool = &self.workspace.nodes;
+            self.messageStorage();
+            describeSyntax(&self.messages, &self.workspace.nodes, source);
+        }
+
+        /// syntaxFailure for any report with storage (a read context's).
+        pub fn describeSyntax(out: *messages.Report, pool: *const A.Pool, source: []const u8) void {
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
             const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
-            const builder = self.raiseWith(error.Syntax).position(pool.syntax_start);
+            const builder = out.begin(error.Syntax).position(pool.syntax_start);
             _ = switch (pool.syntax_kind) {
                 .end_of_input => builder.message("syntax error at end of input", .{}),
                 .unterminated_string => builder.message("unterminated quoted string at or near \"{s}\"", .{near}),
@@ -28633,19 +29065,27 @@ pub fn Database(comptime config: Config) type {
         /// The routine context (CONTEXT, W) an error had where it was
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
-            // check_stack_depth's message and HINT (B12 wave 7, RB-01).
-            if (err == error.StackDepthExceeded and !(self.messages.active and self.messages.err == err)) {
-                const depth = stack_guard.depthKib();
-                const builder = self.raiseWith(err).message("stack depth limit exceeded", .{});
-                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
-            }
-            if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
-                self.messages.put(.schema, self.namespaceName(self.messages.namespace));
+            self.messageStorage();
+            describeCondition(&self.messages, self, err);
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
             const length = @min(self.context_bytes_len, self.context_bytes.len);
             if (length == 0) return;
             const builder = if (self.messages.active and self.messages.err == err) self.messages.amend(err) else self.raiseWith(err);
             _ = builder.field(.context, self.context_bytes[0..length]);
+        }
+
+        /// What a failed statement's description takes from the condition
+        /// itself, for any report with storage (a read context's):
+        /// check_stack_depth's message and HINT (B12 wave 7, RB-01), and
+        /// the name of the schema an error recorded by OID.
+        pub fn describeCondition(out: *messages.Report, db: *const Self, err: Error) void {
+            if (err == error.StackDepthExceeded and !(out.active and out.err == err)) {
+                const depth = stack_guard.depthKib();
+                const builder = out.begin(err).message("stack depth limit exceeded", .{});
+                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
+            }
+            if (out.active and out.err == err and out.namespace != 0 and out.text(.schema).len == 0)
+                out.put(.schema, db.namespaceName(out.namespace));
         }
 
         /// Forget the recorded description (a new statement or protocol
@@ -29150,7 +29590,7 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const limit = @min(config.expansion_bytes, (work.cells.len - work.top_cells - work.pinned_cells - work.floor_cells) * @sizeOf(Cell) / 2);
             const need = nested_module.cellsFor(Cell, limit);
-            if (limit < original.len or work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return error.WorkspaceCapacity;
+            if (limit < original.len or work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return work.short(.work_cells);
             const at = work.cells.len - work.top_cells - work.pinned_cells - need;
             work.top_cells = work.cells.len - at - work.pinned_cells;
             if (work.cell_high > at) work.cell_high = at;
@@ -29321,7 +29761,7 @@ pub fn Database(comptime config: Config) type {
             if (width > config.columns) return error.ColumnCapacity;
             const total = count * width;
             const top = work.cells.len - work.top_cells - work.pinned_cells;
-            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < total or top < work.cell_low + total) return error.WorkspaceCapacity;
+            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < total or top < work.cell_low + total) return work.short(.work_cells);
             const low = work.cell_low;
             for (0..count) |index| {
                 try self.session.checkpoint();
@@ -29405,7 +29845,7 @@ pub fn Database(comptime config: Config) type {
             const width = staged.width;
             const total = staged.rows * width;
             if (staged.rows == 0) return 0;
-            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return error.WorkspaceCapacity;
+            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return work.short(.work_cells);
             const start = work.cell_high - total;
             var at = total;
             while (at > 0) {
@@ -29433,7 +29873,7 @@ pub fn Database(comptime config: Config) type {
             const width = staged.width;
             const total = staged.rows * width;
             if (staged.rows == 0) return 0;
-            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return error.WorkspaceCapacity;
+            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return work.short(.work_cells);
             const start = work.cell_high - total;
             var at = total;
             while (at > 0) {
@@ -30283,7 +30723,7 @@ pub fn Database(comptime config: Config) type {
             self.nestedTransfer(&measure, slot);
             const work = &self.workspace.query;
             const need = nested_module.cellsFor(Cell, measure.at);
-            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < need) return error.WorkspaceCapacity;
+            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < need) return work.short(.work_cells);
             const at = work.cell_high - need;
             var save: nested_module.Stream = .{ .mode = .save, .bytes = @ptrCast(&work.cells[at]) };
             self.nestedTransfer(&save, slot);
@@ -31031,6 +31471,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
+            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.rows.len);
+        }
+
+        fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };

@@ -1,0 +1,237 @@
+# Vector pipeline for single-table reads (design)
+
+Status: stage 0 (design). Stage 1 implements sections 1-9 for one table with
+integer and DATE columns; stage 2 (section 11) is a proposal.
+
+The typed kernels run at 0.1-1.5 ns per fact row, and the row-at-a-time path
+at 43-210 ns. Which one a statement gets depends on its syntax:
+`SUM(val * 2 + grp)`, `SUM(CASE ..)`, `GROUP BY grp, k % 7`, `grp = 3 OR val > c`,
+`val + 0 > c`, MIN/MAX and BETWEEN all fall to the slow path (scratchpad probe
+FINDINGS section 1). The pipeline makes the fast path depend on what a statement
+computes rather than how it is written. A bound expression tree is compiled once
+per statement into a short program of vector operations over typed blocks of the
+committed narrow projection, and interpreted block by block. A statement whose
+every node the compiler supports runs vectorized. Any other statement takes the
+existing path, unchanged.
+
+## 1. Where it runs and what it admits
+
+- **Plans.** `streamGroup` (aggregates and GROUP BY over one table) and
+  `selectMode` (filter, projection, ORDER BY ... LIMIT over one table). The
+  existing kernels keep their place in front of it (section 10). New code lives
+  in new files: `src/core/sql/vector.sig` (batches, operations, interpreter),
+  `vector_compile.sig` (expression tree to program) and `vector_group.sig`
+  (group ids, aggregate states). `exec.sig` gains one call per hook.
+- **Snapshot guard.** The same guard as the kernels: committed-only read, current
+  summary (`summary.csn <= snap.csn`), `scan_high == row_high` and no own
+  writes. A live slot is then exactly a visible row. Otherwise the statement is
+  not admitted.
+- **Columns.** Level-0 columns of the scanned table whose projection is stored
+  narrow: int2, int4, int8, oid and DATE (and dictionary codes in stage 2).
+- **Admission rule.** The compiler returns null on the first node it does not
+  support, and the statement continues on the existing path with nothing
+  executed. There is no partial vectorization of one expression. The answer,
+  the error and its SQLSTATE are the row path's by construction (section 4),
+  and the differential contract checks it (section 9).
+
+## 2. Batch
+
+- **Block.** 256 rows (four 64-bit mask words), aligned to the 64-slot blocks
+  the projection, the live map and the presence filters already use.
+- **Registers.** A value register is 256 i64 lanes plus a NULL mask. A boolean
+  register is a TRUE mask plus a NULL mask (FALSE = neither). Registers are
+  fixed-size and per lane (16 value and 16 boolean registers, about 34 KB), taken
+  from the statement workspace and reused across blocks.
+- **Loading a column.** The stored offsets (u8/u16/u32/raw i64) are widened to
+  i64 with the column base added, which is one loop per width. The NULL mask
+  comes from `scan_nonnull`. A column is loaded once per block, and only for
+  lanes still selected when the column is read late (filter columns before
+  projection columns).
+- **Selection.** Each block starts from the live mask (`scan_live`; all ones
+  for dense tables). WHERE narrows it; aggregates and projections read only
+  selected lanes. A block whose selection becomes empty stops at once.
+- **Presence filters.** A top-level conjunct `column = k` or `column IN (..)`
+  consults the block presence filter before the block is decoded, as the
+  kernels do, with the same 1-in-8 adaptivity.
+
+## 3. Operations (interpreted per block, not specialized per query)
+
+A program is a flat list of at most 64 operations over register numbers. The
+interpreter switches once per operation per block, and each operation runs one
+tight loop over 256 lanes. Operations are implemented once over i64 lanes, with
+no comptime products of widths, operators and types. Width and type variety are
+runtime parameters of a handful of loops, so compile cost stays near one
+kernel's.
+
+| operation | semantics (row path's, lane-wise) |
+|---|---|
+| `load col` / `const k` / `const null` / `param n` | integer-bound parameter only |
+| `add sub mul` (ty) | i64 overflow or outside ty's range -> 22003 |
+| `div mod` (ty) | divisor 0 -> 22012; `INT_MIN / -1` -> 22003; `x % -1` = 0 |
+| `neg` (ty) | range check |
+| `cast int2/int4/int8` | widening free; narrowing range-checked (22003) |
+| `date +/- int`, `date - date` | DATE range checks as the evaluator |
+| `cmp = <> < <= > >=` | NULL if either side is NULL |
+| `is null`, `is not null`, `is [not] true/false` | |
+| `and`, `or`, `not` | three-valued; see short-circuit below |
+| `in list` (k1..kn), `not in` | OR / AND of equality masks; NULL operand -> NULL |
+| `between` (DATE only; others arrive as `>= AND <=`) | |
+| `case` (searched, simple), `coalesce`, `nullif` | blends under arm masks |
+
+Arithmetic is strict: a NULL operand gives NULL and no error, after both operands
+are evaluated. That matches `evalArithmetic`, which evaluates both sides left to
+right even when the left is NULL.
+
+**Short-circuit.** Every operation runs under an active mask. AND evaluates its
+right side only where the left is not FALSE, and OR only where the left is not
+TRUE. A CASE arm's result is evaluated only where that arm is chosen, and a
+COALESCE argument only where every earlier one was NULL. Lanes outside the
+active mask may hold garbage, but they never raise and never feed a selected
+result.
+
+Date parts (`EXTRACT`, `date_part`, `date_trunc` to month or year) are
+civil-from-days arithmetic. They are cheap enough for stage 1 only where the
+result type is integral; `EXTRACT` returns numeric and stays on the row path
+until a numeric register exists.
+
+## 4. Errors
+
+The row path stops at the first row, in scan order, whose evaluation fails, and
+reports that row's first failing node in left-to-right order. The compiler emits
+operations in the row path's evaluation order (WHERE, then aggregate arguments
+and FILTERs, then keys, as `streamGroup` evaluates them), so for any one row
+program order is that row's evaluation order.
+
+- Each block keeps an error mask and, per lane, the code of the first operation
+  that failed on it (written only when the lane's bit is first set, and only
+  under the active mask).
+- At the end of a block a non-zero error mask raises the code of its lowest lane.
+- Lanes run chunks in parallel. Each records its first failing slot, and the
+  statement raises the error of the smallest one, which is the row path's
+  first failing row.
+- Work limits and cancellation are charged per block (section 7).
+
+## 5. Aggregates and GROUP BY
+
+- **Aggregates:**
+  - `COUNT(*)`, `COUNT(x)`.
+  - `SUM`: int2/int4 to int8, int8 to numeric, kept as i128 accumulators. The
+    exact widening is proved like `sumPrefixesFitI64`: i64 lanes when every
+    prefix fits, else i128.
+  - The row path's int8 SUM raises 22003 at the first prefix, in scan order,
+    that overflows. So an int8-result SUM is vectorized in any order only when
+    the argument's interval and the row count prove that no prefix can overflow.
+    Otherwise it runs on one lane, adding lanes in slot order with the per-row
+    check, which reproduces the same row.
+  - `MIN`, `MAX`, `AVG` (i128 sum and count).
+  - `COUNT(DISTINCT x)` (section 6).
+  - `FILTER (WHERE ..)` as a per-aggregate mask.
+  
+  The pipeline fills the existing `Accumulator` per group and hands it to
+  `projectGroup` and `finish()`, so finalization (AVG scale, numeric results,
+  HAVING, ORDER BY, LIMIT) is the existing code.
+- **Group ids, dense.**
+  - Each key expression gets an interval from interval arithmetic over the
+    column hulls (`ScanCodec.low/high`, NULL as its own value).
+  - When the product of key spans (+1 for NULL each) is at most 2^16 groups, and
+    their state fits half of the remaining cell scratch, the group id is
+    `sum((key_i - low_i) * stride_i)`, computed as a vector operation.
+  - Accumulators then live in per-lane arrays by group id, the compact-fold
+    layout, filled in two passes per block (ids, then adds: the layout AMD
+    Zen 3 needs).
+- **Group ids, hashed.** Otherwise a bounded open-addressing table in the
+  statement workspace (refs for slots, cells for keys and states). Key vectors
+  are hashed per block, and each lane inserts in its own table; the tables are
+  merged after the scan.
+- **When the table does not fit.** The scan runs in P passes, each owning the
+  groups whose hash mod P equals the pass. P is the smallest that fits, at most
+  16. If 16 passes would not fit, the statement is not admitted and takes the
+  existing path, which reports capacity as it does today. There is never a silent
+  quadratic fallback.
+- **Output order.** Groups are emitted key-sorted with `GroupSorter`, the order
+  the row path produces.
+
+## 6. DISTINCT
+
+`COUNT(DISTINCT x)` (and `SELECT DISTINCT` over integer keys) uses one bitmap per
+group over `x`'s interval when groups x span fits the workspace (the compact
+DISTINCT fold's layout), else a bounded hash set per group with the same pass
+rule as section 5.
+
+## 7. Lanes, work and cancellation
+
+- **Lanes.** The program is read-only and shared. Each lane owns its registers,
+  error record and group state. Chunks are 16K slots, as the existing lanes use.
+- **Work.** Lane 0 charges `checkpoints(rows)` per block as the kernels do, plus
+  one checkpoint per group at finalization. Cancellation and work limits stop
+  lane 0 at the next block and helpers at their next chunk.
+- **Memory.** Everything comes from the statement workspace and is
+  fixed-capacity: program, registers, group tables, DISTINCT state and top-K
+  heap. Admission checks the sizes before anything runs.
+
+## 8. Projection, top-K and late materialization
+
+- A non-aggregate SELECT compiles WHERE to the selection mask and its targets to
+  value registers.
+- Plain column targets keep the slot projection: tag and value cells, written
+  only for selected rows.
+- `ORDER BY expr [, ..] LIMIT k` keeps a k-row heap over the key registers with
+  slot order as the final tie-break (the row path's stable order). Targets are
+  evaluated only for the k survivors, in a second pass over their slots: late
+  materialization.
+- OFFSET adds to k (`k = offset + limit`, bounded by the result rows).
+
+## 9. Proof
+
+- **Differential contract** (`contract-sql-vector`):
+  - Random expression trees from a fixed seed over a table with int2, int4, int8
+    and DATE columns, NULLs, extreme values, deletes, empty and all-NULL groups.
+  - Shapes: WHERE, select lists, aggregates, FILTER, GROUP BY keys, HAVING,
+    ORDER BY ... LIMIT.
+  - Each statement runs once on the vector path and once with the pipeline
+    disabled. Both must give the same rows (same order, where the statement or
+    the row path's group order defines it), or the same error with the same
+    SQLSTATE.
+- **Equivalent forms** (planner style): `IN` and `OR` of equalities,
+  `BETWEEN` and `>= AND <=`, and `NOT (a op b)` and the negated op must give
+  equal rows, equal work and equal operation counts.
+- **Efficiency counters** (`VectorStats`):
+  - Blocks, operations executed, column bytes read (rows x width per loaded
+    column) and groups.
+  - Asserted for the FINDINGS shapes: bytes per row equal the widths of the
+    referenced columns, and operations per block equal the program length.
+- **Oracle tool.** `ramsql-scan-oracle` gains hand-written loops for the FINDINGS
+  shapes at 400K and 1M rows. Targets: within 3x of the hand loop and at most
+  about 3 ns per row on one thread, before lanes.
+- **Compile cost.** contract-sql and the RAMSQL binary, time and peak RSS
+  before and after, reported with each milestone.
+
+## 10. What happens to the hand-fused kernels
+
+They stay in front of the pipeline at first, as fast special cases.
+
+| kernel | becomes |
+|---|---|
+| compact count / `compactGroup` | subsumed by masks + dense ids |
+| `NarrowFold` | subsumed (single dense key SUM) |
+| present / typed / wide-dense groups | subsumed |
+| projected filter | subsumed (masks + slot projection) |
+| integer top-K | subsumed (heap over a key register) |
+| dimension, factor, DISTINCT dimension folds, nested CTE consumer | stay until stage 2 adds keys through foreign keys |
+
+"Subsumed" means removed once the pipeline matches the kernel's measured time on
+its own benchmark shape, within 10%, on Intel and AMD runners. Until then the
+kernel keeps its place.
+
+## 11. Stage 2 (proposal)
+
+- **Keys through a foreign key.** A dimension attribute becomes a gather through
+  a small dictionary (the projected dimension map: join value to record
+  ordinal), so the dimension and factor folds become pipeline programs.
+- **Compact text.** Equality and prefix predicates on dictionary-coded TEXT
+  compare u16 codes (prefix: code ranges from a sorted dictionary) instead of
+  216-byte cells. `GROUP BY name` gets dense ids from codes.
+- **Result batches to the wire.** Typed column views plus a row count, encoded
+  straight into the send buffer by the server lane's codec. This is compatible
+  with #391's bounded batches. The server lane measured the transport floor at
+  15-19K 1,000-row responses per second, so the wire is not the limit.
