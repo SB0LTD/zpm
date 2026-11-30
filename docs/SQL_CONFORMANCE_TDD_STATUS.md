@@ -32,6 +32,19 @@ the native product jobs sufficient time, and strips only debug information from
 this repository's large ReleaseSafe contract graph to reduce compiler memory.
 Fresh complete native/platform/release results remain merge requirements.
 
+The old three-hour platform run exhausted its deadline before the whole compile
+graph could execute (Linux/Windows built about 145 contracts; macOS about 95).
+The follow-up partitions all 126 literal test-sql contracts into four balanced
+jobs per OS, keeping the six original remaining aggregates, native concurrency,
+libc and CLI checks intact in a fifth job. Every invocation retains ReleaseSafe,
+debug stripping and -j2; batches respect older Sig's 32-request bound. A final
+gate requires all 15 receipts, exact source/run/toolchain and step identities,
+successful invocations and the complete matrix/oracles. Missing, duplicate,
+failed or changed-safety evidence fails. Eight local negative-control tests pass.
+The team's recorded compile times guide scheduling only, not correctness or
+runtime benchmark claims. Runtime .sig sources and RamSQL's validated e9cd2290
+pin remain unchanged; fresh sharded CI still must pass before merging.
+
 [dbMeter 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
 passes every original correctness/capacity suite, including complete fetch-all
 through 1M on all three engines and actual 1M/5M sales data. The unchanged full

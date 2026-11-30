@@ -79,32 +79,52 @@ jobs:
             aggregate-demand-oracle.json
           if-no-files-found: error
 
+  plan:
+    if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reject incomplete or altered contract plans
+        run: python -m unittest discover -s tests -p test_database_shards.py -v
+      - name: Enumerate the complete original database graph
+        run: python tools/database_shards.py plan --report database-plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: database-plan
+          path: database-plan.json
+          if-no-files-found: error
+
   native:
     # Oracle-only calibration never disables host gates on push or pull_request.
     if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
-    name: Database contracts (${{ matrix.os }})
+    needs: plan
+    name: Database contracts (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
-    # Cold Linux and macOS builds were still compiling test-db/test-sql at the
-    # previous 60/75 minute limits (run 44108798127). Leave room for the contract
-    # execution and native checks after the compile graph finishes. B11 waves 4
-    # and 5 added a dozen SQL contracts: Linux was still compiling them at 95
-    # minutes (run 46091516864) while macOS took 85 and Windows 92 for the same
-    # step, so every platform gets 180.
+    # The complete combined graph exceeded three hours on every OS in
+    # 46461424064. Preserve every contract: split only test-sql into four
+    # balanced jobs; the other original aggregates/native/CLI checks stay whole.
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        shard: [sql-1, sql-2, sql-3, sql-4, platform]
         include:
           - os: ubuntu-latest
-            timeout_minutes: 180
+            timeout_minutes: 120
             asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-linux.tar.xz
             sha256: 179094228e2e6b0db3a5a1e01a8a57e8e91db6aa3b5ca80094ca22d870cc373a
           - os: macos-latest
-            timeout_minutes: 180
+            timeout_minutes: 120
             asset: sig-0.6.5-zig0.17.0.3c72687-aarch64-macos.tar.xz
             sha256: a936b163c87b471b603caa78aa84d4542c28b9ce3885f502d6901d68a3d716ae
           - os: windows-latest
-            timeout_minutes: 180
+            timeout_minutes: 120
             asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-windows.zip
             sha256: 291a3225ff33c32e8c479471c44be6db0d811d6023d759c64e0a7d5bf810576c
     defaults:
@@ -156,16 +176,21 @@ jobs:
 
       - name: Execute allocator-free SQL, wire, transaction and OS contracts
         run: |
-          # Keep ReleaseSafe checks and every contract. Whole-engine debug
-          # information dominates cold compile memory; the product's native
-          # contract matrix uses the same stripped test executables.
-          $arguments = @('build', 'test-db', 'test-sql', 'test-workers', 'test-resource-budget', 'test-packed-integer', 'test-machine-resources', 'test-parallel-read', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--Sig-lib-dir', $env:SIG_LIB_DIR)
-          if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
-          & $env:SIG @arguments
+          python tools/database_shards.py run --compiler "$env:SIG" --lib "$env:SIG_LIB_DIR" `
+            --platform '${{ matrix.os }}' --shard '${{ matrix.shard }}' `
+            --report 'database-shard-${{ matrix.os }}-${{ matrix.shard }}.json'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Preserve actual contract invocation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-shard-${{ matrix.os }}-${{ matrix.shard }}
+          path: database-shard-${{ matrix.os }}-${{ matrix.shard }}.json
+          if-no-files-found: error
+
       - name: Execute Linux native worker and memory-grant concurrency contracts
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 'platform'
         run: |
           & $env:SIG build test-workers test-resource-budget test-machine-resources test-parallel-read -Doptimize=ReleaseSafe -Dlink-libc=false -j2 --Sig-lib-dir $env:SIG_LIB_DIR *> linux-native-concurrency.log
           $result = $LASTEXITCODE
@@ -176,7 +201,7 @@ jobs:
           }
 
       - name: Execute native worker contracts with libc linked (pthreads)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.shard == 'platform'
         run: |
           & $env:SIG build test-workers test-resource-budget -Doptimize=ReleaseSafe -Dlink-libc=true -j2 --Sig-lib-dir $env:SIG_LIB_DIR *> libc-workers.log
           $result = $LASTEXITCODE
@@ -194,7 +219,7 @@ jobs:
           }
 
       - name: Qualify 100M physical column values
-        if: github.event_name == 'workflow_dispatch' && inputs.large_columns
+        if: github.event_name == 'workflow_dispatch' && inputs.large_columns && matrix.shard == 'platform'
         run: |
           $arguments = @('build', 'test-packed-integer-100m', '-Doptimize=ReleaseSafe', '-j2', '--Sig-lib-dir', $env:SIG_LIB_DIR)
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
@@ -204,7 +229,7 @@ jobs:
           exit $result
 
       - name: Preserve large-column qualification log
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.large_columns
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.large_columns && matrix.shard == 'platform'
         uses: actions/upload-artifact@v4
         with:
           name: packed-integer-100m-${{ matrix.os }}
@@ -212,6 +237,7 @@ jobs:
           if-no-files-found: error
 
       - name: Validate official package catalog and layer contracts
+        if: matrix.shard == 'platform'
         working-directory: cli
         run: |
           $arguments = @('build', 'test-official-packages', '-Doptimize=ReleaseSafe', '-j2', '--Sig-lib-dir', $env:SIG_LIB_DIR)
@@ -222,7 +248,7 @@ jobs:
       # The separate legacy CLI transport shim still implements Linux syscalls
       # on non-Windows hosts; the database backends above are Darwin-native.
       - name: Test and build the supported CLI transports
-        if: runner.os != 'macOS'
+        if: runner.os != 'macOS' && matrix.shard == 'platform'
         working-directory: cli
         run: |
           & $env:SIG build test -Doptimize=ReleaseSafe -j2 --Sig-lib-dir $env:SIG_LIB_DIR
@@ -234,8 +260,38 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify real CLI argument forwarding and child failure
-        if: runner.os != 'macOS'
+        if: runner.os != 'macOS' && matrix.shard == 'platform'
         run: |
           $binary = if ($env:RUNNER_OS -eq 'Windows') { 'cli/sig-out/bin/zpm.exe' } else { 'cli/sig-out/bin/zpm' }
           python tests/test_cli_forwarding.py --sig $env:SIG --zpm $binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  coverage:
+    name: Require complete database platform coverage
+    needs: [plan, native, parameter-oracle]
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: database-shard-*
+          path: database-shards
+          merge-multiple: true
+      - name: Reject missing, failed, duplicated or mismatched invocations
+        if: always()
+        env:
+          NATIVE_RESULT: ${{ needs.native.result == 'success' && needs.parameter-oracle.result == 'success' && needs.plan.result == 'success' && 'success' || 'failure' }}
+        run: >-
+          python tools/database_shards.py verify --reports database-shards
+          --matrix-result "$NATIVE_RESULT" --report database-coverage.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: database-coverage
+          path: database-coverage.json
+          if-no-files-found: error
