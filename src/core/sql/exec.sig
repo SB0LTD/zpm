@@ -229,6 +229,8 @@ pub fn Exec(comptime config: types.Config) type {
             vector_in_sets: usize = 0,
             /// Join stages whose inner rows a key filter program read (item E).
             vector_key_joins: usize = 0,
+            /// Aggregate programs compiled (admitted or not).
+            vector_compiles: usize = 0,
             /// Rows a vector top-K kept (its output before OFFSET).
             vector_top_rows: usize = 0,
             /// Rows a vector WHERE of a plain SELECT selected.
@@ -1902,9 +1904,6 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.work.short(.work_fit);
             }
 
-            /// A stage that ends in a workspace refusal says what it was
-            /// holding, for the statement's message; the innermost stage's
-            /// answer stands (the place that refuses clears it, Work.short).
             /// A group table that is full: the side of the workspace that sized
             /// it (`group_limit`, set where its capacity is computed).
             fn groupsShort(self: *Query) Error {
@@ -1917,6 +1916,9 @@ pub fn Exec(comptime config: types.Config) type {
                 return if (cells_part <= refs_part) .work_cells else .work_refs;
             }
 
+            /// A stage that ends in a workspace refusal says what it was
+            /// holding, for the statement's message; the innermost stage's
+            /// answer stands (the place that refuses clears it, Work.short).
             fn heldBy(self: *Query, what: types.Held, err: Error) Error {
                 if (err == error.WorkspaceCapacity and self.work.holding == .none) self.work.holding = what;
                 return err;
@@ -4700,7 +4702,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// then judges them as before (ON, WHERE). The others fail ON
             /// without raising, so nothing else is evaluated on them. Null
             /// when the stage is not of that form: it reads every row.
-            fn vectorKeyRows(self: *Query, p: *const B.Plan, source: *const B.Source, stage: usize, current: Tuples, ctx: *E.Context,
+            noinline fn vectorKeyRows(self: *Query, p: *const B.Plan, source: *const B.Source, stage: usize, current: Tuples, ctx: *E.Context,
                 tuple_rows: *TupleRows, synchronize_scan: bool) Error!?List {
                 if (comptime !S.compact_enabled) return null;
                 if (!vector_module.enabled) return null;
@@ -4919,6 +4921,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (outer != null or p.correlated or p.rollup or p.source_count > 2 or p.agg_count == 0) return null;
                 if (!self.currentProjection(table) or table.scan_high < vector_min_rows) return null;
                 const dimension_join = if (p.source_count == 2) (self.vectorJoin(p, table) orelse return null) else null;
+                self.work.stream_stats.vector_compiles += 1;
                 var program: VX.Program = .{};
                 VX.compileAggregates(&program, self.pool, p, table, self.session, dimension_join) orelse return null;
                 if (!self.vectorSetsAdmitted(&program) or (sets_only and program.set_count == 0)) return null;

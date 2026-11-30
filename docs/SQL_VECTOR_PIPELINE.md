@@ -50,6 +50,65 @@ existing path, unchanged.
   the error and its SQLSTATE are the row path's by construction (section 4),
   and the differential contract checks it (section 9).
 
+## 1a. What it admits, and what falls to the row path
+
+Measured on the local i9 at 1,000,000 rows, one run of the RAMSQL oracle tool
+(`ramsql-scan-oracle filter 20 vector` and `filter 3 fallback`, perf/vector
+on candidate 4); the hosted Intel and Zen numbers are in the hand-back. The
+oracle is a hand loop over the narrow columns that knows the data.
+
+Admitted (the pipeline runs them):
+
+| shape | statement | ns/row | x oracle |
+|---|---|---|---|
+| v_sum_expr | `SUM(val * 2 + grp)` | 1.09 | 2.22 |
+| v_sum_case | `SUM(CASE WHEN grp = 3 THEN val ELSE 0 END)` | 0.64 | 1.25 |
+| v_count_or | `COUNT(*) WHERE grp = 3 OR val > 990000` | 0.70 | 0.86 |
+| v_count_plus | `COUNT(*) WHERE val + 0 > 990000` | 0.32 | 0.91 |
+| v_min_max | `MIN(val), MAX(val)` | 0.89 | 1.17 |
+| v_filtered_expr | `SUM(val * 2 + grp) WHERE grp = 3 AND val > 500000` | 0.47 | 1.15 |
+| v_avg_mod | `AVG(val % 7)` | 1.22 | 1.42 |
+| g_two_keys | `GROUP BY grp, val % 7` | 2.33 | 1.89 |
+| g_expr_sum | `SUM(val * 2 + grp) GROUP BY grp` | 1.50 | 3.70 |
+| g_case_sum | `SUM(CASE ...) GROUP BY grp` | 1.50 | 2.75 |
+| g_mod_key | `COUNT(*) GROUP BY val % 100` | 1.48 | 1.77 |
+| g_filtered_minmax | `COUNT, MIN, MAX WHERE val % 3 = 0 GROUP BY grp` | 2.54 | 3.89 |
+| g_wide_having | `GROUP BY val / 100 HAVING COUNT(*) > 115` | 2.76 | 2.06 |
+| t_expr_desc | `ORDER BY val * 2 DESC LIMIT 10` | 0.94 | 1.78 |
+| t_limit_257 / t_offset_1000 | top-K past 256 / with OFFSET | 1.09 / 2.19 | 1.79 / 0.68 |
+| f_plus / f_either | plain SELECT with an expression / OR filter | 0.35 / 0.95 | 1.15 / 1.35 |
+| j_filtered | `JOIN d ON d.id = t.grp WHERE d.w > 5` | 1.80 | 2.88 |
+| j_left_group | `LEFT JOIN ... GROUP BY d.x` | 2.19 | 2.80 |
+| j_expr_group | `SUM(t.val * 2 + d.w) GROUP BY d.x` | 2.81 | 2.90 |
+| x_eq_name / x_like_name | unique text (prefix form) `=` / `LIKE 'row-1%'` | 0.30 / 0.38 | 1.23 / 1.64 |
+| x_range_name / x_between_name | unique text range / BETWEEN | 0.72 / 0.90 | 1.86 / 2.66 |
+| x_eq_tag / x_like_tag / x_group_tag | 1,000-value text (dictionary) | 0.73 / 0.72 / 0.92 | 3.1-3.9 |
+| i_in_dense / i_in_bits / i_in_keys | `IN (SELECT ...)`: 3 ids / 1,000 values (bitmap) / 1,000 sparse (hash) | 1.65 / 1.42 / 3.25 | 3.6 / 2.2 / 5.0 (row path 146 / 75 / 106) |
+| e_key_join | join driven by one PK row, unindexed join column (item E) | 0.37 | 1.14 (row path 29.8) |
+
+What falls to the row path (or a kernel), with the pipeline on:
+
+| statement | why | ns/row |
+|---|---|---|
+| `SELECT name, COUNT(*) GROUP BY name LIMIT 10` (unique text) | prefixes cannot group; idea in section 11, not built | 254 |
+| `ORDER BY name LIMIT 10` | ORDER BY over a prefix-form column | 43 |
+| `name ILIKE 'ROW-1%'` | ILIKE (case mapping) | 143 |
+| `name LIKE 'row-_1%'` | `_` (not a fixed prefix) | 161 |
+| `length(name) = 9` | functions | 112 |
+| `SUM(val * 1.5)` | numeric arithmetic | 353 |
+| `SUM(abs(val - 500000))` | functions | 92 |
+| `COUNT(DISTINCT name)` (50,000 rows of 1M) | DISTINCT aggregates | 75 per scanned row |
+| `SUM(val / (id - id + 1)) WHERE val IN (SELECT ...)` | an IN set beside an operation that may raise | 169 |
+| `val IN (SELECT ... WHERE k.id = t.grp)` | correlated subquery | 147 |
+| `JOIN d ON d.x = t.grp` | join not on the dimension's primary key | 83 |
+| `JOIN t ON t.val = k.v + 1 WHERE k.id = 77` | item E with an expression on the driving side | 86 |
+| `ROW_NUMBER() OVER (...)` (50,000 rows) | window functions | 110 per scanned row |
+
+Also on the row path: BOOLEAN and TIMESTAMP columns (section 1), text keys of
+GROUP BY / ORDER BY beyond the dictionary, tables under 64 slots, plans with
+more than two FROM items, ROLLUP / GROUPING SETS, and statements of a
+transaction with its own writes (the snapshot guard).
+
 ## 2. Batch
 
 - **Block.** 256 rows (four 64-bit mask words), aligned to the 64-slot blocks
