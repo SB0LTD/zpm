@@ -329,6 +329,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
         importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
     });
+    _ = try addContract(ctx, test_db, "contract-pg-row-batches", "tests/test_pg_row_batches.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
     _ = try addContract(ctx, test_sql, "contract-sql-composite-catalog", "tests/test_sql_composite_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B11 wave 6 domains lane: domains, enums and arrays of them as column types.
     _ = try addContract(ctx, test_db, "contract-sql-domains", "tests/test_sql_domains.sig", &.{

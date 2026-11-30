@@ -331,9 +331,36 @@ fn inspectRoutedStartup(payload: []const u8, method: StartupMethod) !StartupAdmi
     return .{ .method = method, .user = requested_user, .database = requested_db, .payload = payload };
 }
 
+/// DataRow batches (the per-cell encoder when false): differential contracts
+/// compare the two byte for byte.
+pub var batch_rows: bool = true;
+
 const Writer = struct {
     bytes: []u8,
     at: usize = 0,
+    /// An integer text cell: its length then its digits, as `u32be` + `number`.
+    fn integerCell(self: *Writer, value: i64) !void {
+        var digits: [20]u8 = undefined;
+        var n: u64 = if (value < 0) @as(u64, @intCast(-(value + 1))) + 1 else @intCast(value);
+        var i = digits.len;
+        while (true) {
+            i -= 1;
+            digits[i] = @as(u8, @intCast(n % 10)) + '0';
+            n /= 10;
+            if (n == 0) break;
+        }
+        const negative = @intFromBool(value < 0);
+        const len = digits.len - i + negative;
+        if (4 + len > self.bytes.len - self.at) return error.BufferTooSmall;
+        write32(self.bytes[self.at..][0..4], @intCast(len));
+        self.at += 4;
+        if (negative != 0) {
+            self.bytes[self.at] = '-';
+            self.at += 1;
+        }
+        @memcpy(self.bytes[self.at..][0 .. digits.len - i], digits[i..]);
+        self.at += digits.len - i;
+    }
     fn append(self: *Writer, bytes: []const u8) !void {
         if (bytes.len > self.bytes.len - self.at) return error.BufferTooSmall;
         @memcpy(self.bytes[self.at..][0..bytes.len], bytes);
@@ -3347,6 +3374,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn rows(self: *Self, db: *DB, w: *Writer, formats: anytype, first: usize, end: usize) !void {
+            if (batch_rows) return self.batchRows(db, w, formats, first, end);
             const session = valueSession(db);
             const stride = if (@TypeOf(formats) == []const u8) 2 else 1;
             const format_count = formats.len / stride;
@@ -3357,6 +3385,60 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     const format_index = if (format_count == 1) 0 else i;
                     const binary = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
                     try self.dataCell(w, &self.result.rows[row].cells[i], self.result.column_types[i], session, binary, i);
+                }
+                w.end(p);
+            }
+        }
+
+        /// DataRow messages for rows [first, end): each column's format and
+        /// whether it can need nominal text are decided once for the batch;
+        /// an integer cell of a text column without a nominal type writes its
+        /// length and digits in one step. Anything else is `dataCell`, so the
+        /// bytes equal `rows`' per-cell encoding.
+        fn batchRows(self: *Self, db: *DB, w: *Writer, formats: anytype, first: usize, end: usize) !void {
+            const session = valueSession(db);
+            const stride = if (@TypeOf(formats) == []const u8) 2 else 1;
+            const format_count = formats.len / stride;
+            const columns = self.result.column_count;
+            var binary: [256]bool = undefined;
+            var plain: [256]bool = undefined;
+            if (columns > binary.len) {
+                // Wider than the plan: the per-cell encoder.
+                for (first..end) |row| {
+                    const p = try w.begin('D');
+                    try w.u16be(@intCast(columns));
+                    for (0..columns) |i| {
+                        const format_index = if (format_count == 1) 0 else i;
+                        const is_binary = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
+                        try self.dataCell(w, &self.result.rows[row].cells[i], self.result.column_types[i], session, is_binary, i);
+                    }
+                    w.end(p);
+                }
+                return;
+            }
+            for (0..columns) |i| {
+                const format_index = if (format_count == 1) 0 else i;
+                binary[i] = format_count != 0 and formats[format_index * stride + stride - 1] == 1;
+                // A nominal type (regclass, ...) may give an integer cell its text.
+                var nominal = comptime @hasDecl(DB.Result, "formatNominalText");
+                if (comptime @hasDecl(DB.Result, "nominalColumnType")) {
+                    nominal = false;
+                    if (self.result.nominalColumnType(i)) |identity| nominal = switch (identity.representation) {
+                        .scalar, .vector => false,
+                        else => true,
+                    };
+                }
+                plain[i] = !binary[i] and !nominal;
+            }
+            for (first..end) |row| {
+                const p = try w.begin('D');
+                try w.u16be(@intCast(columns));
+                const cells = &self.result.rows[row].cells;
+                for (0..columns) |i| {
+                    const cell = &cells[i];
+                    if (plain[i] and cell.* == .integer) {
+                        try w.integerCell(cell.integer);
+                    } else try self.dataCell(w, cell, self.result.column_types[i], session, binary[i], i);
                 }
                 w.end(p);
             }
