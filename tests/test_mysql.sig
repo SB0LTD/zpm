@@ -1,4 +1,8 @@
 //! Executable MySQL wire contracts, including fragmentation and malformed input.
+//! Sessions, databases, stores, read contexts and packets (up to 2 MiB
+//! each) live in per-declaration static storage
+//! (`&struct { var static_fixture: T = undefined; }.static_fixture`), so
+//! the contract runs on a 4 MiB stack like RAMSQL's threads (CI gate).
 const std = @import("std");
 const sql = @import("sql");
 const mysql = @import("mysql");
@@ -87,8 +91,10 @@ const Reader = struct {
 
 fn handshakeAndFragmentation() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
     var tiny: [1]u8 = undefined;
     if (session.begin(&tiny)) |_| return error.ShortGreetingAccepted else |err| try check(err == error.BufferTooSmall);
     try check(!session.greeted);
@@ -96,29 +102,31 @@ fn handshakeAndFragmentation() !void {
     var scratch: [128]u8 = undefined;
     const message = packet(auth(&scratch, "", "ramsql"), 1);
     for (0..message.len) |cut| {
-        const reply = try session.handle(&db, message[0..cut], &output);
+        const reply = try session.handle(db, message[0..cut], &output);
         try check(reply.consumed == 0 and reply.written == 0 and !session.authenticated);
     }
-    const reply = try session.handle(&db, message, &output);
+    const reply = try session.handle(db, message, &output);
     try check(reply.consumed == message.len and session.authenticated);
     const ping = packet(&.{14}, 0);
-    for (0..ping.len) |cut| try check((try session.handle(&db, ping[0..cut], &output)).consumed == 0);
-    _ = try session.handle(&db, ping, &output);
+    for (0..ping.len) |cut| try check((try session.handle(db, ping[0..cut], &output)).consumed == 0);
+    _ = try session.handle(db, ping, &output);
     try check(output[4] == 0);
-    const quit = try session.handle(&db, packet(&.{1}, 0), &output);
+    const quit = try session.handle(db, packet(&.{1}, 0), &output);
     try check(quit.close and quit.written == 0);
 }
 
 fn typedResultsAndErrors() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try command(&session, &db, "CREATE TABLE data (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try command(session, db, "CREATE TABLE data (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "INSERT INTO data VALUES (-9223372036854775808, 'עברית😀', TRUE, NULL)");
+    _ = try command(session, db, "INSERT INTO data VALUES (-9223372036854775808, 'עברית😀', TRUE, NULL)");
     try check(output[4] == 0 and output[5] == 1);
-    const reply = try command(&session, &db, "SELECT * FROM data");
+    const reply = try command(session, db, "SELECT * FROM data");
     var reader: Reader = .{ .source = output[0..reply.written] };
     try same(try reader.next(), &.{4});
     for ([_]u8{ 8, 253, 1, 253 }) |kind| {
@@ -140,62 +148,66 @@ fn typedResultsAndErrors() !void {
     try same(row, expected[0 .. flag_pos + 3]);
     try same(try reader.next(), &.{ 0xfe, 0, 0, 2, 0 });
     try check(reader.pos == reader.source.len);
-    _ = try command(&session, &db, "INSERT INTO data VALUES (-9223372036854775808, 'duplicate', false, NULL)");
+    _ = try command(session, db, "INSERT INTO data VALUES (-9223372036854775808, 'duplicate', false, NULL)");
     try check(output[4] == 0xff and output[5] == 0x26 and output[6] == 4); // ER_DUP_ENTRY 1062
-    _ = try command(&session, &db, "SELECT * FROM absent");
+    _ = try command(session, db, "SELECT * FROM absent");
     try check(output[4] == 0xff and std.mem.eql(u8, output[8..13], "42S02"));
-    _ = try command(&session, &db, "SELECT * FROM data WHERE id = 2");
+    _ = try command(session, db, "SELECT * FROM data WHERE id = 2");
     try check(session.result.column_count == 4 and session.result.row_count == 0 and session.result.column_types[0] == .integer);
-    _ = try session.handle(&db, packet(&.{22}, 0), &output);
+    _ = try session.handle(db, packet(&.{22}, 0), &output);
     try check(output[4] == 0xff); // prepared statement unsupported
-    _ = try session.handle(&db, packet("\x02other", 0), &output);
+    _ = try session.handle(db, packet("\x02other", 0), &output);
     try check(output[4] == 0xff);
-    _ = try session.handle(&db, packet("\x02ramsql", 0), &output);
+    _ = try session.handle(db, packet("\x02ramsql", 0), &output);
     try check(output[4] == 0);
 }
 
 fn transactionsAndOutputPreflight() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try command(&session, &db, "SET AUTOCOMMIT = 0");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try command(session, db, "SET AUTOCOMMIT = 0");
     try check(output[4] == 0 and output[7] == 0);
-    _ = try command(&session, &db, "CREATE TABLE rolled (id INTEGER)");
+    _ = try command(session, db, "CREATE TABLE rolled (id INTEGER)");
     try check(db.transactionStatus() == 'T' and output[7] == 1);
-    _ = try command(&session, &db, "ROLLBACK");
+    _ = try command(session, db, "ROLLBACK");
     try check(store.database.tableCount() == 0 and db.transactionStatus() == 'I');
-    _ = try command(&session, &db, "SET AUTOCOMMIT = 1");
+    _ = try command(session, db, "SET AUTOCOMMIT = 1");
     var scratch: [256]u8 = undefined;
     const query = "\x03CREATE TABLE stable (id INTEGER)";
     @memcpy(scratch[0..query.len], query);
     const message = packet(scratch[0..query.len], 0);
-    if (session.handle(&db, message, output[0 .. output.len - 1])) |_| return error.ShortOutputAccepted else |err| try check(err == error.BufferTooSmall);
+    if (session.handle(db, message, output[0 .. output.len - 1])) |_| return error.ShortOutputAccepted else |err| try check(err == error.BufferTooSmall);
     try check(store.database.tableCount() == 0);
-    _ = try session.handle(&db, message, &output);
+    _ = try session.handle(db, message, &output);
     try check(store.database.tableCount() == 1);
 }
 
 fn malformedAndFuzz() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
     var scratch: [256]u8 = undefined;
-    var session: Session = .{};
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
     _ = try session.begin(&output);
-    const password_reply = try session.handle(&db, packet(auth(&scratch, "password", "ramsql"), 1), &output);
+    const password_reply = try session.handle(db, packet(auth(&scratch, "password", "ramsql"), 1), &output);
     try check(password_reply.close and output[4] == 0xff);
-    session = .{};
+    session.* = .{};
     _ = try session.begin(&output);
-    const database_reply = try session.handle(&db, packet(auth(&scratch, "", "unknown"), 1), &output);
+    const database_reply = try session.handle(db, packet(auth(&scratch, "", "unknown"), 1), &output);
     try check(database_reply.close and output[4] == 0xff);
-    session = .{};
+    session.* = .{};
     _ = try session.begin(&output);
     const malformed = packet(&.{0}, 1);
-    if (session.handle(&db, malformed, &output)) |_| return error.MalformedAuthAccepted else |err| try check(err == error.MalformedPacket);
-    if (session.handle(&db, &.{ 0xff, 0xff, 1, 1 }, &output)) |_| return error.OversizeAccepted else |err| try check(err == error.RequestTooLarge);
-    try connectReady(&session, &db);
-    if (session.handle(&db, packet(&.{14}, 1), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
-    if (session.handle(&db, packet(&.{}, 0), &output)) |_| return error.EmptyCommandAccepted else |err| try check(err == error.MalformedPacket);
+    if (session.handle(db, malformed, &output)) |_| return error.MalformedAuthAccepted else |err| try check(err == error.MalformedPacket);
+    if (session.handle(db, &.{ 0xff, 0xff, 1, 1 }, &output)) |_| return error.OversizeAccepted else |err| try check(err == error.RequestTooLarge);
+    try connectReady(session, db);
+    if (session.handle(db, packet(&.{14}, 1), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
+    if (session.handle(db, packet(&.{}, 0), &output)) |_| return error.EmptyCommandAccepted else |err| try check(err == error.MalformedPacket);
     var state: u32 = 0x12abc789;
     for (0..1024) |iteration| {
         var fuzz: [96]u8 = undefined;
@@ -206,7 +218,7 @@ fn malformedAndFuzz() !void {
         }
         // Unsupported commands cannot mutate the database, regardless of body.
         fuzz[0] = 0x80 | @as(u8, @truncate(iteration));
-        const reply = try session.handle(&db, packet(fuzz[0..len], 0), &output);
+        const reply = try session.handle(db, packet(fuzz[0..len], 0), &output);
         try check(reply.consumed == len + 4 and output[4] == 0xff and !reply.close);
         fuzz_inputs += 1;
     }
@@ -214,36 +226,40 @@ fn malformedAndFuzz() !void {
 
 fn concurrentCommittedVisibility() !void {
     store = .{};
-    var first: DB = .{ .store = &store, .id = 1 };
-    var second: DB = .{ .store = &store, .id = 2 };
-    var a: Session = .{};
-    var b: Session = .{};
-    try connect(&a, &first);
-    try connect(&b, &second);
-    _ = try command(&a, &first, "CREATE TABLE views (id INTEGER PRIMARY KEY)");
-    _ = try command(&a, &first, "INSERT INTO views VALUES (1)");
-    _ = try command(&a, &first, "BEGIN");
+    const first = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    first.* = .{ .store = &store, .id = 1 };
+    const second = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    second.* = .{ .store = &store, .id = 2 };
+    const a = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    a.* = .{};
+    const b = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    b.* = .{};
+    try connect(a, first);
+    try connect(b, second);
+    _ = try command(a, first, "CREATE TABLE views (id INTEGER PRIMARY KEY)");
+    _ = try command(a, first, "INSERT INTO views VALUES (1)");
+    _ = try command(a, first, "BEGIN");
     try check(first.transactionStatus() == 'T');
-    _ = try command(&a, &first, "UPDATE views SET id = 2 WHERE id = 1");
-    _ = try command(&b, &second, "SELECT id FROM views");
+    _ = try command(a, first, "UPDATE views SET id = 2 WHERE id = 1");
+    _ = try command(b, second, "SELECT id FROM views");
     try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, UPDATE 0.
-    const parked = try command(&b, &second, "UPDATE views SET id = 3 WHERE id = 1");
+    const parked = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
-    _ = try command(&a, &first, "SELECT id FROM views");
+    _ = try command(a, first, "SELECT id FROM views");
     try check(a.result.rows[0].cells[0].integer == 2);
-    _ = try command(&a, &first, "COMMIT");
+    _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
-    const resumed = try command(&b, &second, "UPDATE views SET id = 3 WHERE id = 1");
+    const resumed = try command(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(!resumed.blocked and output[4] == 0 and output[5] == 0 and second.transactionStatus() == 'I');
-    _ = try command(&a, &first, "SELECT id FROM views");
+    _ = try command(a, first, "SELECT id FROM views");
     try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
-    _ = try command(&a, &first, "BEGIN");
-    _ = try command(&a, &first, "UPDATE views SET id = 4 WHERE id = 2");
-    _ = try command(&a, &first, "COMMIT");
+    _ = try command(a, first, "BEGIN");
+    _ = try command(a, first, "UPDATE views SET id = 4 WHERE id = 2");
+    _ = try command(a, first, "COMMIT");
     try check(output[4] == 0 and first.transactionStatus() == 'I');
-    _ = try command(&b, &second, "SELECT id FROM views");
+    _ = try command(b, second, "SELECT id FROM views");
     try check(b.result.rows[0].cells[0].integer == 4);
 }
 
@@ -255,47 +271,49 @@ fn connectReady(session: *Session, db: *DB) !void {
 
 fn nativeIdentifierAndLimit() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
 
-    _ = try command(&session, &db, "SELECT 1 AS `value`");
+    _ = try command(session, db, "SELECT 1 AS `value`");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
     try same(session.result.column_names[0].slice(), "value");
     try check(session.result.column_types[0] == .integer);
-    _ = try command(&session, &db, "CREATE TABLE `tdd_a`(`id` INT PRIMARY KEY,`v``x` INT)");
+    _ = try command(session, db, "CREATE TABLE `tdd_a`(`id` INT PRIMARY KEY,`v``x` INT)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "INSERT INTO `tdd_a`(`id`,`v``x`) VALUES(1,10),(2,20),(3,30),(4,40)");
+    _ = try command(session, db, "INSERT INTO `tdd_a`(`id`,`v``x`) VALUES(1,10),(2,20),(3,30),(4,40)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "SELECT id FROM tdd_a ORDER BY id LIMIT 1,2");
+    _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 1,2");
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2 and session.result.rows[1].cells[0].integer == 3);
     try check(session.result.column_types[0] == .integer32);
-    _ = try command(&session, &db, "SELECT `a`.`v``x` AS `x``y` FROM `tdd_a` AS `a` ORDER BY `a`.`id` DESC LIMIT 1,1");
+    _ = try command(session, db, "SELECT `a`.`v``x` AS `x``y` FROM `tdd_a` AS `a` ORDER BY `a`.`id` DESC LIMIT 1,1");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 30);
     try same(session.result.column_names[0].slice(), "x`y");
-    _ = try command(&session, &db, "SELECT id FROM tdd_a ORDER BY id LIMIT 0,0");
+    _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 0,0");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
-    _ = try command(&session, &db, "SELECT id FROM tdd_a ORDER BY id LIMIT 10,2");
+    _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 10,2");
     try check(session.result.row_count == 0 and session.result.column_count == 1);
-    _ = try command(&session, &db, "SELECT id FROM tdd_a ORDER BY id LIMIT 2 OFFSET 1");
+    _ = try command(session, db, "SELECT id FROM tdd_a ORDER BY id LIMIT 2 OFFSET 1");
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 2);
     for ([_][]const u8{
         "SELECT 1 AS ``", "SELECT 1 AS `unclosed", "SELECT 1 AS `x\x00y`",
         "SELECT 1 LIMIT -1, 1", "SELECT 1 LIMIT 1, -1", "SELECT 1 LIMIT 1, 1 OFFSET 1",
         "SELECT 1 OFFSET 1 LIMIT 1, 1", "SELECT 1 LIMIT 1,",
     }) |source| {
-        _ = try command(&session, &db, source);
+        _ = try command(session, db, source);
         try check(output[4] == 0xff and output[5] == 0x28 and output[6] == 0x04);
     }
 
     // Native-only grammar must not be stored as a view/definition that
     // ordinary evaluation and recovery would later parse as PostgreSQL.
-    _ = try command(&session, &db, "CREATE VIEW v AS SELECT id FROM tdd_a LIMIT 1,2");
+    _ = try command(session, db, "CREATE VIEW v AS SELECT id FROM tdd_a LIMIT 1,2");
     try check(output[4] == 0xff);
-    _ = try command(&session, &db, "CREATE TABLE broken(id INT CHECK (`id` >= 0))");
+    _ = try command(session, db, "CREATE TABLE broken(id INT CHECK (`id` >= 0))");
     try check(output[4] == 0xff);
     try check(store.database.tableCount() == 1);
-    _ = try command(&session, &db, "SELECT '`quoted literal`' AS \"double\"");
+    _ = try command(session, db, "SELECT '`quoted literal`' AS \"double\"");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0] == .text);
     try same(session.result.rows[0].cells[0].text.slice(), "`quoted literal`");
 }
@@ -330,9 +348,11 @@ fn nativeGrammarAndReplay() !void {
 
 fn nativeSignedIntegerLiterals() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
     const probes = [_]struct { query: []const u8, values: [4]i64 }{
         .{ .query = "SELECT 0,1,-1,+1", .values = .{ 0, 1, -1, 1 } },
         .{ .query = "SELECT -0,0001,-0001,(-(1))", .values = .{ 0, 1, -1, -1 } },
@@ -346,18 +366,18 @@ fn nativeSignedIntegerLiterals() !void {
         },
     };
     for (probes) |probe| {
-        _ = try command(&session, &db, probe.query);
+        _ = try command(session, db, probe.query);
         try check(session.result.row_count == 1 and session.result.column_count == probe.values.len);
         for (probe.values, 0..) |expected, index| {
             try check(session.result.column_types[index] == .integer);
             try check(session.result.rows[0].cells[index].integer == expected);
         }
     }
-    _ = try command(&session, &db, "CREATE TABLE signed_values(i INT PRIMARY KEY)");
+    _ = try command(session, db, "CREATE TABLE signed_values(i INT PRIMARY KEY)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "INSERT INTO signed_values VALUES(7)");
+    _ = try command(session, db, "INSERT INTO signed_values VALUES(7)");
     try check(output[4] == 0);
-    const reply = try command(&session, &db, "SELECT i,1,-1,+1 FROM signed_values WHERE i=7");
+    const reply = try command(session, db, "SELECT i,1,-1,+1 FROM signed_values WHERE i=7");
     try check(session.result.row_count == 1 and session.result.column_count == 4);
     var reader: Reader = .{ .source = output[0..reply.written] };
     try same(try reader.next(), &.{4});
@@ -367,7 +387,7 @@ fn nativeSignedIntegerLiterals() !void {
         try check(metadata[metadata.len - 5] & 32 == 0 and metadata[metadata.len - 3] == 0);
         try check(session.result.rows[0].cells[index].integer == expected);
     }
-    const shared = try command(&session, &db, "SELECT SUBSTRING('abcdef',2,3), LAG(i,1) OVER (ORDER BY i) FROM signed_values");
+    const shared = try command(session, db, "SELECT SUBSTRING('abcdef',2,3), LAG(i,1) OVER (ORDER BY i) FROM signed_values");
     try check(shared.written > 0 and output[4] == 2);
     try check(session.result.row_count == 1 and session.result.rows[0].cells[1] == .null_value);
     try same(session.result.rows[0].cells[0].text.slice(), "bcd");
@@ -392,11 +412,13 @@ fn nativeSignedIntegerLiterals() !void {
 
 fn nativeIfnullAndDateAdd() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
     const statement = "SELECT IFNULL(NULL,2),DATE_ADD('2025-01-01',INTERVAL 1 DAY)";
-    const reply = try command(&session, &db, statement);
+    const reply = try command(session, db, statement);
     try check(session.result.row_count == 1 and session.result.column_count == 2);
     try same(session.result.column_names[0].slice(), "IFNULL(NULL,2)");
     try same(session.result.column_names[1].slice(), "DATE_ADD('2025-01-01',INTERVAL 1 DAY)");
@@ -410,7 +432,7 @@ fn nativeIfnullAndDateAdd() !void {
     try check((try reader.next())[0] == 0xfe);
     try same(try reader.next(), "\x012\x0a2025-01-02");
 
-    const calendar = try command(&session, &db,
+    const calendar = try command(session, db,
         "SELECT DATE_ADD(DATE '2024-01-31',INTERVAL 1 MONTH),DATE_ADD('2024-02-29',INTERVAL -12 MONTH)," ++
         "DATE_ADD('9999-12-31',INTERVAL 1 DAY),DATE_ADD('2025-01-01',INTERVAL NULL DAY)");
     reader = .{ .source = output[0..calendar.written] };
@@ -422,16 +444,16 @@ fn nativeIfnullAndDateAdd() !void {
     try same(values[0].text.slice(), "2024-02-29");
     try same(values[1].text.slice(), "2023-02-28");
     try check(values[2] == .null_value and values[3] == .null_value);
-    _ = try command(&session, &db, "SELECT IFNULL(7,9223372036854775807+1),DATE_ADD('2024-03-01',INTERVAL -1 DAY)");
+    _ = try command(session, db, "SELECT IFNULL(7,9223372036854775807+1),DATE_ADD('2024-03-01',INTERVAL -1 DAY)");
     try check(session.result.row_count == 1 and session.result.column_count == 2);
     try check(values[0].integer == 7);
     try same(values[1].text.slice(), "2024-02-29");
 
-    _ = try command(&session, &db, "CREATE TABLE date_values(d DATE,n INT)");
+    _ = try command(session, db, "CREATE TABLE date_values(d DATE,n INT)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "INSERT INTO date_values VALUES(DATE '2024-01-31',1),(NULL,NULL)");
+    _ = try command(session, db, "INSERT INTO date_values VALUES(DATE '2024-01-31',1),(NULL,NULL)");
     try check(output[4] == 0);
-    _ = try command(&session, &db,
+    _ = try command(session, db,
         "SELECT DATE_ADD(d, INTERVAL n MONTH) AS shifted, IFNULL(n,2) AS fallback FROM date_values ORDER BY n IS NULL, n");
     try check(output[4] == 2 and session.result.row_count == 2);
     try same(session.result.column_names[0].slice(), "shifted");
@@ -445,7 +467,7 @@ fn nativeIfnullAndDateAdd() !void {
         "SELECT IFNULL(NULL,2,'extra')",
         "CREATE TABLE saved (v INT DEFAULT IFNULL(NULL,2))",
     }) |source| {
-        _ = try command(&session, &db, source);
+        _ = try command(session, db, source);
         try check(output[4] == 0xff);
     }
     var result: Raw.Result = .{};
@@ -460,36 +482,38 @@ fn nativeIfnullAndDateAdd() !void {
 
 fn nativeReplace() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try command(&session, &db, "CREATE TABLE replacements (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9, note TEXT)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try command(session, db, "CREATE TABLE replacements (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9, note TEXT)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "REPLACE INTO replacements VALUES (1,2,'before')");
+    _ = try command(session, db, "REPLACE INTO replacements VALUES (1,2,'before')");
     try check(output[4] == 0 and output[5] == 1);
-    _ = try command(&session, &db, "REPLACE replacements(id) VALUES(1)");
+    _ = try command(session, db, "REPLACE replacements(id) VALUES(1)");
     try check(output[4] == 0 and output[5] == 2);
-    _ = try command(&session, &db, "SELECT v,note FROM replacements WHERE id=1");
+    _ = try command(session, db, "SELECT v,note FROM replacements WHERE id=1");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 9 and session.result.rows[0].cells[1] == .null_value);
-    _ = try command(&session, &db, "REPLACE INTO replacements VALUES (1,3,NULL),(1,4,NULL)");
+    _ = try command(session, db, "REPLACE INTO replacements VALUES (1,3,NULL),(1,4,NULL)");
     try check(output[4] == 0 and output[5] == 4);
-    _ = try command(&session, &db, "REPLACE INTO replacements VALUES (1,5,NULL),(2,NULL,NULL)");
+    _ = try command(session, db, "REPLACE INTO replacements VALUES (1,5,NULL),(2,NULL,NULL)");
     try check(output[4] == 0xff);
-    _ = try command(&session, &db, "SELECT id,v FROM replacements ORDER BY id");
+    _ = try command(session, db, "SELECT id,v FROM replacements ORDER BY id");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[0].cells[1].integer == 4);
-    _ = try command(&session, &db, "BEGIN");
+    _ = try command(session, db, "BEGIN");
     try check(output[4] == 0 and db.transactionStatus() == 'T');
-    _ = try command(&session, &db, "REPLACE INTO replacements VALUES (1,7,NULL)");
+    _ = try command(session, db, "REPLACE INTO replacements VALUES (1,7,NULL)");
     try check(output[4] == 0 and output[5] == 2);
-    _ = try command(&session, &db, "ROLLBACK");
+    _ = try command(session, db, "ROLLBACK");
     try check(output[4] == 0 and db.transactionStatus() == 'I');
-    _ = try command(&session, &db, "SELECT v FROM replacements WHERE id=1");
+    _ = try command(session, db, "SELECT v FROM replacements WHERE id=1");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
-    _ = try command(&session, &db, "CREATE TABLE unique_values(id INT PRIMARY KEY,v INT UNIQUE)");
+    _ = try command(session, db, "CREATE TABLE unique_values(id INT PRIMARY KEY,v INT UNIQUE)");
     try check(output[4] == 0);
-    _ = try command(&session, &db, "REPLACE INTO unique_values VALUES (1,2)");
+    _ = try command(session, db, "REPLACE INTO unique_values VALUES (1,2)");
     try check(output[4] == 0xff);
-    _ = try command(&session, &db, "SELECT COUNT(*) FROM unique_values");
+    _ = try command(session, db, "SELECT COUNT(*) FROM unique_values");
     try check(session.result.rows[0].cells[0].integer == 0);
 
     store = .{};
@@ -516,59 +540,63 @@ fn nativeReplace() !void {
 
 fn nativeAutoIncrement() !void {
     store = .{};
-    var first: DB = .{ .store = &store, .id = 1 };
-    var second: DB = .{ .store = &store, .id = 2 };
-    var a: Session = .{};
-    var b: Session = .{};
-    try connect(&a, &first);
-    try connect(&b, &second);
-    _ = try command(&a, &first, "CREATE TABLE autos(id INT AUTO_INCREMENT PRIMARY KEY,v INT NOT NULL)");
+    const first = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    first.* = .{ .store = &store, .id = 1 };
+    const second = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    second.* = .{ .store = &store, .id = 2 };
+    const a = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    a.* = .{};
+    const b = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    b.* = .{};
+    try connect(a, first);
+    try connect(b, second);
+    _ = try command(a, first, "CREATE TABLE autos(id INT AUTO_INCREMENT PRIMARY KEY,v INT NOT NULL)");
     try check(output[4] == 0);
-    _ = try command(&a, &first, "INSERT INTO autos(v) VALUES(11)");
+    _ = try command(a, first, "INSERT INTO autos(v) VALUES(11)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 1);
-    _ = try command(&a, &first, "INSERT INTO autos VALUES(10,22)");
+    _ = try command(a, first, "INSERT INTO autos VALUES(10,22)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 10);
-    const last_id = try command(&a, &first, "SELECT LAST_INSERT_ID()");
+    const last_id = try command(a, first, "SELECT LAST_INSERT_ID()");
     try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 1);
     var last_id_fields: Reader = .{ .source = output[0..last_id.written] };
     try same(try last_id_fields.next(), &.{1});
     try unsignedField(&last_id_fields);
-    _ = try command(&a, &first, "INSERT INTO autos VALUES(NULL,33),(0,44)");
+    _ = try command(a, first, "INSERT INTO autos VALUES(NULL,33),(0,44)");
     try check(output[4] == 0 and output[5] == 2 and output[6] == 11);
-    _ = try command(&a, &first, "SELECT id FROM autos ORDER BY v");
+    _ = try command(a, first, "SELECT id FROM autos ORDER BY v");
     try check(a.result.row_count == 4 and a.result.rows[2].cells[0].integer == 11 and a.result.rows[3].cells[0].integer == 12);
-    _ = try command(&b, &second, "SELECT LAST_INSERT_ID()");
+    _ = try command(b, second, "SELECT LAST_INSERT_ID()");
     try check(b.result.row_count == 1 and b.result.rows[0].cells[0].numeric.coef() == 0);
 
-    _ = try command(&a, &first, "UPDATE autos SET id=300 WHERE v=22");
+    _ = try command(a, first, "UPDATE autos SET id=300 WHERE v=22");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0);
-    _ = try command(&a, &first, "DELETE FROM autos WHERE id=1");
+    _ = try command(a, first, "DELETE FROM autos WHERE id=1");
     try check(output[4] == 0 and output[5] == 1);
-    _ = try command(&a, &first, "BEGIN");
-    _ = try command(&a, &first, "INSERT INTO autos VALUES(DEFAULT,55)");
+    _ = try command(a, first, "BEGIN");
+    _ = try command(a, first, "INSERT INTO autos VALUES(DEFAULT,55)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 45 and output[8] == 1);
-    _ = try command(&a, &first, "ROLLBACK");
-    _ = try command(&a, &first, "SELECT LAST_INSERT_ID()");
+    _ = try command(a, first, "ROLLBACK");
+    _ = try command(a, first, "SELECT LAST_INSERT_ID()");
     try check(a.result.row_count == 1 and a.result.rows[0].cells[0].numeric.coef() == 301);
-    _ = try command(&a, &first, "INSERT INTO autos(v) VALUES(66)");
+    _ = try command(a, first, "INSERT INTO autos(v) VALUES(66)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0xfc and output[7] == 46 and output[8] == 1);
-    _ = try command(&a, &first, "TRUNCATE TABLE autos");
+    _ = try command(a, first, "TRUNCATE TABLE autos");
     try check(output[4] == 0 and output[5] == 0 and output[6] == 0);
-    _ = try command(&a, &first, "SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO'");
+    _ = try command(a, first, "SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO'");
     try check(output[4] == 0);
-    _ = try command(&a, &first, "INSERT INTO autos VALUES(0,77)");
+    _ = try command(a, first, "INSERT INTO autos VALUES(0,77)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 0);
-    _ = try command(&a, &first, "INSERT INTO autos VALUES(NULL,88)");
+    _ = try command(a, first, "INSERT INTO autos VALUES(NULL,88)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 1);
-    _ = try command(&a, &first, "REPLACE INTO autos VALUES(1,99)");
+    _ = try command(a, first, "REPLACE INTO autos VALUES(1,99)");
     try check(output[4] == 0 and output[5] == 2 and output[6] == 1);
-    _ = try command(&a, &first, "BEGIN");
-    _ = try command(&a, &first, "REPLACE INTO autos VALUES(1,100)");
+    _ = try command(a, first, "BEGIN");
+    _ = try command(a, first, "REPLACE INTO autos VALUES(1,100)");
     try check(output[4] == 0 and output[5] == 2);
-    _ = try command(&a, &first, "ROLLBACK");
-    _ = try command(&a, &first, "SELECT v FROM autos WHERE id=1");
+    _ = try command(a, first, "ROLLBACK");
+    _ = try command(a, first, "SELECT v FROM autos WHERE id=1");
     try check(a.result.row_count == 1 and a.result.rows[0].cells[0].integer == 99);
-    _ = try command(&a, &first, "REPLACE INTO autos(v) VALUES(101)");
+    _ = try command(a, first, "REPLACE INTO autos(v) VALUES(101)");
     try check(output[4] == 0 and output[5] == 1 and output[6] == 2);
 
     store = .{};
@@ -665,14 +693,16 @@ fn nativeBigintUnsigned() !void {
     const create = "CREATE TABLE unsigned_values(id BIGINT UNSIGNED PRIMARY KEY,v BIGINT UNSIGNED)";
     const insert = "INSERT INTO unsigned_values VALUES(0,NULL),(9223372036854775808,18446744073709551615),(18446744073709551615,1)";
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try command(&session, &db, create);
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try command(session, db, create);
     try check(output[4] == 0);
-    _ = try command(&session, &db, insert);
+    _ = try command(session, db, insert);
     try check(output[4] == 0 and output[5] == 3);
-    const selected = try command(&session, &db, "SELECT id,v FROM unsigned_values ORDER BY id");
+    const selected = try command(session, db, "SELECT id,v FROM unsigned_values ORDER BY id");
     var ordered: Reader = .{ .source = output[0..selected.written] };
     try same(try ordered.next(), &.{2});
     try unsignedField(&ordered);
@@ -683,24 +713,24 @@ fn nativeBigintUnsigned() !void {
     try same(try ordered.next(), "\x1418446744073709551615\x011");
     try check((try ordered.next())[0] == 0xfe and ordered.pos == ordered.source.len);
 
-    const key = try command(&session, &db, "SELECT id FROM unsigned_values WHERE id=18446744073709551615");
+    const key = try command(session, db, "SELECT id FROM unsigned_values WHERE id=18446744073709551615");
     var looked_up: Reader = .{ .source = output[0..key.written] };
     try same(try looked_up.next(), &.{1});
     try unsignedField(&looked_up);
     try check((try looked_up.next())[0] == 0xfe);
     try same(try looked_up.next(), "\x1418446744073709551615");
     try check((try looked_up.next())[0] == 0xfe and looked_up.pos == looked_up.source.len);
-    _ = try command(&session, &db, "SELECT id FROM unsigned_values WHERE id=-1");
+    _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id=-1");
     try check(session.result.row_count == 0);
-    _ = try command(&session, &db, "SELECT id FROM unsigned_values WHERE id IN (0,18446744073709551615) ORDER BY id");
+    _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id IN (0,18446744073709551615) ORDER BY id");
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 0 and
         session.result.rows[1].cells[0].numeric.coef() == 18446744073709551615);
-    _ = try command(&session, &db, "SELECT id FROM unsigned_values WHERE id BETWEEN 1 AND 18446744073709551615 ORDER BY id");
+    _ = try command(session, db, "SELECT id FROM unsigned_values WHERE id BETWEEN 1 AND 18446744073709551615 ORDER BY id");
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].numeric.coef() == 9223372036854775808);
-    _ = try command(&session, &db, "SELECT MIN(id),MAX(id),COUNT(*) FROM unsigned_values");
+    _ = try command(session, db, "SELECT MIN(id),MAX(id),COUNT(*) FROM unsigned_values");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
         session.result.rows[0].cells[1].numeric.coef() == 18446744073709551615 and session.result.rows[0].cells[2].integer == 3);
-    try unsignedSumAndCasts(&session, &db);
+    try unsignedSumAndCasts(session, db);
 
     for ([_][]const u8{
         "INSERT INTO unsigned_values VALUES(1,-1)",
@@ -708,10 +738,10 @@ fn nativeBigintUnsigned() !void {
         "INSERT INTO unsigned_values VALUES(1,2),(2,-1)",
         "UPDATE unsigned_values SET v=18446744073709551616 WHERE id=0",
     }) |statement| {
-        _ = try command(&session, &db, statement);
+        _ = try command(session, db, statement);
         try check(output[4] == 0xff and output[5] == 0xf0 and output[6] == 4);
     }
-    _ = try command(&session, &db, "INSERT INTO unsigned_values VALUES(18446744073709551615,4)");
+    _ = try command(session, db, "INSERT INTO unsigned_values VALUES(18446744073709551615,4)");
     try check(output[4] == 0xff and output[5] == 0x26 and output[6] == 4);
     for ([_][]const u8{
         "SELECT id+1 FROM unsigned_values",
@@ -722,15 +752,15 @@ fn nativeBigintUnsigned() !void {
         "ALTER TABLE unsigned_values ALTER COLUMN v SET DEFAULT 0",
         "CREATE TABLE unsigned_default(id BIGINT UNSIGNED DEFAULT 0)",
     }) |statement| {
-        _ = try command(&session, &db, statement);
+        _ = try command(session, db, statement);
         try check(output[4] == 0xff);
     }
-    _ = try command(&session, &db, "SELECT id,v FROM unsigned_values WHERE id<=1 ORDER BY id");
+    _ = try command(session, db, "SELECT id,v FROM unsigned_values WHERE id<=1 ORDER BY id");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].numeric.coef() == 0 and
         session.result.rows[0].cells[1] == .null_value);
-    _ = try command(&session, &db, "UPDATE unsigned_values SET v=9223372036854775808 WHERE id=0");
+    _ = try command(session, db, "UPDATE unsigned_values SET v=9223372036854775808 WHERE id=0");
     try check(output[4] == 0 and output[5] == 1);
-    _ = try command(&session, &db, "UPDATE unsigned_values SET v=CAST(-1 AS UNSIGNED) WHERE id=0");
+    _ = try command(session, db, "UPDATE unsigned_values SET v=CAST(-1 AS UNSIGNED) WHERE id=0");
     try check(output[4] == 0 and output[5] == 1);
 
     store = .{};
