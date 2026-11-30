@@ -18,14 +18,27 @@ permissions:
   contents: read
 
 jobs:
+  # The shards to run: .github/shards/run.json (all six for a full run; a
+  # shorter list repeats only the named shards).
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.list.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "shards=$(jq -c . .github/shards/run.json)" >> "$GITHUB_OUTPUT"
+
   shard:
+    needs: plan
     name: ReleaseSafe ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        shard: [gates, sql-1, sql-2, sql-3, sql-4, rest]
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - name: Free disk space
         run: |
@@ -153,11 +166,16 @@ jobs:
       - name: Build and run the shard's steps in ReleaseSafe
         if: matrix.shard != 'gates'
         run: |
-          "$SIG" build $(cat "$RUNNER_TEMP/steps.txt") -Doptimize=ReleaseSafe -j3 \
-            --Sig-lib-dir "$SIG_LIB_DIR" \
-            --cache-dir /tmp/zpm-root-cache \
-            --global-cache-dir /tmp/zpm-global-cache \
-            --keep-going
+          # One invocation per line of the plan (at most 32 step names each).
+          failed=0
+          while read -r names; do
+            "$SIG" build $names -Doptimize=ReleaseSafe -j3 \
+              --Sig-lib-dir "$SIG_LIB_DIR" \
+              --cache-dir /tmp/zpm-root-cache \
+              --global-cache-dir /tmp/zpm-global-cache \
+              --keep-going || failed=1
+          done < "$RUNNER_TEMP/steps.txt"
+          exit $failed
 
       - name: Integration and server graphs in ReleaseSafe
         if: matrix.shard == 'rest'

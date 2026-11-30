@@ -11,7 +11,9 @@ time in ReleaseSafe; they are dealt into SQL_SHARDS lists, longest first
 into the lightest list, by the compile time each took in the measured run
 (TIMES_TSV: name, seconds; a contract without a time gets the median).
 `rest` is every other group of the aggregate and its direct tests. `all`
-prints every name, for checking that the shards leave nothing out.
+prints every name, for checking that the shards leave nothing out. The
+output is one line per `sig build` invocation (the build runner refuses
+more than 32 step names at once).
 """
 import re
 import statistics
@@ -53,4 +55,10 @@ elif re.fullmatch(r'sql-[1-9]', shard) and int(shard[4:]) <= SQL_SHARDS:
     print(f'{shard}: {len(members)} contracts, {seconds / 60:.0f} compile-minutes measured', file=sys.stderr)
 else:
     raise SystemExit(f'unknown shard {shard}')
-print(' '.join(names))
+# The build runner takes at most 32 step names in one invocation: one line
+# per invocation, the names dealt evenly over as few lines as that allows.
+STEP_NAMES = 32
+lines = -(-len(names) // STEP_NAMES)
+size = -(-len(names) // lines)
+for index in range(0, len(names), size):
+    print(' '.join(names[index:index + size]))
