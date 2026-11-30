@@ -1,0 +1,169 @@
+name: CI in ReleaseSafe, in shards (integration lane, never merged)
+
+# ci.yml's job with its library, integration and CLI graphs built and run in
+# ReleaseSafe took 4 h 45 min as one job (run 46346553911: 609 steps, 581
+# succeeded, 28 skipped), 75 minutes short of GitHub's ceiling for a hosted
+# job. Here the same steps run as a matrix. `gates` is ci.yml's 4 MiB stack
+# steps and its CLI steps. The contracts of test-sql, most of the compile
+# time, are dealt into four lists by the compile time each took in that run
+# (.github/shards/plan.py, times.tsv); `rest` is every other group of the
+# test aggregate, its direct tests and the integration graphs. Each contract
+# is compiled and run by its own run-<name> step, as `sig build test` does.
+on:
+  push:
+    branches: ['bench/integration-ci-shards']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shard:
+    name: ReleaseSafe ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [gates, sql-1, sql-2, sql-3, sql-4, rest]
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go
+          sudo apt-get clean
+
+      - uses: actions/checkout@v4
+
+      - name: Install canonical Sig toolchain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository_owner }}/sig"
+          TAG=$(gh release view --repo "$REPO" --json tagName --jq .tagName)
+          ASSET=$(gh release view "$TAG" --repo "$REPO" --json assets \
+            --jq '[.assets[].name | select(test("^sig-[0-9].*-x86_64-linux[.]tar[.]xz$"))] | if length == 1 then .[0] else error("expected one versioned Linux asset") end')
+          gh release download "$TAG" --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS.txt --dir /tmp
+          (cd /tmp && awk -v name="$ASSET" '$2 == name { print; n++ } END { if (n != 1) exit 1 }' SHA256SUMS.txt | sha256sum -c -)
+          echo "Using latest Sig release $TAG ($ASSET)"
+          mkdir -p /tmp/sig
+          tar -xf "/tmp/$ASSET" -C /tmp/sig
+          SIG_BIN=$(find /tmp/sig -type f -name sig -perm -u+x | head -1)
+          test -n "$SIG_BIN"
+          SIG_PREFIX=$(dirname "$(dirname "$SIG_BIN")")
+
+          # Use the complete matched release; it includes the process URL fix.
+          test -f "$SIG_PREFIX/lib/std/std.sig"
+          echo "SIG=$SIG_BIN" >> "$GITHUB_ENV"
+          echo "SIG_LIB_DIR=$SIG_PREFIX/lib" >> "$GITHUB_ENV"
+          "$SIG_BIN" version
+
+      - name: Test wide-cell SQL on a 4 MiB stack
+        if: matrix.shard == 'gates'
+        run: |
+          set -euo pipefail
+          for optimize in Debug ReleaseSafe; do
+            output="$RUNNER_TEMP/wide-cell-$optimize"
+            "$SIG" build contract-sql-large-object-pages -Doptimize="$optimize" -j2 \
+              --prefix "$output" --Sig-lib-dir "$SIG_LIB_DIR"
+            (
+              ulimit -s 4096
+              ulimit -c 0
+              "$output/bin/contract-sql-large-object-pages"
+            )
+          done
+
+      - name: Test routine privileges on a 4 MiB stack in Debug and ReleaseSafe
+        if: matrix.shard == 'gates'
+        run: |
+          set -euo pipefail
+          for optimize in Debug ReleaseSafe; do
+            "$SIG" build run-contract-sql-base-snapshot -Doptimize="$optimize" -j2 \
+              --Sig-lib-dir "$SIG_LIB_DIR"
+            output="$RUNNER_TEMP/routines-$optimize"
+            "$SIG" build contract-sql-routines --prefix "$output" \
+              -Doptimize="$optimize" -j2 --Sig-lib-dir "$SIG_LIB_DIR"
+            (
+              ulimit -s 4096
+              ulimit -c 0
+              "$output/bin/contract-sql-routines"
+            )
+            "$SIG" build run-contract-sql-catalog-security \
+              -Doptimize="$optimize" -j2 --Sig-lib-dir "$SIG_LIB_DIR"
+          done
+
+      # The database wire and store contracts keep their sessions, stores and
+      # read contexts in static storage: they need no large stack, as
+      # RAMSQL's reactors and workers have 4 MiB ones (16 MiB in Debug).
+      - name: Test the database wire and store contracts on a 4 MiB stack
+        if: matrix.shard == 'gates'
+        run: |
+          set -euo pipefail
+          contracts="postgres mysql tds db_store pg_copy pg_explain pg_stream"
+          for optimize in Debug ReleaseSafe; do
+            output="$RUNNER_TEMP/db-stack-$optimize"
+            steps=""
+            for name in $contracts; do steps="$steps contract-$name"; done
+            "$SIG" build $steps -Doptimize="$optimize" -j2 --prefix "$output" --Sig-lib-dir "$SIG_LIB_DIR"
+            for name in $contracts; do
+              (
+                ulimit -s 4096
+                ulimit -c 0
+                "$output/bin/contract-$name"
+              )
+            done
+          done
+
+      - name: Check generated SB0 contract fixture
+        if: matrix.shard == 'gates'
+        run: |
+          python3 tools/generate_sb0_contract.py --check \
+            tools/testdata/sample_contract.json \
+            tools/testdata/sample_contract.sig
+
+      - name: Test and build the ZPM CLI with Sig
+        if: matrix.shard == 'gates'
+        working-directory: cli
+        run: |
+          "$SIG" build test -Doptimize=ReleaseSafe -j3 \
+            --Sig-lib-dir "$SIG_LIB_DIR" \
+            --cache-dir /tmp/zpm-cli-test-cache \
+            --global-cache-dir /tmp/zpm-global-cache \
+            --keep-going
+          "$SIG" build zpm -Doptimize=ReleaseSafe \
+            --Sig-lib-dir "$SIG_LIB_DIR" \
+            --cache-dir /tmp/zpm-cli-build-cache \
+            --global-cache-dir /tmp/zpm-global-cache
+          file sig-out/bin/zpm
+          sig-out/bin/zpm --version
+
+      - name: Verify real CLI argument forwarding and child failure
+        if: matrix.shard == 'gates'
+        run: |
+          python3 tests/test_cli_forwarding.py --sig "$SIG" --zpm cli/sig-out/bin/zpm
+      - name: The shard's steps
+        if: matrix.shard != 'gates'
+        run: |
+          python3 .github/shards/plan.py build.sig .github/shards/times.tsv ${{ matrix.shard }} > "$RUNNER_TEMP/steps.txt"
+          wc -w < "$RUNNER_TEMP/steps.txt"
+          python3 .github/shards/plan.py build.sig .github/shards/times.tsv all | wc -w
+
+      - name: Build and run the shard's steps in ReleaseSafe
+        if: matrix.shard != 'gates'
+        run: |
+          "$SIG" build $(cat "$RUNNER_TEMP/steps.txt") -Doptimize=ReleaseSafe -j3 \
+            --Sig-lib-dir "$SIG_LIB_DIR" \
+            --cache-dir /tmp/zpm-root-cache \
+            --global-cache-dir /tmp/zpm-global-cache \
+            --keep-going
+
+      - name: Integration and server graphs in ReleaseSafe
+        if: matrix.shard == 'rest'
+        run: |
+          "$SIG" build test-integration test-server-initial -Doptimize=ReleaseSafe -j3 \
+            --Sig-lib-dir "$SIG_LIB_DIR" \
+            --cache-dir /tmp/zpm-network-cache \
+            --global-cache-dir /tmp/zpm-global-cache \
+            --keep-going
