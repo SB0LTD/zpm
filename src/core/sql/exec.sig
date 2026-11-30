@@ -4943,8 +4943,11 @@ pub fn Exec(comptime config: types.Config) type {
                     if (span > vector_dim_span or span > 4 * (table.scan_high + dim.scan_high) + 4096) return null;
                     const entries = span + 1;
                     const attributes: usize = @popCount(program.dim_columns);
-                    // Per dimension predicate: u16 errors and u8 states by entry.
-                    const bytes = entries * (1 + attributes * (@sizeOf(i64) + 1)) + 8 * (1 + attributes) + program.dim_pred_count * (entries * 3 + 8);
+                    // Per dimension predicate: u16 errors and u8 states by entry;
+                    // per GROUP BY key on an attribute: u32 digits by entry.
+                    var digit_keys: usize = 0;
+                    for (program.keys[0..program.key_count]) |key| digit_keys += @intFromBool(key.dim_column != null);
+                    const bytes = entries * (1 + attributes * (@sizeOf(i64) + 1)) + 8 * (1 + attributes) + program.dim_pred_count * (entries * 3 + 8) + digit_keys * (entries * 4 + 8);
                     const map_cells = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                     if (map_cells + register_cells > budget) return null;
                     const base: [*]u8 = @ptrCast(&self.work.cells[try self.vectorCells(map_cells)]);
@@ -4958,6 +4961,13 @@ pub fn Exec(comptime config: types.Config) type {
                         @memset(values[0..entries], 0);
                         groups.dim_values[column] = values[0..entries];
                         next += entries * @sizeOf(i64);
+                    }
+                    for (program.keys[0..program.key_count], 0..) |key, index| {
+                        if (key.dim_column == null) continue;
+                        next = (next + 3) & ~@as(usize, 3);
+                        const digits: [*]u32 = @ptrCast(@alignCast(base + next));
+                        groups.dim_digits[index] = digits[0..entries];
+                        next += entries * 4;
                     }
                     for (0..program.dim_pred_count) |index| {
                         next = (next + 1) & ~@as(usize, 1);
@@ -5022,6 +5032,21 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                     groups.dim_present = present;
+                    // Digits by key for GROUP BY keys on attributes (taken by
+                    // dense ids only, decided below).
+                    for (program.keys[0..program.key_count], 0..) |key, index| {
+                        const column = key.dim_column orelse continue;
+                        const digits: [*]u32 = @constCast(groups.dim_digits[index].ptr);
+                        const values = groups.dim_values[column];
+                        const flags = groups.dim_nulls[column];
+                        for (0..entries) |entry| {
+                            digits[entry] = 0;
+                            if (present[entry] == 0 or flags[entry] != 0) continue;
+                            const digit = @as(i128, values[entry]) - key.lo + 1;
+                            if (digit < 1 or digit >= key.radix) return null;
+                            digits[entry] = @intCast(digit);
+                        }
+                    }
                     // Attributes no key with a row has NULL.
                     columns = program.dim_columns;
                     while (columns != 0) {
@@ -5047,6 +5072,13 @@ pub fn Exec(comptime config: types.Config) type {
                     // never overflows (no rerun on the row path).
                     const visible: u64 = @intCast(@max(table.summary.rows, 0));
                     program.hashed = !(program.domain <= VX.max_dense_groups and program.domain <= 16 * table.scan_high + 4096);
+                    // Dense ids take attribute keys' digits by key; an attribute
+                    // used by its key alone is not loaded.
+                    if (!program.hashed and dimension_join != null) for (program.keys[0..program.key_count], 0..) |key, index| {
+                        const column = key.dim_column orelse continue;
+                        groups.dim_digit_keys |= @as(u64, 1) << @intCast(index);
+                        if (program.dim_uses[column] == 1) groups.dim_skip |= @as(u64, 1) << @intCast(column);
+                    };
                     program.groups = @intCast(if (program.hashed) @min(program.domain, visible) else program.domain);
                     const n = program.groups;
                     const m = n;

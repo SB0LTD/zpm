@@ -251,6 +251,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             nulls_first: bool = false,
             /// A dictionary key's text column.
             column: u16 = 0,
+            /// A joined dimension's attribute (its digits by key, `dim_digits`).
+            dim_column: ?u16 = null,
         };
 
         /// Per-group state, `groups` entries per array: selected rows (a group
@@ -288,6 +290,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// No key with a row has this attribute NULL: a lane's NULL is its
             /// key's absence (`dim_absent`), no flag to read.
             dim_null_free: [config.columns]bool = @splat(false),
+            /// Dense ids: per GROUP BY key that is a dimension attribute, its
+            /// digit by key entry (`x - lo + 1`, 0 for NULL or no row); keys
+            /// in `dim_digit_keys` take them, and attributes in `dim_skip` are
+            /// not loaded (the key was their only use).
+            dim_digits: [config.columns][]const u32 = undefined,
+            dim_digit_keys: u64 = 0,
+            dim_skip: u64 = 0,
             dim_low: i64 = 0,
             /// Per code predicate: each entry's state (0 FALSE, 1 TRUE, 2 NULL,
             /// 3 raises with `code_errors`), one more entry for a NULL value.
@@ -401,6 +410,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// columns it gathers.
             joined: bool = false,
             dim_columns: u64 = 0,
+            /// Uses of each dimension attribute's register (a key and nothing
+            /// else: its load can give way to digits by key).
+            dim_uses: [config.columns]u8 = @splat(0),
         };
 
         pub const Stats = struct {
@@ -520,6 +532,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             fn materialize(c: *Compiler, v: *Value) ?u8 {
                 if (v.reg != no_reg) return v.reg;
                 if (v.dim_column) |column| {
+                    c.program.dim_uses[column] +|= 1;
                     if (c.dim_loaded[column] == no_reg) {
                         const reg = c.valueReg() orelse return null;
                         c.emit(.{ .code = .dim_load, .dst = reg, .column = column, .kind = v.kind }) orelse return null;
@@ -1398,7 +1411,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     const text_column = v.column orelse 0;
                     if (v.kind == .code) program.sort_groups = true;
                     const reg = c.materialize(&v) orelse return null;
-                    program.keys[index] = .{ .kind = v.kind, .lo = @intCast(range.lo), .radix = @intCast(@min(radix, std.math.maxInt(u64))), .reg = reg, .column = text_column };
+                    program.keys[index] = .{ .kind = v.kind, .lo = @intCast(range.lo), .radix = @intCast(@min(radix, std.math.maxInt(u64))), .reg = reg, .column = text_column, .dim_column = v.dim_column };
                     keys[index] = v;
                 }
                 // Every key of a row is evaluated before its group is found.
@@ -2441,7 +2454,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         // may hold garbage keys, which must not make groups.
                         if (failure.lane < block_rows) continue;
                         probeGroups(program, r, act, groups, failure);
-                    } else denseIds(program, r, count),
+                    } else denseIds(program, r, count, groups),
                     .collect => {
                         if (failure.lane < block_rows) continue;
                         collectLanes(r, start, gather, act, groups);
@@ -2531,6 +2544,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         }
                     },
                     .dim_load => {
+                        if (groups.dim_skip >> @intCast(op.column) & 1 != 0) continue;
                         const values = groups.dim_values[op.column];
                         const flags = groups.dim_nulls[op.column];
                         const indexes = r.dim_index[0..count];
@@ -2862,9 +2876,20 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
 
         /// Dense ids: digit 0 is NULL, digit d >= 1 is `lo + d - 1`, summed by
         /// stride. Lanes outside the selection get garbage ids nothing reads.
-        fn denseIds(program: *const Program, r: *Registers, count: usize) void {
+        fn denseIds(program: *const Program, r: *Registers, count: usize, groups: *const Groups) void {
             const ids = r.ids[0..count];
             for (program.keys[0..program.key_count], 0..) |key, k| {
+                if (groups.dim_digit_keys >> @intCast(k) & 1 != 0) {
+                    // The digit by the lane's key (NULL and no row: 0).
+                    const digits = groups.dim_digits[k];
+                    const stride: u32 = key.stride;
+                    if (k == 0) {
+                        for (r.dim_index[0..count], ids) |entry, *id| id.* = digits[entry] *% stride;
+                    } else {
+                        for (r.dim_index[0..count], ids) |entry, *id| id.* +%= digits[entry] *% stride;
+                    }
+                    continue;
+                }
                 const a = r.values[key.reg][0..count];
                 const shift: i64 = key.lo -% 1;
                 const stride: u32 = key.stride;

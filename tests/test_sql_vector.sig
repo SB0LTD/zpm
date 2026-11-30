@@ -687,6 +687,12 @@ const joins = [_][]const u8{
     "SELECT COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE v.b / dm.y > 10",
     "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE v.b / dm.y > 10",
     "SELECT dm.y, SUM(dm.x) FILTER (WHERE v.e > 0) FROM v JOIN dm ON dm.id = v.f GROUP BY dm.y HAVING COUNT(*) > 10",
+    // GROUP BY dimension attributes: digits by key (NULL and no row: the
+    // NULL group), the attribute also aggregated, two keys.
+    "SELECT dm.x, COUNT(*), SUM(dm.x) FROM v LEFT JOIN dm ON dm.id = v.f GROUP BY dm.x",
+    "SELECT dm.y, dm.x % 3, COUNT(*) FROM v JOIN dm ON dm.id = v.f GROUP BY dm.y, dm.x % 3",
+    "SELECT v.e, dm.y, SUM(v.b) FROM v LEFT JOIN dm ON dm.id = v.f GROUP BY v.e, dm.y",
+    "SELECT dm.y, v.e, COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE dm.x > 100 GROUP BY dm.y, v.e",
     // Predicates over the dimension alone: once per key.
     "SELECT COUNT(*), SUM(v.b) FROM v JOIN dm ON dm.id = v.f WHERE dm.x > 500",
     "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE dm.x IS NULL OR dm.y = 3",
