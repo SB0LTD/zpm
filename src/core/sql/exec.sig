@@ -216,6 +216,11 @@ pub fn Exec(comptime config: types.Config) type {
             vector_column_bytes: usize = 0,
             /// Batches of gathered (sparsely selected) slots.
             vector_gathered: usize = 0,
+            /// Groups emitted by grouped vector programs (and by hashed ones).
+            vector_groups: usize = 0,
+            vector_hashed_groups: usize = 0,
+            /// Rows a vector top-K kept (its output before OFFSET).
+            vector_top_rows: usize = 0,
             /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
             compact_folds: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
@@ -4574,26 +4579,83 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn vectorAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
                 if (comptime !S.compact_enabled) return null;
                 if (!vector_module.enabled) return null;
-                if (outer != null or p.correlated or p.key_count != 0 or p.source_count != 1 or p.agg_count == 0) return null;
+                if (outer != null or p.correlated or p.rollup or p.source_count != 1 or p.agg_count == 0) return null;
                 if (!self.currentProjection(table) or table.scan_high < vector_min_rows) return null;
                 var program: VX.Program = .{};
                 VX.compileAggregates(&program, self.pool, p, table, self.session) orelse return null;
-                const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
-                if (self.work.cell_high - self.work.cell_low < register_cells + p.agg_count + 1) return null;
+                const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                const budget = self.work.cell_high - self.work.cell_low;
+                if (budget < register_cells + p.agg_count + 1) return null;
+                var groups: VX.Groups = .{};
+                if (program.key_count != 0) {
+                    // Dense ids clear every possible group: only while that
+                    // stays in proportion to the scan. Otherwise a hash table
+                    // sized for every group the visible rows can make, so it
+                    // never overflows (no rerun on the row path).
+                    const visible: u64 = @intCast(@max(table.summary.rows, 0));
+                    program.hashed = !(program.domain <= VX.max_dense_groups and program.domain <= 16 * table.scan_high + 4096);
+                    program.groups = @intCast(if (program.hashed) @min(program.domain, visible) else program.domain);
+                    const n = program.groups;
+                    var slot_count: usize = 0;
+                    var words = n * (1 + 2 * program.agg_count);
+                    var refs_needed: usize = 0;
+                    if (program.hashed) {
+                        if (n == 0) return null;
+                        slot_count = 2;
+                        while (slot_count < 2 * n) slot_count *= 2;
+                        // Key values, NULL bits (u32) and slots (u32).
+                        words += n * program.key_count + (n + 1) / 2 + slot_count / 2;
+                        // Tickets and merge-sort scratch, as the row path's sort.
+                        refs_needed = 2 * n;
+                    }
+                    const state_cells = (words * @sizeOf(i64) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    // Group state, registers, and per group its key and
+                    // aggregate cells (+ its id when hashed) plus its row.
+                    const output_cells = n * (p.key_count + p.agg_count + @intFromBool(program.hashed) + p.width);
+                    if (state_cells + register_cells + output_cells > budget) return null;
+                    if (refs_needed > self.work.ref_high - self.work.ref_low) return null;
+                    const base: [*]i64 = @ptrCast(@alignCast(&self.work.cells[try self.cells(state_cells)]));
+                    var next: usize = 0;
+                    groups.rows = base[next..][0..n];
+                    next += n;
+                    for (0..program.agg_count) |index| {
+                        groups.counts[index] = base[next..][0..n];
+                        next += n;
+                        groups.totals[index] = base[next..][0..n];
+                        next += n;
+                    }
+                    if (program.hashed) {
+                        for (0..program.key_count) |index| {
+                            groups.key_values[index] = base[next..][0..n];
+                            next += n;
+                        }
+                        const narrow: [*]u32 = @ptrCast(base[next..]);
+                        groups.key_nulls = narrow[0..n];
+                        next += (n + 1) / 2;
+                        const slots: [*]u32 = @ptrCast(base[next..]);
+                        groups.slots = slots[0..slot_count];
+                        next += slot_count / 2;
+                    }
+                    VX.resetGroups(&program, &groups);
+                }
                 const saved = self.mark();
-                const registers: *VX.Registers = @ptrCast(@alignCast(&self.work.cells[try self.cells(register_cells)]));
+                // Registers are 64-byte aligned: pad the reservation.
+                const first = try self.cells(register_cells);
+                const register_align: usize = @alignOf(VX.Registers);
+                const registers: *VX.Registers = @ptrFromInt((@intFromPtr(&self.work.cells[first]) + register_align - 1) & ~(register_align - 1));
                 var results: [config.columns]VX.AggResult = @splat(.{});
                 var stats: VX.Stats = .{};
                 // Counted before the scan: a statement that raises ran here too.
                 self.work.stream_stats.vector_plans += 1;
-                try VX.runAggregates(&program, self.pool, table, self.session, registers, results[0..program.agg_count], &stats);
+                try VX.runAggregates(&program, self.pool, table, self.session, registers, results[0..program.agg_count], &groups, &stats);
                 self.release(saved);
                 self.work.stream_stats.vector_blocks += stats.blocks;
                 self.work.stream_stats.vector_skipped_blocks += stats.skipped_blocks;
                 self.work.stream_stats.vector_ops += stats.ops;
                 self.work.stream_stats.vector_column_bytes += stats.column_bytes;
                 self.work.stream_stats.vector_gathered += stats.gathered_batches;
-                self.work.stream_stats.rows += table.scan_high;
+                self.work.stream_stats.rows += stats.rows;
+                if (program.key_count != 0) return try self.vectorGroups(p, outer, &program, &groups);
                 var states: [config.columns]Accumulator = undefined;
                 for (states[0..p.agg_count]) |*state| state.* = .{};
                 for (program.agg_index[0..program.agg_count], results[0..program.agg_count], program.aggs[0..program.agg_count]) |index, result, spec| {
@@ -4607,6 +4669,83 @@ pub fn Exec(comptime config: types.Config) type {
                 const at = try self.cells(p.agg_count);
                 try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
                 self.work.stream_stats.groups += 1;
+                return try self.finish(p, out);
+            }
+
+            /// One group's aggregate states from the vector group arrays.
+            fn vectorStates(p: *const B.Plan, program: *const VX.Program, groups: *const VX.Groups, id: usize, states: []Accumulator) void {
+                const rows = groups.rows[id];
+                for (states[0..p.agg_count]) |*state| state.* = .{};
+                for (program.agg_index[0..program.agg_count], program.aggs[0..program.agg_count], 0..) |index, spec, slot| {
+                    const state = &states[index];
+                    // A full aggregate's array holds its NULL inputs.
+                    const count = if (spec.full) rows - groups.counts[slot][id] else groups.counts[slot][id];
+                    const total = groups.totals[slot][id];
+                    state.count = count;
+                    switch (spec.kind) {
+                        .sum, .avg => if (spec.int8_result) {
+                            state.integer = total;
+                        } else {
+                            state.wide = total;
+                        },
+                        .min, .max => if (count != 0) {
+                            state.value = if (spec.date) .{ .date = @intCast(total) } else .{ .integer = total };
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            fn vectorKey(kind: VX.Kind, value: i64) V.Cell {
+                return if (kind == .date) .{ .date = @intCast(value) } else .{ .integer = value };
+            }
+
+            /// The groups a vector program filled, in the row path's key order
+            /// (NULL first, then ascending): dense ids are in that order already,
+            /// hashed groups are sorted with `GroupSorter` like the row path's.
+            fn vectorGroups(self: *Query, p: *const B.Plan, outer: ?*const E.Context, program: *const VX.Program, groups: *const VX.Groups) Error!List {
+                var out: List = .{};
+                var states: [config.columns]Accumulator = undefined;
+                var emitted: usize = 0;
+                if (program.hashed) {
+                    const n = groups.used;
+                    if (n != 0) {
+                        const tickets = try self.refs(n);
+                        for (0..n) |id| {
+                            try self.session.checkpoint();
+                            const at = try self.cells(p.key_count + p.agg_count + 1);
+                            for (program.keys[0..program.key_count], 0..) |key, column| {
+                                self.work.cells[at + column] = if (groups.key_nulls[id] >> @intCast(column) & 1 != 0) .null_value else vectorKey(key.kind, groups.key_values[column][id]);
+                            }
+                            // The group's id, after its keys and aggregate outputs.
+                            self.work.cells[at + p.key_count + p.agg_count] = .{ .integer = @intCast(id) };
+                            self.work.refs[tickets + id] = at;
+                        }
+                        const scratch = try self.refs(n);
+                        const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                        _ = try sort_module.mergeSort(self.work.refs[tickets..][0..n], self.work.refs[scratch..][0..n], &sorter);
+                        for (self.work.refs[tickets..][0..n]) |at| {
+                            const id: usize = @intCast(self.work.cells[at + p.key_count + p.agg_count].integer);
+                            vectorStates(p, program, groups, id, states[0..p.agg_count]);
+                            try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
+                        }
+                        emitted = n;
+                    }
+                } else for (groups.rows, 0..) |rows, id| {
+                    if (rows == 0) continue;
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.key_count + p.agg_count);
+                    for (program.keys[0..program.key_count], 0..) |key, column| {
+                        const digit = (id / key.stride) % key.radix;
+                        self.work.cells[at + column] = if (digit == 0) .null_value else vectorKey(key.kind, key.lo + @as(i64, @intCast(digit)) - 1);
+                    }
+                    vectorStates(p, program, groups, id, states[0..p.agg_count]);
+                    try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
+                    emitted += 1;
+                }
+                self.work.stream_stats.groups += emitted;
+                self.work.stream_stats.vector_groups += emitted;
+                if (program.hashed) self.work.stream_stats.vector_hashed_groups += emitted;
                 return try self.finish(p, out);
             }
 
@@ -8623,7 +8762,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
                 }
-                if (compact_scan and p.key_count == 0 and p.source_count == 1 and !distinct.active and !self.summaryEligible(p, table)) {
+                if (compact_scan and p.source_count == 1 and !distinct.active and (p.key_count != 0 or !self.summaryEligible(p, table))) {
                     if (try self.vectorAggregates(p, outer, table)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
@@ -11844,6 +11983,54 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
 
+        /// ORDER BY ... LIMIT k through the vector pipeline: WHERE and the
+        /// sort keys as vector values, a k-entry heap with slot order as the
+        /// tie-break, then the kept rows' versions in output order.
+        noinline fn vectorTopK(ctx: *E.Context, table: *const S.Table, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, session: *const value_module.Session, work: *Work) Error!?usize {
+            const VX = Query.VX;
+            if (comptime !S.compact_enabled) return null;
+            if (!vector_module.enabled) return null;
+            if (!(S.hasCompactScan(table) and committed_only and table.summary.valid and table.summary.rows >= 0 and
+                table.summary.csn <= snap.csn and table.scan_high == table.row_high)) return null;
+            if (table.scan_high < Query.vector_min_rows or query.limit == 0 or query.limit > indices.len) return null;
+            const limit: usize = @intCast(query.limit);
+            var program: VX.Program = .{};
+            VX.compileTopK(&program, ctx.pool, query.where, query.order[0..query.order_count], table, session) orelse return null;
+            // limit + 1 entries (one spare): keys, then NULL bits and slots (u32).
+            const entries = limit + 1;
+            const words = entries * (program.key_count + 1);
+            const state_cells = (words * @sizeOf(i64) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+            const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+            if (work.cell_high < work.cell_low or state_cells + register_cells > work.cell_high - work.cell_low) return null;
+            const low = work.cell_low;
+            work.cell_low = low + state_cells + register_cells;
+            defer work.cell_low = low;
+            const base: [*]i64 = @ptrCast(@alignCast(&work.cells[low]));
+            var groups: VX.Groups = .{ .limit = limit };
+            for (0..program.key_count) |k| groups.key_values[k] = base[k * entries ..][0..entries];
+            const narrow: [*]u32 = @ptrCast(base[program.key_count * entries ..]);
+            groups.key_nulls = narrow[0..entries];
+            groups.heap_slots = narrow[entries..][0..entries];
+            const register_align: usize = @alignOf(VX.Registers);
+            const registers: *VX.Registers = @ptrFromInt((@intFromPtr(&work.cells[low + state_cells]) + register_align - 1) & ~(register_align - 1));
+            var stats: VX.Stats = .{};
+            work.stream_stats.vector_plans += 1;
+            var no_results: [0]VX.AggResult = .{};
+            try VX.runAggregates(&program, ctx.pool, table, session, registers, no_results[0..], &groups, &stats);
+            work.stream_stats.vector_blocks += stats.blocks;
+            work.stream_stats.vector_skipped_blocks += stats.skipped_blocks;
+            work.stream_stats.vector_ops += stats.ops;
+            work.stream_stats.vector_column_bytes += stats.column_bytes;
+            work.stream_stats.vector_gathered += stats.gathered_batches;
+            work.stream_stats.rows += stats.rows;
+            VX.sortHeap(&program, &groups);
+            for (groups.heap_slots[0..groups.used], 0..) |slot, position| {
+                indices[position] = S.visibleAt(table, slot, snap) orelse return error.InternalError;
+            }
+            work.stream_stats.vector_top_rows += groups.used;
+            return groups.used;
+        }
+
         noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
             var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             var keys: [config.columns]IntegerOrder = undefined;
@@ -12725,6 +12912,17 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comptime observing) observation.operation = .compact_filter;
                     found=count;slot_rows=use_slots;break :scan;
                   };
+                  // Expression keys, DATE keys, or k past the integer kernel's
+                  // capacity: the vector pipeline's heap (the kernel keeps
+                  // integer column keys).
+                  if (top_k and !(query.limit <= integer_topk_capacity and integerOrder(pool, query))) {
+                    if (try vectorTopK(&ctx, table, query, snap, indices, committed_only, session, work)) |count| {
+                        if (comptime observing) observation.operation = .integer_top_k;
+                        found = count;
+                        ordered = true;
+                        break :scan;
+                    }
+                  }
                   if (top_k and query.limit <= integer_topk_capacity and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
                     found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only))

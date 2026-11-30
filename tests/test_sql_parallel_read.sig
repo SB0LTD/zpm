@@ -456,7 +456,9 @@ pub fn main(init:std.process.Init) !void {
     try context.execute(db,"SELECT SUM(amount*2) FROM points",.{.csn=before_insert},result);
     try check(result.rows[0].cells[0].integer==107904 and context.workspace.query.stream_stats.gathered_rows==0);
     try context.execute(db,"SELECT SUM(amount*2) FROM points",.{.csn=db.csn},result);
-    try check(result.rows[0].cells[0].integer==107988 and context.workspace.query.stream_stats.gathered_rows==129);
+    // The committed 129 rows: gathered by the row path, or scanned by the vector pipeline.
+    const stats=context.workspace.query.stream_stats;
+    try check(result.rows[0].cells[0].integer==107988 and (stats.gathered_rows==129 or (stats.vector_plans==1 and stats.rows==129)));
     try resultCacheContracts();
     const message=try std.fmt.bufPrint(&text,"PASS isolated SQL read contexts: {d} assertions, {d} real queries, native_threads={s}; server integration not claimed\n",
         .{assertions,completed.load(.acquire),if(workers.available) "8" else "0"});

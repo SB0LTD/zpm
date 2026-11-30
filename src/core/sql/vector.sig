@@ -4,7 +4,10 @@
 //! A statement whose every node compiles runs here; any other statement is
 //! not admitted and keeps the existing path unchanged.
 //!
-//! Stage 1: one table, integral and DATE columns, WHERE and aggregates.
+//! Stage 1: one table, integral and DATE columns, WHERE, aggregates and
+//! GROUP BY (dense group ids from the keys' intervals, or a hash table when
+//! the key domain is wide but the groups fit), and ORDER BY ... LIMIT k as a
+//! bounded heap over the key registers.
 //!
 //! Values are virtual until an operation needs their lanes: a plain column
 //! compared with a constant (or an IN list) never leaves its stored width
@@ -27,6 +30,57 @@ const Session = value_module.Session;
 /// Off: every statement keeps the existing path (differential contracts).
 pub var enabled: bool = true;
 
+/// Signed division by an invariant divisor d, 2 <= |d| < 2^62, as a
+/// multiply-high and a shift (Hacker's Delight, figure 10-1): the same
+/// quotient as @divTrunc for every i64 dividend.
+pub const Magic = struct { multiplier: i64, shift: u6 };
+
+pub fn magicFor(d: i64) Magic {
+    const two63: u64 = 1 << 63;
+    const ad: u64 = @abs(d);
+    const t: u64 = two63 + (@as(u64, @bitCast(d)) >> 63);
+    const anc: u64 = t - 1 - t % ad;
+    var p: u32 = 63;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1 * anc;
+    var q2: u64 = two63 / ad;
+    var r2: u64 = two63 - q2 * ad;
+    while (true) {
+        p += 1;
+        q1 *%= 2;
+        r1 *%= 2;
+        if (r1 >= anc) {
+            q1 +%= 1;
+            r1 -%= anc;
+        }
+        q2 *%= 2;
+        r2 *%= 2;
+        if (r2 >= ad) {
+            q2 +%= 1;
+            r2 -%= ad;
+        }
+        const delta = ad - r2;
+        if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+    }
+    var multiplier: i64 = @bitCast(q2 +% 1);
+    if (d < 0) multiplier = 0 -% multiplier;
+    return .{ .multiplier = multiplier, .shift = @intCast(p - 64) };
+}
+
+/// Whether `magicFor` covers d.
+pub fn magicDivisor(d: i64) bool {
+    return d != std.math.minInt(i64) and @abs(d) >= 2 and @abs(d) < (1 << 62);
+}
+
+/// n / d truncated, with d's magic number.
+pub inline fn divideMagic(n: i64, d: i64, magic: Magic) i64 {
+    var q: i64 = @truncate((@as(i128, magic.multiplier) * n) >> 64);
+    if (d > 0 and magic.multiplier < 0) q +%= n;
+    if (d < 0 and magic.multiplier > 0) q -%= n;
+    q >>= magic.shift;
+    return q + @intFromBool(q < 0);
+}
+
 /// `Leaf` is the scan kernels' narrow predicate (column op constant, IN,
 /// NOT IN); `leafCompile` compiles one conjunct into it and `leafMask`
 /// evaluates it for up to 64 slots in offset space with the presence filter.
@@ -45,6 +99,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         pub const max_values = 16;
         pub const max_bools = 16;
         pub const max_narrow = 32;
+        /// Dense group ids: the product of the keys' radices.
+        pub const max_dense_groups: usize = 1 << 16;
         const no_reg: u8 = 0xff;
         /// Bool register 0 is the block's active selection.
         const base_reg: u8 = 0;
@@ -60,6 +116,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             mask_true, mask_not_false, mask_not_true, mask_null, mask_copy,
             copy, set_null, nullif,
             accumulate,
+            group_ids, group_count, top_k,
         };
 
         pub const Op = struct {
@@ -78,6 +135,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             value: i64 = 0,
             list_head: u16 = 0,
             list_count: u8 = 0,
+            /// Division or modulo by an immediate with a magic number.
+            magic: bool = false,
+            magic_multiplier: i64 = 0,
+            magic_shift: u8 = 0,
         };
 
         pub const Interval = struct { lo: i128, hi: i128 };
@@ -90,6 +151,45 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             date: bool,
             /// A block's sum of this argument fits i64.
             block_i64: bool,
+            /// Grouped: no FILTER, so the aggregate sees every selected row and
+            /// its group array counts NULL inputs; the count is rows - that.
+            full: bool = false,
+        };
+
+        /// A GROUP BY key: digit 0 is NULL, digit d >= 1 is `lo + d - 1`; the
+        /// group id is the sum of digit * stride, the first key most
+        /// significant, so ids ascend in the row path's group order
+        /// (`GroupSorter`: NULL first, then ascending values).
+        pub const KeySpec = struct {
+            kind: Kind,
+            lo: i64,
+            /// span + 1 (NULL), saturated.
+            radix: u64,
+            stride: u32 = 0,
+            /// The key's value register, live until `group_ids` / `top_k`.
+            reg: u8 = 0,
+            /// ORDER BY keys: direction and NULL placement.
+            descending: bool = false,
+            nulls_first: bool = false,
+        };
+
+        /// Per-group state, `groups` entries per array: selected rows (a group
+        /// exists when this is not zero), and for each aggregate its input
+        /// count and its total (SUM, AVG) or extreme (MIN, MAX).
+        pub const Groups = struct {
+            rows: []i64 = &.{},
+            counts: [config.columns][]i64 = undefined,
+            totals: [config.columns][]i64 = undefined,
+            /// Hashed ids: open addressing (group + 1, 0 empty), each group's
+            /// key values and NULL bits, groups in first-seen order.
+            slots: []u32 = &.{},
+            key_values: [config.columns][]i64 = undefined,
+            key_nulls: []u32 = &.{},
+            used: usize = 0,
+            /// Top-K: a max-heap of `limit` entries (the worst at the root) in
+            /// key_values / key_nulls, with each entry's slot; one spare entry.
+            heap_slots: []u32 = &.{},
+            limit: usize = 0,
         };
 
         pub const AggResult = struct {
@@ -114,9 +214,21 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             aggs: [config.columns]AggSpec = undefined,
             agg_count: usize = 0,
             agg_index: [config.columns]u8 = undefined,
+            keys: [config.columns]KeySpec = undefined,
+            key_count: usize = 0,
+            /// Product of the key radices (saturated): the dense id domain.
+            domain: u64 = 0,
+            /// Chosen by the caller before the run: dense ids 0..groups, or a
+            /// hash table holding at most `groups` groups.
+            hashed: bool = false,
+            groups: usize = 0,
+            /// ORDER BY ... LIMIT: `keys` are the sort keys.
+            top: bool = false,
         };
 
         pub const Stats = struct {
+            /// Visible rows of the scanned blocks.
+            rows: usize = 0,
             blocks: usize = 0,
             gathered_batches: usize = 0,
             skipped_blocks: usize = 0,
@@ -373,14 +485,22 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     .div => {
                         if (r.lo <= 0 and r.hi >= 0) check = true;
                         if (r.lo <= -1 and r.hi >= -1 and l.lo <= kind_ranges[2].lo) check = true;
-                        const bound: i128 = @intCast(@max(@abs(l.lo), @abs(l.hi)));
-                        range = .{ .lo = -bound, .hi = bound };
+                        if (r.lo > 0 or r.hi < 0) {
+                            // Truncating division is monotonic in each operand on
+                            // a divisor interval of one sign: the corners bound it.
+                            const q = [_]i128{ @divTrunc(l.lo, r.lo), @divTrunc(l.lo, r.hi), @divTrunc(l.hi, r.lo), @divTrunc(l.hi, r.hi) };
+                            range = .{ .lo = @min(@min(q[0], q[1]), @min(q[2], q[3])), .hi = @max(@max(q[0], q[1]), @max(q[2], q[3])) };
+                        } else {
+                            const bound: i128 = @intCast(@max(@abs(l.lo), @abs(l.hi)));
+                            range = .{ .lo = -bound, .hi = bound };
+                        }
                     },
                     .mod => {
                         if (r.lo <= 0 and r.hi >= 0) check = true;
                         const divisor = @max(@abs(r.lo), @abs(r.hi));
                         const dividend = @max(@abs(l.lo), @abs(l.hi));
-                        const bound: i128 = @intCast(@min(divisor, dividend));
+                        // |x % d| < |d|, and never above |x|.
+                        const bound: i128 = @intCast(@min(@max(divisor, 1) - 1, dividend));
                         range = .{ .lo = if (l.lo < 0) -bound else 0, .hi = if (l.hi > 0) bound else 0 };
                     },
                     else => return null,
@@ -390,6 +510,12 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 var op: Op = .{ .code = .arith, .a = a, .act = act, .kind = kind, .check = check, .op = n.op };
                 if (right.literal) |k| {
                     op.value = k;
+                    if ((n.op == .div or n.op == .mod) and magicDivisor(k)) {
+                        const magic = magicFor(k);
+                        op.magic = true;
+                        op.magic_multiplier = magic.multiplier;
+                        op.magic_shift = magic.shift;
+                    }
                 } else op.b = c.materialize(&right) orelse return null;
                 op.dst = c.target(&left) orelse return null;
                 c.emit(op) orelse return null;
@@ -634,9 +760,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             return range.lo >= bound.lo and range.hi <= bound.hi;
         }
 
+        /// The values a non-raising lane can hold. A range wholly outside the
+        /// type means every evaluated lane raises: the type's range then.
         fn clamp(range: Interval, kind: Kind) Interval {
             const bound = kind_ranges[@intFromEnum(kind)];
-            return .{ .lo = @max(range.lo, bound.lo), .hi = @min(range.hi, bound.hi) };
+            const lo = @max(range.lo, bound.lo);
+            const hi = @min(range.hi, bound.hi);
+            return if (lo > hi) bound else .{ .lo = lo, .hi = hi };
         }
 
         fn join(a: ?Interval, b: Interval) ?Interval {
@@ -657,16 +787,19 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
 
         /// Compiles WHERE, then each required aggregate's FILTER and argument,
         /// in the row path's evaluation order. Null: not admitted.
-        pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session) ?void {
+        /// WHERE into the program: simple-leaf conjuncts become offset-space
+        /// leaves run before the program when no other conjunct can raise;
+        /// returns the boolean register of the selected rows.
+        fn compileWhere(c: *Compiler, where: u16) ?u8 {
             var parts: [64]u16 = undefined;
             var part_count: usize = 0;
-            if (!conjuncts(pool, p.where, &parts, &part_count)) return null;
+            if (!conjuncts(c.pool, where, &parts, &part_count)) return null;
             var leaf_part: [64]bool = @splat(false);
             var leaf_total: usize = 0;
             for (parts[0..part_count], 0..) |id, index| {
                 var one: [1]Leaf = undefined;
                 var used: usize = 0;
-                if (leaf_total < program.leaves.len and leafCompile(pool, id, table, &one, &used, session) and used == 1) {
+                if (leaf_total < c.program.leaves.len and leafCompile(c.pool, id, c.table, &one, &used, c.session) and used == 1) {
                     leaf_part[index] = true;
                     leaf_total += 1;
                 }
@@ -677,7 +810,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             var any_raise = false;
             {
                 var probe_program: Program = .{};
-                var probe: Compiler = .{ .pool = pool, .table = table, .session = session, .program = &probe_program };
+                var probe: Compiler = .{ .pool = c.pool, .table = c.table, .session = c.session, .program = &probe_program };
                 for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
                     if (leaf) continue;
                     const t = probe.truth(id, base_reg) orelse return null;
@@ -685,16 +818,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     probe.freeBool(t.reg);
                 }
             }
-            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
             var selection: u8 = base_reg;
             if (!any_raise) {
                 for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
                     if (!leaf) continue;
                     var one: [1]Leaf = undefined;
                     var used: usize = 0;
-                    _ = leafCompile(pool, id, table, &one, &used, session);
-                    program.leaves[program.leaf_count] = one[0];
-                    program.leaf_count += 1;
+                    _ = leafCompile(c.pool, id, c.table, &one, &used, c.session);
+                    c.program.leaves[c.program.leaf_count] = one[0];
+                    c.program.leaf_count += 1;
                 }
                 // The rest run on the TRUE lanes so far: exact, as none can raise.
                 for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
@@ -726,6 +858,45 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 c.freeBool(chain);
                 selection = all_true;
             }
+            return selection;
+        }
+
+        pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session) ?void {
+            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            const selection = compileWhere(&c, p.where) orelse return null;
+            // GROUP BY keys, in order, on the selected rows (the row path
+            // evaluates every key of a row before its aggregates).
+            if (p.key_count != 0) {
+                if (p.key_count > program.keys.len or p.key_count > 32) return null;
+                var domain: u128 = 1;
+                var keys: [config.columns]Value = undefined;
+                for (p.keys[0..p.key_count], 0..) |key, index| {
+                    var v = c.value(key, selection) orelse return null;
+                    const range = clamp(v.range, v.kind);
+                    const radix: u128 = @intCast(range.hi - range.lo + 2);
+                    domain = if (domain > (1 << 64) / radix) (1 << 64) else domain * radix;
+                    const reg = c.materialize(&v) orelse return null;
+                    program.keys[index] = .{ .kind = v.kind, .lo = @intCast(range.lo), .radix = @intCast(@min(radix, std.math.maxInt(u64))), .reg = reg };
+                    keys[index] = v;
+                }
+                // Every key of a row is evaluated before its group is found.
+                c.emit(.{ .code = .group_ids, .act = selection }) orelse return null;
+                for (keys[0..p.key_count]) |v| c.release(v);
+                program.domain = @intCast(@min(domain, std.math.maxInt(u64)));
+                if (domain <= max_dense_groups) {
+                    var stride: usize = 1;
+                    var index = p.key_count;
+                    while (index > 0) {
+                        index -= 1;
+                        program.keys[index].stride = @intCast(stride);
+                        stride *= @intCast(program.keys[index].radix);
+                    }
+                }
+                program.key_count = p.key_count;
+            }
+            // Grouped: the first full aggregate with an argument also counts
+            // the group's rows (op `check`); otherwise a `group_count` op does.
+            var rows_counted = false;
             // Aggregates, in order: FILTER, then the argument, then the add.
             for (p.aggs[0..p.agg_count], 0..) |agg, index| {
                 if (!p.aggregate_required[index]) continue;
@@ -754,23 +925,51 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     if ((agg.kind == .sum or agg.kind == .avg) and spec.date) return null;
                     const magnitude: i128 = @intCast(@max(@abs(v.range.lo), @abs(v.range.hi)));
                     spec.block_i64 = magnitude * block_rows <= kind_ranges[2].hi;
+                    const rows: i128 = @intCast(table.scan_high);
                     if (agg.kind == .sum and agg.ty == .int8) {
                         // The row path adds int8 results with an overflow check
                         // in scan order: admit only when no prefix can overflow.
-                        const rows: i128 = @intCast(table.scan_high);
                         if (rows * magnitude > kind_ranges[2].hi) return null;
                         spec.int8_result = true;
                     }
+                    // Group totals are i64: every group's total must fit.
+                    if (program.key_count != 0 and (agg.kind == .sum or agg.kind == .avg) and rows * magnitude > kind_ranges[2].hi) return null;
                     if ((agg.kind == .sum or agg.kind == .avg) and !value_module.integral(agg.arg_ty)) return null;
                 }
                 if (program.agg_count == program.aggs.len) return null;
+                spec.full = program.key_count != 0 and filter_reg == no_reg;
+                const counts_rows = spec.full and arg_reg != no_reg and !rows_counted;
+                rows_counted = rows_counted or counts_rows;
                 program.aggs[program.agg_count] = spec;
                 program.agg_index[program.agg_count] = @intCast(index);
-                c.emit(.{ .code = .accumulate, .a = arg_reg, .act = act, .value = @intCast(program.agg_count) }) orelse return null;
+                c.emit(.{ .code = .accumulate, .a = arg_reg, .act = act, .value = @intCast(program.agg_count), .check = counts_rows }) orelse return null;
                 program.agg_count += 1;
                 if (arg) |v| c.release(v);
                 if (filter_reg != no_reg) c.freeBool(filter_reg);
             }
+            if (program.key_count != 0 and !rows_counted) c.emit(.{ .code = .group_count, .act = selection }) orelse return null;
+            c.freeBool(selection);
+        }
+
+        /// WHERE and ORDER BY keys for a bounded top-K: every key of a row
+        /// passing WHERE is evaluated as the row is read (the row path's
+        /// top-K evaluates them once per row, in scan order).
+        pub fn compileTopK(program: *Program, pool: *const Ast.Pool, where: u16, order: []const B.Key, table: *const S.Table, session: ?*const Session) ?void {
+            if (order.len == 0 or order.len > program.keys.len or order.len > 32) return null;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            const selection = compileWhere(&c, where) orelse return null;
+            var keys: [config.columns]Value = undefined;
+            for (order, 0..) |key, index| {
+                var v = c.value(key.expr, selection) orelse return null;
+                const reg = c.materialize(&v) orelse return null;
+                program.keys[index] = .{ .kind = v.kind, .lo = 0, .radix = 0, .reg = reg, .descending = key.descending,
+                    .nulls_first = key.nulls_first orelse (config.nulls_first_ascending != key.descending) };
+                keys[index] = v;
+            }
+            c.emit(.{ .code = .top_k, .act = selection }) orelse return null;
+            for (keys[0..order.len]) |v| c.release(v);
+            program.key_count = order.len;
+            program.top = true;
             c.freeBool(selection);
         }
 
@@ -779,6 +978,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         pub const Registers = struct {
             /// Gathered batch: the slots of lanes 0..count (ascending).
             slots: [block_rows]u32 = undefined,
+            /// Dense group id of each lane (grouped programs).
+            ids: [block_rows]u32 = undefined,
             values: [max_values][block_rows]i64 align(64) = undefined,
             nulls: [max_values]Mask = undefined,
             truths: [max_bools]Mask = undefined,
@@ -940,8 +1141,23 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
 
         /// Runs `program` over every slot of `table`; aggregates add into
         /// `results` (one per compiled aggregate).
+        /// Clears the group arrays (MIN/MAX extremes start at their sentinels).
+        pub fn resetGroups(program: *const Program, groups: *Groups) void {
+            @memset(groups.rows, 0);
+            @memset(groups.slots, 0);
+            groups.used = 0;
+            for (program.aggs[0..program.agg_count], 0..) |spec, index| {
+                @memset(groups.counts[index], 0);
+                @memset(groups.totals[index], switch (spec.kind) {
+                    .min => std.math.maxInt(i64),
+                    .max => std.math.minInt(i64),
+                    else => 0,
+                });
+            }
+        }
+
         pub fn runAggregates(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
-            registers: *Registers, results: []AggResult, stats: *Stats) Error!void {
+            registers: *Registers, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
             const high = table.scan_high;
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
             var gathered: usize = 0;
@@ -951,6 +1167,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 try session.checkpoints(count);
                 stats.blocks += 1;
                 var selection = liveWords(table, start, count, dense);
+                stats.rows += popcount(selection);
                 // Narrow leaves: offset-space masks with the presence filter.
                 for (program.leaves[0..program.leaf_count]) |leaf| {
                     for (0..words) |w| {
@@ -971,7 +1188,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 if (selected * 8 <= count) {
                     // Sparse: gather the slots; a full batch runs densely over
                     // the selected rows only, still in slot order.
-                    if (gathered + selected > block_rows) try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+                    if (gathered + selected > block_rows) try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
                     for (selection, 0..) |w, i| {
                         var bits = w;
                         while (bits != 0) {
@@ -983,18 +1200,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     continue;
                 }
                 // Earlier (gathered) slots first: errors keep slot order.
-                try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+                try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
                 registers.truths[base_reg] = selection;
                 registers.unknowns[base_reg] = @splat(0);
                 var failure: Failure = .{};
-                execute(program, pool, table, session, registers, start, count, false, results, &failure, stats);
+                execute(program, pool, table, session, registers, start, count, false, results, groups, &failure, stats);
                 if (failure.lane < block_rows) return failure.err;
             }
-            try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+            try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
         }
 
         fn flushGathered(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
-            registers: *Registers, gathered: *usize, results: []AggResult, stats: *Stats) Error!void {
+            registers: *Registers, gathered: *usize, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
             if (gathered.* == 0) return;
             const count = gathered.*;
             gathered.* = 0;
@@ -1002,7 +1219,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             registers.truths[base_reg] = countMask(count);
             registers.unknowns[base_reg] = @splat(0);
             var failure: Failure = .{};
-            execute(program, pool, table, session, registers, 0, count, true, results, &failure, stats);
+            execute(program, pool, table, session, registers, 0, count, true, results, groups, &failure, stats);
             if (failure.lane < block_rows) return failure.err;
         }
 
@@ -1011,7 +1228,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         }
 
         fn execute(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
-            r: *Registers, start: usize, count: usize, gather: bool, results: []AggResult, failure: *Failure, stats: *Stats) void {
+            r: *Registers, start: usize, count: usize, gather: bool, results: []AggResult, groups: *Groups, failure: *Failure, stats: *Stats) void {
             const full = countMask(count);
             stats.ops += program.len;
             for (program.ops[0..program.len]) |op| {
@@ -1213,7 +1430,31 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         // A block that already raised fails the statement;
                         // its raising lanes hold no value to add.
                         if (failure.lane < block_rows) continue;
-                        accumulate(program, op, r, count, act, results);
+                        if (program.key_count != 0) accumulateGroups(program, op, r, count, act, groups) else accumulate(program, op, r, count, act, results);
+                    },
+                    .group_ids => if (program.hashed) {
+                        // A block that raised fails the statement: its lanes
+                        // may hold garbage keys, which must not make groups.
+                        if (failure.lane < block_rows) continue;
+                        probeGroups(program, r, act, groups, failure);
+                    } else denseIds(program, r, count),
+                    .top_k => {
+                        if (failure.lane < block_rows) continue;
+                        offerLanes(program, r, start, gather, act, groups);
+                    },
+                    .group_count => {
+                        if (failure.lane < block_rows) continue;
+                        if (popcount(act) == count) {
+                            for (r.ids[0..count]) |id| groups.rows[id] += 1;
+                        } else {
+                            for (0..words) |w| {
+                                var bits = act[w];
+                                while (bits != 0) {
+                                    groups.rows[r.ids[w * 64 + @ctz(bits)]] += 1;
+                                    bits &= bits - 1;
+                                }
+                            }
+                        }
                     },
                 }
             }
@@ -1245,11 +1486,17 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         // slots) may hold the minimum, so -1 never divides.
                         .div => if (k == -1) {
                             for (a[0..count], out[0..count]) |x, *z| z.* = 0 -% x;
+                        } else if (op.magic) {
+                            const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
+                            for (a[0..count], out[0..count]) |x, *z| z.* = divideMagic(x, k, magic);
                         } else for (a[0..count], out[0..count]) |x, *z| {
                             z.* = @divTrunc(x, k);
                         },
                         .mod => if (k == -1) {
                             @memset(out[0..count], 0);
+                        } else if (op.magic) {
+                            const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
+                            for (a[0..count], out[0..count]) |x, *z| z.* = x -% divideMagic(x, k, magic) *% k;
                         } else for (a[0..count], out[0..count]) |x, *z| {
                             z.* = @rem(x, k);
                         },
@@ -1410,6 +1657,290 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     out.has_value = true;
                 },
                 else => unreachable,
+            }
+        }
+
+        /// Dense ids: digit 0 is NULL, digit d >= 1 is `lo + d - 1`, summed by
+        /// stride. Lanes outside the selection get garbage ids nothing reads.
+        fn denseIds(program: *const Program, r: *Registers, count: usize) void {
+            const ids = r.ids[0..count];
+            for (program.keys[0..program.key_count], 0..) |key, k| {
+                const a = r.values[key.reg][0..count];
+                const shift: i64 = key.lo -% 1;
+                const stride: u32 = key.stride;
+                if (k == 0 and stride == 1) {
+                    for (a, ids) |x, *id| id.* = @truncate(@as(u64, @bitCast(x -% shift)));
+                } else if (k == 0) {
+                    for (a, ids) |x, *id| id.* = @as(u32, @truncate(@as(u64, @bitCast(x -% shift)))) *% stride;
+                } else {
+                    for (a, ids) |x, *id| id.* +%= @as(u32, @truncate(@as(u64, @bitCast(x -% shift)))) *% stride;
+                }
+                for (0..words) |w| {
+                    var bits = r.nulls[key.reg][w] & countMask(count)[w];
+                    while (bits != 0) {
+                        const i = w * 64 + @ctz(bits);
+                        ids[i] -%= @as(u32, @truncate(@as(u64, @bitCast(a[i] -% shift)))) *% stride;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+
+        /// Sort order of a candidate lane against heap entry `e`: < 0 sorts
+        /// before it. Slot order breaks ties (the row path's stable order).
+        fn compareLane(program: *const Program, r: *const Registers, lane: usize, slot: u32, groups: *const Groups, e: usize) i8 {
+            for (program.keys[0..program.key_count], 0..) |key, k| {
+                const lane_null = laneBit(r.nulls[key.reg], lane);
+                const entry_null = groups.key_nulls[e] >> @intCast(k) & 1 != 0;
+                if (lane_null or entry_null) {
+                    if (lane_null and entry_null) continue;
+                    return if (lane_null == key.nulls_first) -1 else 1;
+                }
+                const x = r.values[key.reg][lane];
+                const y = groups.key_values[k][e];
+                if (x != y) return if ((x < y) != key.descending) -1 else 1;
+            }
+            return if (slot < groups.heap_slots[e]) -1 else if (slot > groups.heap_slots[e]) 1 else 0;
+        }
+
+        fn compareEntries(program: *const Program, groups: *const Groups, a: usize, b: usize) i8 {
+            for (program.keys[0..program.key_count], 0..) |key, k| {
+                const a_null = groups.key_nulls[a] >> @intCast(k) & 1 != 0;
+                const b_null = groups.key_nulls[b] >> @intCast(k) & 1 != 0;
+                if (a_null or b_null) {
+                    if (a_null and b_null) continue;
+                    return if (a_null == key.nulls_first) -1 else 1;
+                }
+                const x = groups.key_values[k][a];
+                const y = groups.key_values[k][b];
+                if (x != y) return if ((x < y) != key.descending) -1 else 1;
+            }
+            const sa = groups.heap_slots[a];
+            const sb = groups.heap_slots[b];
+            return if (sa < sb) -1 else if (sa > sb) 1 else 0;
+        }
+
+        fn swapEntries(program: *const Program, groups: *Groups, a: usize, b: usize) void {
+            for (0..program.key_count) |k| std.mem.swap(i64, &groups.key_values[k][a], &groups.key_values[k][b]);
+            std.mem.swap(u32, &groups.key_nulls[a], &groups.key_nulls[b]);
+            std.mem.swap(u32, &groups.heap_slots[a], &groups.heap_slots[b]);
+        }
+
+        /// Restores the max-heap below `at` among the first `size` entries.
+        fn siftDown(program: *const Program, groups: *Groups, at: usize, size: usize) void {
+            var i = at;
+            while (true) {
+                const left = 2 * i + 1;
+                if (left >= size) return;
+                var child = left;
+                if (left + 1 < size and compareEntries(program, groups, left + 1, left) > 0) child = left + 1;
+                if (compareEntries(program, groups, child, i) <= 0) return;
+                swapEntries(program, groups, child, i);
+                i = child;
+            }
+        }
+
+        fn storeLane(program: *const Program, r: *const Registers, lane: usize, slot: u32, groups: *Groups, e: usize) void {
+            var nulls: u32 = 0;
+            for (program.keys[0..program.key_count], 0..) |key, k| {
+                if (laneBit(r.nulls[key.reg], lane)) {
+                    nulls |= @as(u32, 1) << @intCast(k);
+                    groups.key_values[k][e] = 0;
+                } else groups.key_values[k][e] = r.values[key.reg][lane];
+            }
+            groups.key_nulls[e] = nulls;
+            groups.heap_slots[e] = slot;
+        }
+
+        /// Each selected lane, in slot order, enters the heap while it has
+        /// room, then only when it sorts before the worst kept entry.
+        fn offerLanes(program: *const Program, r: *const Registers, start: usize, gather: bool, act: Mask, groups: *Groups) void {
+            for (0..words) |w| {
+                var bits = act[w];
+                while (bits != 0) {
+                    const lane = w * 64 + @ctz(bits);
+                    bits &= bits - 1;
+                    const slot: u32 = if (gather) r.slots[lane] else @intCast(start + lane);
+                    if (groups.used < groups.limit) {
+                        var i = groups.used;
+                        storeLane(program, r, lane, slot, groups, i);
+                        groups.used += 1;
+                        while (i > 0) {
+                            const parent = (i - 1) / 2;
+                            if (compareEntries(program, groups, i, parent) <= 0) break;
+                            swapEntries(program, groups, i, parent);
+                            i = parent;
+                        }
+                    } else if (compareLane(program, r, lane, slot, groups, 0) < 0) {
+                        storeLane(program, r, lane, slot, groups, 0);
+                        siftDown(program, groups, 0, groups.used);
+                    }
+                }
+            }
+        }
+
+        /// The kept entries in output order (heap sort of the max-heap).
+        pub fn sortHeap(program: *const Program, groups: *Groups) void {
+            var size = groups.used;
+            while (size > 1) {
+                size -= 1;
+                swapEntries(program, groups, 0, size);
+                siftDown(program, groups, 0, size);
+            }
+        }
+
+        fn internalError() Error!void {
+            return error.InternalError;
+        }
+
+        /// Hashed ids: each selected lane finds or inserts its key tuple. The
+        /// caller sized the table for every group the scan can make.
+        fn probeGroups(program: *const Program, r: *Registers, act: Mask, groups: *Groups, failure: *Failure) void {
+            const keys = program.keys[0..program.key_count];
+            const mask = groups.slots.len - 1;
+            for (0..words) |w| {
+                var bits = act[w];
+                while (bits != 0) {
+                    const i = w * 64 + @ctz(bits);
+                    bits &= bits - 1;
+                    var h: u64 = 0x243f6a8885a308d3;
+                    var nulls: u32 = 0;
+                    for (keys, 0..) |key, k| {
+                        const x: u64 = if (laneBit(r.nulls[key.reg], i)) blk: {
+                            nulls |= @as(u32, 1) << @intCast(k);
+                            break :blk 0x9e3779b97f4a7c15;
+                        } else @bitCast(r.values[key.reg][i]);
+                        h = (h ^ x) *% 0xff51afd7ed558ccd;
+                        h ^= h >> 32;
+                    }
+                    var slot: usize = @intCast(h & mask);
+                    while (true) {
+                        const found = groups.slots[slot];
+                        if (found == 0) {
+                            if (groups.used == groups.rows.len) {
+                                fail(failure, i, internalError, .{});
+                                return;
+                            }
+                            const g = groups.used;
+                            groups.used += 1;
+                            for (keys, 0..) |key, k| groups.key_values[k][g] = if (nulls >> @intCast(k) & 1 != 0) 0 else r.values[key.reg][i];
+                            groups.key_nulls[g] = nulls;
+                            groups.slots[slot] = @intCast(g + 1);
+                            r.ids[i] = @intCast(g);
+                            break;
+                        }
+                        const g = found - 1;
+                        if (groups.key_nulls[g] == nulls) {
+                            var equal = true;
+                            for (keys, 0..) |key, k| {
+                                if (nulls >> @intCast(k) & 1 == 0 and groups.key_values[k][g] != r.values[key.reg][i]) {
+                                    equal = false;
+                                    break;
+                                }
+                            }
+                            if (equal) {
+                                r.ids[i] = g;
+                                break;
+                            }
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+            }
+        }
+
+        /// Grouped aggregates: each selected lane adds into its group's slot
+        /// (ids were computed for the whole block first: two passes). A full
+        /// aggregate counts its NULL inputs only; `op.check` also counts rows.
+        fn accumulateGroups(program: *const Program, op: Op, r: *const Registers, count: usize, act: Mask, groups: *const Groups) void {
+            const index: usize = @intCast(op.value);
+            const spec = program.aggs[index];
+            const counts = groups.counts[index];
+            const totals = groups.totals[index];
+            const ids = r.ids[0..count];
+            if (op.a == no_reg) {
+                // COUNT(*): a full one is the group's rows.
+                if (spec.full) return;
+                countLanes(counts, ids, act, count);
+                return;
+            }
+            var nulls: Mask = undefined;
+            var present: Mask = undefined;
+            for (0..words) |w| {
+                nulls[w] = act[w] & r.nulls[op.a][w];
+                present[w] = act[w] & ~r.nulls[op.a][w];
+            }
+            const a = &r.values[op.a];
+            const all = popcount(present) == count;
+            if (op.check and all and spec.kind != .count) {
+                // Every lane selected and present: rows and the value in one pass.
+                const rows = groups.rows;
+                switch (spec.kind) {
+                    .sum, .avg => for (ids, a[0..count]) |id, x| {
+                        rows[id] += 1;
+                        totals[id] +%= x;
+                    },
+                    .min => for (ids, a[0..count]) |id, x| {
+                        rows[id] += 1;
+                        totals[id] = @min(totals[id], x);
+                    },
+                    .max => for (ids, a[0..count]) |id, x| {
+                        rows[id] += 1;
+                        totals[id] = @max(totals[id], x);
+                    },
+                    else => unreachable,
+                }
+                return;
+            }
+            if (op.check) countLanes(groups.rows, ids, act, count);
+            if (spec.full) countMasked(counts, ids, nulls) else countLanes(counts, ids, present, count);
+            if (spec.kind == .count) return;
+            switch (spec.kind) {
+                .sum, .avg => {
+                    // Admission proved every group's total fits i64.
+                    if (all) {
+                        for (ids, a[0..count]) |id, x| totals[id] +%= x;
+                    } else for (0..words) |w| {
+                        var bits = present[w];
+                        while (bits != 0) {
+                            const i = w * 64 + @ctz(bits);
+                            totals[r.ids[i]] +%= a[i];
+                            bits &= bits - 1;
+                        }
+                    }
+                },
+                .min, .max => {
+                    const is_min = spec.kind == .min;
+                    if (all) {
+                        for (ids, a[0..count]) |id, x| totals[id] = if (is_min) @min(totals[id], x) else @max(totals[id], x);
+                    } else for (0..words) |w| {
+                        var bits = present[w];
+                        while (bits != 0) {
+                            const i = w * 64 + @ctz(bits);
+                            const id = r.ids[i];
+                            totals[id] = if (is_min) @min(totals[id], a[i]) else @max(totals[id], a[i]);
+                            bits &= bits - 1;
+                        }
+                    }
+                },
+                else => unreachable,
+            }
+        }
+
+        /// counts[id] += 1 for the lanes of `mask` (all of 0..count dense).
+        fn countLanes(counts: []i64, ids: []const u32, mask: Mask, count: usize) void {
+            if (popcount(mask) == count) {
+                for (ids) |id| counts[id] += 1;
+            } else countMasked(counts, ids, mask);
+        }
+
+        fn countMasked(counts: []i64, ids: []const u32, mask: Mask) void {
+            for (0..words) |w| {
+                var bits = mask[w];
+                while (bits != 0) {
+                    counts[ids[w * 64 + @ctz(bits)]] += 1;
+                    bits &= bits - 1;
+                }
             }
         }
 

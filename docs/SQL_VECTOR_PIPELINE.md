@@ -4,9 +4,9 @@ Status: stage 1 in progress on ZPM `perf/vector` (based on `bench/integration`).
 
 | milestone | state | what runs vectorized |
 |---|---|---|
-| 1 | in progress | WHERE and ungrouped aggregates |
-| 2 | next | GROUP BY |
-| 3 | after | projection and top-K |
+| 1 | done | WHERE and ungrouped aggregates |
+| 2 | done | GROUP BY: dense ids, hashed ids (passes deferred, see section 5) |
+| 3 | in progress | top-K done; projection (WHERE for plain SELECT) next |
 
 Stage 2 (section 11) is a proposal.
 
@@ -111,16 +111,23 @@ kernel's.
 |---|---|
 | `load col` / `const k` / `const null` / `param n` | integer-bound parameter only |
 | `add sub mul` (ty) | i64 overflow or outside ty's range -> 22003 |
-| `div mod` (ty) | divisor 0 -> 22012; `INT_MIN / -1` -> 22003; `x % -1` = 0 |
+| `div mod` (ty) | divisor 0 -> 22012; `INT_MIN / -1` -> 22003; `x % -1` = 0; a constant divisor 2 <= abs(d) < 2^62 uses a multiply-high and shift (magic number) |
 | `neg` (ty) | range check |
 | `cast int2/int4/int8` | widening free; narrowing range-checked (22003) |
-| `date +/- int`, `date - date` | DATE range checks as the evaluator |
+| `date +/- int`, `date - date` | stage 2 (row path today) |
 | `cmp = <> < <= > >=` | NULL if either side is NULL |
 | `is null`, `is not null`, `is [not] true/false` | |
 | `and`, `or`, `not` | three-valued; see short-circuit below |
 | `in list` (k1..kn), `not in` | OR / AND of equality masks; NULL operand -> NULL |
 | `between` (DATE only; others arrive as `>= AND <=`) | |
 | `case` (searched, simple), `coalesce`, `nullif` | blends under arm masks |
+
+**Intervals.** Every value carries the interval its non-raising lanes can hold:
+column hulls, constants, and per operation the interval arithmetic of the
+operands, clamped to the result type. A quotient over a divisor interval of one
+sign is bounded by its four corner quotients, and `x % d` by `abs(d) - 1` and
+`abs(x)`. The intervals decide which operations need range and division checks,
+whether a SUM fits i64, and the dense group-id domain (section 5).
 
 Arithmetic is strict: a NULL operand gives NULL and no error, after both operands
 are evaluated. That matches `evalArithmetic`, which evaluates both sides left to
@@ -142,9 +149,9 @@ until a numeric register exists.
 
 The row path stops at the first row, in scan order, whose evaluation fails, and
 reports that row's first failing node in left-to-right order. The compiler emits
-operations in the row path's evaluation order (WHERE, then aggregate arguments
-and FILTERs, then keys, as `streamGroup` evaluates them), so for any one row
-program order is that row's evaluation order.
+operations in the row path's evaluation order (WHERE, then the GROUP BY keys,
+then each aggregate's FILTER and argument, as `streamGroup` evaluates them), so
+for any one row program order is that row's evaluation order.
 
 - Each block keeps an error mask and, per lane, the code of the first operation
   that failed on it (written only when the lane's bit is first set, and only
@@ -174,17 +181,43 @@ program order is that row's evaluation order.
   The pipeline fills the existing `Accumulator` per group and hands it to
   `projectGroup` and `finish()`, so finalization (AVG scale, numeric results,
   HAVING, ORDER BY, LIMIT) is the existing code.
-- **Group ids, dense.**
-  - Each key expression gets an interval from interval arithmetic over the
-    column hulls (`ScanCodec.low/high`, NULL as its own value).
-  - When the product of key spans (+1 for NULL each) is at most 2^16 groups, and
-    their state fits half of the remaining cell scratch, the group id is
-    `sum((key_i - low_i) * stride_i)`, computed as a vector operation.
-  - Accumulators then live in per-lane arrays by group id, the compact-fold
-    layout, filled in two passes per block (ids, then adds: the layout AMD
-    Zen 3 needs).
-- **Group ids, hashed.** Otherwise a bounded open-addressing table in the
-  statement workspace (refs for slots, cells for keys and states). Key vectors
+- **Group ids, dense** (implemented).
+  - Each key expression is compiled like any value and gets its interval
+    (section 3). Its digit is 0 for NULL and `x - lo + 1` otherwise. The group
+    id is the sum of digit x stride, with the first key most significant.
+  - Ids therefore ascend in `GroupSorter`'s order (NULL first, then ascending
+    values, key by key). Groups are emitted in id order with no sort.
+  - Admitted when:
+    - the product of the radices (span + 1 each) is at most 2^16;
+    - it is at most 16 x rows + 4096 (the clear of every possible group stays
+      in proportion to the scan);
+    - every SUM/AVG total fits i64 (rows x max abs(argument));
+    - the group state, the registers and every possible group's key, aggregate
+      and output cells fit the workspace.
+  - State is a few i64 arrays by group id, cleared per statement:
+    - the group's selected rows (a group exists when this is not zero);
+    - per aggregate, a count and a total (SUM, AVG) or extreme (MIN, MAX).
+  - Two passes per block: the ids for the whole block, then each aggregate
+    adds by id.
+  - An aggregate without FILTER sees every selected row, so its count array
+    holds only its NULL inputs and its count is rows - NULLs. The first such
+    aggregate with an argument also counts the rows in the same loop, so a
+    plain `GROUP BY k` + `SUM(expr)` costs one scatter per row.
+  - The grouped kernels (`compactGroup`, typed and wide-dense groups) keep their
+    place in front: the pipeline takes what they decline (expression keys or
+    arguments, CASE, FILTER, more aggregates).
+- **Group ids, hashed** (implemented). Otherwise an open-addressing table in
+  the statement workspace, sized for min(key domain, visible rows) groups, so it
+  cannot overflow and a statement never reruns on the row path.
+  - Every key of a lane is hashed and probed in one operation after all keys
+    are evaluated. A block that already raised probes nothing, because its
+    failing lanes may hold garbage keys.
+  - Groups are numbered in first-seen order. At the end their key cells are
+    sorted with `GroupSorter`, the row path's sort, before projection.
+  - Not admitted when that bound does not fit the workspace. Such a statement
+    takes the existing path. The multi-pass scheme below is deferred: those
+    statements return at least as many rows as the bound, so they meet the
+    result capacity first unless HAVING or LIMIT cuts them. Key vectors
   are hashed per block, and each lane inserts in its own table; the tables are
   merged after the scan.
 - **When the table does not fit.** The scan runs in P passes, each owning the
@@ -265,10 +298,21 @@ rule as section 5.
   value registers.
 - Plain column targets keep the slot projection: tag and value cells, written
   only for selected rows.
-- `ORDER BY expr [, ..] LIMIT k` keeps a k-row heap over the key registers with
-  slot order as the final tie-break (the row path's stable order). Targets are
-  evaluated only for the k survivors, in a second pass over their slots: late
-  materialization.
+- `ORDER BY expr [, ..] LIMIT k` (implemented) keeps a k-entry max-heap over the
+  key registers, with slot order as the final tie-break (the row path's stable
+  order). NULL placement follows each key's NULLS FIRST/LAST or the default.
+  - Every key of a row passing WHERE is evaluated as the row is read, as the
+    row path's top-K does, so a failing key fails the statement at the same
+    row.
+  - Once the heap is full, a block's lanes are first compared with the root's
+    first key in one vector compare. Only lanes that sort before it, or tie
+    it, are offered exactly.
+  - The kept rows' versions are returned in output order. The existing code
+    projects them (targets evaluated only for the survivors: late
+    materialization) and applies OFFSET.
+  - The integer top-K kernel keeps integer column keys with k <= 256. The
+    pipeline takes expression keys, DATE keys, and k past 256 (`LIMIT 257`,
+    `LIMIT 10 OFFSET 1000`), up to the statement's index capacity.
 - OFFSET adds to k (`k = offset + limit`, bounded by the result rows).
 
 ## 9. Proof

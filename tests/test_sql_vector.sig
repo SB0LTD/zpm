@@ -10,6 +10,10 @@
 //! their type while fitting i64, errors in CASE arms and AND/OR operands
 //! that are never reached, NULL in every operand position, FILTER with
 //! NULL, aggregates over no rows, and parameters against literals.
+//! Grouped statements compare every row in order: key expressions with
+//! NULLs and errors, empty and all-NULL groups, HAVING and ORDER BY. Top-K
+//! statements (ORDER BY expressions LIMIT k [OFFSET m]) compare every row:
+//! ties in slot order, NULL placement, errors in keys, k past 256.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -33,6 +37,9 @@ var workspace: [48 << 20]u8 align(64) = undefined;
 var storage: [48 << 20]u8 align(64) = undefined;
 var assertions: usize = 0;
 var vectorized: usize = 0;
+var grouped_vectorized: usize = 0;
+var hashed_vectorized: usize = 0;
+var top_vectorized: usize = 0;
 var statements: usize = 0;
 var current_seed: u64 = seed;
 var current_index: usize = 0;
@@ -51,37 +58,46 @@ fn exec(source: []const u8) !void {
     };
 }
 
-const max_cells = 16;
+/// Every cell of a result (256 rows at most).
+const max_cells = 2048;
 const Outcome = struct {
     failed: ?anyerror = null,
     rows: usize = 0,
     columns: usize = 0,
     cells: [max_cells]Db.Cell = undefined,
     vector: bool = false,
+    groups: usize = 0,
+    hashed: usize = 0,
+    top: bool = false,
 };
+var fast_outcome: Outcome = .{};
+var slow_outcome: Outcome = .{};
+var probe_outcome: Outcome = .{};
 
-fn run(source: []const u8, vector: bool) Outcome {
+fn run(source: []const u8, vector: bool, outcome: *Outcome) void {
     sql.vector_pipeline.enabled = vector;
     defer sql.vector_pipeline.enabled = true;
     db.workspace.query.stream_stats = .{};
-    var outcome: Outcome = .{};
+    outcome.* = .{ .cells = undefined };
     db.execute(source, &result) catch |err| {
         outcome.failed = err;
         outcome.vector = db.workspace.query.stream_stats.vector_plans != 0;
-        return outcome;
+        return;
     };
     outcome.vector = db.workspace.query.stream_stats.vector_plans != 0;
+    outcome.groups = db.workspace.query.stream_stats.vector_groups;
+    outcome.hashed = db.workspace.query.stream_stats.vector_hashed_groups;
+    outcome.top = db.workspace.query.stream_stats.vector_top_rows != 0;
     outcome.rows = result.row_count;
     outcome.columns = result.column_count;
     var at: usize = 0;
     for (result.rows[0..result.row_count]) |row| {
         for (row.cells[0..result.column_count]) |cell| {
-            if (at == max_cells) return outcome;
+            if (at == max_cells) return;
             outcome.cells[at] = cell;
             at += 1;
         }
     }
-    return outcome;
 }
 
 fn sameCell(a: *const Db.Cell, b: *const Db.Cell) bool {
@@ -91,8 +107,13 @@ fn sameCell(a: *const Db.Cell, b: *const Db.Cell) bool {
 /// Both paths, compared. Returns whether the vector path ran.
 fn differential(source: []const u8) !bool {
     statements += 1;
-    const fast = run(source, true);
-    const slow = run(source, false);
+    run(source, true, &fast_outcome);
+    run(source, false, &slow_outcome);
+    const fast = &fast_outcome;
+    const slow = &slow_outcome;
+    if (fast.vector and fast.groups != 0) grouped_vectorized += 1;
+    if (fast.vector and fast.hashed != 0) hashed_vectorized += 1;
+    if (fast.vector and fast.top) top_vectorized += 1;
     assertions += 1;
     if (slow.vector) return fail(source, "the row path reported a vector plan");
     if (fast.failed != null or slow.failed != null) {
@@ -288,6 +309,92 @@ fn randomStatement(r: *Random, t: *Text) void {
     }
 }
 
+/// Small-domain keys (dense ids), with NULLs, dates and expressions.
+fn key(r: *Random, t: *Text) void {
+    const keys = [_][]const u8{
+        "e", "a % 7", "f % 5", "f / 10", "e * 2 - 1", "CASE WHEN e > 0 THEN 1 WHEN e < 0 THEN -1 END",
+        "COALESCE(e, 9)", "b % 3", "c % 4", "NULLIF(e, 0)", "a / 1000", "(f + 50) / 10", "d",
+        "(-e)::smallint", "CASE e WHEN 1 THEN NULL ELSE e % 2 END", "f % e",
+        "e * 100000", "f * 1000003", "COALESCE(e, 7) * 2000000000", "(f / 25)::bigint * 1000000000000",
+    };
+    const pick = r.below(keys.len + 3);
+    if (pick < keys.len) return t.add(keys[pick]);
+    // A random expression folded into a small domain (it may raise).
+    t.add("(");
+    integer(r, t, 1 + r.below(2));
+    t.add(") % ");
+    t.add(if (pick == keys.len) "3" else "4");
+}
+
+fn groupedStatement(r: *Random, t: *Text) void {
+    var keys: [2]Text = .{ .{}, .{} };
+    const key_count = 1 + r.below(2);
+    for (keys[0..key_count]) |*k| key(r, k);
+    t.add("SELECT ");
+    for (keys[0..key_count], 0..) |*k, i| {
+        if (i != 0) t.add(", ");
+        t.add(k.slice());
+    }
+    t.add(", COUNT(*)");
+    const aggregates = r.below(4);
+    for (0..aggregates) |_| {
+        const kinds = [_][]const u8{ ", COUNT(", ", SUM(", ", MIN(", ", MAX(", ", AVG(" };
+        t.add(kinds[r.below(kinds.len)]);
+        integer(r, t, 1 + r.below(2));
+        t.add(")");
+        if (r.below(4) == 0) {
+            t.add(" FILTER (WHERE ");
+            boolean(r, t, 1);
+            t.add(")");
+        }
+    }
+    if (r.below(6) == 0) t.add(", MIN(d), MAX(d)");
+    t.add(" FROM v");
+    if (r.below(3) != 0) {
+        t.add(" WHERE ");
+        boolean(r, t, 1 + r.below(2));
+    }
+    t.add(" GROUP BY ");
+    for (keys[0..key_count], 0..) |*k, i| {
+        if (i != 0) t.add(", ");
+        t.add(k.slice());
+    }
+    switch (r.below(6)) {
+        0 => t.add(" HAVING COUNT(*) > 20"),
+        1 => t.add(" HAVING SUM(f) > 0 OR MIN(e) IS NULL"),
+        2 => t.add(" ORDER BY 2 DESC, 1 LIMIT 7"),
+        else => {},
+    }
+}
+
+fn topStatement(r: *Random, t: *Text) void {
+    var keys: [2]Text = .{ .{}, .{} };
+    const key_count = 1 + r.below(2);
+    for (keys[0..key_count]) |*k| {
+        switch (r.below(4)) {
+            0 => k.add(columns[r.below(columns.len)]),
+            1 => k.add("e * 1"),
+            else => integer(r, k, 1 + r.below(2)),
+        }
+    }
+    t.add("SELECT id, ");
+    t.add(keys[0].slice());
+    t.add(" FROM v");
+    if (r.below(3) == 0) {
+        t.add(" WHERE ");
+        boolean(r, t, 1 + r.below(2));
+    }
+    t.add(" ORDER BY ");
+    for (keys[0..key_count], 0..) |*k, i| {
+        if (i != 0) t.add(", ");
+        t.add(k.slice());
+        const directions = [_][]const u8{ "", " DESC", " ASC NULLS FIRST", " DESC NULLS LAST" };
+        t.add(directions[r.below(directions.len)]);
+    }
+    const limits = [_][]const u8{ " LIMIT 1", " LIMIT 7", " LIMIT 40", " LIMIT 256", " LIMIT 257 OFFSET 30", " LIMIT 400 OFFSET 200", " LIMIT 10 OFFSET 5" };
+    t.add(limits[r.below(limits.len)]);
+}
+
 // ---- explicit semantics ------------------------------------------------------
 
 const explicit = [_][]const u8{
@@ -339,6 +446,71 @@ const explicit = [_][]const u8{
     "SELECT COUNT(*) FROM v WHERE d BETWEEN DATE '2025-01-10' AND DATE '2025-02-20' AND f > 0",
 };
 
+/// GROUP BY: every row of the result, in order.
+const grouped = [_][]const u8{
+    "SELECT e, COUNT(*), SUM(f), MIN(b), MAX(c), AVG(a), COUNT(a) FROM v GROUP BY e",
+    "SELECT a % 7, e, COUNT(*), SUM(f * 2 + e) FROM v GROUP BY a % 7, e",
+    "SELECT e, a % 7, COUNT(*) FROM v GROUP BY e, a % 7",
+    // Groups empty after the filter, and groups whose FILTER is empty.
+    "SELECT e, COUNT(*) FROM v WHERE f > 1000 GROUP BY e",
+    "SELECT e, SUM(f) FILTER (WHERE f > 40), MIN(b) FILTER (WHERE b IS NULL), COUNT(*) FILTER (WHERE NULL) FROM v GROUP BY e",
+    // All-NULL groups and NULL keys.
+    "SELECT NULLIF(e, 0), a % 3, COUNT(*), SUM(c / 1000), MAX(a) FROM v GROUP BY NULLIF(e, 0), a % 3",
+    "SELECT CASE WHEN e > 0 THEN e END, MIN(b), MAX(b) FROM v WHERE e IS NULL OR e > 2 GROUP BY CASE WHEN e > 0 THEN e END",
+    // Errors in keys: reached, unreached, and a key error before an aggregate error.
+    "SELECT f / e, COUNT(*) FROM v GROUP BY f / e",
+    "SELECT CASE WHEN e = 0 THEN 0 ELSE f / e END, COUNT(*) FROM v GROUP BY CASE WHEN e = 0 THEN 0 ELSE f / e END",
+    "SELECT (f * 1000)::smallint % 5, SUM(f / e) FROM v GROUP BY (f * 1000)::smallint % 5",
+    "SELECT e, SUM(f / e) FROM v GROUP BY e",
+    "SELECT e, SUM(CASE WHEN e = 0 THEN 0 ELSE f / e END) FROM v GROUP BY e",
+    // DATE keys, HAVING, ORDER BY, LIMIT.
+    "SELECT d, COUNT(*), SUM(f) FROM v WHERE d < DATE '2025-01-10' GROUP BY d",
+    "SELECT d, e, MIN(f) FROM v WHERE d < DATE '2024-12-05' GROUP BY d, e",
+    "SELECT e, SUM(f) FROM v GROUP BY e HAVING SUM(f) > 0",
+    "SELECT e, SUM(f) AS s FROM v GROUP BY e ORDER BY s DESC LIMIT 3",
+    "SELECT e, COUNT(*) FROM v GROUP BY e HAVING MAX(a) > 900",
+    "SELECT (f + 50) / 10, COUNT(*), AVG(b) FROM v WHERE a > 0 GROUP BY (f + 50) / 10",
+    // Hashed ids: wide key domains, few groups, sorted like the row path.
+    "SELECT e * 100000, COUNT(*), SUM(f), MIN(b) FROM v GROUP BY e * 100000",
+    "SELECT f * 1000003, e, COUNT(*), MAX(c) FROM v WHERE f < -40 GROUP BY f * 1000003, e",
+    "SELECT b / 1000, COUNT(*), SUM(f) FROM v GROUP BY b / 1000 HAVING COUNT(*) > 4",
+    "SELECT c % 100000, COUNT(*) FROM v GROUP BY c % 100000 HAVING COUNT(*) > 1",
+    "SELECT NULLIF(e, 0) * 1000000, a % 3, COUNT(*), SUM(f) FILTER (WHERE f > 0) FROM v GROUP BY 1, 2",
+    "SELECT e * 100000, SUM(f / e) FROM v GROUP BY e * 100000",
+    "SELECT e * 100000, COUNT(*) FROM v WHERE f > 1000 GROUP BY e * 100000",
+};
+
+/// ORDER BY ... LIMIT: every row in order.
+const top = [_][]const u8{
+    "SELECT id, b * 2 FROM v ORDER BY b * 2 DESC LIMIT 10",
+    "SELECT id, e FROM v ORDER BY e + 0, id + 0 LIMIT 20",
+    // Ties keep slot order.
+    "SELECT id FROM v ORDER BY e * 1 LIMIT 30",
+    "SELECT id FROM v ORDER BY e * 1 DESC LIMIT 30 OFFSET 9",
+    // NULL placement.
+    "SELECT id, a FROM v ORDER BY a + 0 DESC NULLS LAST LIMIT 15",
+    "SELECT id, a FROM v ORDER BY a + 0 NULLS FIRST LIMIT 15",
+    "SELECT id, a FROM v ORDER BY a + 0 LIMIT 15",
+    "SELECT id, a FROM v ORDER BY a + 0 DESC LIMIT 15",
+    // Errors in keys, reached and not.
+    "SELECT id FROM v WHERE f > 0 ORDER BY f / e LIMIT 5",
+    "SELECT id FROM v WHERE e <> 0 ORDER BY f / e, id LIMIT 5",
+    // DATE keys and k past the integer kernel.
+    "SELECT id, d FROM v ORDER BY d DESC, id LIMIT 12",
+    "SELECT id, b FROM v ORDER BY b LIMIT 300 OFFSET 100",
+    "SELECT id FROM v ORDER BY c % 1000 DESC LIMIT 257 OFFSET 7",
+    "SELECT id, b FROM v WHERE b IS NULL ORDER BY b + 0 LIMIT 5",
+    "SELECT id FROM v WHERE f = 7 ORDER BY b * 3 LIMIT 6",
+};
+
+fn groupedParameters() !void {
+    try exec("PREPARE vg(int) AS SELECT f % $1, COUNT(*), SUM(b) FROM v GROUP BY f % $1");
+    const executes = [_][]const u8{ "EXECUTE vg(7)", "EXECUTE vg(-7)", "EXECUTE vg(0)", "EXECUTE vg(NULL)" };
+    for (executes) |source| _ = try differential(source);
+    _ = try differential("SELECT f % 7, COUNT(*), SUM(b) FROM v GROUP BY f % 7");
+    try exec("DEALLOCATE vg");
+}
+
 fn parameters() !void {
     try exec("PREPARE vq(int) AS SELECT SUM(b / $1), COUNT(*) FROM v WHERE f > $1");
     const executes = [_][]const u8{ "EXECUTE vq(3)", "EXECUTE vq(-3)", "EXECUTE vq(0)", "EXECUTE vq(NULL)" };
@@ -348,11 +520,59 @@ fn parameters() !void {
     try exec("DEALLOCATE vq");
 }
 
+/// Division by a constant uses a magic number: the same quotient as
+/// @divTrunc for every dividend, edges included.
+fn magicDivision() !void {
+    const V = sql.vector_pipeline;
+    const min = std.math.minInt(i64);
+    const max = std.math.maxInt(i64);
+    var r: Random = .{ .state = seed ^ 0xd1d1 };
+    var divisors: [2600]i64 = undefined;
+    var count: usize = 0;
+    var d: i64 = 2;
+    while (d <= 1000) : (d += 1) {
+        divisors[count] = d;
+        divisors[count + 1] = -d;
+        count += 2;
+    }
+    for (2..62) |bit| {
+        const power = @as(i64, 1) << @intCast(bit);
+        for ([_]i64{ power, power - 1, power + 1, -power, -power + 1, -power - 1 }) |candidate| {
+            divisors[count] = candidate;
+            count += 1;
+        }
+    }
+    while (count < divisors.len) : (count += 1) divisors[count] = @bitCast(r.next() >> @intCast(2 + r.below(60)));
+    for (divisors[0..count]) |divisor| {
+        if (!V.magicDivisor(divisor)) continue;
+        const magic = V.magicFor(divisor);
+        const edges = [_]i64{ 0, 1, -1, min, min + 1, max, max - 1, divisor, -divisor, divisor - 1, divisor + 1, -divisor - 1, -divisor + 1,
+            @divTrunc(max, divisor) *% divisor, @divTrunc(min, divisor) *% divisor, @divTrunc(min, divisor) *% divisor -% 1, @divTrunc(max, divisor) *% divisor +% 1 };
+        for (edges) |n| {
+            assertions += 1;
+            if (V.divideMagic(n, divisor, magic) != @divTrunc(n, divisor)) {
+                std.debug.print("vector contract: magic division {d} / {d}\n", .{ n, divisor });
+                return error.VectorContract;
+            }
+        }
+        for (0..64) |_| {
+            const n: i64 = @bitCast(r.next() >> @intCast(r.below(63)));
+            const signed = if (r.below(2) == 0) n else 0 -% n;
+            assertions += 1;
+            if (V.divideMagic(signed, divisor, magic) != @divTrunc(signed, divisor)) {
+                std.debug.print("vector contract: magic division {d} / {d}\n", .{ signed, divisor });
+                return error.VectorContract;
+            }
+        }
+    }
+}
+
 /// Random statements per run (CI); local runs raise it.
 const random_count: usize = 3000;
 
 pub fn main(init: std.process.Init) !void {
     _ = init;
+    try magicDivision();
     var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = 64, .versions = 128 });
     budgets[0] = .{ .rows = rows + 64, .versions = rows + 4096 };
     const refs = try Db.queryReferenceCount(work_rows);
@@ -382,6 +602,24 @@ pub fn main(init: std.process.Init) !void {
         return error.VectorContract;
     }
     try parameters();
+    const before_grouped = vectorized;
+    for (grouped) |source| {
+        // Plain column keys and arguments keep the grouped kernels in front.
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+    }
+    if ((vectorized - before_grouped) * 2 < grouped.len) {
+        std.debug.print("vector contract: only {d} of {d} grouped cases vectorized\n", .{ vectorized - before_grouped, grouped.len });
+        return error.VectorContract;
+    }
+    try groupedParameters();
+    const before_top = vectorized;
+    for (top) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+    }
+    if ((vectorized - before_top) * 2 < top.len) {
+        std.debug.print("vector contract: only {d} of {d} top-K cases vectorized\n", .{ vectorized - before_top, top.len });
+        return error.VectorContract;
+    }
     // Sparse selections run in gathered batches: the same answers and the
     // same first error (division by zero at the lowest slot).
     const sparse = [_][]const u8{
@@ -391,9 +629,9 @@ pub fn main(init: std.process.Init) !void {
     };
     for (sparse) |source| {
         _ = try differential(source);
-        _ = run(source, true);
+        run(source, true, &probe_outcome);
         assertions += 1;
-        if (db.workspace.query.stream_stats.vector_gathered == 0 and run(source, true).failed == null) return fail(source, "expected gathered batches");
+        if (db.workspace.query.stream_stats.vector_gathered == 0 and probe_outcome.failed == null) return fail(source, "expected gathered batches");
     }
 
     var r: Random = .{ .state = seed };
@@ -403,20 +641,30 @@ pub fn main(init: std.process.Init) !void {
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        randomStatement(&r, &text);
+        switch (index % 4) {
+            2 => groupedStatement(&r, &text),
+            3 => topStatement(&r, &text),
+            else => randomStatement(&r, &text),
+        }
         if (text.overflow) continue;
         _ = try differential(text.slice());
     }
     // Deletes punch holes in the projection; the pipeline must agree there too.
     try exec("DELETE FROM v WHERE id % 17 = 4");
     for (explicit) |source| _ = try differential(source);
+    for (grouped) |source| _ = try differential(source);
+    for (top) |source| _ = try differential(source);
     r = .{ .state = seed ^ 0xa5a5 };
     for (0..random_count / 4) |index| {
         current_index = index;
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        randomStatement(&r, &text);
+        switch (index % 4) {
+            2 => groupedStatement(&r, &text),
+            3 => topStatement(&r, &text),
+            else => randomStatement(&r, &text),
+        }
         if (text.overflow) continue;
         _ = try differential(text.slice());
     }
@@ -424,5 +672,9 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("vector contract: only {d} of {d} statements vectorized\n", .{ vectorized, statements });
         return error.VectorContract;
     }
-    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, assertions, seed });
+    if (grouped_vectorized * 12 < statements or hashed_vectorized * 80 < statements or top_vectorized * 20 < statements) {
+        std.debug.print("vector contract: only {d} grouped ({d} hashed) and {d} top-K statements vectorized of {d}\n", .{ grouped_vectorized, hashed_vectorized, top_vectorized, statements });
+        return error.VectorContract;
+    }
+    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"grouped_vectorized\":{d},\"hashed_vectorized\":{d},\"top_vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, grouped_vectorized, hashed_vectorized, top_vectorized, assertions, seed });
 }
