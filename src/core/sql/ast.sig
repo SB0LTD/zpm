@@ -799,6 +799,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// bodies, set-operation branches).
             queries: [config.subqueries]Select = undefined,
             query_len: usize = 0,
+            /// Which block counter refused the statement with 54001, for
+            /// the message that names the limit (planner lane).
+            block_limit: enum(u8) { none, queries, ctes } = .none,
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
@@ -829,6 +832,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
+                self.block_limit = .none;
                 self.complex = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
@@ -854,7 +858,10 @@ pub fn Ast(comptime config: types.Config) type {
             /// A new default query block, initialized in place (blocks are
             /// large; they are never copied while parsing).
             pub fn newQuery(self: *Pool) Error!u16 {
-                if (self.query_len == config.subqueries) return error.StatementTooComplex;
+                if (self.query_len == config.subqueries) {
+                    self.block_limit = .queries;
+                    return error.StatementTooComplex;
+                }
                 // `.{}` copied the block's whole default image (tens of KiB
                 // with the production relations, columns and CTEs) per
                 // block; its arrays default to undefined and are written

@@ -3910,7 +3910,10 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.complex = true;
                 recursive = try self.takeWord("RECURSIVE");
                 while (true) {
-                    if (cte_count == config.ctes) return error.StatementTooComplex;
+                    if (cte_count == config.ctes) {
+                        self.pool.block_limit = .ctes;
+                        return error.StatementTooComplex;
+                    }
                     var cte: Ast.Cte = .{ .name = try self.identifier() };
                     if (try self.takeSymbol(.lparen)) {
                         while (true) {

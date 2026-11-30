@@ -4168,6 +4168,7 @@ pub fn Database(comptime config: Config) type {
             } else P.parseTopInto(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
                 if (err == error.Syntax) self.syntaxFailure(source);
+                if (err == error.StatementTooComplex) self.blocksFailure();
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -28449,6 +28450,16 @@ pub fn Database(comptime config: Config) type {
 
         /// scan.l / gram.y's message for the syntax error the parser
         /// recorded in the statement's node pool.
+        /// 54001 from the parser's block counters names the limit and
+        /// what counts against it (planner lane, docs/SQL_CAPACITY.md).
+        fn blocksFailure(self: *Self) void {
+            _ = switch (self.workspace.nodes.block_limit) {
+                .queries => self.raiseWith(error.StatementTooComplex).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{config.subqueries}),
+                .ctes => self.raiseWith(error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
+                .none => return,
+            };
+        }
+
         fn syntaxFailure(self: *Self, source: []const u8) void {
             const pool = &self.workspace.nodes;
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;

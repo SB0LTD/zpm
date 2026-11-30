@@ -1302,6 +1302,15 @@ pub fn Binder(comptime config: types.Config) type {
         // ---- client messages (B11 wave 6, messages.sig) ------------------
 
         /// Describe the error about to be returned (messages lane).
+        /// A new query block of the statement. Every block takes one of
+        /// `Config.subqueries` plans: the statement itself and each WITH
+        /// query, derived table, set-operation branch and subquery. (An
+        /// uncorrelated scalar or EXISTS subquery identical to an earlier
+        /// one gives its plan back: typeSubquery.)
+        fn newPlan(context: *const Context) Error!u16 {
+            return plansOf(context).add() catch |err| return fail(context, err).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{config.subqueries}).raise();
+        }
+
         fn fail(context: *const Context, err: Error) messages.Builder {
             const report = context.report orelse return .{ .report = null, .err = err };
             return report.begin(err);
@@ -11559,7 +11568,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindTransition(context: *const Context, code: u64) Error!u16 {
             const table = context.variables.?.transition_table orelse return error.TableNotFound;
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             const p = &plans.items[id];
             if (table.column_count > p.names.len) return error.ColumnCapacity;
             p.series = .transition;
@@ -11699,7 +11708,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// output columns or positions.
         fn bindValuesBlock(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env };
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
@@ -11819,7 +11828,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// iterated to a fixpoint by the executor.
         fn bindCte(context: *const Context, q: *const Ast.Select, cte: *const Ast.Cte, parent: ?*const Scope, local: *CteEnv) Error!void {
             const plans = plansOf(context);
-            if (plans.cte_len == config.ctes) return error.StatementTooComplex;
+            if (plans.cte_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}).raise();
             const name = toName(context, cte.name);
             for (local.ids[0..local.count]) |other| if (types.same(plans.ctes[other].name.slice(), name.slice())) return error.Syntax;
             const id: u8 = @intCast(plans.cte_len);
@@ -11835,7 +11844,7 @@ pub fn Binder(comptime config: types.Config) type {
             const body = &context.pool.queries[cte.query];
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
                 if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
-                const plan_id = try plans.add();
+                const plan_id = try newPlan(context);
                 // The non-recursive term sees the query only to reject a
                 // reference to it (42P19).
                 var self_env = local.*;
@@ -11933,7 +11942,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// RETURNING is 0A000.
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8) Error!void {
             const plans = plansOf(context);
-            if (plans.dml_len == config.ctes) return error.StatementTooComplex;
+            if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
             const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
             var nested = context.*;
             nested.nested_dml = true;
@@ -11952,7 +11961,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .update => |*update| &update.returning,
                 .delete => |*delete| &delete.returning,
             };
-            const plan_id = try plans.add();
+            const plan_id = try newPlan(context);
             const p = &plans.items[plan_id];
             p.dml = @intCast(k);
             for (0..returning.count) |column| {
@@ -12316,7 +12325,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindSetOp(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             const left = try bindPlan(context, q.left, parent, env, true);
             const right = try bindPlan(context, q.right, parent, env, true);
             const l = &plans.items[left];
@@ -13092,7 +13101,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// 42601. Exec.jsonTableRows produces the rows (json_eval.sig).
         fn bindJsonTable(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
             try typeExpr(context, &inner, table.a);
@@ -13207,7 +13216,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// Exec.xmlTableRows produces the rows (xml_eval.sig).
         fn bindXmlTable(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
             try typeExpr(context, &inner, table.c);
@@ -13499,7 +13508,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(item.function).func == .json_table) return bindJsonTable(context, scope, item, env);
             if (context.node(item.function).func == .xmltable) return bindXmlTable(context, scope, item, env);
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const call = context.node(item.function);
             if (call.window != none) return error.WindowingError;
@@ -13801,7 +13810,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// `SELECT *` over one relation as a plan of its own.
         fn wrapRelation(context: *const Context, rel: *const Relation, source: Source) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .plan = id };
             scope.rels[0] = rel.*;
             scope.rel_count = 1;
@@ -14266,7 +14275,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (q.having != none) return lockingRefused(context, q.lock.strength, "is not allowed with HAVING clause");
             }
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
             for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or item.function != none) {
                 plans.items[id].general_join = true;
@@ -14933,7 +14942,7 @@ pub fn Binder(comptime config: types.Config) type {
             for(p.targets[0..p.width]) |target| active=active or containsWindow(context,target);
             if(!active) return;
             for(p.targets[0..p.width]) |target| {if(generatedConstant(context,target)) _=try generatedValue(context,target);}
-            const child=try plans.add();const input=&plans.items[child];input.*=p.*;
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;
             input.planned_checked=true;input.planned_error=null;input.planned_targets=@splat(null);input.constant_known=@splat(false);
             input.count=0;input.width=0;input.window_count=0;input.order_count=0;input.distinct=.none;
             input.limit=0xffffffffffffffff;input.offset=0;

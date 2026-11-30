@@ -158,6 +158,42 @@ enclosing columns and a bounded share of the workspace per key memo, four
 statement constants, four blocks in class mode) fall back to the written
 form and never fail a statement.
 
+## Query blocks and WITH queries per statement
+
+A bound statement holds its query blocks in a fixed array of
+`Config.subqueries` plans (16 by default) and its WITH queries in one of
+`Config.ctes` (4 by default); a server sets both when it is built
+(RAMSQL reports them as `subqueries` and `ctes`). One block each is taken
+by the statement itself and by every WITH query, derived table,
+set-operation branch and subquery, whatever it does: a scalar subquery
+that only reads a WITH query is a block of its own, so sixteen WITH
+queries each read through a scalar subquery are 33 blocks. Going past
+either limit is 54001 (StatementTooComplex) with a message naming the
+limit, before anything runs:
+
+    the statement has more than N query blocks (the subqueries limit):
+    the statement, each WITH query, derived table, set-operation branch
+    and subquery is one
+
+    the statement has more than N WITH queries (the ctes limit)
+
+Two counters use the option. The parser gives every written query block
+one of its `Config.subqueries` blocks (they hold the parsed clauses, tens
+of KiB each with a server's relations and columns, so there are no more
+of them than plans). The binder gives every bound block a plan, and takes
+one back when an uncorrelated scalar or EXISTS subquery over base tables
+is identical to one bound earlier in the statement: both read one plan.
+The sharing therefore saves the work of the copies, not their count: a
+subquery written N times is two plans but N written blocks, and N + 1
+must not exceed the option. (Giving the parser's block back as well would
+mean binding one parsed block for two places in the statement, and
+binding writes each name's resolution into the parsed nodes, which
+differs between places for anything correlated.) A decorrelated block is
+the one block its subquery already was; its written form and its class
+of rows live in the query workspace, not in a plan.
+`tests/test_sql_equivalent_forms.sig` ("query blocks") pins the counts,
+the sharing and both messages.
+
 ## Session state size
 
 Every engine session (`Session.State`: one per RAMSQL connection, plus the
