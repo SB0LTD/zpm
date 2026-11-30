@@ -10,6 +10,17 @@
 //! detached. The error, the message, DETAIL, HINT, every other field, the
 //! position and the SQLSTATE override must be the same bytes. A read that
 //! succeeds leaves no description behind.
+//!
+//! A read context serves one statement after another, of any connection
+//! its worker is given, and not every statement starts with a prepare: a
+//! retained key plan is installed, run or viewed without one, a bound plan
+//! can be run or described again, and a protocol frame may run no statement
+//! on the context at all. `contextStarts` and `storeStarts` go through
+//! every such entry after a statement that failed with a description: the
+//! entry leaves no description when it succeeds, only its own when it
+//! fails, and no refusal on record in the workspace; and a store
+//! connection never hands the protocol an earlier statement's text, from
+//! the context's report or from the database's.
 const std = @import("std");
 const sql = @import("sql");
 const stores = @import("db_store");
@@ -149,6 +160,10 @@ fn setup() !void {
     try run("CREATE TABLE u (id int PRIMARY KEY, a int, label text)");
     try run("INSERT INTO u VALUES (1, 4, 'one'), (2, 5, 'two')");
     try run("CREATE DOMAIN posint AS int CHECK (VALUE > 5)");
+    try run("CREATE TABLE k (id smallint PRIMARY KEY, v int)");
+    try run("INSERT INTO k VALUES (1, 10), (2, 20)");
+    try run("CREATE TABLE w (id int PRIMARY KEY)");
+    try run("INSERT INTO w SELECT i FROM generate_series(1, 64) i");
 }
 
 fn bindTime() !void {
@@ -254,6 +269,227 @@ fn nothingLeft() !void {
     try check(through_database.text(.message).len == config.message_bytes and through_context.text(.message).len == config.message_bytes);
 }
 
+/// A key lookup the context retains a plan for, by a smallint key: a key
+/// outside the column's range fails the lookup with the error
+/// `out_of_range` fails with, which the evaluator describes ("smallint out
+/// of range") and the lookup does not.
+const key_lookup = "SELECT v FROM k WHERE id = $1";
+const out_of_range = "SELECT (a + 40000)::int2 FROM t";
+/// 4,096 rows to order in a workspace of 256.
+const too_wide = "SELECT x.id FROM w x, w y ORDER BY 1";
+const counted = "SELECT count(*) FROM w WHERE id > 0";
+var view_output: [256]u8 = undefined;
+
+/// The statement before: it failed on the context with a description.
+fn leaveDescribed() !void {
+    if (context.execute(db, out_of_range, snapshot.now(), &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.NumericValueOutOfRange and context.messages.active and context.errorReport(err) != null);
+    }
+}
+
+/// The statement before: refused for the workspace, described, with the
+/// refusal on record there.
+fn leaveRefusal() !void {
+    if (context.execute(db, too_wide, snapshot.now(), &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        const work = &context.workspace.query;
+        try check(err == error.WorkspaceCapacity and context.errorReport(err) != null and (work.limit != .none or work.holding != .none));
+    }
+}
+
+/// Nothing of an earlier statement is left on the context: no description
+/// of any error and no refusal on record.
+fn nothingOfBefore() bool {
+    const work = &context.workspace.query;
+    return !context.messages.active and work.limit == .none and work.holding == .none;
+}
+
+/// What the scheduler leaves on a worker's context when a request ends: no
+/// plan and no source (they belong to the request). The report stays until
+/// the next statement or frame starts.
+fn endRequest() void {
+    context.prepared = null;
+    context.preparation_error = null;
+    context.database = null;
+    context.source = &.{};
+}
+
+/// The bound plan runs into a work limit of `units`: described with that
+/// number, whatever an earlier run of the plan was told.
+fn workLimited(units: u64) !void {
+    var limited: DB.ExecutionControl = .{};
+    limited.reset(units);
+    context.session.control = &limited;
+    defer context.session.control = null;
+    if (context.run(&read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.QueryWorkLimit);
+        const report = context.errorReport(err) orelse return error.ReadMessagesContractFailed;
+        var wanted: [48]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&wanted, "the query work limit of {d} units", .{units});
+        if (std.mem.indexOf(u8, report.text(.message), needle) == null) std.debug.print("work limit {d}: {s}\n", .{ units, report.text(.message) });
+        try check(std.mem.indexOf(u8, report.text(.message), needle) != null);
+    }
+}
+
+/// Every entry of a read context through which a statement starts.
+fn contextStarts() !void {
+    const inside: DB.Cell = .{ .integer = 2 };
+    const beyond: DB.Cell = .{ .integer = 40000 };
+    var scratch: DB.Cell = undefined;
+
+    // prepare and run, and a Describe that binds (prepareMode).
+    try leaveRefusal();
+    try context.execute(db, counted, snapshot.now(), &read);
+    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    try leaveRefusal();
+    try context.describe(db, counted, snapshot.now(), &read);
+    try check(read.column_count == 1 and nothingOfBefore());
+
+    // A bound plan run again without another prepare: each run is told
+    // its own limit, and one that succeeds leaves nothing.
+    try context.prepare(db, counted, snapshot.now());
+    try workLimited(1);
+    try workLimited(2);
+    try context.run(&read);
+    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+    // A Describe served from the bound plan after a run of it failed.
+    try workLimited(1);
+    try context.describeResult(&read);
+    try check(read.column_count == 1 and nothingOfBefore());
+    // The same text again at the same snapshot: the retained plan is
+    // installed without parsing or binding (prepareMode, reuseRetained).
+    try workLimited(1);
+    const reuses = context.plan_reuses;
+    try context.prepare(db, counted, snapshot.now());
+    try check(context.plan_reuses == reuses + 1 and nothingOfBefore());
+    try context.run(&read);
+    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+
+    // A key lookup: bound once (preparePrimaryKey through prepareMode) ...
+    try leaveRefusal();
+    try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
+    try check(nothingOfBefore());
+    // ... and afterwards installed from the retained plans, with no
+    // prepare at all, then run.
+    try leaveRefusal();
+    const hits = context.primary_key_cache_hits;
+    try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
+    try check(context.primary_key_cache_hits == hits + 1 and nothingOfBefore());
+    try check(try context.runPrimaryKey(db, snapshot.now(), &inside, &read));
+    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and nothingOfBefore());
+    // A key outside the column's range fails with the error the statement
+    // before was described for: this failure has no description.
+    try leaveDescribed();
+    try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
+    try check(nothingOfBefore());
+    if (context.runPrimaryKey(db, snapshot.now(), &beyond, &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.NumericValueOutOfRange and context.errorReport(err) == null and nothingOfBefore());
+    }
+    endRequest();
+
+    // The retained plan run without installing it (the fused exchange's
+    // result path).
+    try leaveDescribed();
+    endRequest();
+    if (context.runCachedPrimaryKey(db, key_lookup, snapshot.now(), .smallint, &beyond, &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.NumericValueOutOfRange and context.errorReport(err) == null and nothingOfBefore());
+    }
+    try leaveRefusal();
+    endRequest();
+    try check(try context.runCachedPrimaryKey(db, key_lookup, snapshot.now(), .smallint, &inside, &read));
+    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and nothingOfBefore());
+
+    // The retained plan viewed in place (the fused exchange's direct path).
+    try leaveDescribed();
+    endRequest();
+    if (context.cachedPrimaryKeyView(db, key_lookup, snapshot.now(), .smallint, &beyond, &view_output)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.NumericValueOutOfRange and context.errorReport(err) == null and nothingOfBefore());
+    }
+    try leaveRefusal();
+    endRequest();
+    const view = (try context.cachedPrimaryKeyView(db, key_lookup, snapshot.now(), .smallint, &inside, &view_output)) orelse return error.ReadMessagesContractFailed;
+    try check(view.version != null and view.cell(0, &scratch).integer == 20 and nothingOfBefore());
+}
+
+/// The same through a store connection, as the protocol drives it: what
+/// `errorReport` hands out for the connection's statement.
+fn storeStarts() !void {
+    var connection: Store.Connection = .{ .store = &store, .id = 7, .read_context = &context };
+    defer connection.read_context = null;
+    const stale = error.NumericValueOutOfRange;
+
+    // A frame that runs no statement on the context (Parse, Bind, Close,
+    // Sync): the worker's context still holds what it described for the
+    // statement before, perhaps another connection's. The frame's own
+    // error, of the same kind, is not worded with it.
+    try leaveDescribed();
+    endRequest();
+    connection.clearMessages();
+    try check(connection.errorReport(stale) == null and !context.messages.active);
+    // The statement the caller bound for the frame keeps its description
+    // through the frame's start.
+    context.prepare(db, "SELECT nope FROM t", snapshot.now()) catch {};
+    connection.clearMessages();
+    if (connection.execute("SELECT nope FROM t", &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        const report = connection.errorReport(err) orelse return error.ReadMessagesContractFailed;
+        try check(err == error.ColumnNotFound and std.mem.indexOf(u8, report.text(.message), "column \"nope\" does not exist") != null);
+    }
+    endRequest();
+
+    // The fused key read starts with no frame, so nothing cleared the
+    // database's report for it, and a read never writes that report: here
+    // it describes a statement the database ran before, and the context
+    // one the worker ran before, both with the error the key read fails
+    // with. Neither text is the key read's.
+    if (db.execute(out_of_range, &r)) |_| return error.ReadMessagesContractFailed else |err| try check(err == stale and db.errorReport(err) != null);
+    try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
+    try leaveDescribed();
+    endRequest();
+    connection.running_statement = true;
+    if (connection.executeCachedDetachedPrimaryKey(key_lookup, 21, 40000, &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == stale and connection.errorReport(err) == null);
+    }
+    try leaveDescribed();
+    endRequest();
+    if (connection.viewCachedDetachedPrimaryKey(key_lookup, 21, 40000, &view_output)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == stale and connection.errorReport(err) == null);
+    }
+    // The database's report is shared by every worker: the read left it.
+    try check(db.errorReport(stale) != null);
+    try leaveDescribed();
+    endRequest();
+    try check(try connection.executeCachedDetachedPrimaryKey(key_lookup, 21, 2, &read));
+    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and connection.errorReport(stale) == null);
+    try leaveDescribed();
+    endRequest();
+    const view = (try connection.viewCachedDetachedPrimaryKey(key_lookup, 21, 2, &view_output)) orelse return error.ReadMessagesContractFailed;
+    try check(view.version != null and connection.errorReport(stale) == null);
+
+    // The key lookup inside a frame (Execute of a portal whose plan the
+    // caller installed): the frame's start cleared the database's report.
+    try leaveDescribed();
+    endRequest();
+    try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
+    connection.clearMessages();
+    try check(!connection.fused_read and db.errorReport(stale) == null);
+    if (connection.executeDetachedPrimaryKey(key_lookup, 21, 40000, "SELECT v FROM k WHERE id = 40000", &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == stale and connection.errorReport(err) == null);
+    }
+    try check(try connection.executeDetachedPrimaryKey(key_lookup, 21, 2, "SELECT v FROM k WHERE id = 2", &read));
+    try check(read.row_count == 1 and read.rows[0].cells[0].integer == 20 and connection.errorReport(stale) == null);
+    endRequest();
+    connection.running_statement = false;
+
+    // A Describe of the statement the caller bound for the frame is served
+    // from that plan.
+    try leaveRefusal();
+    endRequest();
+    try context.prepare(db, counted, snapshot.now());
+    connection.clearMessages();
+    try connection.describe(counted, &read);
+    try check(read.column_count == 1 and connection.errorReport(error.WorkspaceCapacity) == null and nothingOfBefore());
+    endRequest();
+}
+
 pub fn main(init: std.process.Init) !void {
     verbose = @import("builtin").os.tag != .windows and init.minimal.args.vector.len > 1;
     try setup();
@@ -261,5 +497,7 @@ pub fn main(init: std.process.Init) !void {
     try runTime();
     try notOnARead();
     try nothingLeft();
+    try contextStarts();
+    try storeStarts();
     std.debug.print("{{\"suite\":\"sql-read-messages\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});
 }

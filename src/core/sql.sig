@@ -1773,6 +1773,35 @@ pub fn Database(comptime config: Config) type {
                 self.session.report = &self.messages;
             }
 
+            /// A statement starts on this context: nothing an earlier one
+            /// recorded describes it. The report is forgotten and is the
+            /// session's again (a caller that refills `session` for each
+            /// request drops it from there), and the workspace holds no
+            /// refusal on record (describeLimit words the last one). Every
+            /// entry through which a statement can start comes here, not
+            /// only prepareMode: the retained key plans run without a
+            /// prepare (preparePrimaryKey on a cache hit, probePrimaryKey,
+            /// cachedPrimaryKeyView), and a bound plan can be run or
+            /// described again without one (runWithCache, describeResult).
+            fn statementStarts(self: *Context) void {
+                self.messages.active = false;
+                self.messageStorage();
+                self.workspace.query.limit = .none;
+                self.workspace.query.holding = .none;
+            }
+
+            /// A protocol frame starts on a connection this context serves
+            /// (db_store's Connection.clearMessages). When the caller has
+            /// bound the frame's statement here already, the report is that
+            /// statement's and stays. Otherwise the frame may touch no
+            /// entry of this context at all (Parse, Bind, Close, Sync), and
+            /// what the report holds describes an earlier statement, which
+            /// may have been another connection's: the frame's own error
+            /// must not be worded with it.
+            pub fn frameStarts(self: *Context) void {
+                if (self.prepared == null and self.preparation_error == null) self.messages.active = false;
+            }
+
             /// The description of `err` when this context's statement
             /// recorded one.
             pub fn errorReport(self: *const Context, err: anyerror) ?*const messages.Report {
@@ -1921,10 +1950,7 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
-                self.messages.active = false;
-                self.messageStorage();
-                self.workspace.query.limit = .none;
-                self.workspace.query.holding = .none;
+                self.statementStarts();
                 if (!describe_only and params == null) {
                     if (try self.reuseRetained(db, source, snapshot)) return;
                 }
@@ -2084,6 +2110,8 @@ pub fn Database(comptime config: Config) type {
             /// Replacing database contents ends the binding, even at equal CSN.
             pub fn preparePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) Error!bool {
                 self.last_result_reused = false;
+                // A retained plan is installed below without prepareMode.
+                self.statementStarts();
                 self.prepared = null;
                 self.preparation_error = null;
                 if (comptime config.statement_parameters == 0) return false;
@@ -2312,7 +2340,7 @@ pub fn Database(comptime config: Config) type {
 
             pub fn cachedPrimaryKeyView(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
                 const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
-                self.messages.active = false;
+                self.statementStarts();
                 if (plan.select.has_nominal_types) return null;
                 const span = try StorageSpan.of(output);
                 if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(self))) return error.InvalidParameterValue;
@@ -2332,7 +2360,7 @@ pub fn Database(comptime config: Config) type {
             fn probePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, plan: *const PrimaryKeyPlan, key: *const Cell, result: *Result) Error!void {
                 // A retained plan runs without prepare: nothing an earlier
                 // statement recorded describes this one.
-                self.messages.active = false;
+                self.statementStarts();
                 try self.validate(db, source, result);
                 if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
@@ -2357,8 +2385,12 @@ pub fn Database(comptime config: Config) type {
 
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
-                // The caller may have refilled the session since prepare.
-                self.messageStorage();
+                // A bound plan can be run again without another prepare:
+                // what its earlier run recorded does not describe this one.
+                // A statement that failed in prepare keeps what prepare
+                // described, and this run returns that error. Either way the
+                // caller may have refilled the session since prepare.
+                if (self.preparation_error == null) self.statementStarts() else self.messageStorage();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
@@ -2530,6 +2562,9 @@ pub fn Database(comptime config: Config) type {
             /// Describe an already bound read without running expressions,
             /// acquiring row locks or touching the database's shared workspace.
             pub fn describeResult(self:*Context,result:*Result) Error!void {
+                // As runWithCache: a Describe served from a plan bound
+                // earlier starts with nothing an earlier run described.
+                if (self.preparation_error == null) self.statementStarts();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;

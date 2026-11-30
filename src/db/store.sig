@@ -1188,6 +1188,16 @@ pub fn Store(comptime Raw: type) type {
             /// call, including result formatting. Never set for transaction,
             /// prepared-portal, COPY or session-control execution.
             read_context: if(@hasDecl(Raw,"ReadContext")) ?*Raw.ReadContext else ?*void = null,
+            /// The statement this connection started last is a fused key
+            /// read (executeCachedDetachedPrimaryKey,
+            /// viewCachedDetachedPrimaryKey): it began with no protocol
+            /// frame, so nothing cleared the database's report for it, and
+            /// as a detached read it never writes that report. Whatever the
+            /// database's report holds then describes an earlier statement,
+            /// possibly another connection's, and errorReport does not hand
+            /// it out. The read path keeps its own flag instead of clearing
+            /// the report, which every worker shares.
+            fused_read: bool = false,
             /// Effective settings, the session value SET (non-LOCAL) writes,
             /// the values at transaction start and the startup values.
             settings: Settings = .{},
@@ -2099,9 +2109,16 @@ pub fn Store(comptime Raw: type) type {
                 return err;
             }
 
-            /// Forget the engine's error description (a protocol frame starts).
+            /// Forget the engine's error description (a protocol frame or a
+            /// statement starts). The read context this connection holds
+            /// forgets its own unless the caller bound this frame's
+            /// statement in it already (ReadContext.frameStarts): a frame
+            /// that runs no statement there must not be answered with what
+            /// the worker's context described for an earlier one.
             pub fn clearMessages(self: *Connection) void {
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
+                self.fused_read = false;
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "frameStarts")) if (self.read_context) |context| context.frameStarts();
             }
             pub fn errorReport(self: *Connection, err: anyerror) ?*const ErrorReport {
                 if (comptime ErrorReport == void) return null;
@@ -2110,6 +2127,9 @@ pub fn Store(comptime Raw: type) type {
                 // refusals are described there.
                 if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| {
                     if (context.errorReport(err)) |report| return report;
+                    // A fused key read: the database's report is an earlier
+                    // statement's (fused_read).
+                    if (self.fused_read) return null;
                 };
                 return self.store.database.errorReport(err);
             }
@@ -3148,6 +3168,7 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
+                self.fused_read = true;
                 if (!try context.runCachedPrimaryKey(raw, source, snapshot, data_type, &argument, result)) return false;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return true;
@@ -3160,6 +3181,7 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
+                self.fused_read = true;
                 const view = try context.cachedPrimaryKeyView(raw, source, snapshot, data_type, &argument, output) orelse return null;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return view;
@@ -3215,7 +3237,7 @@ pub fn Store(comptime Raw: type) type {
 
             fn executeMode(self: *Connection, source: []const u8, result: *Result, extended: bool) !void {
                 self.notices.clear();
-                if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
+                self.clearMessages();
                 if (self.id == 0) return error.InvalidConnection;
                 if (self.read_context == null) {
                     try self.settleOwnStaged();
