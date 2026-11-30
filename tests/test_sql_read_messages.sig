@@ -490,6 +490,58 @@ fn storeStarts() !void {
     endRequest();
 }
 
+/// A cancel request is consumed by the poll that sees it.
+var cancel_pending = false;
+fn cancelOnce(_: ?*anyopaque) DB.SqlError!void {
+    if (cancel_pending) {
+        cancel_pending = false;
+        return error.QueryCanceled;
+    }
+}
+
+/// A cancel pending when a statement starts ends that statement, whichever
+/// way it is prepared: bound now, or installed from the plan the context
+/// retained. The poll consumes the request, so a second prepare of the same
+/// request would find none and run the statement; the preparation error
+/// makes the run return the cancel instead.
+fn canceledAtPrepare() !void {
+    var connection: Store.Connection = .{ .store = &store, .id = 7, .read_context = &context };
+    defer connection.read_context = null;
+    var control: DB.ExecutionControl = .{ .poll = cancelOnce };
+    defer context.session.control = null;
+    const fresh = "SELECT count(*) FROM w WHERE id > 1";
+    for ([_][]const u8{ counted, fresh }, 0..) |source, round| {
+        if (round == 0) {
+            // Bound, run and retained by an earlier request.
+            try context.execute(db, source, snapshot.now(), &read);
+            try check(read.rows[0].cells[0].integer == 64);
+        }
+        endRequest();
+        const reuses = context.plan_reuses;
+        control.reset(0);
+        context.session.control = &control;
+        cancel_pending = true;
+        // As the detached scheduler does: prepare, then the protocol's
+        // execute on the connection that holds the context.
+        const prepared = context.prepare(db, source, snapshot.now());
+        read.row_count = 99;
+        if (connection.execute(source, &read)) |_| {
+            std.debug.print("ran after a consumed cancel: {s}\n", .{source});
+            try check(false);
+        } else |err| try check(err == error.QueryCanceled);
+        try check(!cancel_pending and read.row_count == 99 and context.plan_reuses == reuses);
+        if (round == 0) {
+            // The retained path: the prepare itself met the cancel.
+            if (prepared) |_| try check(false) else |err| try check(err == error.QueryCanceled);
+        }
+        context.session.control = null;
+        endRequest();
+        // The next request runs it.
+        try context.execute(db, source, snapshot.now(), &read);
+        try check(read.rows[0].cells[0].integer == (if (round == 0) @as(i64, 64) else 63));
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     verbose = @import("builtin").os.tag != .windows and init.minimal.args.vector.len > 1;
     try setup();
@@ -499,5 +551,6 @@ pub fn main(init: std.process.Init) !void {
     try nothingLeft();
     try contextStarts();
     try storeStarts();
+    try canceledAtPrepare();
     std.debug.print("{{\"suite\":\"sql-read-messages\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});
 }

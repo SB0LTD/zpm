@@ -2023,13 +2023,23 @@ pub fn Database(comptime config: Config) type {
                 const profile = self.bindingProfile() orelse return false;
                 if (!std.meta.eql(profile, kept.profile)) return false;
                 try self.validate(db, source, null);
-                try self.session.checkpoint();
-                self.prepared = kept.plan;
+                // From here the statement is this context's, as on the path
+                // that binds: a cancel or a work limit its checkpoint
+                // consumes ends it. The preparation error makes run()
+                // return it. Left unset, a caller that sees no plan and no
+                // error prepares again (db_store's executeMode), finds the
+                // cancel gone and runs the statement.
+                self.prepared = null;
                 self.preparation_error = null;
                 self.database = db;
                 self.source = source;
                 self.effective = source;
                 self.snapshot = snapshot;
+                self.session.checkpoint() catch |err| {
+                    self.preparation_error = err;
+                    return self.failed(err, 0);
+                };
+                self.prepared = kept.plan;
                 self.workspace.query.floor_values = kept.floor_values;
                 // As prepareBody leaves them for run().
                 self.session.sequences = null;
