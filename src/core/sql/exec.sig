@@ -5022,6 +5022,16 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                     groups.dim_present = present;
+                    // Attributes no key with a row has NULL.
+                    columns = program.dim_columns;
+                    while (columns != 0) {
+                        const column: usize = @ctz(columns);
+                        columns &= columns - 1;
+                        const flags = groups.dim_nulls[column];
+                        groups.dim_null_free[column] = for (present, flags) |has, flag| {
+                            if (has != 0 and flag != 0) break false;
+                        } else true;
+                    }
                     for (0..program.dim_pred_count) |index| {
                         groups.dim_plain[index] = for (groups.dim_states[index]) |state| {
                             if (state > 1) break false;

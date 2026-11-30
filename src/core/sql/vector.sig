@@ -39,6 +39,19 @@ const Session = value_module.Session;
 /// Off: every statement keeps the existing path (differential contracts).
 pub var enabled: bool = true;
 
+/// The interpreter's operations.
+pub const OpCode = enum(u8) {
+    load, constant, null_constant,
+    arith, neg, cast,
+    compare, narrow, is_null, is_not_null, test_bool, bool_constant,
+    in_list, and_op, or_op, not_op,
+    mask_true, mask_not_false, mask_not_true, mask_null, mask_copy,
+    copy, set_null, nullif,
+    accumulate,
+    group_ids, group_count, top_k, collect,
+    dim_probe, dim_load, dim_truth, code_truth, prefix_test, in_set,
+};
+
 /// On: IN sets use their last form (sorted row handles) whatever fits, so
 /// the differential contract runs it.
 pub var set_handles_only: bool = false;
@@ -141,17 +154,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// `code`: a dictionary code of a text column (not ordered by value).
         pub const Kind = enum(u8) { int2, int4, int8, date, code };
 
-        pub const Code = enum(u8) {
-            load, constant, null_constant,
-            arith, neg, cast,
-            compare, narrow, is_null, is_not_null, test_bool, bool_constant,
-            in_list, and_op, or_op, not_op,
-            mask_true, mask_not_false, mask_not_true, mask_null, mask_copy,
-            copy, set_null, nullif,
-            accumulate,
-            group_ids, group_count, top_k, collect,
-            dim_probe, dim_load, dim_truth, code_truth, prefix_test, in_set,
-        };
+        pub const Code = OpCode;
 
         pub const Op = struct {
             code: Code,
@@ -282,6 +285,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             dim_present: []const u8 = &.{},
             dim_values: [config.columns][]const i64 = undefined,
             dim_nulls: [config.columns][]const u8 = undefined,
+            /// No key with a row has this attribute NULL: a lane's NULL is its
+            /// key's absence (`dim_absent`), no flag to read.
+            dim_null_free: [config.columns]bool = @splat(false),
             dim_low: i64 = 0,
             /// Per code predicate: each entry's state (0 FALSE, 1 TRUE, 2 NULL,
             /// 3 raises with `code_errors`), one more entry for a NULL value.
@@ -1597,6 +1603,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             ids: [block_rows]u32 = undefined,
             /// Each lane's dimension key index (`span`: no key in range).
             dim_index: [block_rows]u32 = undefined,
+            /// Lanes whose key has no dimension row (dim_probe).
+            dim_absent: Mask = undefined,
             values: [max_values][block_rows]i64 align(64) = undefined,
             nulls: [max_values]Mask = undefined,
             truths: [max_bools]Mask = undefined,
@@ -2448,17 +2456,19 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                                 bits &= bits - 1;
                             }
                         }
-                        // An inner join keeps only facts with a dimension row.
+                        // Which lanes' keys have a row: an inner join keeps only
+                        // those; attributes without NULLs read their NULLs here.
+                        const present = groups.dim_present;
+                        var found: Mask = @splat(0);
+                        var word: usize = 0;
+                        while (word * 64 < count) : (word += 1) {
+                            const n: usize = @min(@as(usize, 64), count - word * 64);
+                            if (vector_words and n == 64) {
+                                found[word] = maskWord(gatherBytes(present, r.dim_index[word * 64 ..][0..64]) != @as(@Vector(64, u8), @splat(0)));
+                            } else for (r.dim_index[word * 64 ..][0..n], 0..) |index, j| found[word] |= @as(u64, present[index]) << @intCast(j);
+                        }
+                        for (0..words) |w| r.dim_absent[w] = ~found[w] & full[w];
                         if (op.value == 1) {
-                            const present = groups.dim_present;
-                            var found: Mask = @splat(0);
-                            var word: usize = 0;
-                            while (word * 64 < count) : (word += 1) {
-                                const n: usize = @min(@as(usize, 64), count - word * 64);
-                                if (vector_words and n == 64) {
-                                    found[word] = maskWord(gatherBytes(present, r.dim_index[word * 64 ..][0..64]) != @as(@Vector(64, u8), @splat(0)));
-                                } else for (r.dim_index[word * 64 ..][0..n], 0..) |index, j| found[word] |= @as(u64, present[index]) << @intCast(j);
-                            }
                             for (0..words) |w| r.truths[base_reg][w] &= found[w];
                         }
                     },
@@ -2502,9 +2512,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         const flags = groups.dim_nulls[op.column];
                         const indexes = r.dim_index[0..count];
                         for (indexes, r.values[op.dst][0..count]) |index, *z| z.* = values[index];
-                        var nulls: Mask = @splat(0);
-                        for (indexes, 0..) |index, i| nulls[i / 64] |= @as(u64, flags[index]) << @intCast(i % 64);
-                        r.nulls[op.dst] = nulls;
+                        if (groups.dim_null_free[op.column]) {
+                            r.nulls[op.dst] = r.dim_absent;
+                        } else {
+                            var nulls: Mask = @splat(0);
+                            if (vector_words and count == block_rows) {
+                                for (0..words) |w| nulls[w] = maskWord(gatherBytes(flags, r.dim_index[w * 64 ..][0..64]) != @as(@Vector(64, u8), @splat(0)));
+                            } else for (indexes, 0..) |index, i| nulls[i / 64] |= @as(u64, flags[index]) << @intCast(i % 64);
+                            r.nulls[op.dst] = nulls;
+                        }
                         stats.column_bytes += count * @sizeOf(i64);
                     },
                     .top_k => {
