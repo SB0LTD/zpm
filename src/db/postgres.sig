@@ -904,6 +904,17 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return 0;
         }
 
+        /// The idle limit to arm at a ReadyForQuery boundary: the block's
+        /// (idle_in_transaction_session_timeout) or, outside a block, the
+        /// session's (idle_session_timeout). 0: none. A partial command
+        /// leaves the state intact.
+        pub fn idleLimit(self: *const Self, db: *const DB) u32 {
+            if (comptime @hasDecl(DB, "idleLimit")) {
+                if (self.waiting_for_command) return db.idleLimit();
+            }
+            return self.idleTransactionTimeout(db);
+        }
+
         /// After ReadyForQuery with no live portal, COPY or queued statement,
         /// nothing reads the result storage before the next statement
         /// rewrites it: an owner may return its pages to the OS (PERF-16).
@@ -3741,6 +3752,14 @@ pub fn memoryLimitError(output: []u8) error{BufferTooSmall}!usize {
 pub fn idleTransactionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
     var writer: Writer = .{ .bytes = output };
     try fatal(&writer, "25P03", "terminating connection due to idle-in-transaction timeout");
+    return writer.at;
+}
+
+/// idle_session_timeout: PostgreSQL's fatal response (ProcessInterrupts,
+/// ERRCODE_IDLE_SESSION_TIMEOUT), after which it ends the session.
+pub fn idleSessionTimeoutError(output: []u8) error{BufferTooSmall}!usize {
+    var writer: Writer = .{ .bytes = output };
+    try fatal(&writer, "57P05", "terminating connection due to idle-session timeout");
     return writer.at;
 }
 

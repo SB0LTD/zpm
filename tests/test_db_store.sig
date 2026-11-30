@@ -1015,6 +1015,84 @@ fn told(connection: *Store.Connection, err: anyerror, text: []const u8) !void {
     try check(std.mem.eql(u8, report.text(.message), text));
 }
 
+/// The first cell of a one-row answer.
+fn shown(connection: *Store.Connection, query: []const u8, expected: []const u8) !void {
+    var result: DB.Result = .{};
+    try connection.execute(query, &result);
+    if (result.row_count != 1 or !equal(result.rows[0].cells[0].text.slice(), expected))
+        std.debug.print("{s}: {s}\n", .{ query, if (result.row_count == 1) result.rows[0].cells[0].text.slice() else "(no row)" });
+    try check(result.row_count == 1 and equal(result.rows[0].cells[0].text.slice(), expected));
+}
+
+/// The idle limit of a session that waits for its next command: the
+/// session's own (idle_session_timeout) outside a transaction block, the
+/// block's (idle_in_transaction_session_timeout) inside one, as PostgreSQL
+/// arms them. The store keeps the settings; its caller keeps the clock.
+fn idleLimits() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
+    var result: DB.Result = .{};
+    try check(connection.idleLimit() == 0 and !connection.idleLimitInBlock());
+    try shown(connection, "SHOW idle_session_timeout", "0");
+
+    try connection.execute("SET idle_session_timeout = 200", &result);
+    try check(connection.idleLimit() == 200 and !connection.idleLimitInBlock() and connection.idleTransactionTimeout() == 0);
+    try shown(connection, "SHOW idle_session_timeout", "200ms");
+    try shown(connection, "SELECT current_setting('idle_session_timeout')", "200ms");
+
+    // Inside a block the block's limit applies, and none when it has none.
+    try connection.beginTransaction();
+    try check(connection.idleLimit() == 0 and connection.idleLimitInBlock());
+    try connection.rollbackTransaction();
+    // (The block limit's name is longer than this fixture's name_bytes, so
+    // it is set here as SET would leave it.)
+    connection.settings.idle_in_transaction_session_timeout_ms = 1000;
+    connection.base.idle_in_transaction_session_timeout_ms = 1000;
+    try check(connection.idleLimit() == 200 and !connection.idleLimitInBlock());
+    try connection.beginTransaction();
+    try check(connection.idleLimit() == 1000 and connection.idleLimitInBlock() and connection.idleTransactionTimeout() == 1000);
+    // SET LOCAL of the session's limit lasts as long as the block.
+    try connection.execute("SET LOCAL idle_session_timeout = 50", &result);
+    try shown(connection, "SHOW idle_session_timeout", "50ms");
+    try check(connection.idleLimit() == 1000);
+    try connection.commitTransaction();
+    try check(connection.idleLimit() == 200 and !connection.idleLimitInBlock());
+    try shown(connection, "SHOW idle_session_timeout", "200ms");
+
+    // A failed block is still a block.
+    try connection.beginTransaction();
+    if (connection.execute("SELECT * FROM no_such_table", &result)) |_| return error.MissingTableAccepted else |_| {}
+    try check(connection.transactionStatus() == 'E' and connection.idleLimit() == 1000 and connection.idleLimitInBlock());
+    try connection.rollbackTransaction();
+    try check(connection.idleLimit() == 200);
+
+    // transaction_timeout bounds a block, not an idle session.
+    try connection.execute("SET transaction_timeout = 100", &result);
+    try check(connection.idleLimit() == 200);
+    try connection.execute("SET transaction_timeout = 0", &result);
+
+    // Units as for the other timeouts; RESET and 0 disable it.
+    try connection.execute("SET idle_session_timeout = '2min'", &result);
+    try check(connection.idleLimit() == 120000);
+    try shown(connection, "SHOW idle_session_timeout", "2min");
+    if (connection.execute("SET idle_session_timeout = 'soon'", &result)) |_| return error.InvalidTimeoutAccepted else |err| try check(err == error.InvalidSettingValue);
+    try check(connection.idleLimit() == 120000);
+    try connection.execute("RESET idle_session_timeout", &result);
+    try check(connection.idleLimit() == 0);
+    try connection.execute("SET idle_session_timeout = 75", &result);
+    try connection.execute("SET idle_session_timeout = 0", &result);
+    try check(connection.idleLimit() == 0);
+    try shown(connection, "SHOW idle_session_timeout", "0");
+
+    // A closed connection has none.
+    try connection.execute("SET idle_session_timeout = 75", &result);
+    connection.terminateTimedOut();
+    try check(connection.id == 0 and connection.idleLimit() == 0);
+    try quiescent(store);
+}
+
 const RunningTransactionDeadline = struct {
     store: *Store,
     calls: usize = 0,
@@ -1255,6 +1333,7 @@ pub fn main() !void {
     try savepoints();
     try runningControl();
     try runningTransactionTimeout();
+    try idleLimits();
     try interleavedCommitOwner();
     try xmlInputSetting();
     try clientNotices();

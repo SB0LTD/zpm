@@ -342,6 +342,8 @@ pub fn SettingsOf(comptime Zone: type) type {
         lock_timeout_ms: u32 = 0,
         statement_timeout_ms: u32 = 0,
         idle_in_transaction_session_timeout_ms: u32 = 0,
+        /// The session's idle limit outside a transaction block.
+        idle_session_timeout_ms: u32 = 0,
         transaction_timeout_ms: u32 = 0,
         xml_document: bool = false,
         /// xmlbinary = hex (B11 wave 5 xml lane; base64 by default).
@@ -474,7 +476,7 @@ pub const deadlock_timeout_ms: u32 = 1000;
 
 /// Settings this store implements; the engine owns the others it knows
 /// (transaction_*, default_transaction_*, search_path, placeholders).
-const Parameter = enum { lock_timeout, statement_timeout, idle_in_transaction_session_timeout, transaction_timeout, deadlock_timeout, timezone, xmloption, application_name, client_encoding, client_min_messages, standard_conforming_strings, datestyle, intervalstyle, extra_float_digits, default_table_access_method, default_tablespace, server_version, server_encoding, integer_datetimes, xmlbinary, server_version_num };
+const Parameter = enum { lock_timeout, statement_timeout, idle_in_transaction_session_timeout, idle_session_timeout, transaction_timeout, deadlock_timeout, timezone, xmloption, application_name, client_encoding, client_min_messages, standard_conforming_strings, datestyle, intervalstyle, extra_float_digits, default_table_access_method, default_tablespace, server_version, server_encoding, integer_datetimes, xmlbinary, server_version_num };
 
 /// IntervalStyle by name, any case.
 fn intervalStyle(value: []const u8) ?IntervalStyle {
@@ -2149,6 +2151,34 @@ pub fn Store(comptime Raw: type) type {
                 return if (transaction == 0 or idle < transaction) idle else 0;
             }
 
+            /// The idle limit of the session as it waits for its next
+            /// command, in milliseconds (0: none): inside an open or failed
+            /// block idle_in_transaction_session_timeout (idleTransactionTimeout),
+            /// outside one idle_session_timeout. PostgreSQL arms the two
+            /// under the same conditions (postgres.c, PostgresMain: the
+            /// first when IsTransactionOrTransactionBlock, the second
+            /// otherwise). The caller owns the clock: it arms the limit
+            /// when ReadyForQuery has gone out, drops it at the client's
+            /// next message, and on expiry sends the fatal error that
+            /// belongs to the state it was armed in (idleLimitInBlock)
+            /// before terminateTimedOut.
+            pub fn idleLimit(self: *const Connection) u32 {
+                if (!self.in_transaction) {
+                    // The setting first: a session without one (the usual
+                    // case, asked after every request) reads two fields,
+                    // as idleTransactionTimeout does.
+                    const idle = self.settings.idle_session_timeout_ms;
+                    return if (idle == 0 or self.id == 0 or self.pending.active) 0 else idle;
+                }
+                return self.idleTransactionTimeout();
+            }
+
+            /// Whether the limit idleLimit returns is the block's (25P03 on
+            /// expiry) or the session's (57P05).
+            pub fn idleLimitInBlock(self: *const Connection) bool {
+                return self.in_transaction;
+            }
+
             fn monotonicNow(self: *const Connection) i64 {
                 return if (self.store.monotonic_clock) |clock| clock() else self.store.now_ns;
             }
@@ -2316,6 +2346,7 @@ pub fn Store(comptime Raw: type) type {
                     .lock_timeout => target.lock_timeout_ms = if (is_default and value.len == 0) 0 else try parseMilliseconds(value),
                     .statement_timeout => target.statement_timeout_ms = if (is_default and value.len == 0) 0 else try parseMilliseconds(value),
                     .idle_in_transaction_session_timeout => target.idle_in_transaction_session_timeout_ms = if (is_default and value.len == 0) 0 else try parseGucTimeout(value),
+                    .idle_session_timeout => target.idle_session_timeout_ms = if (is_default and value.len == 0) 0 else try parseGucTimeout(value),
                     .transaction_timeout => target.transaction_timeout_ms = if (is_default and value.len == 0) 0 else try parseGucTimeout(value),
                     .application_name => target.application_name_len = cleanApplicationName(value, &target.application_name),
                     .timezone => try self.assignZone(target, value),
@@ -2428,6 +2459,7 @@ pub fn Store(comptime Raw: type) type {
                     .lock_timeout => return formatMilliseconds(self.settings.lock_timeout_ms, out),
                     .statement_timeout => return formatMilliseconds(self.settings.statement_timeout_ms, out),
                     .idle_in_transaction_session_timeout => return formatMilliseconds(self.settings.idle_in_transaction_session_timeout_ms, out),
+                    .idle_session_timeout => return formatMilliseconds(self.settings.idle_session_timeout_ms, out),
                     .transaction_timeout => return formatMilliseconds(self.settings.transaction_timeout_ms, out),
                     .deadlock_timeout => return formatMilliseconds(deadlock_timeout_ms, out),
                     .application_name => self.settings.applicationName(),
@@ -2741,6 +2773,7 @@ pub fn Store(comptime Raw: type) type {
                     .lock_timeout => target.lock_timeout_ms = source.lock_timeout_ms,
                     .statement_timeout => target.statement_timeout_ms = source.statement_timeout_ms,
                     .idle_in_transaction_session_timeout => target.idle_in_transaction_session_timeout_ms = source.idle_in_transaction_session_timeout_ms,
+                    .idle_session_timeout => target.idle_session_timeout_ms = source.idle_session_timeout_ms,
                     .transaction_timeout => target.transaction_timeout_ms = source.transaction_timeout_ms,
                     .xmloption => target.xml_document = source.xml_document,
                     .xmlbinary => target.xml_binary_hex = source.xml_binary_hex,
