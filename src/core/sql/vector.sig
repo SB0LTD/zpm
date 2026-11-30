@@ -1672,6 +1672,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             return nulls;
         }
 
+        /// Key indexes of `count` lanes from narrow stored keys: the stored
+        /// value plus `delta`, or `span` when that falls outside [0, span).
+        fn keyIndexes(comptime T: type, stored: [*]const T, count: usize, delta: i64, span: u64, out: *[block_rows]u32) void {
+            for (stored[0..count], out[0..count]) |value, *index| {
+                const offset: u64 = @bitCast(@as(i64, value) +% delta);
+                index.* = @intCast(if (offset < span) offset else span);
+            }
+        }
+
         fn loadColumn(table: *const S.Table, column: u16, start: usize, count: usize, out: *[block_rows]i64, nulls: *Mask) usize {
             const view = S.scanColumn(table, column);
             switch (view.width) {
@@ -2440,13 +2449,27 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     .dim_probe => {
                         const span: u64 = groups.dim_present.len - 1;
                         const low = groups.dim_low;
-                        var keys: [block_rows]i64 = undefined;
                         var key_nulls: Mask = undefined;
-                        stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &keys, &key_nulls)
-                            else loadColumn(table, op.column, start, count, &keys, &key_nulls);
-                        for (keys[0..count], r.dim_index[0..count]) |key, *index| {
-                            const offset: u64 = @bitCast(key -% low);
-                            index.* = @intCast(if (offset < span) offset else span);
+                        const view = S.scanColumn(table, op.column);
+                        if (!gather and view.width < 8) {
+                            // The key index straight from the narrow stored
+                            // values: stored + (base - low), out of range at span.
+                            const delta = view.base -% low;
+                            switch (view.width) {
+                                1 => keyIndexes(u8, view.bytes + start, count, delta, span, &r.dim_index),
+                                2 => keyIndexes(u16, view.wide16() + start, count, delta, span, &r.dim_index),
+                                else => keyIndexes(u32, view.wide32() + start, count, delta, span, &r.dim_index),
+                            }
+                            key_nulls = nullWords(table, op.column, start, count);
+                            stats.column_bytes += count * @as(usize, view.width);
+                        } else {
+                            var keys: [block_rows]i64 = undefined;
+                            stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &keys, &key_nulls)
+                                else loadColumn(table, op.column, start, count, &keys, &key_nulls);
+                            for (keys[0..count], r.dim_index[0..count]) |key, *index| {
+                                const offset: u64 = @bitCast(key -% low);
+                                index.* = @intCast(if (offset < span) offset else span);
+                            }
                         }
                         // A NULL key names no row.
                         for (0..words) |w| {
