@@ -1565,7 +1565,12 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         .sub => for (a[0..count], out[0..count]) |x, *z| {
                             z.* = x -% k;
                         },
-                        .mul => for (a[0..count], out[0..count]) |x, *z| {
+                        // A power of two is a shift (i64 lanes have no SIMD multiply
+                        // on most x86 targets); the product wraps the same way.
+                        .mul => if (k > 0 and k & (k - 1) == 0) {
+                            const shift: u6 = @intCast(@ctz(k));
+                            for (a[0..count], out[0..count]) |x, *z| z.* = x << shift;
+                        } else for (a[0..count], out[0..count]) |x, *z| {
                             z.* = x *% k;
                         },
                         // k is a non-zero literal; lanes outside the hull (NULL
