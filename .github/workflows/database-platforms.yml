@@ -156,7 +156,10 @@ jobs:
 
       - name: Execute allocator-free SQL, wire, transaction and OS contracts
         run: |
-          $arguments = @('build', 'test-db', 'test-sql', 'test-workers', 'test-resource-budget', 'test-packed-integer', 'test-machine-resources', 'test-parallel-read', '-Doptimize=ReleaseSafe', '-j2', '--Sig-lib-dir', $env:SIG_LIB_DIR)
+          # Keep ReleaseSafe checks and every contract. Whole-engine debug
+          # information dominates cold compile memory; the product's native
+          # contract matrix uses the same stripped test executables.
+          $arguments = @('build', 'test-db', 'test-sql', 'test-workers', 'test-resource-budget', 'test-packed-integer', 'test-machine-resources', 'test-parallel-read', '-Doptimize=ReleaseSafe', '-Dstrip=true', '-j2', '--Sig-lib-dir', $env:SIG_LIB_DIR)
           if ($env:RUNNER_OS -eq 'macOS') { $arguments += '-Dlink-libc=true' }
           & $env:SIG @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

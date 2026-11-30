@@ -15,7 +15,29 @@ narrow scans 521,370, read diagnostics 159, temporary namespaces 721, equivalent
 forms 551 and decorrelation 475. Streaming runs 7,198 wire assertions plus
 854 core and 924 existing stream assertions, including both eager and lazy
 transaction blocks. Large fixtures use static caller-owned storage for the
-4 MiB stack gate. ReleaseSafe and full combined product CI remain required.
+4 MiB stack gate. ReleaseSafe also passes these contracts, plus store 3,280 and
+WAL 11,019 assertions. PostgreSQL/stream/temp executables run successfully on an
+actual Linux 4 MiB stack in both modes. Full combined product CI remains required.
+
+[Native CI 46461424486](https://github.com/SB0LTD/zpm/actions/runs/46461424486)
+passes the full library/transport graph, 4 MiB contracts and real CLI forwarding
+on the combined engine. RAMSQL source
+[46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931) passes all
+four PG16/PG18 memory/durable lanes: each durable lane completes 50 stock tooling,
+10 large-object archive and 13 file/permission checks, with real plain/custom
+archives both directions and no version-refusal success. The product's Windows
+job subsequently hits its 75-minute deadline compiling remaining tools; that is
+not a passing full native matrix. The follow-up retains all assertions, gives
+the native product jobs sufficient time, and strips only debug information from
+this repository's large ReleaseSafe contract graph to reduce compiler memory.
+Fresh complete native/platform/release results remain merge requirements.
+
+[dbMeter 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+passes every original correctness/capacity suite, including complete fetch-all
+through 1M on all three engines and actual 1M/5M sales data. The unchanged full
+advantage decision is **14/16**: eight-client PK lookups remain below 2x (100K
+1.83x; 1M 1.50x). Single-client PK, both filters/top-N and all four sales cases
+pass their full gates. Keep dbMeter PR2 unmerged; no overall performance claim.
 
 Merge gates: stock PG16 and PG18 must complete unmodified plain/custom archive
 round trips in both directions, including large objects, privileges and recovery.
