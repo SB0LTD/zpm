@@ -54,8 +54,13 @@ existing path, unchanged.
 
 Measured on the local i9 at 1,000,000 rows, one run of the RAMSQL oracle tool
 (`ramsql-scan-oracle filter 20 vector` and `filter 3 fallback`, perf/vector
-on candidate 4); the hosted Intel and Zen numbers are in the hand-back. The
-oracle is a hand loop over the narrow columns that knows the data.
+on candidate 4). Hosted, the same shapes on Xeon 6975P-C, Xeon 8573C and
+EPYC 9V45 (RAMSQL bench run 46412406728, ZPM fb128e11): within 3x of the
+oracle everywhere except the grouped g_case_sum / g_expr_sum /
+g_filtered_minmax (2.8-4.1x), j_expr_group on the 6975P-C (3.15x), the
+dictionary-text shapes (3.2-5.4x), the IN sets (2.8-4.9x) and BETWEEN on
+unique text (3.7-4.2x). The oracle is a hand loop over the narrow columns
+that knows the data.
 
 Admitted (the pipeline runs them):
 
@@ -85,6 +90,29 @@ Admitted (the pipeline runs them):
 | x_eq_tag / x_like_tag / x_group_tag | 1,000-value text (dictionary) | 0.73 / 0.72 / 0.92 | 3.1-3.9 |
 | i_in_dense / i_in_bits / i_in_keys | `IN (SELECT ...)`: 3 ids / 1,000 values (bitmap) / 1,000 sparse (hash) | 1.65 / 1.42 / 3.25 | 3.6 / 2.2 / 5.0 (row path 146 / 75 / 106) |
 | e_key_join | join driven by one PK row, unindexed join column (item E) | 0.37 | 1.14 (row path 29.8) |
+
+Where the joins' and grouped shapes' remaining multiple goes (local i9, a
+quiet run; cycles per row from the per-operation profile hook, which lives on
+a local branch and is not in this tree):
+
+- The joins' oracles know the data (ten dense keys, key 7 absent, the
+  attributes as constants). Floors that drop each assumption in turn cost
+  next to nothing: j_filtered 0.35 ns/row (oracle), absence from a byte per
+  key 0.40, the predicate from a byte per key 0.29, the key range-checked
+  0.39; j_left_group 0.58, 0.80, 0.60, 0.57. So the general join's own
+  checks are not the multiple.
+- The multiple is the interpreter's passes, one per operation over the
+  block's registers: j_filtered 0.98 ns/row = 3.0 cycles (key probe 0.88,
+  per-key predicate 0.59, the SUM 0.48, the value load 0.42, masks 0.29);
+  j_left_group 1.42 ns/row = 4.1 cycles (grouped adds 1.47, key probe
+  0.90, ids 0.53, load 0.47, the attribute 0.21).
+- The grouped shapes have the same anatomy: g_expr_sum 1.12 ns/row = 2.9
+  cycles (grouped adds 0.92, the expression 0.87, load 0.38, ids 0.36),
+  g_filtered_minmax 1.72 = 5.0 cycles (adds 1.24, the `val % 3` 1.00,
+  loads 0.93, the compare 0.88, ids 0.36). The grouped adds alone are about
+  the oracle's whole loop (one fused pass of about 1 to 1.5 cycles per
+  row); closing the rest needs operations fused into one pass per block,
+  which this interpreter does not do.
 
 What falls to the row path (or a kernel), with the pipeline on:
 
