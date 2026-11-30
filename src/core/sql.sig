@@ -1802,6 +1802,17 @@ pub fn Database(comptime config: Config) type {
                 if (self.prepared == null and self.preparation_error == null) self.messages.active = false;
             }
 
+            /// Describe an error this context's running statement is ended
+            /// with from outside the engine: the caller's poll (its
+            /// statement timer, a cancel request it received) says why, as
+            /// Database.raiseWith does on the database path. The report is
+            /// this context's own, so the caller needs no ownership of the
+            /// database's.
+            pub fn raiseWith(self: *Context, err: Error) messages.Builder {
+                self.messageStorage();
+                return self.messages.begin(err);
+            }
+
             /// The description of `err` when this context's statement
             /// recorded one.
             pub fn errorReport(self: *const Context, err: anyerror) ?*const messages.Report {

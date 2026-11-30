@@ -946,7 +946,10 @@ fn runningControl() !void {
     connection.execution.poll_interval = 1;
     store.monotonic_clock = queryClock;
     query_clock_ns = 0;
-    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningDeadlineIgnored else |err| try check(err == error.QueryCanceled);
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningDeadlineIgnored else |err| {
+        try check(err == error.QueryCanceled);
+        try told(connection, err, "canceling statement due to statement timeout");
+    }
     try check(connection.execution.used > 1);
     try quiescent(store);
     store.monotonic_clock = null;
@@ -955,9 +958,25 @@ fn runningControl() !void {
     var cancel = RunningCancel{ .connection = connection };
     store.interrupt_context = &cancel;
     store.interrupt_poll = RunningCancel.poll;
-    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| try check(err == error.QueryCanceled);
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| {
+        try check(err == error.QueryCanceled);
+        try told(connection, err, "canceling statement due to user request");
+    }
     try check(cancel.calls == 16 and cancel.saw_private_changes and !connection.running_statement);
     try quiescent(store);
+    // A cancel request and a passed statement deadline at the same poll:
+    // the timeout is what the client is told (ProcessInterrupts reports a
+    // timeout before a user's request).
+    try connection.execute("SET statement_timeout = 1", &result);
+    var both = RunningBoth{ .connection = connection };
+    store.interrupt_context = &both;
+    store.interrupt_poll = RunningBoth.poll;
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| {
+        try check(err == error.QueryCanceled and both.calls == 16);
+        try told(connection, err, "canceling statement due to statement timeout");
+    }
+    try quiescent(store);
+    try connection.execute("SET statement_timeout = 0", &result);
     store.interrupt_poll = null;
     try connection.execute("SELECT * FROM t ORDER BY id", &result);
     for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
@@ -971,6 +990,29 @@ fn runningControl() !void {
     store.max_query_work = 0;
     try count(connection, 8);
     try quiescent(store);
+}
+
+/// At one poll both a cancel request and a passed statement deadline.
+const RunningBoth = struct {
+    connection: *Store.Connection,
+    calls: usize = 0,
+
+    fn poll(context: ?*anyopaque, id: u64) void {
+        const self: *RunningBoth = @ptrCast(@alignCast(context.?));
+        if (id != self.connection.id) return;
+        self.calls += 1;
+        if (self.calls == 16) {
+            self.connection.requestCancel();
+            self.connection.store.now_ns += 10000000;
+        }
+    }
+};
+
+/// What the client is told about the statement that just failed with `err`.
+fn told(connection: *Store.Connection, err: anyerror, text: []const u8) !void {
+    const report = connection.errorReport(err) orelse return error.EndingNotDescribed;
+    if (!std.mem.eql(u8, report.text(.message), text)) std.debug.print("told: {s}\n", .{report.text(.message)});
+    try check(std.mem.eql(u8, report.text(.message), text));
 }
 
 const RunningTransactionDeadline = struct {

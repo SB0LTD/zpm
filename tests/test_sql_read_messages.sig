@@ -542,6 +542,68 @@ fn canceledAtPrepare() !void {
     }
 }
 
+/// The poll of a read lane's scheduler: it keeps the lane's statement timer
+/// and cancel flag, and tells the store what ended the statement.
+var ending: Store.Connection.DetachedEnding = .statement_timeout;
+var ending_at: usize = 0;
+var ending_polls: usize = 0;
+fn endingPoll(_: ?*anyopaque) DB.SqlError!void {
+    ending_polls += 1;
+    if (ending_polls >= ending_at) return Store.Connection.detachedEnding(&context, ending);
+}
+
+/// A detached statement ended by its timer or by a cancel request tells the
+/// client what the exclusive lane tells it (tests/test_db_store.sig pins
+/// the same two texts there), from the context's own report; a gone peer
+/// gets no text. The poll may end the statement while it is prepared or
+/// while it runs.
+fn detachedEndings() !void {
+    var connection: Store.Connection = .{ .store = &store, .id = 7, .read_context = &context };
+    defer connection.read_context = null;
+    var control: DB.ExecutionControl = .{ .poll = endingPoll, .poll_interval = 1 };
+    defer context.session.control = null;
+    const cases = [_]struct { cause: Store.Connection.DetachedEnding, text: []const u8 }{
+        .{ .cause = .statement_timeout, .text = "canceling statement due to statement timeout" },
+        .{ .cause = .cancel_request, .text = "canceling statement due to user request" },
+        .{ .cause = .peer_gone, .text = "" },
+    };
+    for (cases) |case| {
+        // At the first poll (while the statement is prepared: the plan is
+        // retained, so that is the retained path's checkpoint) and at a
+        // later one (while it runs).
+        for ([_]usize{ 1, 3 }) |at| {
+            try leaveDescribed();
+            endRequest();
+            try context.execute(db, counted, snapshot.now(), &read);
+            endRequest();
+            control.reset(0);
+            context.session.control = &control;
+            ending = case.cause;
+            ending_at = at;
+            ending_polls = 0;
+            context.prepare(db, counted, snapshot.now()) catch {};
+            connection.clearMessages();
+            if (connection.execute(counted, &read)) |_| {
+                std.debug.print("ran to its end: {s} at poll {d}, {d} polls\n", .{ @tagName(case.cause), at, ending_polls });
+                try check(false);
+            } else |err| {
+                try check(err == error.QueryCanceled and ending_polls == at);
+                const told = if (connection.errorReport(err)) |report| report.text(.message) else "";
+                if (!std.mem.eql(u8, told, case.text)) std.debug.print("{s} at poll {d}: {s}\n", .{ @tagName(case.cause), at, told });
+                try check(std.mem.eql(u8, told, case.text));
+                try check((connection.errorReport(err) != null) == (case.text.len != 0));
+            }
+            // The database's report is not the read's to write.
+            try check(db.errorReport(error.QueryCanceled) == null);
+            context.session.control = null;
+            endRequest();
+        }
+    }
+    // The statement after it starts clean.
+    try context.execute(db, counted, snapshot.now(), &read);
+    try check(read.rows[0].cells[0].integer == 64 and nothingOfBefore());
+}
+
 pub fn main(init: std.process.Init) !void {
     verbose = @import("builtin").os.tag != .windows and init.minimal.args.vector.len > 1;
     try setup();
@@ -552,5 +614,6 @@ pub fn main(init: std.process.Init) !void {
     try contextStarts();
     try storeStarts();
     try canceledAtPrepare();
+    try detachedEndings();
     std.debug.print("{{\"suite\":\"sql-read-messages\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});
 }

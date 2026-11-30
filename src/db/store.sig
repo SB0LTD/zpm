@@ -463,6 +463,12 @@ fn offsetName(east: i64, out: *[64]u8) u8 {
     return @intCast(at);
 }
 
+/// What a client is told when a statement is ended by its timer or by a
+/// cancel request (PostgreSQL's ProcessInterrupts), on either lane.
+const statement_timeout_text = "canceling statement due to statement timeout";
+const cancel_request_text = "canceling statement due to user request";
+const lock_timeout_text = "canceling statement due to lock timeout";
+
 /// One-time deadlock check delay (PostgreSQL's default deadlock_timeout).
 pub const deadlock_timeout_ms: u32 = 1000;
 
@@ -2100,8 +2106,8 @@ pub fn Store(comptime Raw: type) type {
             /// statement_timeout and deadlock messages.
             fn waitFailure(self: *Connection, err: anyerror) anyerror {
                 if (comptime !@hasDecl(Raw, "raiseWith")) return err;
-                if (err == error.LockNotAvailable) return self.described(error.LockNotAvailable, "canceling statement due to lock timeout", .{});
-                if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
+                if (err == error.LockNotAvailable) return self.described(error.LockNotAvailable, lock_timeout_text, .{});
+                if (err == error.QueryCanceled) return self.described(error.QueryCanceled, statement_timeout_text, .{});
                 if (err == error.DeadlockDetected) {
                     _ = self.store.database.raiseWith(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
                     return err;
@@ -2874,7 +2880,7 @@ pub fn Store(comptime Raw: type) type {
                 self.checkExecutionTimeout() catch |err| {
                     self.terminal(implicit);
                     // statement_timeout's text, not a user's cancel (RB-33).
-                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, statement_timeout_text, .{});
                     return err;
                 };
                 // DISCARD ALL resets this connection's settings too (RESET
@@ -2892,11 +2898,38 @@ pub fn Store(comptime Raw: type) type {
             fn pollExecution(context: ?*anyopaque) ExecutionError!void {
                 const self: *Connection = @ptrCast(@alignCast(context.?));
                 if (self.store.interrupt_poll) |poll| poll(self.store.interrupt_context, self.id);
-                if (self.cancel_requested) return self.described(error.QueryCanceled, "canceling statement due to user request", .{});
+                // With both pending, a timeout that has passed is reported
+                // and the cancel request is not (ProcessInterrupts tests
+                // the timeout indicators before it words a user's cancel).
                 self.checkExecutionTimeout() catch |err| {
-                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, "canceling statement due to statement timeout", .{});
+                    if (err == error.QueryCanceled) return self.described(error.QueryCanceled, statement_timeout_text, .{});
                     return err;
                 };
+                if (self.cancel_requested) return self.described(error.QueryCanceled, cancel_request_text, .{});
+            }
+
+            /// What ended a detached statement at its caller's poll. The
+            /// exclusive lane keeps its own timer and cancel flag
+            /// (pollExecution); a read lane's belong to its scheduler, which
+            /// names the cause so that both lanes tell the client the same.
+            /// When more than one is pending the scheduler reports them in
+            /// this order (a timeout before a cancel request, as
+            /// pollExecution does).
+            pub const DetachedEnding = enum { statement_timeout, cancel_request, peer_gone };
+
+            /// The error a detached statement ends with for `cause`, worded
+            /// in `context`'s own report, never in the database's (every
+            /// worker shares that one and a read cannot write it). A gone
+            /// peer gets no text: nobody reads it. Called from the poll that
+            /// ends the statement only, so a poll that lets it continue
+            /// costs what it did.
+            pub fn detachedEnding(context: *Raw.ReadContext, cause: DetachedEnding) ExecutionError {
+                if (comptime @hasDecl(Raw.ReadContext, "raiseWith")) switch (cause) {
+                    .statement_timeout => _ = context.raiseWith(error.QueryCanceled).message(statement_timeout_text, .{}),
+                    .cancel_request => _ = context.raiseWith(error.QueryCanceled).message(cancel_request_text, .{}),
+                    .peer_gone => {},
+                };
+                return error.QueryCanceled;
             }
 
             fn checkExecutionTimeout(self: *const Connection) error{QueryCanceled, TransactionTimeout}!void {
