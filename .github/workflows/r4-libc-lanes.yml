@@ -1,0 +1,74 @@
+name: Round 4 libc workers and lanes (diagnostic)
+
+# Diagnostic branch only: never merged. Runs the worker, lane-pool and
+# scan-lane contracts of the integration tree plus the libc worker backend
+# in both link modes on Linux and with libc on macOS.
+on:
+  push:
+    branches: ['bench/r4-libc-lanes*']
+
+permissions:
+  contents: read
+
+env:
+  SIG_RELEASE_TAG: sig-0.6.5-zig0.17.0.3c72687
+
+jobs:
+  lanes:
+    name: Lanes (${{ matrix.os }}, libc=${{ matrix.libc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            libc: 'true'
+            asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-linux.tar.xz
+            sha256: 179094228e2e6b0db3a5a1e01a8a57e8e91db6aa3b5ca80094ca22d870cc373a
+          - os: ubuntu-latest
+            libc: 'false'
+            asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-linux.tar.xz
+            sha256: 179094228e2e6b0db3a5a1e01a8a57e8e91db6aa3b5ca80094ca22d870cc373a
+          - os: macos-latest
+            libc: 'true'
+            asset: sig-0.6.5-zig0.17.0.3c72687-aarch64-macos.tar.xz
+            sha256: a936b163c87b471b603caa78aa84d4542c28b9ce3885f502d6901d68a3d716ae
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SIG_RELEASE_ASSET: ${{ matrix.asset }}
+      SIG_RELEASE_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checksum-verified matched Sig compiler and library
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP $env:SIG_RELEASE_ASSET
+          $destination = Join-Path $env:RUNNER_TEMP 'sig-database-toolchain'
+          $url = "https://github.com/SB0LTD/sig/releases/download/$env:SIG_RELEASE_TAG/$env:SIG_RELEASE_ASSET"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $env:SIG_RELEASE_SHA256) { throw "Sig checksum mismatch: $actual" }
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          tar -xf $archive -C $destination
+          if ($LASTEXITCODE -ne 0) { throw 'Sig extraction failed' }
+          $compiler = Get-ChildItem -LiteralPath $destination -File -Recurse | Where-Object Name -eq 'sig' | Select-Object -First 1
+          $library = Get-ChildItem -LiteralPath $destination -Directory -Recurse |
+            Where-Object { $_.Name -eq 'lib' -and (Test-Path (Join-Path $_.FullName 'std/std.sig')) } | Select-Object -First 1
+          "SIG=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SIG_LIB_DIR=$($library.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Worker, lane-pool, grant and scan-lane contracts
+        run: |
+          & $env:SIG build test-workers test-resource-budget test-parallel-read -Doptimize=ReleaseSafe "-Dlink-libc=${{ matrix.libc }}" -j2 --Sig-lib-dir $env:SIG_LIB_DIR *> lanes.log
+          $result = $LASTEXITCODE
+          Get-Content lanes.log
+          if ($result -ne 0) { exit $result }
+          if (Select-String -LiteralPath lanes.log -SimpleMatch 'SKIP native' -Quiet) { throw 'worker contracts skipped' }
+          if (-not (Select-String -LiteralPath lanes.log -SimpleMatch 'native concurrent grants=80000' -Quiet)) { throw 'grant concurrency skipped' }
+          Select-String -LiteralPath lanes.log -Pattern 'PASS native worker|lane pool contract|reader/writer gate|scan lanes|native concurrent grants|parallel' | ForEach-Object { $_.Line }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lanes-${{ matrix.os }}-libc-${{ matrix.libc }}
+          path: lanes.log
