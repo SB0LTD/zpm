@@ -697,11 +697,19 @@ pub fn main(init: std.process.Init) !void {
     for ([_][]const u8{ "SELECT count(*) FROM d4 WHERE id IN (SELECT x FROM jl)", "SELECT count(*) FROM d4 WHERE id NOT IN (SELECT x FROM jl)", "SELECT count(*), min(id) FROM d4 WHERE id * 3 + 3000 IN (SELECT x FROM jl)" }) |shape| {
         const roomy = try run(shape);
         active = &tight;
+        // The row path's sorted list (the vector pipeline, which loads the
+        // subquery's rows into a set of its own, is off for it).
+        sql.vector_pipeline.enabled = false;
         const narrow = run(shape);
+        sql.vector_pipeline.enabled = true;
+        // The pipeline's IN set: the same answer, no more work.
+        const piped = run(shape);
         active = &db;
         const answer = try narrow;
-        if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work });
+        const vector = try piped;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work, vector.work });
         try check(answer.rows == 1 and answer.sequence == roomy.sequence);
+        try check(vector.rows == 1 and vector.sequence == roomy.sequence and vector.work <= answer.work);
         if (answer.path.sorted_in_lists != 1 or answer.work > 60000) std.debug.print("{s}: {d} sorted lists, work {d}\n", .{ shape, answer.path.sorted_in_lists, answer.work });
         try check(answer.path.sorted_in_lists == 1 and answer.work <= 60000);
     }

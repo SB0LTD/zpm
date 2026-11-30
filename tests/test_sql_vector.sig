@@ -92,6 +92,9 @@ const Outcome = struct {
     filtered: bool = false,
     joined: bool = false,
     coded: bool = false,
+    /// IN sets loaded; join stages read by a key filter (item E).
+    sets: usize = 0,
+    keyed: usize = 0,
     /// Work units charged (ExecutionControl.used).
     work: u64 = 0,
 };
@@ -108,6 +111,8 @@ fn run(source: []const u8, vector: bool, outcome: *Outcome) void {
     db.session.control = &control;
     defer db.session.control = null;
     defer outcome.work = control.used;
+    defer outcome.sets = db.workspace.query.stream_stats.vector_in_sets;
+    defer outcome.keyed = db.workspace.query.stream_stats.vector_key_joins;
     db.execute(source, &result) catch |err| {
         outcome.failed = err;
         outcome.vector = db.workspace.query.stream_stats.vector_plans != 0;
@@ -684,6 +689,86 @@ const joins = [_][]const u8{
     "SELECT dm.y, SUM(dm.x) FILTER (WHERE v.e > 0) FROM v JOIN dm ON dm.id = v.f GROUP BY dm.y HAVING COUNT(*) > 10",
 };
 
+/// Uncorrelated IN (subquery): the set loads where the row path runs the
+/// subquery (first lane that evaluates the IN), including when that raises
+/// or never happens.
+const in_sets = [_][]const u8{
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f NOT IN (SELECT id FROM dm)",
+    "SELECT COUNT(*), SUM(b) FROM v WHERE e IN (SELECT x FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE e NOT IN (SELECT x FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE e NOT IN (SELECT x FROM dm WHERE x IS NOT NULL)",
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id FROM dm WHERE id > 1000)",
+    "SELECT COUNT(*) FROM v WHERE e NOT IN (SELECT id FROM dm WHERE id > 1000)",
+    "SELECT COUNT(*) FROM v WHERE e IN (SELECT id FROM dm WHERE id > 1000)",
+    "SELECT COUNT(*), MIN(c) FROM v WHERE c IN (SELECT c FROM v WHERE id % 97 = 1)",
+    "SELECT COUNT(*) FROM v WHERE b IN (SELECT b FROM v WHERE id % 3 = 1)",
+    "SELECT COUNT(*) FROM v WHERE b NOT IN (SELECT b FROM v WHERE id % 3 = 1)",
+    "SELECT e, COUNT(*), SUM(f) FROM v WHERE f IN (SELECT id FROM dm WHERE y > 3) GROUP BY e",
+    "SELECT e, COUNT(*) FROM v WHERE f IN (SELECT id FROM dm) GROUP BY e",
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id FROM dm WHERE y > 3)",
+    "SELECT a, COUNT(*) FROM v WHERE f IN (SELECT id FROM dm) GROUP BY a",
+    "SELECT COUNT(*) FROM v WHERE b > 0 OR f IN (SELECT id FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id FROM dm) AND e NOT IN (SELECT y FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f + 1 IN (SELECT id FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE a IN (SELECT y FROM dm)",
+    "SELECT COUNT(*) FROM tx WHERE n IN (SELECT n FROM tx WHERE id < 50)",
+    "SELECT dm.y, COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE v.e IN (SELECT y FROM dm) GROUP BY dm.y",
+    // The subquery raises: at the first row that evaluates the IN, or never.
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id / (id - id) FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f > 1000 AND f IN (SELECT id / (id - id) FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id / (id - id) FROM dm) AND f > 1000",
+    "SELECT COUNT(*) FROM v WHERE b IS NULL AND id > 4000 AND f IN (SELECT id / (id - 7) FROM dm)",
+    // Not admitted: something else may raise; correlated; a row IN.
+    "SELECT SUM(b / e) FROM v WHERE f IN (SELECT id FROM dm)",
+    "SELECT COUNT(*) FROM v WHERE f IN (SELECT id FROM dm WHERE dm.x = v.b)",
+    "SELECT COUNT(*) FROM v WHERE (f, e) IN (SELECT id, y FROM dm)",
+};
+
+fn inSets() !void {
+    const before = vectorized;
+    var loaded: usize = 0;
+    for (in_sets) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+        loaded += fast_outcome.sets;
+    }
+    // The last form (sorted row handles), whatever fits.
+    sql.vector_pipeline.set_handles_only = true;
+    defer sql.vector_pipeline.set_handles_only = false;
+    for (in_sets) |source| _ = try differential(source);
+    try check(loaded != 0 and (vectorized - before) * 2 >= in_sets.len);
+}
+
+/// Item E: a join stage driven by one row (`dm.id = k`) whose inner join
+/// column has no index reads the rows equal to the driving value through a
+/// filter program; the nested loop judges them as before.
+const keyed_joins = [_][]const u8{
+    "SELECT v.id, v.b FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 5",
+    "SELECT COUNT(*), SUM(v.b), MIN(v.c) FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 12",
+    "SELECT v.id FROM dm JOIN v ON dm.y = v.f WHERE dm.id = 20 AND v.b > 0 ORDER BY v.id LIMIT 5",
+    "SELECT dm.id, v.id FROM dm LEFT JOIN v ON v.f = dm.x WHERE dm.id = 9",
+    "SELECT dm.id, v.id FROM dm LEFT JOIN v ON v.f = dm.x WHERE dm.id = 3",
+    "SELECT dm.id, COUNT(v.id) FROM dm LEFT JOIN v ON v.e = dm.y WHERE dm.id = 2 GROUP BY dm.id",
+    "SELECT v.id, v.a FROM dm JOIN v ON v.a = dm.y WHERE dm.id = -40",
+    // Errors on matched rows only, in scan order.
+    "SELECT v.id, v.b / v.e FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 5",
+    "SELECT v.id FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 5 AND v.b / v.e > 0",
+    // Not of the form: other ON conjuncts, an expression, RIGHT, no driving row.
+    "SELECT COUNT(*) FROM dm JOIN v ON v.f = dm.y AND v.b > 0 WHERE dm.id = 5",
+    "SELECT COUNT(*) FROM dm JOIN v ON v.f = dm.y + 1 WHERE dm.id = 5",
+    "SELECT COUNT(*) FROM dm RIGHT JOIN v ON v.f = dm.y WHERE dm.id = 5",
+    "SELECT COUNT(*) FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 1000",
+};
+
+fn keyedJoins() !void {
+    var keyed: usize = 0;
+    for (keyed_joins) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+        keyed += @intFromBool(fast_outcome.keyed != 0);
+    }
+    try check(keyed * 2 >= keyed_joins.len);
+}
+
 /// Dictionary-coded text: every row in order; the unique column keeps the row path.
 const texts = [_][]const u8{
     "SELECT COUNT(*) FROM tx WHERE tag = 'tag-7'",
@@ -761,7 +846,54 @@ const prefixes = [_][]const u8{
     "SELECT COUNT(*) FROM pf WHERE s NOT IN ('row-12345', 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy113')",
 };
 
+/// The prefix form's order comparisons (`<`, BETWEEN, ...) assume every
+/// collation sorts by code point, i.e. by UTF-8 bytes. This fails when a
+/// collation with another order becomes creatable or usable: revisit the
+/// prefix tests (vector.sig `prefixColumn`) before admitting it.
+fn collationOrders() !void {
+    // Other orders stay refused.
+    const refused = [_][]const u8{
+        "CREATE COLLATION pf_icu (provider = icu, locale = 'en-US')",
+        "CREATE COLLATION pf_libc (locale = 'en_US.UTF-8')",
+        "CREATE COLLATION pf_fast (provider = builtin, locale = 'PG_UNICODE_FAST')",
+        "SELECT 'a' COLLATE \"unicode\" < 'B'",
+        "SELECT 'a' COLLATE \"en_US\" < 'B'",
+        "SELECT 'a' COLLATE \"pg_unicode_fast\" < 'B'",
+    };
+    for (refused) |source| {
+        db.workspace.query.stream_stats = .{};
+        const failed = if (db.execute(source, &result)) |_| false else |_| true;
+        if (!failed) std.debug.print("vector contract: a collation with another order was accepted: {s}\n", .{source});
+        try check(failed);
+    }
+    // Every collation that exists (built in, or created) orders by bytes:
+    // 'B' (0x42) < 'a' (0x61), 'z' (0x7a) < 'é' (0xc3 0xa9).
+    try exec("CREATE COLLATION pf_c (locale = 'C.UTF-8')");
+    try exec("SELECT collname::text FROM pg_collation ORDER BY 1");
+    var names: [32][64]u8 = undefined;
+    var lengths: [32]usize = undefined;
+    const count = result.row_count;
+    try check(count >= 6 and count <= names.len);
+    for (result.rows[0..count], 0..) |row, index| {
+        const name = row.cells[0].text.slice();
+        try check(name.len <= 64);
+        @memcpy(names[index][0..name.len], name);
+        lengths[index] = name.len;
+    }
+    for (0..count) |index| {
+        const name = names[index][0..lengths[index]];
+        var buffer: [512]u8 = undefined;
+        const source = try std.fmt.bufPrint(&buffer, "SELECT 'B' COLLATE \"{s}\" < 'a', 'z' COLLATE \"{s}\" < '\u{e9}', 'a' COLLATE \"{s}\" < 'ab'", .{ name, name, name });
+        try exec(source);
+        const cells = result.rows[0].cells;
+        const bytes_order = cells[0] == .boolean and cells[0].boolean and cells[1] == .boolean and cells[1].boolean and cells[2] == .boolean and cells[2].boolean;
+        if (!bytes_order) std.debug.print("vector contract: collation \"{s}\" does not sort by code point\n", .{name});
+        try check(bytes_order);
+    }
+}
+
 fn prefixForm() !void {
+    try collationOrders();
     // Unique values ('row-' || id), NULLs, 7- and 8-byte values, empty text,
     // 13-16 byte values, and values past the inline capacity (out of line).
     try exec("CREATE TABLE pf(id INT PRIMARY KEY, s TEXT, n INT NOT NULL)");
@@ -964,6 +1096,8 @@ pub fn main(init: std.process.Init) !void {
         return error.VectorContract;
     }
     try prefixForm();
+    try inSets();
+    try keyedJoins();
     const before_join = vectorized;
     for (joins) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});

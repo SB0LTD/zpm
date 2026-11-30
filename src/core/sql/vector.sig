@@ -39,6 +39,10 @@ const Session = value_module.Session;
 /// Off: every statement keeps the existing path (differential contracts).
 pub var enabled: bool = true;
 
+/// On: IN sets use their last form (sorted row handles) whatever fits, so
+/// the differential contract runs it.
+pub var set_handles_only: bool = false;
+
 /// Signed division by an invariant divisor d, 2 <= |d| < 2^62, as a
 /// multiply-high and a shift (Hacker's Delight, figure 10-1): the same
 /// quotient as @divTrunc for every i64 dividend.
@@ -143,7 +147,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             copy, set_null, nullif,
             accumulate,
             group_ids, group_count, top_k, collect,
-            dim_probe, dim_load, code_truth, prefix_test,
+            dim_probe, dim_load, code_truth, prefix_test, in_set,
         };
 
         pub const Op = struct {
@@ -195,7 +199,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// (`GroupSorter`: NULL first, then ascending values).
         pub const CodePredicate = struct { node: u16, column: u16 };
 
-        /// `column = 'literal'` (`like` false) or `column LIKE 'literal'`.
+        /// A prefix test of `column` against the text literal `literal`.
         /// `flip`: `node` is the negated form (NOT LIKE, NOT IN); the test is
         /// the positive one, and confirmation flips the node's answer.
         pub const PrefixPredicate = struct { node: u16, column: u16, literal: u16, op: PrefixOp, flip: bool = false };
@@ -206,6 +210,20 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// Prefix tests one statement may hold (a text IN list takes one per
         /// item, BETWEEN two).
         pub const max_prefix_tests = 16;
+
+        /// `x IN (SELECT ...)` over the subquery block `plan` (the node's
+        /// `integer`); the executor admits it (uncorrelated, one integer
+        /// column) and loads it.
+        pub const SetPredicate = struct { node: u16, plan: u16 };
+        pub const max_sets = 4;
+
+        /// An IN set once loaded: a bit per value from `low` (`bits`), or
+        /// the sorted values (`keys`), or, when neither fit the workspace,
+        /// the subquery's sorted row handles over `cells` (`handles`).
+        pub const SetForm = enum(u8) { unloaded, bits, keys, handles, failed };
+
+        /// Loads IN set `index` into `groups` (the executor's callback).
+        pub const SetLoader = *const fn (context: *anyopaque, index: usize, groups: *Groups) Error!void;
 
         pub const KeySpec = struct {
             kind: Kind,
@@ -273,6 +291,21 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             prefix_mask: [max_prefix_tests]u64 = undefined,
             prefix_exact: [max_prefix_tests]bool = undefined,
             source: []const u8 = "",
+            /// IN sets (`in_set` by index), loaded by `set_loader` at the
+            /// first lane that evaluates one.
+            set_form: [max_sets]SetForm = @splat(.unloaded),
+            set_bits: [max_sets][]const u64 = undefined,
+            set_keys: [max_sets][]const i64 = undefined,
+            set_handles: [max_sets][]const u32 = undefined,
+            set_cells: [*]const V.Cell = undefined,
+            set_low: [max_sets]i64 = undefined,
+            set_span: [max_sets]u64 = undefined,
+            /// The subquery returned no row / a NULL among its rows.
+            set_empty: [max_sets]bool = undefined,
+            set_has_null: [max_sets]bool = undefined,
+            set_error: [max_sets]u16 = undefined,
+            set_loader: ?SetLoader = null,
+            set_context: *anyopaque = undefined,
         };
 
         pub const AggResult = struct {
@@ -322,6 +355,14 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// caller.
             prefix_preds: [max_prefix_tests]PrefixPredicate = undefined,
             prefix_count: usize = 0,
+            /// `x IN (SELECT ...)` (`in_set` by index): admitted only when
+            /// no other operation may raise (`may_raise`), so the subquery
+            /// runs at the lane where the row path runs it.
+            set_preds: [max_sets]SetPredicate = undefined,
+            set_count: usize = 0,
+            /// An operation that may raise was emitted (a checked operation,
+            /// a dictionary or prefix predicate the row path evaluates).
+            may_raise: bool = false,
             /// A GROUP BY key is a dictionary code: groups are sorted by key
             /// cells (codes are not ordered by value).
             sort_groups: bool = false,
@@ -410,6 +451,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 if (c.program.len == max_ops) return null;
                 c.program.ops[c.program.len] = op;
                 c.program.len += 1;
+                // (`accumulate` uses `check` for counting rows.)
+                const checked = op.check and (op.code == .arith or op.code == .neg or op.code == .cast);
+                if (checked or op.code == .code_truth or op.code == .prefix_test) c.program.may_raise = true;
             }
 
             fn valueReg(c: *Compiler) ?u8 {
@@ -1040,6 +1084,27 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         c.release(subject);
                         return .{ .reg = reg, .raises = subject.raises };
                     },
+                    .in_subquery => {
+                        // `x IN (SELECT ...)` / NOT IN over one integer column;
+                        // the executor checks the block and loads the set.
+                        if (n.op != .eq or c.node(n.a).kind == .row_constructor or n.integer < 0) return null;
+                        if (c.program.set_count == max_sets) return null;
+                        var subject = c.value(n.a, act) orelse return null;
+                        // A raising subject would raise before the set is
+                        // read, and the set's own errors come first: not here.
+                        if (!integralKind(subject.kind) or subject.raises) return null;
+                        const index = c.program.set_count;
+                        c.program.set_preds[index] = .{ .node = id, .plan = @intCast(n.integer) };
+                        c.program.set_count += 1;
+                        const a = c.materialize(&subject) orelse return null;
+                        const reg = c.boolReg() orelse return null;
+                        c.emit(.{ .code = .in_set, .dst = reg, .a = a, .act = act, .value = @intCast(index), .list_count = @intFromBool(n.negated) }) orelse return null;
+                        c.release(subject);
+                        // The subquery may raise: conjuncts keep their order
+                        // (no leaf runs first), so it runs where the row path
+                        // runs it.
+                        return .{ .reg = reg, .raises = true };
+                    },
                     .between => {
                         if (n.symmetric) return null;
                         var subject = c.value(n.a, act) orelse return null;
@@ -1372,6 +1437,19 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             c.emit(.{ .code = .collect, .act = selection }) orelse return null;
             program.collect = true;
             program.selection = selection;
+        }
+
+        /// A join stage's inner rows whose `column` equals the driving row's
+        /// value `key` (item E): one narrow leaf, so presence filters skip
+        /// blocks, and the rows collected in scan order.
+        pub fn compileKeyFilter(program: *Program, pool: *const Ast.Pool, table: *const S.Table, column: u16, key: i64) ?void {
+            if (column >= table.column_count) return null;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = null, .program = program };
+            program.leaves[0] = .{ .column = column, .op = .eq, .value = key, .nonnull = c.nonnullColumn(column) };
+            program.leaf_count = 1;
+            c.emit(.{ .code = .collect, .act = base_reg }) orelse return null;
+            program.collect = true;
+            program.selection = base_reg;
         }
 
         /// The join to a dimension: `key` is the fact column equal to the
@@ -1748,19 +1826,26 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         const mask = groups.prefix_mask[index];
                         const exact = groups.prefix_exact[index];
                         const ordered = pred.op != .eq and pred.op != .like;
-                        // Per lane: the prefix equals the literal's (under the
-                        // LIKE mask), and is below it (big-endian: byte order).
+                        // Per lane, in one pass: the prefix is below / above
+                        // the literal's (big-endian: byte order), or equal to
+                        // it (under the LIKE mask). An exact order comparison
+                        // reads one of the two.
+                        const want_below = ordered and !(exact and (pred.op == .gt or pred.op == .le));
+                        const want_above = ordered and !(exact and (pred.op == .lt or pred.op == .ge));
                         var nulls: Mask = undefined;
                         var equal: Mask = @splat(0);
-                        var less: Mask = @splat(0);
+                        var below: Mask = @splat(0);
+                        var above: Mask = @splat(0);
                         if (gather) {
                             nulls = @splat(0);
                             const bit = @as(u64, 1) << @intCast(op.column);
                             for (r.slots[0..count], 0..) |slot, i| {
                                 const prefix = prefixes[slot];
-                                equal[i / 64] |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(i % 64);
-                                less[i / 64] |= @as(u64, @intFromBool(prefix < value)) << @intCast(i % 64);
-                                if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                                const at: u6 = @intCast(i % 64);
+                                equal[i / 64] |= @as(u64, @intFromBool(prefix & mask == value)) << at;
+                                below[i / 64] |= @as(u64, @intFromBool(prefix < value)) << at;
+                                above[i / 64] |= @as(u64, @intFromBool(prefix > value)) << at;
+                                if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << at;
                             }
                         } else {
                             var word: usize = 0;
@@ -1768,13 +1853,23 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                                 const n: usize = @min(@as(usize, 64), count - word * 64);
                                 const lanes = prefixes[start + word * 64 ..][0..n];
                                 var e: u64 = 0;
-                                for (lanes, 0..) |prefix, j| e |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(j);
-                                equal[word] = e;
-                                if (ordered) {
-                                    var l: u64 = 0;
+                                var l: u64 = 0;
+                                var g: u64 = 0;
+                                if (!ordered) {
+                                    for (lanes, 0..) |prefix, j| e |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(j);
+                                } else if (want_below and want_above) {
+                                    for (lanes, 0..) |prefix, j| {
+                                        l |= @as(u64, @intFromBool(prefix < value)) << @intCast(j);
+                                        g |= @as(u64, @intFromBool(prefix > value)) << @intCast(j);
+                                    }
+                                } else if (want_below) {
                                     for (lanes, 0..) |prefix, j| l |= @as(u64, @intFromBool(prefix < value)) << @intCast(j);
-                                    less[word] = l;
+                                } else {
+                                    for (lanes, 0..) |prefix, j| g |= @as(u64, @intFromBool(prefix > value)) << @intCast(j);
                                 }
+                                equal[word] = e;
+                                below[word] = l;
+                                above[word] = g;
                             }
                             nulls = nullWords(table, op.column, start, count);
                         }
@@ -1785,16 +1880,14 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         // candidate the row path confirms.
                         var candidates: Mask = undefined;
                         for (0..words) |w| {
-                            const same = equal[w];
-                            const same_true: u64 = if (exact) same else 0;
-                            const above = ~less[w] & ~same;
+                            const same = if (ordered) ~below[w] & ~above[w] else equal[w];
                             const sure: u64 = switch (pred.op) {
-                                .eq, .like => same_true,
-                                .ne => ~same,
-                                .lt => less[w],
-                                .le => less[w] | same_true,
-                                .gt => above,
-                                .ge => above | same_true,
+                                .eq, .like => if (exact) same else 0,
+                                .ne => below[w] | above[w],
+                                .lt => below[w],
+                                .le => if (exact) ~above[w] else below[w],
+                                .gt => above[w],
+                                .ge => if (exact) ~below[w] else above[w],
                             };
                             const maybe: u64 = if (exact) 0 else same;
                             const live = ~nulls[w] & act[w];
@@ -1803,6 +1896,80 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                             candidates[w] = maybe & live;
                         }
                         if (!exact) confirmPrefix(pred, pool, table, session, groups.source, r, start, gather, op.dst, &candidates, failure);
+                    },
+                    .in_set => {
+                        const index: usize = @intCast(op.value);
+                        const lanes = r.values[op.a][0..count];
+                        const value_nulls = r.nulls[op.a];
+                        if (!empty(act) and groups.set_form[index] == .unloaded) {
+                            // The row path runs the subquery at the first row
+                            // that evaluates the IN: this lane.
+                            groups.set_loader.?(groups.set_context, index, groups) catch |err| {
+                                groups.set_form[index] = .failed;
+                                groups.set_error[index] = @intFromError(err);
+                            };
+                        }
+                        const form = groups.set_form[index];
+                        if (form == .failed or form == .unloaded) {
+                            if (form == .failed and !empty(act)) fail(failure, firstLane(act), storedError, .{groups.set_error[index]});
+                            r.truths[op.dst] = @splat(0);
+                            r.unknowns[op.dst] = @splat(0);
+                        } else {
+                            var hits: Mask = @splat(0);
+                            var probe: Mask = undefined;
+                            for (0..words) |w| probe[w] = act[w] & ~value_nulls[w];
+                            switch (form) {
+                                .bits => {
+                                    const bits = groups.set_bits[index];
+                                    const low = groups.set_low[index];
+                                    const span = groups.set_span[index];
+                                    for (lanes, 0..) |x, i| {
+                                        const d: u64 = @bitCast(x -% low);
+                                        const hit = d < span and (bits[@intCast(d >> 6)] >> @intCast(d & 63)) & 1 != 0;
+                                        hits[i / 64] |= @as(u64, @intFromBool(hit)) << @intCast(i % 64);
+                                    }
+                                },
+                                .keys => {
+                                    const keys = groups.set_keys[index];
+                                    for (0..words) |w| {
+                                        var bits = probe[w];
+                                        while (bits != 0) {
+                                            const i = w * 64 + @ctz(bits);
+                                            bits &= bits - 1;
+                                            if (setKeyFound(keys, lanes[i])) hits[w] |= @as(u64, 1) << @intCast(i % 64);
+                                        }
+                                    }
+                                },
+                                .handles => {
+                                    const handles = groups.set_handles[index];
+                                    for (0..words) |w| {
+                                        var bits = probe[w];
+                                        while (bits != 0) {
+                                            const i = w * 64 + @ctz(bits);
+                                            bits &= bits - 1;
+                                            if (setHandleFound(groups.set_cells, handles, lanes[i])) hits[w] |= @as(u64, 1) << @intCast(i % 64);
+                                        }
+                                    }
+                                },
+                                else => unreachable,
+                            }
+                            // The row path: no row is FALSE (TRUE for NOT IN)
+                            // whatever the value; else a NULL value is NULL;
+                            // a match is TRUE (FALSE); no match is NULL when a
+                            // row is NULL, else FALSE (TRUE).
+                            const negated = op.list_count != 0;
+                            for (0..words) |w| {
+                                if (groups.set_empty[index]) {
+                                    r.truths[op.dst][w] = if (negated) act[w] else 0;
+                                    r.unknowns[op.dst][w] = 0;
+                                    continue;
+                                }
+                                const matched = hits[w] & probe[w];
+                                const unknown = act[w] & (value_nulls[w] | (if (groups.set_has_null[index]) ~matched else 0));
+                                r.truths[op.dst][w] = if (negated) act[w] & ~matched & ~unknown else matched;
+                                r.unknowns[op.dst][w] = unknown;
+                            }
+                        }
                     },
                     .code_truth => {
                         const view = S.textCodes(table, op.column).?;
@@ -2665,6 +2832,47 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     groups.prefix_exact[index] = fixed.len < 8;
                 }
             }
+        }
+
+        /// Whether sorted `keys` hold `x` (lower bound, branch-light).
+        fn setKeyFound(keys: []const i64, x: i64) bool {
+            var base: usize = 0;
+            var len = keys.len;
+            while (len > 1) {
+                const half = len / 2;
+                if (keys[base + half] <= x) base += half;
+                len -= half;
+            }
+            return keys.len != 0 and keys[base] == x;
+        }
+
+        /// Whether the rows at `handles` (sorted by their integer first
+        /// cell, no NULL) hold `x`.
+        fn setHandleFound(cells: [*]const V.Cell, handles: []const u32, x: i64) bool {
+            var base: usize = 0;
+            var len = handles.len;
+            while (len > 1) {
+                const half = len / 2;
+                if (cells[handles[base + half]].integer <= x) base += half;
+                len -= half;
+            }
+            return handles.len != 0 and cells[handles[base]].integer == x;
+        }
+
+        /// Sorts an IN set's values (no charge: the row path's hash build
+        /// charges a unit per row, more than nothing).
+        pub fn sortSetKeys(keys: []i64) void {
+            std.sort.pdq(i64, keys, {}, std.sort.asc(i64));
+        }
+
+        /// Sorts row handles by their integer first cell.
+        pub fn sortSetHandles(cells: [*]const V.Cell, handles: []u32) void {
+            const Order = struct {
+                fn less(base: [*]const V.Cell, a: u32, b: u32) bool {
+                    return base[a].integer < base[b].integer;
+                }
+            };
+            std.sort.pdq(u32, handles, cells, Order.less);
         }
 
         fn storedError(code: u16) Error!void {

@@ -509,7 +509,10 @@ kernel keeps its place.
       equal prefix decides it only when the literal is under 8 bytes, else
       the lane is a candidate confirmed as above. BETWEEN is two tests ANDed;
       a candidate of either is confirmed against the whole BETWEEN.
-    - Which collations qualify: all of them. Every collation RAMSQL has
+    - Which collations qualify: all of them (contract-sql-vector asserts it:
+      collations with another order stay refused, and every collation in
+      pg_collation, created ones included, sorts 'B' < 'a' < 'ab' and
+      'z' < 'é'). Every collation RAMSQL has
       (database default = libc C.UTF-8, "C", "POSIX", ucs_basic, "C.utf8",
       builtin "C") is deterministic and sorts by code point, which is UTF-8
       byte order (collation.sig); they differ only in character
@@ -529,7 +532,10 @@ kernel keeps its place.
     `row-1000` shares 8 bytes with about a hundred values), and it needs a
     candidate buffer bounded by the work area, with a fallback past it. What
     they cannot give: grouping itself (distinct values that share 8 bytes
-    look the same) or any aggregate over all groups. Not built.
+    look the same) or any aggregate over all groups. Not built, by decision:
+    exact but narrow (a candidate buffer, an overflow fallback, a cost set by
+    the boundary prefix) for a shape with little real use. The idea stays
+    here.
   - Out-of-line values (past the inline text capacity) take the prefix form
     at once, from their bytes. The differential contract binds a value heap
     and covers them (40-byte values: equality, LIKE, `<>`, `<`).
@@ -537,14 +543,53 @@ kernel keeps its place.
   straight into the send buffer by the server lane's codec. This is compatible
   with #391's bounded batches. The server lane measured the transport floor at
   15-19K 1,000-row responses per second, so the wire is not the limit.
-- **Planner inputs.**
-  - Uncorrelated `x IN (subquery)` becomes an IN-set operation: the planner
-    lane hands over the subquery's integer result once, as a sorted array or
-    a bounded hash set, and the operation probes it per lane. It needs a hook
-    in the planner's subquery region, so it is stage 2.
-  - A PK-driven join with an unindexed join column becomes a filter program
-    whose literal is the driving row's value (item E), also through the
-    planner's join region.
+- **IN (subquery) as a set** (implemented, stage 2.4). `x IN (SELECT ...)`
+  and NOT IN, over one integer column of an uncorrelated block (no
+  decorrelated form), with an integer subject that cannot raise.
+  - The set loads at the first lane that evaluates the IN, through a
+    callback into the executor. That is where the row path runs the
+    subquery: at the first row that evaluates the IN, before the subject.
+    So a subquery that raises raises at that row, and one that no row
+    reaches never runs. The IN counts as raising, so conjuncts keep their
+    written order (no leaf runs ahead of it).
+  - Admitted only when nothing else in the program may raise (no checked
+    arithmetic, cast or negation, no dictionary or prefix predicate the row
+    path evaluates). No other error can then come first, and the work
+    charged before the subquery runs is never more than the row path's.
+  - Forms: a bit per value when the span is at most max(64 x count + 4096,
+    min(2^20, 16 x the table's slots)) and at most 2^24. Otherwise the
+    sorted values. Both sit at the persistent top, past the cells the
+    groups' output needs. When neither fits, the subquery's row handles are
+    sorted in place and binary-searched (membership does not depend on
+    their order). Building charges nothing; the row path's hash build
+    charges a unit per row.
+  - Semantics as the row path: no row gives FALSE (NOT IN: TRUE) whatever
+    the subject; a NULL subject gives NULL; a match gives TRUE (FALSE); no
+    match gives NULL when a row is NULL, else FALSE (TRUE).
+  - Blocks with a subquery are not `repeat`able (planner lane: the stream
+    operators retry on capacity by replaying). Such a block runs as one
+    vector program when its subqueries are the program's IN sets: the
+    program never replays.
+- **Item E: a PK-driven join into a filter program** (implemented). A join
+  stage driven by one row (the first item fixed by its primary key) whose
+  inner table is read whole, its join column having no index, with `ON
+  inner.col = earlier.col` (integers; INNER or LEFT). The inner rows the
+  nested loop can match are exactly those whose column equals the driving
+  row's value. One narrow leaf with that value reads them (presence
+  filters skip blocks), in the scan's order, into the list the scan would
+  have filled. The loop then judges them as before (ON, WHERE). The other
+  rows fail ON without raising, so nothing else is evaluated on them. A
+  NULL driving value reads nothing. Charges: one unit per scanned slot (the
+  scan's own), then the loop's units for the rows read, never more than the
+  row path's.
+- **Hooks in the planner lane's region** (for that lane to review):
+  1. `sublinkRows(plan_id, ctx)`: the uncorrelated-block cache fill
+     (`Cache.rows`), moved out of `subquery` unchanged, so the IN-set loader
+     runs the block exactly as the row path does.
+  2. `joinFrom`: before a stage reads its inner rows with `sourceRows`, it
+     asks `vectorKeyRows` (item E). One line; null keeps the scan.
+  Plus the dispatch in `coreBlock` for blocks that are not repeatable
+  because of IN subqueries (`vectorAggregates(..., sets_only = true)`).
 - **Work units.** The kernels charge the row path's exact work, while the
   pipeline charges one unit per scanned slot (section 7). An exact emulation
   is possible: per operation, popcount(active) times the row path's

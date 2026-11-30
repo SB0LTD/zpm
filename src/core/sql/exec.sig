@@ -225,6 +225,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// keyed by dictionary codes.
             vector_code_predicates: usize = 0,
             vector_text_groups: usize = 0,
+            /// IN (subquery) sets the vector pipeline loaded.
+            vector_in_sets: usize = 0,
+            /// Join stages whose inner rows a key filter program read (item E).
+            vector_key_joins: usize = 0,
             /// Rows a vector top-K kept (its output before OFFSET).
             vector_top_rows: usize = 0,
             /// Rows a vector WHERE of a plain SELECT selected.
@@ -1731,7 +1735,8 @@ pub fn Exec(comptime config: types.Config) type {
                         S.hasIndexTree(&self.tables[source.table.?], source.probe_index);
                     const probing = (source.probe != none and stage != 0) or index_probing;
                     const memo = if (stage == 0 and !probing) try self.memoRows(p, outer) else null;
-                    const rows: List = if (probing) .{} else if (memo) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
+                    const keyed = if (probing or memo != null) null else try self.vectorKeyRows(p, source, stage, current, &ctx, &tuple_rows, synchronizedProjection(p));
+                    const rows: List = if (probing) .{} else if (memo) |list| list else if (keyed) |list| list else try self.sourceRows(source, outer, synchronizedProjection(p), stage, catalog_predicate);
                     const outer_join = source.join == .left or source.join == .full;
                     const tracks = source.join == .right or source.join == .full;
                     var matched: u32 = 0;
@@ -4612,9 +4617,205 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{ .table = dim, .key = @intCast(probe.column), .inner = source.join == .inner };
             }
 
+            /// Item E: a join stage driven by one row (a primary-key lookup)
+            /// whose inner table is read whole, its join column having no
+            /// index, with `ON inner.col = earlier.col` (integers). The inner
+            /// rows the nested loop can match are exactly those whose column
+            /// equals the driving row's value, so a filter program with that
+            /// value as its literal reads them, in the scan's order; the loop
+            /// then judges them as before (ON, WHERE). The others fail ON
+            /// without raising, so nothing else is evaluated on them. Null
+            /// when the stage is not of that form: it reads every row.
+            fn vectorKeyRows(self: *Query, p: *const B.Plan, source: *const B.Source, stage: usize, current: Tuples, ctx: *E.Context,
+                tuple_rows: *TupleRows, synchronize_scan: bool) Error!?List {
+                if (comptime !S.compact_enabled) return null;
+                if (!vector_module.enabled) return null;
+                if (stage == 0 or current.count != 1 or source.sample_method != 0 or source.key != none or source.on == none) return null;
+                // RIGHT / FULL keep every inner row: not here.
+                if (source.join != .inner and source.join != .left) return null;
+                const table = &self.tables[source.table orelse return null];
+                if (indexedSource(table, source)) return null;
+                const on = &self.pool.nodes[source.on];
+                if (on.kind != .binary or on.op != .eq) return null;
+                var inner = &self.pool.nodes[on.a];
+                var driving = &self.pool.nodes[on.b];
+                if (!(inner.kind == .column and inner.level == 0 and inner.relation == stage)) {
+                    inner = &self.pool.nodes[on.b];
+                    driving = &self.pool.nodes[on.a];
+                }
+                if (inner.kind != .column or inner.level != 0 or inner.relation != stage or inner.column >= table.column_count) return null;
+                if (driving.kind != .column or driving.level != 0 or driving.relation >= stage) return null;
+                if (!keyColumn(table, inner.column)) return null;
+                switch (driving.ty) {
+                    .int2, .int4, .int8 => {},
+                    else => return null,
+                }
+                if (!self.currentProjection(table) or table.scan_high < vector_min_rows) return null;
+                // The driving row's value, read as the loop reads it.
+                self.setTuple(p, ctx, tuple_rows, current, 0);
+                const driving_row = ctx.tuple[driving.relation];
+                const value: V.Cell = if (driving_row) |fields| fields[driving.column] else .null_value;
+                const start = self.work.ref_low;
+                // NULL equals nothing: no inner row can match.
+                if (value == .null_value) return .{ .start = @intCast(start) };
+                if (value != .integer) return null;
+                var program: VX.Program = .{};
+                VX.compileKeyFilter(&program, self.pool, table, @intCast(inner.column), value.integer) orelse return null;
+                program.synchronize = synchronize_scan and self.session.synchronize_seqscans;
+                const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (register_cells > self.work.cell_high - self.work.cell_low) return null;
+                const saved = self.mark();
+                const first = try self.vectorCells(register_cells);
+                const register_align: usize = @alignOf(VX.Registers);
+                const registers: *VX.Registers = @ptrFromInt((@intFromPtr(&self.work.cells[first]) + register_align - 1) & ~(register_align - 1));
+                // The rows land where the scan's list would: past them, the
+                // workspace was too small for the scan's list as well.
+                const room = self.work.ref_high - start;
+                var groups: VX.Groups = .{ .out = self.work.refs[start..][0..room], .limit = room + 1 };
+                var stats: VX.Stats = .{};
+                self.work.stream_stats.vector_plans += 1;
+                self.work.stream_stats.vector_key_joins += 1;
+                var no_results: [0]VX.AggResult = .{};
+                VX.runAggregates(&program, self.pool, table, self.session, registers, no_results[0..], &groups, &stats) catch |err| {
+                    self.release(saved);
+                    return err;
+                };
+                self.release(saved);
+                self.work.stream_stats.vector_blocks += stats.blocks;
+                self.work.stream_stats.vector_skipped_blocks += stats.skipped_blocks;
+                self.work.stream_stats.vector_column_bytes += stats.column_bytes;
+                self.work.stream_stats.rows += stats.rows;
+                const found = groups.out_count;
+                for (self.work.refs[start..][0..found]) |*slot| {
+                    slot.* = S.visibleAt(table, slot.*, self.snap) orelse return error.InternalError;
+                }
+                self.work.ref_low = start + found;
+                return .{ .start = @intCast(start), .count = @intCast(found) };
+            }
+
+            /// Largest value span of an IN set kept as one bit per value.
+            const vector_set_span: u128 = 1 << 24;
+
+            /// The vector pipeline's IN (subquery) sets. Set `index` loads at
+            /// the first lane that evaluates its IN: the block's rows
+            /// (`sublinkRows`, as the row path runs it at that row), as a bit
+            /// per value when dense, else sorted values, both at the
+            /// persistent top past `keep` cells; when neither fits, the rows'
+            /// handles sorted in place (membership does not depend on their
+            /// order). Building charges nothing: the row path's hash build
+            /// charges a unit per row.
+            const VectorSets = struct {
+                query: *Query,
+                program: *const VX.Program,
+                keep: usize,
+                /// The scanned table's slots: a bit per value up to 16 per
+                /// slot (at most 2^20) even for a sparse set.
+                slots: usize,
+
+                fn top(sets: *const VectorSets, count: usize) ?[*]u64 {
+                    const work = sets.query.work;
+                    const needed = (count * @sizeOf(u64) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    if (work.cell_high - work.cell_low < needed + sets.keep) return null;
+                    work.cell_high -= needed;
+                    return @ptrCast(@alignCast(&work.cells[work.cell_high]));
+                }
+
+                fn load(ptr: *anyopaque, index: usize, groups: *VX.Groups) Error!void {
+                    const sets: *const VectorSets = @ptrCast(@alignCast(ptr));
+                    const self = sets.query;
+                    try stack_guard.check();
+                    const list = try self.sublinkRows(sets.program.set_preds[index].plan, null);
+                    self.work.stream_stats.vector_in_sets += 1;
+                    const rows: [*]V.Cell = @ptrCast(&self.work.cells[0]);
+                    const members = self.handles(list);
+                    var count: usize = 0;
+                    var low: i64 = 0x7fffffffffffffff;
+                    var high: i64 = -0x7fffffffffffffff - 1;
+                    var has_null = false;
+                    for (members) |offset| switch (rows[offset]) {
+                        .null_value => has_null = true,
+                        .integer => |x| {
+                            count += 1;
+                            low = @min(low, x);
+                            high = @max(high, x);
+                        },
+                        else => return error.InternalError,
+                    };
+                    groups.set_empty[index] = list.count == 0;
+                    groups.set_has_null[index] = has_null;
+                    groups.set_cells = rows;
+                    if (count == 0) {
+                        groups.set_keys[index] = &.{};
+                        groups.set_form[index] = .keys;
+                        return;
+                    }
+                    const span: u128 = @intCast(@as(i128, high) - low + 1);
+                    const any_form = !vector_module.set_handles_only;
+                    const dense_span = @max(64 * @as(u128, count) + 4096, @min(@as(u128, 1) << 20, 16 * @as(u128, sets.slots)));
+                    if (any_form and span <= vector_set_span and span <= dense_span) {
+                        const word_count: usize = @intCast((span + 63) / 64);
+                        if (sets.top(word_count)) |bits| {
+                            @memset(bits[0..word_count], 0);
+                            for (members) |offset| if (rows[offset] == .integer) {
+                                const d: u64 = @intCast(@as(i128, rows[offset].integer) - low);
+                                bits[@intCast(d >> 6)] |= @as(u64, 1) << @intCast(d & 63);
+                            };
+                            groups.set_bits[index] = bits[0..word_count];
+                            groups.set_low[index] = low;
+                            groups.set_span[index] = @intCast(span);
+                            groups.set_form[index] = .bits;
+                            return;
+                        }
+                    }
+                    if (if (any_form) sets.top(count) else null) |words| {
+                        const keys: [*]i64 = @ptrCast(words);
+                        var at: usize = 0;
+                        for (members) |offset| if (rows[offset] == .integer) {
+                            keys[at] = rows[offset].integer;
+                            at += 1;
+                        };
+                        VX.sortSetKeys(keys[0..count]);
+                        groups.set_keys[index] = keys[0..count];
+                        groups.set_form[index] = .keys;
+                        return;
+                    }
+                    var at: usize = 0;
+                    for (0..members.len) |i| if (rows[members[i]] == .integer) {
+                        const moved = members[at];
+                        members[at] = members[i];
+                        members[i] = moved;
+                        at += 1;
+                    };
+                    VX.sortSetHandles(rows, members[0..at]);
+                    groups.set_handles[index] = members[0..at];
+                    groups.set_form[index] = .handles;
+                }
+            };
+
+            /// The IN (subquery) sets of a program: each block uncorrelated
+            /// (no decorrelated form), one integer column, and nothing else
+            /// in the program may raise, so the subquery runs at the lane
+            /// where the row path runs it and no other error comes first.
+            fn vectorSetsAdmitted(self: *Query, program: *const VX.Program) bool {
+                if (program.set_count == 0) return true;
+                if (program.may_raise or self.poolState() == .effects) return false;
+                for (program.set_preds[0..program.set_count]) |pred| {
+                    if (pred.plan >= self.plans.items.len) return false;
+                    const block = &self.plans.items[pred.plan];
+                    if (block.correlated or block.decor.count != 0 or block.count != 1) return false;
+                    switch (block.tys[0]) {
+                        .int2, .int4, .int8 => {},
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
             /// Ungrouped aggregates over one table through the vector pipeline.
             /// Null when the statement does not compile: nothing ran.
-            noinline fn vectorAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+            /// `sets_only`: a block its IN subqueries keep from replaying
+            /// runs here only when they are the program's IN sets.
+            noinline fn vectorAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table, sets_only: bool) Error!?List {
                 if (comptime !S.compact_enabled) return null;
                 if (!vector_module.enabled) return null;
                 if (outer != null or p.correlated or p.rollup or p.source_count > 2 or p.agg_count == 0) return null;
@@ -4622,6 +4823,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const dimension_join = if (p.source_count == 2) (self.vectorJoin(p, table) orelse return null) else null;
                 var program: VX.Program = .{};
                 VX.compileAggregates(&program, self.pool, p, table, self.session, dimension_join) orelse return null;
+                if (!self.vectorSetsAdmitted(&program) or (sets_only and program.set_count == 0)) return null;
+                // Cells an IN set must leave free (the groups' output rows).
+                var set_keep: usize = p.agg_count + 1;
                 const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                 const budget = self.work.cell_high - self.work.cell_low;
                 if (budget < register_cells + p.agg_count + 1) return null;
@@ -4723,6 +4927,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // aggregate cells (+ its id when hashed) plus its row.
                     const output_cells = n * (p.key_count + p.agg_count + @intFromBool(program.hashed) + p.width);
                     if (state_cells + register_cells + output_cells > budget) return null;
+                    set_keep = output_cells;
                     if (refs_needed > self.work.ref_high - self.work.ref_low) return null;
                     const base: [*]i64 = @ptrCast(@alignCast(&self.work.cells[try self.vectorCells(state_cells)]));
                     var next: usize = 0;
@@ -4750,6 +4955,11 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 vectorCodeTables(&program, self.source, self.pool, table, self.session, &groups, self.work) orelse return null;
                 VX.prefixTables(&program, self.source, self.pool, self.session, &groups) orelse return null;
+                var sets: VectorSets = .{ .query = self, .program = &program, .keep = set_keep, .slots = table.scan_high };
+                if (program.set_count != 0) {
+                    groups.set_loader = VectorSets.load;
+                    groups.set_context = &sets;
+                }
                 const saved = self.mark();
                 // Registers are 64-byte aligned: pad the reservation.
                 const first = try self.vectorCells(register_cells);
@@ -8913,7 +9123,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
                 }
                 if (compact_scan and (p.source_count == 1 or p.source_count == 2) and !distinct.active and (p.key_count != 0 or !self.summaryEligible(p, table))) {
-                    if (try self.vectorAggregates(p, outer, table)) |rows| return rows;
+                    if (try self.vectorAggregates(p, outer, table, false)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
@@ -10631,6 +10841,15 @@ pub fn Exec(comptime config: types.Config) type {
                         // hash work; retry must not bypass cancellation/budgets.
                     }
                 }
+                // A block only its IN subqueries keep from replaying (`repeat`)
+                // runs as one vector program when they are its IN sets: the
+                // program never replays, and each set loads where the row
+                // path runs its subquery.
+                if (!self.repeatable() and self.poolState() == .sublinks and streamShape(p, !self.work.written_only) and !self.collectingPlan(p) and
+                    (p.source_count == 1 or p.source_count == 2) and S.hasCompactScan(&self.tables[p.sources[0].table.?]))
+                {
+                    if (try self.vectorAggregates(p, outer, &self.tables[p.sources[0].table.?], true)) |rows| return rows;
+                }
                 if (try self.projectCatalog(p, outer)) |rows| return rows;
                 // GROUP BY with LIMIT and no ORDER BY is not a stream shape; the
                 // general engine emits its groups in key order too, so the
@@ -10638,7 +10857,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.grouped and p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none and
                     (p.source_count == 1 or p.source_count == 2) and p.sources[0].table != null and S.hasCompactScan(&self.tables[p.sources[0].table.?]))
                 {
-                    if (try self.vectorAggregates(p, outer, &self.tables[p.sources[0].table.?])) |rows| return rows;
+                    if (try self.vectorAggregates(p, outer, &self.tables[p.sources[0].table.?], false)) |rows| return rows;
                 }
                 return self.joinedRows(p, outer);
             }
@@ -11567,6 +11786,26 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{ .array = result };
             }
 
+            /// An uncorrelated block's rows for the statement: it runs once,
+            /// at the first row that asks, and its rows stay at the
+            /// persistent top (`Cache.rows`). Also the vector pipeline's IN
+            /// set source (`VectorSets`).
+            fn sublinkRows(self: *Query, plan_id: u16, ctx: ?*const E.Context) Error!List {
+                const p = &self.plans.items[plan_id];
+                const cache = &self.work.cache[plan_id];
+                if (!cache.valid) {
+                    // Nothing in an uncorrelated block reads the row
+                    // that asks for it: it runs as a block of its own,
+                    // as a WITH query does, and keeps every operator a
+                    // WITH query has. A routine in the statement may
+                    // pass its frame through the context instead.
+                    const rows = try self.run(plan_id, if (self.poolState() == .effects) ctx else null);
+                    cache.rows = try self.persist(rows, p.count);
+                    cache.valid = true;
+                }
+                return cache.rows;
+            }
+
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
                 try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
@@ -11581,18 +11820,7 @@ pub fn Exec(comptime config: types.Config) type {
                 } else if (p.correlated) {
                     list = if (p.range.term != none) (try self.rangeRows(plan_id, p, ctx)) orelse try self.keyedRows(plan_id, p, ctx) else try self.keyedRows(plan_id, p, ctx);
                 } else {
-                    const cache = &self.work.cache[plan_id];
-                    if (!cache.valid) {
-                        // Nothing in an uncorrelated block reads the row
-                        // that asks for it: it runs as a block of its own,
-                        // as a WITH query does, and keeps every operator a
-                        // WITH query has. A routine in the statement may
-                        // pass its frame through the context instead.
-                        const rows = try self.run(plan_id, if (self.poolState() == .effects) ctx else null);
-                        cache.rows = try self.persist(rows, p.count);
-                        cache.valid = true;
-                    }
-                    list = cache.rows;
+                    list = try self.sublinkRows(plan_id, ctx);
                 }
                 switch (n.kind) {
                     .scalar_subquery => {
@@ -12154,6 +12382,7 @@ pub fn Exec(comptime config: types.Config) type {
             const limit: usize = @intCast(query.limit);
             var program: VX.Program = .{};
             VX.compileTopK(&program, ctx.pool, query.where, query.order[0..query.order_count], table, session) orelse return null;
+            if (program.set_count != 0) return null;
             // limit + 1 entries (one spare): keys, then NULL bits and slots (u32).
             const entries = limit + 1;
             const words = entries * (program.key_count + 1);
@@ -12203,6 +12432,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (table.scan_high < Query.vector_min_rows) return null;
             var program: VX.Program = .{};
             VX.compileFilter(&program, ctx.pool, query.where, table, session) orelse return null;
+            if (program.set_count != 0) return null;
             program.synchronize = synchronize;
             const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
             if (work.cell_high < work.cell_low or register_cells > work.cell_high - work.cell_low) return null;
