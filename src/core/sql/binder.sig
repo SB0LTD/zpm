@@ -1354,7 +1354,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// uncorrelated scalar or EXISTS subquery identical to an earlier
         /// one gives its plan back: typeSubquery.)
         fn newPlan(context: *const Context) Error!u16 {
-            return plansOf(context).add() catch |err| return fail(context, err).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}).raise();
+            return plansOf(context).add() catch |err| return fail(context, over(context, .plans, err)).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}).raise();
         }
 
         /// A capacity refusal, with the limit that was met recorded for
@@ -11975,7 +11975,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// iterated to a fixpoint by the executor.
         fn bindCte(context: *const Context, q: *const Ast.Select, cte: *const Ast.Cte, parent: ?*const Scope, local: *CteEnv) Error!void {
             const plans = plansOf(context);
-            if (plans.cte_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}).raise();
+            if (plans.cte_len == config.ctes) return fail(context, over(context, .ctes, error.StatementTooComplex)).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}).raise();
             const name = toName(context, cte.name);
             for (local.ids[0..local.count]) |other| if (types.same(plans.ctes[other].name.slice(), name.slice())) return error.Syntax;
             const id: u8 = @intCast(plans.cte_len);

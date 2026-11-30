@@ -294,6 +294,14 @@ and each stage the error passes says what it was holding (`types.Held`;
 the innermost stage's answer stands). A message a deeper layer already
 wrote stands. Parse analysis (Describe) words its refusals the same way.
 
+A detached read (`Database.ReadContext`, the read path of a server's
+workers) cannot write the database's report. Its context keeps the
+description instead (`ReadContext.errorReport`: 320 bytes of fixed storage,
+forgotten when the context's next statement starts), worded by the same
+`describeLimit` from the limit recorded in the context's own workspace,
+and `db_store`'s `Connection.errorReport` hands the protocol that one for
+a detached statement. The text is the database path's, byte for byte.
+
 Limits are named as the `Config` fields are. An embedding sets them when it
 builds (RAMSQL: `-Dexpr-nodes=...`, the field's name with dashes), except
 the ones it binds when the server starts: `work_rows` (`--work-rows`),
@@ -338,7 +346,10 @@ condition. StackDepthExceeded keeps PostgreSQL's message and hint.
 `tests/test_sql_limits.sig` (`contract-sql-limits`) provokes each named
 limit in a small configuration, at its edge where it has one, and asserts
 the error, that no SQLSTATE is overridden, and that the message names the
-right option.
+right option; then it runs 25 of the refusals on a read context and
+compares each text with the database path's. `contract-parallel-read`
+reads three of them (a block limit, the result's rows, the workspace)
+through a store connection.
 
 ## Session state size
 

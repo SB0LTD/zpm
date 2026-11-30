@@ -293,8 +293,11 @@ pub fn Exec(comptime config: types.Config) type {
             /// What the innermost stage that met the refusal was holding
             /// (types.Held; set as the error leaves that stage).
             holding: types.Held = .none,
-            /// For Limit.matched_rows: how many fit.
+            /// For Limit.matched_rows: how many fit. For work_rescans: how
+            /// many outer rows were served.
             limit_count: usize = 0,
+            /// For Limit.work_fit: what did not fit (a literal).
+            fit: []const u8 = "",
             /// Room set aside for decorrelated blocks in class mode
             /// (planner lane, Exec.decorPartOpen): a quarter of the
             /// workspace that was free when the first one entered it, a
@@ -1684,8 +1687,8 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn workspaceShort(self: *Query, comptime what: []const u8) Error {
-                if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message(what ++ " did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ self.work.cells.len, self.work.refs.len });
-                return error.WorkspaceCapacity;
+                self.work.fit = what;
+                return self.work.short(.work_fit);
             }
 
             /// A stage that ends in a workspace refusal says what it was
@@ -3216,8 +3219,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// fails with the limit named instead of slowing down silently.
             fn countRescan(self: *Query, cache: *Cache) Error!void {
                 if (cache.rescans == decor_rescans) {
-                    if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ self.work.cells.len, self.work.refs.len, decor_rescans });
-                    return error.WorkspaceCapacity;
+                    self.work.limit_count = decor_rescans;
+                    return self.work.short(.work_rescans);
                 }
                 cache.rescans += 1;
                 self.work.stream_stats.decor_rescans += 1;

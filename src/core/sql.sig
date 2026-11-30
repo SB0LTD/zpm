@@ -1681,6 +1681,30 @@ pub fn Database(comptime config: Config) type {
             /// Largest computed value a detached read may build out of line
             /// (bindValueMemory); 0 keeps every value within a text cell.
             max_value_bytes: usize = 0,
+            /// The description of a capacity refusal of this context's
+            /// statement (Database.describeLimit, the text the database
+            /// path gives): a detached read cannot write the database's
+            /// report, so `errorReport` hands the protocol this one. Fixed
+            /// storage, a longer message is cut; forgotten when the next
+            /// statement starts.
+            messages: messages.Report = .{},
+            message_storage: [limit_message_bytes]u8 = undefined,
+
+            pub const limit_message_bytes = 320;
+
+            /// The description of `err` when this context's statement
+            /// recorded one.
+            pub fn errorReport(self: *const Context, err: anyerror) ?*const messages.Report {
+                return if (self.messages.describes(err)) &self.messages else null;
+            }
+
+            /// The statement's error, after wording it when it is a
+            /// capacity refusal (Database.limitFailure for a read context).
+            fn limited(self: *Context, err: Error, result_rows: usize) Error {
+                self.messages.bytes = &self.message_storage;
+                Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+                return err;
+            }
 
             /// Value memory of a detached read (value-heap lane, B12 wave 7):
             /// `scratch` is this context's statement value region, where
@@ -1812,6 +1836,9 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
+                self.messages.active = false;
+                self.workspace.query.limit = .none;
+                self.workspace.query.holding = .none;
                 try self.validate(db,source,null);
                 self.prepared=null;
                 self.preparation_error=null;self.database=db;self.source=source;self.snapshot=snapshot;
@@ -1828,7 +1855,7 @@ pub fn Database(comptime config: Config) type {
                 defer if (spills) {
                     self.session.value_bytes = null;
                 };
-                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return err;};
+                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return self.limited(err, 0);};
                 if (spills) work.floor_values = work.values.used;
             }
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
@@ -2052,6 +2079,7 @@ pub fn Database(comptime config: Config) type {
 
             pub fn cachedPrimaryKeyView(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
                 const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                self.messages.active = false;
                 if (plan.select.has_nominal_types) return null;
                 const span = try StorageSpan.of(output);
                 if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(self))) return error.InvalidParameterValue;
@@ -2067,6 +2095,9 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn probePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, plan: *const PrimaryKeyPlan, key: *const Cell, result: *Result) Error!void {
+                // A retained plan runs without prepare: nothing an earlier
+                // statement recorded describes this one.
+                self.messages.active = false;
                 try self.validate(db, source, result);
                 if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
@@ -2080,13 +2111,13 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null);
+                return self.runWithCache(result, null) catch |err| self.limited(err, result.rows.len);
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache);
+                return self.runWithCache(result, cache) catch |err| self.limited(err, result.rows.len);
             }
 
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
@@ -28531,6 +28562,8 @@ pub fn Database(comptime config: Config) type {
                 .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
                 .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),
                 .work_refs => report.message("the statement needs more than the {d} row references of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.refs.len, held }),
+                .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
+                .work_rescans => report.message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ work.cells.len, work.refs.len, work.limit_count }),
                 .matched_rows => report.message("a single-table query matched more than {d} rows, which it holds until they are ordered and returned (the work_rows limit, the --work-rows server option)", .{work.limit_count}),
                 .result_rows => report.message("the statement returns more than {d} rows at once (the result_rows limit, the --result-rows server option)", .{result_rows}),
                 .none => switch (err) {

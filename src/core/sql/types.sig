@@ -2245,6 +2245,12 @@ pub const Limit = enum(u8) {
     /// work_rows: the rows a single-table query matched, all held until
     /// they are ordered and returned (Work.limit_count of them fit).
     matched_rows,
+    /// work_rows: something an operator names (Work.fit) fits the
+    /// workspace in no form it can take.
+    work_fit,
+    /// work_rows: a correlated subquery that fits no memo read its tables
+    /// whole for Work.limit_count outer rows.
+    work_rescans,
     /// A list with no option of its own (Ast.Pool.limit_what names it,
     /// limit_max is its size).
     fixed,

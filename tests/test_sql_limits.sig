@@ -29,6 +29,10 @@ const config: sql.Config = .{
 const DB = sql.Database(config);
 var db: DB = .{};
 var r: DB.Result = .{};
+/// A detached read context over the same database: the read path of a
+/// server's workers. It has its own workspace, of the same size.
+var context: DB.ReadContext = .{};
+var read: DB.Result = .{};
 var checks: usize = 0;
 var phase: []const u8 = "setup";
 var verbose = false;
@@ -256,12 +260,80 @@ fn fromTheError() !void {
     try refused("SELECT count(*) FROM big x, big y", error.QueryWorkLimit, &.{"the query work limit of 50 units (the --max-query-work server option)"});
 }
 
+/// `source` is refused on the database path and on a read context with
+/// the same error and the same words: a read cannot write the database's
+/// report, so its context keeps the description (ReadContext.errorReport,
+/// which db_store hands the protocol for a detached statement).
+fn detached(source: []const u8, expected: anyerror, needle: []const u8) !void {
+    var wanted: [512]u8 = undefined;
+    var wanted_len: usize = 0;
+    if (db.execute(source, &r)) |_| {
+        std.debug.print("{s}: ran, but {s} was expected: {s}\n", .{ phase, @errorName(expected), source[0..@min(source.len, 200)] });
+        return error.LimitsContractFailed;
+    } else |err| {
+        const message = if (db.messages.describes(err)) db.messages.text(.message) else "";
+        try check(err == expected and has(message, needle) and message.len <= wanted.len);
+        wanted_len = message.len;
+        @memcpy(wanted[0..wanted_len], message);
+    }
+    if (context.execute(&db, source, .{ .csn = db.csn }, &read)) |_| {
+        std.debug.print("{s}: ran on the read context, but {s} was expected: {s}\n", .{ phase, @errorName(expected), source[0..@min(source.len, 200)] });
+        return error.LimitsContractFailed;
+    } else |err| {
+        const report = context.errorReport(err);
+        const message = if (report) |found| found.text(.message) else "";
+        if (verbose) std.debug.print("{s}\tread context\t{s}\t{d} bytes\n", .{ phase, @errorName(err), message.len });
+        const ok = err == expected and report != null and report.?.sqlstate() == null and std.mem.eql(u8, message, wanted[0..wanted_len]);
+        if (!ok) std.debug.print("{s}: read context: {s}: '{s}'\n  database: '{s}'\n  for: {s}\n", .{ phase, @errorName(err), message, wanted[0..wanted_len], source[0..@min(source.len, 200)] });
+        try check(ok);
+    }
+}
+
+fn readContext() !void {
+    phase = "read context: statement shape";
+    try detached(repeated("SELECT coalesce(", "1", ", ", 200, ")"), error.StatementTooComplex, nodes);
+    try detached(nested(20), error.StatementTooComplex, "(the expr_depth limit, a build option)");
+    try detached("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, "(the relations limit, a build option)");
+    try detached("SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9", error.ColumnCapacity, "(the projection_columns limit, a build option)");
+    try detached("SELECT * FROM t x, t y, t z", error.ColumnCapacity, "(the projection_columns limit, a build option)");
+    try detached("SELECT count(*) FROM t GROUP BY a, b, c, d, a + b, a + c, a + d", error.ColumnCapacity, "(the columns limit, a build option)");
+    phase = "read context: query blocks";
+    try detached("SELECT (SELECT 1) + (SELECT 2) + (SELECT 3) + (SELECT 4)", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
+    try detached("SELECT (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1) + (SELECT 1)", error.StatementTooComplex, "more than 8 query blocks (twice the subqueries limit)");
+    try detached("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", error.StatementTooComplex, "more than 4 query blocks (the subqueries limit)");
+    try detached("WITH p AS (SELECT 1 AS v), q AS (SELECT 2 AS v), s AS (SELECT 3 AS v) SELECT p.v FROM p, q, s", error.StatementTooComplex, "more than 2 WITH queries (the ctes limit)");
+    phase = "read context: result rows";
+    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
+    try detached("SELECT x.id FROM big x, t WHERE x.id < 17 AND t.a = 1", error.RowCapacity, result);
+    phase = "read context: work rows";
+    try detached("SELECT id FROM big", error.WorkspaceCapacity, "matched more than 32 rows");
+    try detached("SELECT id, v FROM big WHERE w > 3 ORDER BY v", error.WorkspaceCapacity, "matched more than 32 rows");
+    try detached("SELECT count(*) FROM (SELECT x.id + y.id AS s FROM big x, big y OFFSET 0) q", error.WorkspaceCapacity, "to hold the rows of a join");
+    try detached("SELECT count(*) FROM (SELECT DISTINCT id, v, w FROM big) q", error.WorkspaceCapacity, "to hold the groups of a GROUP BY or DISTINCT");
+    try detached("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, "to hold the groups of a GROUP BY or DISTINCT");
+    try detached("SELECT count(*) FROM (SELECT id FROM big ORDER BY w, v, id OFFSET 0) q", error.WorkspaceCapacity, "to hold a query block's rows");
+    try detached("SELECT count(*) FROM (SELECT id FROM big ORDER BY id DESC OFFSET 0) q", error.WorkspaceCapacity, "to sort its rows");
+    try detached("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 2000) SELECT count(*) FROM s", error.WorkspaceCapacity, "to hold the rows of a WITH query");
+    try detached("SELECT count(*) FROM big x JOIN big y ON x.v = y.v", error.WorkspaceCapacity, " did not fit the query workspace of 384 value cells and 896 row references");
+    try detached("SELECT count(*) FROM mid x WHERE EXISTS (SELECT 1 FROM mid y, mid z WHERE y.w = x.w AND z.w = y.v)", error.WorkspaceCapacity, "for 16 outer rows");
+    phase = "read context: from the error";
+    try detached("SELECT repeat('x', 100)", error.TextCapacity, "(the text_bytes limit, a build option)");
+    try detached("SELECT 1e400::numeric * 1e400::numeric * 1e400::numeric", error.NumericCapacity, "(the numeric_digits limit, a build option)");
+    // A statement that runs leaves no description behind, and the next
+    // refusal is its own.
+    phase = "read context: no stale record";
+    try context.execute(&db, "SELECT count(*) FROM big", .{ .csn = db.csn }, &read);
+    try check(context.errorReport(error.WorkspaceCapacity) == null and read.rows[0].cells[0].integer == 240);
+    try detached("SELECT id FROM big WHERE id < 17", error.WorkspaceCapacity, result);
+}
+
 pub fn main(init: std.process.Init) !void {
     verbose = @import("builtin").os.tag != .windows and init.minimal.args.vector.len > 1;
     try setup();
     try expressionNodes();
     try statementShape();
     try workspace();
+    try readContext();
     try fromTheError();
     std.debug.print("{{\"suite\":\"sql-limits\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});
 }
