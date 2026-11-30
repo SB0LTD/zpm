@@ -23,9 +23,8 @@ fn same(source:[]const u8,expected:usize) !void {
     try check(result.row_count==expected and other.row_count==expected);
     // The kernels charge the row path's exact work. A WHERE the vector
     // pipeline runs charges each scanned slot once (not each evaluated node),
-    // a block of up to 256 slots at a time: at most one block over the row
-    // path's work (a LIMIT met inside the block).
-    if (db.workspace.query.stream_stats.vector_plans != 0) try check(a.used > 0 and a.used <= b.used + 256) else try check(a.used==b.used);
+    // up to where the row path would have stopped: never more than it.
+    if (db.workspace.query.stream_stats.vector_plans != 0) try check(a.used > 0 and a.used <= b.used) else try check(a.used==b.used);
     for(0..expected) |i| for(0..result.column_count) |column| {
         const x=result.rows[i].cells[column];const y=other.rows[i].cells[column];
         try check(std.meta.activeTag(x)==std.meta.activeTag(y));

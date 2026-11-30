@@ -288,25 +288,39 @@ rule as section 5.
 
 - **Lanes.** The program is read-only and shared. Each lane owns its registers,
   error record and group state. Chunks are 16K slots, as the existing lanes use.
-- **Work.** Lane 0 charges `checkpoints(rows)` per block, as the kernels do (one
-  unit per scanned slot), plus one checkpoint per group at finalization.
-  - The row path charges per evaluated node, so a vectorized statement charges
-    less work than the same statement on the row path. Equivalent forms that
-    both vectorize charge equal work.
-  - With LIMIT, the block that meets the limit is charged in full: at most 256
-    slots over the row path. Gathered batches run as soon as they could meet
-    the limit, so a sparse LIMIT stops where the row path does.
-  - The planner lane's `contract-sql-decorrelate` and
-    `contract-sql-equivalent-forms` pass unchanged.
-  - Two assertions were widened:
-    - `contract-sql-projected-filter`'s exact work equality (compact against
-      scalar database). It now holds for statements the kernels run; for one
-      the pipeline runs, work must be above 0 and at most the row path's
-      + 256.
-    - `contract-sql-parallel-read`'s gathered-row count for a vectorized SUM.
-      It now accepts `vector_plans == 1` with the same visible row count.
-- **Cancellation and work limits** stop lane 0 at the next block and helpers at
-  their next chunk.
+- **Work.** Work units count executor steps (`ExecutionControl.used`, bounded
+  by `--max-query-work`), and the count depends on the execution path. The row
+  path charges one unit per scanned slot plus its evaluation steps (one per
+  evaluated node). The kernels charge the row path's exact count. The pipeline
+  charges one unit per scanned slot, dead slots included.
+  - Each block is charged after it runs, and only up to where the row path
+    would have stopped: the raising row of a failing block, or the row that
+    met LIMIT.
+  - Blocks waiting in a gathered batch are charged when the batch runs, in
+    scan order.
+  - Compiling a program and reserving its registers and group state charge
+    nothing (the row path reserves none of it). Emitting groups charges one
+    unit per group, as the row path's group probes do at least.
+  - So a statement on the pipeline never charges more work than the row path
+    would have, and no statement that ran under a given `--max-query-work`
+    can start failing because it became vectorized. `contract-sql-vector`
+    asserts this for every statement it runs (pipeline work <= row path work,
+    successes and errors alike).
+  - Equivalent forms that both vectorize charge equal work. The planner lane's
+    `contract-sql-decorrelate` and `contract-sql-equivalent-forms` pass
+    unchanged.
+  - Two assertions were widened (accepted):
+    - `contract-sql-projected-filter` asserted exact equal work between the
+      compact and scalar databases. That still holds for statements the
+      kernels run; for one the pipeline runs, work must be above 0 and at
+      most the row path's.
+    - `contract-sql-parallel-read`'s gathered-row count for a vectorized SUM
+      now accepts `vector_plans == 1` with the same visible row count.
+- **Cancellation and timeouts** are checked at least once per block. A block
+  that charges its slots goes through `ExecutionControl.advance`, which polls
+  every 256 units (one block). A block whose charge is deferred (gathered, or
+  skipped behind a pending batch) polls directly. Work limits stop the scan at
+  the next charge; helpers stop at their next chunk.
 - **Memory.** Everything comes from the statement workspace and is
   fixed-capacity: program, registers, group tables, DISTINCT state and top-K
   heap. Admission checks the sizes before anything runs.

@@ -658,6 +658,17 @@ pub fn Exec(comptime config: types.Config) type {
                 return lanes;
             }
 
+            /// Workspace for vector programs (registers, group state): no work
+            /// charge, since the pipeline charges per scanned slot and must not
+            /// charge more than the row path, which reserves none of this.
+            fn vectorCells(self: *Query, count: usize) Error!u32 {
+                const work = self.work;
+                if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+                const at = work.cell_low;
+                work.cell_low += count;
+                return @intCast(at);
+            }
+
             fn release(self: *Query, at: Mark) void {
                 self.work.cell_low = at.cells;
                 self.work.ref_low = at.refs;
@@ -4617,7 +4628,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const output_cells = n * (p.key_count + p.agg_count + @intFromBool(program.hashed) + p.width);
                     if (state_cells + register_cells + output_cells > budget) return null;
                     if (refs_needed > self.work.ref_high - self.work.ref_low) return null;
-                    const base: [*]i64 = @ptrCast(@alignCast(&self.work.cells[try self.cells(state_cells)]));
+                    const base: [*]i64 = @ptrCast(@alignCast(&self.work.cells[try self.vectorCells(state_cells)]));
                     var next: usize = 0;
                     groups.rows = base[next..][0..m];
                     next += m;
@@ -4643,7 +4654,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const saved = self.mark();
                 // Registers are 64-byte aligned: pad the reservation.
-                const first = try self.cells(register_cells);
+                const first = try self.vectorCells(register_cells);
                 const register_align: usize = @alignOf(VX.Registers);
                 const registers: *VX.Registers = @ptrFromInt((@intFromPtr(&self.work.cells[first]) + register_align - 1) & ~(register_align - 1));
                 var results: [config.columns]VX.AggResult = @splat(.{});

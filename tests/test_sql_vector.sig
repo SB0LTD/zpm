@@ -73,6 +73,8 @@ const Outcome = struct {
     hashed: usize = 0,
     top: bool = false,
     filtered: bool = false,
+    /// Work units charged (ExecutionControl.used).
+    work: u64 = 0,
 };
 var fast_outcome: Outcome = .{};
 var slow_outcome: Outcome = .{};
@@ -83,6 +85,10 @@ fn run(source: []const u8, vector: bool, outcome: *Outcome) void {
     defer sql.vector_pipeline.enabled = true;
     db.workspace.query.stream_stats = .{};
     outcome.* = .{ .cells = undefined };
+    var control: sql.ExecutionControl = .{};
+    db.session.control = &control;
+    defer db.session.control = null;
+    defer outcome.work = control.used;
     db.execute(source, &result) catch |err| {
         outcome.failed = err;
         outcome.vector = db.workspace.query.stream_stats.vector_plans != 0;
@@ -122,6 +128,14 @@ fn differential(source: []const u8) !bool {
     run(source, false, &slow_outcome);
     const fast = &fast_outcome;
     const slow = &slow_outcome;
+    // Work units count executor steps and depend on the path; the pipeline
+    // charges one per scanned slot and must never charge more than the row
+    // path, so no statement can start failing a work limit by vectorizing.
+    assertions += 1;
+    if (fast.vector and fast.work > slow.work) {
+        std.debug.print("vector work {d}, row path work {d}\n", .{ fast.work, slow.work });
+        return fail(source, "the pipeline charged more work than the row path");
+    }
     if (fast.vector and fast.groups != 0) grouped_vectorized += 1;
     if (fast.vector and fast.hashed != 0) hashed_vectorized += 1;
     if (fast.vector and fast.top) top_vectorized += 1;

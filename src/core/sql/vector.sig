@@ -219,6 +219,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             out_count: usize = 0,
             done: bool = false,
             overflow: bool = false,
+            /// The slot of the last collected lane (or of the one past the
+            /// room when `overflow`): where the row path's scan stopped.
+            last_slot: u32 = 0,
         };
 
         pub const AggResult = struct {
@@ -913,7 +916,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         }
 
         pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session) ?void {
-            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            // Compiling charges no work (the row path's evaluation is what
+            // the pipeline's per-slot charge stands in for).
+            var quiet: Session = undefined;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = quietSession(session, &quiet), .program = program };
             const selection = compileWhere(&c, p.where) orelse return null;
             // GROUP BY keys, in order, on the selected rows (the row path
             // evaluates every key of a row before its aggregates).
@@ -1047,7 +1053,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// top-K evaluates them once per row, in scan order).
         pub fn compileTopK(program: *Program, pool: *const Ast.Pool, where: u16, order: []const B.Key, table: *const S.Table, session: ?*const Session) ?void {
             if (order.len == 0 or order.len > program.keys.len or order.len > 32) return null;
-            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            // Compiling charges no work (the row path's evaluation is what
+            // the pipeline's per-slot charge stands in for).
+            var quiet: Session = undefined;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = quietSession(session, &quiet), .program = program };
             const selection = compileWhere(&c, where) orelse return null;
             var keys: [config.columns]Value = undefined;
             for (order, 0..) |key, index| {
@@ -1067,7 +1076,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// WHERE alone: the selected slots are collected in scan order.
         pub fn compileFilter(program: *Program, pool: *const Ast.Pool, where: u16, table: *const S.Table, session: ?*const Session) ?void {
             if (where == none) return null;
-            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            // Compiling charges no work (the row path's evaluation is what
+            // the pipeline's per-slot charge stands in for).
+            var quiet: Session = undefined;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = quietSession(session, &quiet), .program = program };
             const selection = compileWhere(&c, where) orelse return null;
             // Only leaves: the kernels' filter scan already declined; the
             // pipeline still runs them (with OR/CASE elsewhere it would not).
@@ -1259,10 +1271,55 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             }
         }
 
+        /// Work: one unit per scanned slot (dead slots included), charged
+        /// after a block runs and only up to where the row path would have
+        /// stopped (a raising row, a LIMIT met), in scan order. The row path
+        /// charges at least one unit per scanned slot, so the pipeline never
+        /// charges more. Gathered batches defer the charge of their blocks
+        /// until they run; a block that charges nothing still polls
+        /// cancellation and timeouts.
+        const Scan = struct {
+            high: usize,
+            first: usize = 0,
+            started: bool = false,
+            /// Slots charged and slots read, in scan order.
+            charged: usize = 0,
+            scanned: usize = 0,
+            gathered: usize = 0,
+
+            fn ordinal(scan: *const Scan, slot: usize) usize {
+                return if (slot >= scan.first) slot - scan.first else slot + scan.high - scan.first;
+            }
+
+            fn chargeTo(scan: *Scan, session: *const Session, end: usize) Error!void {
+                if (end <= scan.charged) return;
+                try session.checkpoints(end - scan.charged);
+                scan.charged = end;
+            }
+
+            /// Charges up to the slot where the scan stopped (`last_slot`).
+            fn chargeStop(scan: *Scan, session: *const Session, groups: *const Groups) Error!void {
+                try scan.chargeTo(session, scan.ordinal(groups.last_slot) + 1);
+            }
+        };
+
+        /// The session without its execution control: constant folding in
+        /// the narrow-leaf compiler must not charge work.
+        fn quietSession(session: ?*const Session, quiet: *Session) ?*const Session {
+            const active = session orelse return null;
+            quiet.* = active.*;
+            quiet.control = null;
+            return quiet;
+        }
+
+        fn poll(session: *const Session) Error!void {
+            if (session.control) |control| if (control.poll) |callback| try callback(control.context);
+        }
+
         pub fn runAggregates(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
             registers: *Registers, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
-            var gathered: usize = 0;
+            var scan: Scan = .{ .high = table.row_high };
             // The row path's physical order: blocks from slot 0, or from a
             // synchronized scan's shared start (a multiple of 256) with wrap.
             var physical = S.PhysicalScan.init(table, program.synchronize);
@@ -1270,7 +1327,12 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 if (groups.done) return;
                 const start = range.start;
                 const count: usize = range.end - range.start;
-                try session.checkpoints(count);
+                if (!scan.started) {
+                    scan.first = start;
+                    scan.started = true;
+                }
+                const before = scan.scanned;
+                scan.scanned += count;
                 stats.blocks += 1;
                 var selection = liveWords(table, start, count, dense);
                 stats.rows += popcount(selection);
@@ -1288,58 +1350,77 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 }
                 if (empty(selection)) {
                     stats.skipped_blocks += 1;
+                    if (scan.gathered == 0) try scan.chargeTo(session, scan.scanned) else try poll(session);
                     continue;
                 }
                 const selected = popcount(selection);
                 if (selected * 8 <= count) {
                     // Sparse: gather the slots; a full batch runs densely over
                     // the selected rows only, still in slot order.
-                    if (gathered + selected > block_rows) {
-                        try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                    if (scan.gathered + selected > block_rows) {
+                        try flushGathered(program, pool, table, session, registers, &scan, before, results, groups, stats);
                         if (groups.done) return;
                     }
                     for (selection, 0..) |w, i| {
                         var bits = w;
                         while (bits != 0) {
-                            registers.slots[gathered] = @intCast(start + i * 64 + @ctz(bits));
-                            gathered += 1;
+                            registers.slots[scan.gathered] = @intCast(start + i * 64 + @ctz(bits));
+                            scan.gathered += 1;
                             bits &= bits - 1;
                         }
                     }
                     // A collect with LIMIT: once the batch may reach it, run it
                     // now, so the scan stops where the row path's would.
-                    if (program.collect and gathered >= groups.limit - groups.out_count) {
-                        try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                    if (program.collect and scan.gathered >= groups.limit - groups.out_count) {
+                        try flushGathered(program, pool, table, session, registers, &scan, scan.scanned, results, groups, stats);
                         if (groups.done) return;
-                    }
+                    } else try poll(session);
                     continue;
                 }
                 // Earlier (gathered) slots first: errors keep slot order.
-                try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                try flushGathered(program, pool, table, session, registers, &scan, before, results, groups, stats);
                 if (groups.done) return;
                 registers.truths[base_reg] = selection;
                 registers.unknowns[base_reg] = @splat(0);
                 var failure: Failure = .{};
                 execute(program, pool, table, session, registers, start, count, false, results, groups, &failure, stats);
-                if (failure.lane < block_rows and !limitCut(program, registers, start, false, failure.lane, groups)) return failure.err;
-                if (groups.overflow) return error.WorkspaceCapacity;
-                if (groups.done) return;
+                if (failure.lane < block_rows and !limitCut(program, registers, start, false, failure.lane, groups)) {
+                    // The row path read up to the raising row.
+                    try scan.chargeTo(session, scan.ordinal(start + failure.lane) + 1);
+                    return failure.err;
+                }
+                if (groups.overflow) {
+                    try scan.chargeStop(session, groups);
+                    return error.WorkspaceCapacity;
+                }
+                if (groups.done) return scan.chargeStop(session, groups);
+                try scan.chargeTo(session, scan.scanned);
             }
-            try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+            try flushGathered(program, pool, table, session, registers, &scan, scan.scanned, results, groups, stats);
         }
 
+        /// Runs the gathered batch, then charges the slots read so far up to
+        /// `end` (or to where it stopped).
         fn flushGathered(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
-            registers: *Registers, gathered: *usize, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
-            if (gathered.* == 0) return;
-            const count = gathered.*;
-            gathered.* = 0;
+            registers: *Registers, scan: *Scan, end: usize, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
+            if (scan.gathered == 0) return scan.chargeTo(session, end);
+            const count = scan.gathered;
+            scan.gathered = 0;
             stats.gathered_batches += 1;
             registers.truths[base_reg] = countMask(count);
             registers.unknowns[base_reg] = @splat(0);
             var failure: Failure = .{};
             execute(program, pool, table, session, registers, 0, count, true, results, groups, &failure, stats);
-            if (failure.lane < block_rows and !limitCut(program, registers, 0, true, failure.lane, groups)) return failure.err;
-            if (groups.overflow) return error.WorkspaceCapacity;
+            if (failure.lane < block_rows and !limitCut(program, registers, 0, true, failure.lane, groups)) {
+                try scan.chargeTo(session, scan.ordinal(registers.slots[failure.lane]) + 1);
+                return failure.err;
+            }
+            if (groups.overflow) {
+                try scan.chargeStop(session, groups);
+                return error.WorkspaceCapacity;
+            }
+            if (groups.done) return scan.chargeStop(session, groups);
+            try scan.chargeTo(session, end);
         }
 
         inline fn laneBit(mask: Mask, i: usize) bool {
@@ -1980,13 +2061,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         groups.done = true;
                         return;
                     }
+                    const slot: u32 = if (gather) r.slots[lane] else @intCast(start + lane);
                     if (groups.out_count == groups.out.len) {
                         groups.overflow = true;
                         groups.done = true;
+                        groups.last_slot = slot;
                         return;
                     }
-                    groups.out[groups.out_count] = if (gather) r.slots[lane] else @intCast(start + lane);
+                    groups.out[groups.out_count] = slot;
                     groups.out_count += 1;
+                    groups.last_slot = slot;
                 }
             }
             if (groups.out_count == groups.limit) groups.done = true;
