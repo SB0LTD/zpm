@@ -4749,6 +4749,7 @@ pub fn Exec(comptime config: types.Config) type {
                     VX.resetGroups(&program, &groups);
                 }
                 vectorCodeTables(&program, self.source, self.pool, table, self.session, &groups, self.work) orelse return null;
+                VX.prefixTables(&program, self.source, self.pool, self.session, &groups) orelse return null;
                 const saved = self.mark();
                 // Registers are 64-byte aligned: pad the reservation.
                 const first = try self.vectorCells(register_cells);
@@ -4888,7 +4889,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var bytes: usize = 0;
                 for (program.code_preds[0..program.code_count]) |pred| {
                     const view = S.textCodes(table, pred.column) orelse return null;
-                    bytes += 3 * (view.count + 1) + 2;
+                    bytes += 3 * (view.count + 1) + 2 + 8 * ((view.count + 64) / 64) + 8;
                 }
                 const cells_needed = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                 if (work.cell_high < work.cell_low or cells_needed > work.cell_high - work.cell_low) return null;
@@ -12165,6 +12166,7 @@ pub fn Exec(comptime config: types.Config) type {
             const base: [*]i64 = @ptrCast(@alignCast(&work.cells[low]));
             var groups: VX.Groups = .{ .limit = limit };
             Query.vectorCodeTables(&program, ctx.source, ctx.pool, table, session, &groups, work) orelse return null;
+            VX.prefixTables(&program, ctx.source, ctx.pool, session, &groups) orelse return null;
             for (0..program.key_count) |k| groups.key_values[k] = base[k * entries ..][0..entries];
             const narrow: [*]u32 = @ptrCast(base[program.key_count * entries ..]);
             groups.key_nulls = narrow[0..entries];
@@ -12214,6 +12216,7 @@ pub fn Exec(comptime config: types.Config) type {
             const limit: usize = if (query.order_count == 0) @intCast(@min(query.limit, @as(u64, indices.len) + 1)) else indices.len + 1;
             var groups: VX.Groups = .{ .out = indices, .limit = limit };
             Query.vectorCodeTables(&program, ctx.source, ctx.pool, table, session, &groups, work) orelse return null;
+            VX.prefixTables(&program, ctx.source, ctx.pool, session, &groups) orelse return null;
             var stats: VX.Stats = .{};
             work.stream_stats.vector_plans += 1;
             var no_results: [0]VX.AggResult = .{};

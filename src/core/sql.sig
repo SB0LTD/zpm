@@ -367,6 +367,7 @@ pub fn Database(comptime config: Config) type {
         pub const scanValue = S.scanValue;
         pub const TextCodes = S.TextCodes;
         pub const textCodes = S.textCodes;
+        pub const textPrefixes = S.textPrefixes;
         pub const LargeObjectRequest = large_object_command.Request;
         pub const LargeObjectResponse = large_object_command.Response;
         pub const StorageRowSlot = S.RowSlot;
@@ -23793,6 +23794,8 @@ pub fn Database(comptime config: Config) type {
                 _ = S.vacuumIntervals(table, points.horizon(), first, first + count);
                 first += count;
             }
+            // Text columns past their dictionary try it again (stage 2.2).
+            S.retryTextDictionaries(table);
         }
 
         // ---- statements --------------------------------------------------
@@ -31403,6 +31406,8 @@ pub fn Database(comptime config: Config) type {
             var freed: usize = 0;
             for (&self.tables) |*table| if (table.live) {
                 freed += S.vacuumIntervals(table, points.horizon(), 0, table.version_high);
+                // Text columns past their dictionary try it again.
+                S.retryTextDictionaries(table);
             };
             self.reclaimTables(at);
             freed += self.catalog_objects.vacuumIntervals(points.horizon());

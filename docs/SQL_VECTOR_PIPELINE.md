@@ -476,13 +476,63 @@ kernel keeps its place.
   - A grouped plan with LIMIT and no ORDER BY is not a stream shape. It now
     tries the pipeline before the general engine, whose groups come out in
     the same key order. The differential contract compares their rows.
-  - Unique text (`'row-' || id`) exceeds the dictionary's limit and keeps the
-    row path (51-127 ns per row). Fixed-width 8-byte prefixes per slot would
-    serve equality (a prefix compare, then the full value for candidates)
-    and prefix LIKE (a prefix range) for unique text at a fraction of the
-    216-byte cell reads. That is a new projection form with its own memory
-    (8 bytes per row per column) and capacity line, so it is proposed, not
-    built.
+  - When exactly one entry is TRUE the test is a code compare. Otherwise, when
+    no entry is UNKNOWN or raises (the NULL entry aside), it is a TRUE bit per
+    entry read a word at a time. Only then does it fall back to the entry's
+    state byte.
+- **Unique text: the prefix form** (implemented). When a text column's
+  dictionary does not fit (too many values, an out-of-line value, string
+  space full, or a table too small for a dictionary), the same region holds
+  one 8-byte prefix per slot instead: the first 8 bytes, big-endian,
+  zero-padded (`DictState.prefix`). It costs no memory beyond the projection
+  region and no new ledger line.
+  - The switch derives every slot's prefix from the committed view of its row
+    (`visible`), the projection's own source. From then on, publication writes
+    prefixes and never fails.
+  - VACUUM (`compactTable`) tries the dictionary again from the committed view
+    and goes back to the prefix form if it still does not fit. So a column
+    crosses the limit in both directions between commits; the differential
+    contract runs a column dictionary -> prefix -> dictionary.
+  - Text holds no NUL byte, so a value shorter than 8 bytes is its prefix
+    exactly.
+  - Predicates:
+    - `col = 'L'`: exact when L is under 8 bytes. Otherwise prefix-equal rows
+      are candidates, and the row path evaluates the predicate on each
+      candidate's committed row.
+    - `col LIKE 'fixed%'` (no other wildcard, no ESCAPE, not ILIKE): exact
+      when the fixed part is at most 8 bytes, as a masked prefix compare.
+      Longer is a candidate filter, confirmed the same way.
+    - Order comparisons (`<`, `<=`, `>`, `>=`, `<>`, either side) and
+      `BETWEEN` (not SYMMETRIC, not NOT): a different prefix decides the
+      comparison (big-endian prefixes compare as the bytes do, and the zero
+      padding sorts a shorter value first, as a proper prefix sorts); an
+      equal prefix decides it only when the literal is under 8 bytes, else
+      the lane is a candidate confirmed as above. BETWEEN is two tests ANDed;
+      a candidate of either is confirmed against the whole BETWEEN.
+    - Which collations qualify: all of them. Every collation RAMSQL has
+      (database default = libc C.UTF-8, "C", "POSIX", ucs_basic, "C.utf8",
+      builtin "C") is deterministic and sorts by code point, which is UTF-8
+      byte order (collation.sig); they differ only in character
+      classification, which ILIKE and case functions use and the prefix
+      tests do not. The collations that sort otherwise (ICU, pg_c_utf8,
+      pg_unicode_fast) are refused with 0A000, so no column can have one. A
+      COLLATE clause on the column is not a plain column read and keeps the
+      row path.
+    - ORDER BY over the column keeps the row path.
+  - `GROUP BY name LIMIT 10` keeps the row path. The row path's groups come
+    out in key order (`GroupSorter` compares bytes), so LIMIT 10 is the ten
+    smallest values. What prefixes can give: one pass keeping the k smallest
+    distinct prefixes (a heap), then the rows whose prefix is at most the
+    k-th are exactly the candidates; they are grouped by full value on the
+    row path and the first k groups returned. That is exact, but its cost is
+    set by how many values share the boundary prefix (with `'row-' || i`,
+    `row-1000` shares 8 bytes with about a hundred values), and it needs a
+    candidate buffer bounded by the work area, with a fallback past it. What
+    they cannot give: grouping itself (distinct values that share 8 bytes
+    look the same) or any aggregate over all groups. Not built.
+  - Out-of-line values (past the inline text capacity) take the prefix form
+    at once, from their bytes. The differential contract binds a value heap
+    and covers them (40-byte values: equality, LIKE, `<>`, `<`).
 - **Result batches to the wire.** Typed column views plus a row count, encoded
   straight into the send buffer by the server lane's codec. This is compatible
   with #391's bounded batches. The server lane measured the transport floor at

@@ -19,13 +19,15 @@
 //! LEFT, keys missing from it, NULL attributes) compare every row. Text
 //! predicates over a dictionary-coded column (=, LIKE, ILIKE, IN, ordering,
 //! NULL, invalid escapes) and GROUP BY it compare every row; a unique text
-//! column (no dictionary) keeps the row path.
+//! column takes the prefix form: `=` and `LIKE 'fixed%'` exact up to 8 bytes,
+//! candidates confirmed by the row path past them, out-of-line values, and a
+//! column crossing the dictionary limit in both directions between commits.
 const std = @import("std");
 const sql = @import("sql");
 
 const config: sql.Config = .{
     .external_storage = true, .external_workspace = true, .external_results = true,
-    .tables = 4, .columns = 8, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32,
+    .tables = 8, .columns = 8, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32,
     .integer_bits = 32, .work_rows = 16384, .result_rows = 256, .tx_writes = 16384,
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
@@ -40,6 +42,10 @@ var db: Db = .{};
 var result: Db.Result = .{};
 var result_memory: [2 << 20]u8 align(64) = undefined;
 var workspace: [48 << 20]u8 align(64) = undefined;
+/// Out-of-line text (the value heap) and the result's copies of it.
+var heap_bytes: [4 << 20]u8 align(16) = undefined;
+var value_scratch: [4 << 20]u8 align(16) = undefined;
+var result_values: [4 << 20]u8 = undefined;
 var storage: [48 << 20]u8 align(64) = undefined;
 var assertions: usize = 0;
 var vectorized: usize = 0;
@@ -56,6 +62,11 @@ var current_index: usize = 0;
 fn fail(source: []const u8, comptime what: []const u8) error{VectorContract} {
     std.debug.print("vector contract: " ++ what ++ " (seed 0x{x}, statement {d}): {s}\n", .{ current_seed, current_index, source });
     return error.VectorContract;
+}
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) return error.VectorContract;
 }
 
 fn exec(source: []const u8) !void {
@@ -693,6 +704,89 @@ const texts = [_][]const u8{
     "SELECT COUNT(*) FROM tx WHERE name LIKE 'row-1%'",
 };
 
+/// The prefix form: every row in order.
+const prefixes = [_][]const u8{
+    "SELECT COUNT(*) FROM pf WHERE s = 'row-77'",
+    "SELECT COUNT(*) FROM pf WHERE 'row-5' = s",
+    "SELECT COUNT(*) FROM pf WHERE s = 'row-1234'",
+    "SELECT COUNT(*) FROM pf WHERE s = 'row-12345'",
+    "SELECT COUNT(*) FROM pf WHERE s = 'abcdefgh'",
+    "SELECT COUNT(*) FROM pf WHERE s = 'abcdefghi'",
+    "SELECT COUNT(*) FROM pf WHERE s = ''",
+    "SELECT COUNT(*), SUM(n) FROM pf WHERE s LIKE 'row-1%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'row-123%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'row-1234%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'row-12345%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'xxxxxxxxxxxx%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'yyyyyyyy%'",
+    "SELECT id FROM pf WHERE s = 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy113'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'row-_1%'",
+    "SELECT COUNT(*) FROM pf WHERE s ILIKE 'ROW-1%'",
+    "SELECT COUNT(*) FROM pf WHERE s NOT LIKE 'row-1%'",
+    "SELECT COUNT(*) FROM pf WHERE s LIKE 'row-1%' AND n > 500",
+    "SELECT id, n FROM pf WHERE s LIKE 'row-19%' LIMIT 5",
+    "SELECT id FROM pf WHERE s = 'row-1999' OR s = 'row-7'",
+    "SELECT s, COUNT(*) FROM pf GROUP BY s LIMIT 10",
+    // Order comparisons: every collation sorts by code point (UTF-8 bytes).
+    "SELECT COUNT(*) FROM pf WHERE s < 'row-5'",
+    "SELECT COUNT(*) FROM pf WHERE s <= 'row-1234'",
+    "SELECT COUNT(*) FROM pf WHERE s > 'row-12345'",
+    "SELECT COUNT(*) FROM pf WHERE s >= 'abcdefg'",
+    "SELECT COUNT(*) FROM pf WHERE s >= 'abcdefgh'",
+    "SELECT COUNT(*) FROM pf WHERE 'row-3' > s",
+    "SELECT COUNT(*) FROM pf WHERE 'row-30000' <= s",
+    "SELECT COUNT(*) FROM pf WHERE s <> 'abcdefgh'",
+    "SELECT COUNT(*) FROM pf WHERE s <> 'row-1'",
+    "SELECT COUNT(*) FROM pf WHERE s <> 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy113'",
+    "SELECT COUNT(*) FROM pf WHERE s > ''",
+    "SELECT COUNT(*) FROM pf WHERE s > 'row-9'",
+    "SELECT COUNT(*) FROM pf WHERE s < 'row-\u{e9}'",
+    "SELECT COUNT(*) FROM pf WHERE s >= 'row-\u{e9}5'",
+    "SELECT COUNT(*) FROM pf WHERE s < 'yyyyyyyyyyyy'",
+    "SELECT COUNT(*) FROM pf WHERE s >= 'xxxxxxxx'",
+    "SELECT COUNT(*), MIN(n) FROM pf WHERE s BETWEEN 'row-2' AND 'row-3'",
+    "SELECT COUNT(*) FROM pf WHERE s BETWEEN 'row-1000' AND 'row-10009'",
+    "SELECT COUNT(*) FROM pf WHERE s BETWEEN 'row-3' AND 'row-2'",
+    "SELECT COUNT(*) FROM pf WHERE s NOT BETWEEN 'row-2' AND 'row-3'",
+    "SELECT COUNT(*) FROM pf WHERE s BETWEEN SYMMETRIC 'row-3' AND 'row-2'",
+    "SELECT id FROM pf WHERE s > 'row-998' AND n < 100 LIMIT 7",
+    "SELECT COUNT(*) FROM pf WHERE s COLLATE \"C\" < 'row-5'",
+    "SELECT id, s FROM pf WHERE s >= 'row-1990' ORDER BY id DESC LIMIT 4",
+    "SELECT COUNT(*) FROM pf WHERE s IN ('row-5', 'abcdefgh', 'row-12345', '', 'nope')",
+    "SELECT COUNT(*) FROM pf WHERE s NOT IN ('row-5', 'abcdefgh')",
+    "SELECT COUNT(*) FROM pf WHERE s IN ('row-5', NULL)",
+    "SELECT COUNT(*) FROM pf WHERE NOT (s IN ('row-5', 'abcdefghij'))",
+    "SELECT COUNT(*) FROM pf WHERE s NOT LIKE 'row-1234%'",
+    "SELECT COUNT(*) FROM pf WHERE s NOT LIKE 'yyyyyyyyyy%' AND n > 3",
+    "SELECT COUNT(*) FROM pf WHERE s NOT IN ('row-12345', 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy113')",
+};
+
+fn prefixForm() !void {
+    // Unique values ('row-' || id), NULLs, 7- and 8-byte values, empty text,
+    // 13-16 byte values, and values past the inline capacity (out of line).
+    try exec("CREATE TABLE pf(id INT PRIMARY KEY, s TEXT, n INT NOT NULL)");
+    try exec("INSERT INTO pf SELECT i, CASE WHEN i % 11 = 0 THEN NULL WHEN i % 101 = 0 THEN 'abcdefgh' WHEN i % 103 = 0 THEN 'abcdefg' WHEN i % 107 = 0 THEN '' WHEN i % 109 = 0 THEN repeat('x', 12) || i WHEN i % 113 = 0 THEN repeat('y', 40) || i WHEN i % 127 = 0 THEN 'row-\u{e9}' || i ELSE 'row-' || i END, i % 1000 FROM generate_series(1, 2000) i");
+    try check(Db.textPrefixes(&db.tables[4], 1) != null);
+    for (prefixes) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+    }
+    // A column crossing the dictionary limit: few values (a dictionary),
+    // then unique ones (the prefix form), then emptied and few again.
+    try exec("CREATE TABLE pc(id INT PRIMARY KEY, s TEXT)");
+    try exec("INSERT INTO pc SELECT i, 'k-' || (i % 5) FROM generate_series(1, 100) i");
+    try check(Db.textCodes(&db.tables[5], 1) != null);
+    _ = try differential("SELECT COUNT(*) FROM pc WHERE s = 'k-3'");
+    try exec("INSERT INTO pc SELECT i, 'unique-' || i FROM generate_series(101, 700) i");
+    try check(Db.textPrefixes(&db.tables[5], 1) != null);
+    _ = try differential("SELECT COUNT(*) FROM pc WHERE s = 'k-3'");
+    _ = try differential("SELECT COUNT(*) FROM pc WHERE s LIKE 'unique-6%'");
+    try exec("DELETE FROM pc");
+    try exec("VACUUM pc");
+    try exec("INSERT INTO pc SELECT i, 'k-' || (i % 5) FROM generate_series(1, 100) i");
+    try check(Db.textCodes(&db.tables[5], 1) != null);
+    _ = try differential("SELECT COUNT(*) FROM pc WHERE s = 'k-3'");
+}
+
 fn groupedParameters() !void {
     try exec("PREPARE vg(int) AS SELECT f % $1, COUNT(*), SUM(b) FROM v GROUP BY f % $1");
     const executes = [_][]const u8{ "EXECUTE vg(7)", "EXECUTE vg(-7)", "EXECUTE vg(0)", "EXECUTE vg(NULL)" };
@@ -822,6 +916,8 @@ pub fn main(init: std.process.Init) !void {
     budgets[1] = .{ .rows = 20064, .versions = 24096 };
     budgets[2] = .{ .rows = 256, .versions = 512 };
     budgets[3] = .{ .rows = 2064, .versions = 4096 };
+    budgets[4] = .{ .rows = 2064, .versions = 4096 };
+    budgets[5] = .{ .rows = 768, .versions = 2048 };
     const refs = try Db.queryReferenceCount(work_rows);
     const bytes = try Db.backingBytesFor(budgets, refs);
     if (bytes > storage.len) {
@@ -831,6 +927,8 @@ pub fn main(init: std.process.Init) !void {
     try db.bindMemoryFor(&storage, budgets, refs);
     try db.bindWorkspaceMemory(&workspace, work_rows);
     try result.bindMemory(&result_memory, 256);
+    try db.bindValueMemory(&heap_bytes, &value_scratch, 2 << 20);
+    result.bindValueMemory(&result_values);
 
     try exec("CREATE TABLE v(id INT PRIMARY KEY, a SMALLINT, b INT, c BIGINT, d DATE, e INT, f INT NOT NULL)");
     try exec("INSERT INTO v SELECT i, " ++
@@ -865,6 +963,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("vector contract: only {d} of {d} text cases vectorized\n", .{ vectorized - before_text, texts.len });
         return error.VectorContract;
     }
+    try prefixForm();
     const before_join = vectorized;
     for (joins) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
@@ -940,6 +1039,8 @@ pub fn main(init: std.process.Init) !void {
     for (joins) |source| _ = try differential(source);
     try exec("DELETE FROM tx WHERE id % 17 = 4");
     for (texts) |source| _ = try differential(source);
+    try exec("DELETE FROM pf WHERE id % 17 = 4");
+    for (prefixes) |source| _ = try differential(source);
     r = .{ .state = seed ^ 0xa5a5 };
     for (0..random_count / 4) |index| {
         current_index = index;

@@ -219,8 +219,9 @@ fn checkDictionaries() !void {
         const customer = Db.scanValue(customers, 0, slot);
         try check(std.mem.eql(u8, codes.text(codes.codes[slot]), segments[segmentOf(customer).?]));
     }
-    // More distinct strings than a dictionary holds: it fails closed.
-    try check(Db.textCodes(table(6), 1) == null and table(6).scan_codec[1].dict == .failed);
+    // More distinct strings than a dictionary holds: no codes; the same
+    // region holds each slot's 8-byte prefix instead.
+    try check(Db.textCodes(table(6), 1) == null and table(6).scan_codec[1].dict == .prefix and Db.textPrefixes(table(6), 1) != null);
 }
 
 // ---- oracles over the narrow columns ----------------------------------------

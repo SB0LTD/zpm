@@ -2807,8 +2807,11 @@ pub fn Storage(comptime config: types.Config) type {
         };
 
         /// A text column's dictionary: `active` while every published value
-        /// has a code; `failed` (until the next rebuild) once one did not fit.
-        pub const DictState = enum(u8) { none, active, failed };
+        /// has a code; `prefix` once one did not fit: the same region then
+        /// holds each slot's first 8 bytes (big-endian, zero-padded), and a
+        /// rebuild tries the dictionary again; `failed` only where the
+        /// prefixes cannot be derived (no committed view of the rows).
+        pub const DictState = enum(u8) { none, active, failed, prefix };
 
         /// One dictionary string: bytes [offset, offset + len) of the string area.
         pub const DictEntry = extern struct { offset: u32, len: u32 };
@@ -2854,6 +2857,60 @@ pub fn Storage(comptime config: types.Config) type {
             }
         };
 
+        /// A text value's prefix: its first 8 bytes, big-endian, zero-padded.
+        /// Text holds no NUL byte, so a value shorter than 8 bytes is its
+        /// prefix exactly.
+        pub fn textPrefix(bytes: []const u8) u64 {
+            var padded: [8]u8 = @splat(0);
+            const n = @min(bytes.len, 8);
+            @memcpy(padded[0..n], bytes[0..n]);
+            return mem.readInt(u64, &padded, .big);
+        }
+
+        /// The prefixes of a TEXT/VARCHAR column in the prefix form.
+        pub fn textPrefixes(table: *const Table, column: usize) ?[*]const u64 {
+            if (table.scan_codec[column].dict != .prefix) return null;
+            return @ptrCast(@alignCast(@as([*]const u8, @ptrCast(table.scan_values.ptr)) + column * table.rows.len * @sizeOf(i64)));
+        }
+
+        /// The dictionary failed: every slot's prefix, from the committed
+        /// view of its row (the projection's own source), then the prefix
+        /// form for good until a rebuild.
+        fn toPrefixes(table: *Table, column: usize) void {
+            const prefixes: [*]u64 = @ptrCast(@alignCast(columnBytes(table, column)));
+            var row_scratch: VersionRowScratch = undefined;
+            for (0..table.scan_high) |slot| {
+                var prefix: u64 = 0;
+                if (visible(table, slot)) |version| {
+                    const cell = &versionValues(table, version, &row_scratch)[column];
+                    if (cell.* == .text) prefix = textPrefix(cell.text.slice());
+                }
+                prefixes[slot] = prefix;
+            }
+            table.scan_codec[column].dict = .prefix;
+        }
+
+        /// VACUUM's rebuild of text columns in the prefix form (or failed):
+        /// the dictionary is tried again from the committed view of every
+        /// slot, and a value that does not fit returns the column to the
+        /// prefix form. A column crosses the dictionary limit both ways.
+        pub fn retryTextDictionaries(table: *Table) void {
+            if (!hasCompactScan(table)) return;
+            var row_scratch: VersionRowScratch = undefined;
+            for (0..config.columns) |column| {
+                const codec = &table.scan_codec[column];
+                if (codec.dict != .prefix and codec.dict != .failed) continue;
+                codec.dict = .none;
+                for (0..table.scan_high) |slot| {
+                    const version = visible(table, slot) orelse continue;
+                    const cell = &versionValues(table, version, &row_scratch)[column];
+                    if (cell.* == .text) scanStoreText(table, column, slot, &cell.text);
+                    // A failure derived every slot's prefix already.
+                    if (codec.dict == .prefix) break;
+                }
+            }
+        }
+
         /// The dictionary codes of a TEXT/VARCHAR column, when every
         /// published value of it has one.
         pub fn textCodes(table: *const Table, column: usize) ?TextCodes {
@@ -2881,8 +2938,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// Publication of a text value into a dictionary column.
         fn scanStoreText(table: *Table, column: usize, slot: usize, value: *const V.Text) void {
             const codec = &table.scan_codec[column];
+            if (codec.dict == .prefix) {
+                @as([*]u64, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = textPrefix(value.slice());
+                return;
+            }
             const layout = DictLayout.of(table.rows.len) orelse {
-                codec.dict = .failed;
+                // Too few rows for a dictionary: prefixes fit any region.
+                toPrefixes(table, column);
+                @as([*]u64, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = textPrefix(value.slice());
                 return;
             };
             const region = columnBytes(table, column);
@@ -2896,7 +2959,8 @@ pub fn Storage(comptime config: types.Config) type {
                 codec.dict_used = 0;
             }
             if (value.indirect()) {
-                codec.dict = .failed;
+                toPrefixes(table, column);
+                @as([*]u64, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = textPrefix(value.slice());
                 return;
             }
             const bytes = value.slice();
@@ -2908,7 +2972,8 @@ pub fn Storage(comptime config: types.Config) type {
                 const entry = slots[at];
                 if (entry == 0) {
                     if (codec.dict_count == layout.capacity or bytes.len > layout.bytes_len - codec.dict_used) {
-                        codec.dict = .failed;
+                        toPrefixes(table, column);
+                        @as([*]u64, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = textPrefix(bytes);
                         return;
                     }
                     const added: u16 = @intCast(codec.dict_count);
@@ -2927,14 +2992,20 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Publication of a NULL or unprojected cell.
         fn scanStoreNull(table: *Table, column: usize, slot: usize) void {
-            if (table.scan_codec[column].dict == .active) {
+            if (table.scan_codec[column].dict == .prefix) {
+                @as([*]u64, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = 0;
+            } else if (table.scan_codec[column].dict == .active) {
                 @as([*]u16, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = 0;
             } else storeOffset(columnBytes(table, column), table.scan_codec[column].width, slot, 0);
         }
 
         /// Bytes per slot of a column's stored element.
         inline fn slotWidth(table: *const Table, column: usize) usize {
-            return if (table.scan_codec[column].dict == .active) 2 else table.scan_codec[column].width;
+            return switch (table.scan_codec[column].dict) {
+                .active => 2,
+                .prefix => 8,
+                else => table.scan_codec[column].width,
+            };
         }
 
         /// Largest offset a width can hold.
@@ -3064,6 +3135,11 @@ pub fn Storage(comptime config: types.Config) type {
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
                     codes[to] = codes[from];
+                    continue;
+                }
+                if (table.scan_codec[column].dict == .prefix) {
+                    const prefixes: [*]u64 = @ptrCast(@alignCast(columnBytes(table, column)));
+                    prefixes[to] = prefixes[from];
                     continue;
                 }
                 const view = scanColumn(table, column);
@@ -3977,6 +4053,10 @@ pub fn Storage(comptime config: types.Config) type {
             if (maintain_projection) {
                 table.scan_high = write;
                 rebuildPresence(table);
+                // No slot left: text columns try the dictionary again.
+                if (write == 0) for (&table.scan_codec) |*codec| {
+                    if (codec.dict == .prefix or codec.dict == .failed) codec.dict = .none;
+                };
             }
             @memset(table.row_index[0..], 0);
             for (0..write) |slot| indexRow(table, @intCast(slot));

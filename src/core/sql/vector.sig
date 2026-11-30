@@ -143,7 +143,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             copy, set_null, nullif,
             accumulate,
             group_ids, group_count, top_k, collect,
-            dim_probe, dim_load, code_truth,
+            dim_probe, dim_load, code_truth, prefix_test,
         };
 
         pub const Op = struct {
@@ -194,6 +194,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// significant, so ids ascend in the row path's group order
         /// (`GroupSorter`: NULL first, then ascending values).
         pub const CodePredicate = struct { node: u16, column: u16 };
+
+        /// `column = 'literal'` (`like` false) or `column LIKE 'literal'`.
+        /// `flip`: `node` is the negated form (NOT LIKE, NOT IN); the test is
+        /// the positive one, and confirmation flips the node's answer.
+        pub const PrefixPredicate = struct { node: u16, column: u16, literal: u16, op: PrefixOp, flip: bool = false };
+
+        /// The comparison a prefix test makes (the column on the left).
+        pub const PrefixOp = enum(u8) { eq, ne, lt, le, gt, ge, like };
+
+        /// Prefix tests one statement may hold (a text IN list takes one per
+        /// item, BETWEEN two).
+        pub const max_prefix_tests = 16;
 
         pub const KeySpec = struct {
             kind: Kind,
@@ -250,6 +262,17 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// The one entry a predicate holds for (all others FALSE, none
             /// raising), or -1: then a code compare stands for the table.
             code_single: [8]i32 = @splat(-1),
+            /// Per predicate: a TRUE bit per entry (word reads), and whether
+            /// no entry is UNKNOWN or raises (the NULL entry aside).
+            code_true: [8][]const u64 = undefined,
+            code_plain: [8]bool = @splat(false),
+            /// Per prefix predicate: the prefix bits it needs (`value` under
+            /// `mask`), and whether a match is exact (else the row path
+            /// confirms each candidate). `source` decodes literals there.
+            prefix_value: [max_prefix_tests]u64 = undefined,
+            prefix_mask: [max_prefix_tests]u64 = undefined,
+            prefix_exact: [max_prefix_tests]bool = undefined,
+            source: []const u8 = "",
         };
 
         pub const AggResult = struct {
@@ -294,6 +317,11 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// Predicates over one dictionary column (`code_truth` by index).
             code_preds: [8]CodePredicate = undefined,
             code_count: usize = 0,
+            /// A comparison, BETWEEN or prefix LIKE over a prefix-form text
+            /// column (`prefix_test` by index); literals are resolved by the
+            /// caller.
+            prefix_preds: [max_prefix_tests]PrefixPredicate = undefined,
+            prefix_count: usize = 0,
             /// A GROUP BY key is a dictionary code: groups are sorted by key
             /// cells (codes are not ordered by value).
             sort_groups: bool = false,
@@ -752,6 +780,72 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 return .{ .reg = reg, .raises = false };
             }
 
+            /// `col <op> 'literal'` (either side; `=`, `<>`, `<`, `<=`, `>`,
+            /// `>=`) or `col LIKE 'literal'` (no ESCAPE, not ILIKE, not NOT
+            /// LIKE) over a text column in the prefix form.
+            fn prefixPredicate(c: *const Compiler, id: u16) ?PrefixPredicate {
+                const n = c.node(id);
+                const like = n.kind == .like;
+                var op: PrefixOp = .like;
+                if (like) {
+                    if (n.c != none or n.insensitive) return null;
+                } else {
+                    if (n.kind != .binary) return null;
+                    op = switch (n.op) {
+                        .eq => .eq,
+                        .ne => .ne,
+                        .lt => .lt,
+                        .le => .le,
+                        .gt => .gt,
+                        .ge => .ge,
+                        else => return null,
+                    };
+                }
+                var column_id = n.a;
+                var literal_id = n.b;
+                if (!like and c.node(column_id).kind == .text_literal) {
+                    column_id = n.b;
+                    literal_id = n.a;
+                    // 'k' < col is col > 'k'.
+                    op = switch (op) {
+                        .lt => .gt,
+                        .le => .ge,
+                        .gt => .lt,
+                        .ge => .le,
+                        else => op,
+                    };
+                }
+                const column = c.prefixColumn(column_id) orelse return null;
+                if (c.node(literal_id).kind != .text_literal) return null;
+                return .{ .node = id, .column = column, .literal = literal_id, .op = op, .flip = like and n.negated };
+            }
+
+            /// A text column in the prefix form, read directly. Every
+            /// collation RAMSQL has is deterministic and sorts by code point
+            /// (collation.sig), i.e. by UTF-8 bytes: `=`, LIKE and the order
+            /// comparisons are byte comparisons under all of them.
+            fn prefixColumn(c: *const Compiler, id: u16) ?u16 {
+                const column = c.node(id);
+                if (column.kind != .column or column.level != 0 or column.relation != 0 or column.column >= c.table.column_count) return null;
+                switch (c.table.columns[column.column].data_type) {
+                    .text, .varchar => {},
+                    else => return null,
+                }
+                if (S.textPrefixes(c.table, column.column) == null) return null;
+                return column.column;
+            }
+
+            /// Emits one prefix test.
+            fn prefixTest(c: *Compiler, pred: PrefixPredicate, act: u8) ?u8 {
+                if (c.program.prefix_count == c.program.prefix_preds.len) return null;
+                const index = c.program.prefix_count;
+                c.program.prefix_preds[index] = pred;
+                c.program.prefix_count += 1;
+                const reg = c.boolReg() orelse return null;
+                c.emit(.{ .code = .prefix_test, .dst = reg, .act = act, .column = pred.column, .value = @intCast(index) }) orelse return null;
+                return reg;
+            }
+
             /// The text column a boolean expression reads, when it reads only
             /// that column (dictionary-coded) and constants through nodes whose
             /// value depends on their inputs alone. Past the depth bound, or on
@@ -794,6 +888,51 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// A three-valued truth for the lanes of `act`.
             pub fn truth(c: *Compiler, id: u16, act: u8) ?Truth {
                 if (id == none) return null;
+                if (c.prefixPredicate(id)) |pred| {
+                    const reg = c.prefixTest(pred, act) orelse return null;
+                    if (pred.flip) c.emit(.{ .code = .not_op, .dst = reg, .a = reg, .act = act }) orelse return null;
+                    return .{ .reg = reg, .raises = false };
+                }
+                // `col BETWEEN 'a' AND 'b'`: two prefix tests, ANDed. A lane
+                // either test leaves undecided is confirmed against the whole
+                // BETWEEN, which is the AND of both.
+                if (c.node(id).kind == .between and !c.node(id).symmetric and !c.node(id).negated) {
+                    const n = c.node(id);
+                    if (c.prefixColumn(n.a)) |column| if (c.node(n.b).kind == .text_literal and c.node(n.c).kind == .text_literal) {
+                        const lower = c.prefixTest(.{ .node = id, .column = column, .literal = n.b, .op = .ge }, act) orelse return null;
+                        const upper = c.prefixTest(.{ .node = id, .column = column, .literal = n.c, .op = .le }, act) orelse return null;
+                        c.emit(.{ .code = .and_op, .dst = lower, .a = lower, .b = upper, .act = act, .value = 1 }) orelse return null;
+                        c.freeBool(upper);
+                        return .{ .reg = lower, .raises = false };
+                    };
+                }
+                // `col IN ('a', 'b', ...)`: one equality test per item, ORed.
+                // A candidate of any is confirmed against the whole IN, which
+                // is the OR of all; NOT IN is that, then NOT.
+                if (c.node(id).kind == .in_list) {
+                    const n = c.node(id);
+                    if (c.prefixColumn(n.a)) |column| {
+                        var count: usize = 0;
+                        var item = n.b;
+                        while (item != none) : (item = c.node(item).next) {
+                            if (c.node(item).kind != .text_literal) return null;
+                            count += 1;
+                        }
+                        if (count == 0 or count > max_prefix_tests - c.program.prefix_count) return null;
+                        var result: ?u8 = null;
+                        item = n.b;
+                        while (item != none) : (item = c.node(item).next) {
+                            const reg = c.prefixTest(.{ .node = id, .column = column, .literal = item, .op = .eq, .flip = n.negated }, act) orelse return null;
+                            if (result) |acc| {
+                                // Every item ran on every lane: a plain OR.
+                                c.emit(.{ .code = .or_op, .dst = acc, .a = acc, .b = reg, .act = act }) orelse return null;
+                                c.freeBool(reg);
+                            } else result = reg;
+                        }
+                        if (n.negated) c.emit(.{ .code = .not_op, .dst = result.?, .a = result.?, .act = act }) orelse return null;
+                        return .{ .reg = result.?, .raises = false };
+                    }
+                }
                 if (c.dictionaryPredicate(id)) |column| {
                     if (c.program.code_count == c.program.code_preds.len) return null;
                     const index = c.program.code_count;
@@ -1601,6 +1740,70 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     .load => stats.column_bytes += if (op.kind == .code) loadCodes(table, op.column, start, count, gather, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
                         else if (gather) gatherColumn(table, op.column, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
                         else loadColumn(table, op.column, start, count, &r.values[op.dst], &r.nulls[op.dst]),
+                    .prefix_test => {
+                        const index: usize = @intCast(op.value);
+                        const pred = program.prefix_preds[index];
+                        const prefixes = S.textPrefixes(table, op.column).?;
+                        const value = groups.prefix_value[index];
+                        const mask = groups.prefix_mask[index];
+                        const exact = groups.prefix_exact[index];
+                        const ordered = pred.op != .eq and pred.op != .like;
+                        // Per lane: the prefix equals the literal's (under the
+                        // LIKE mask), and is below it (big-endian: byte order).
+                        var nulls: Mask = undefined;
+                        var equal: Mask = @splat(0);
+                        var less: Mask = @splat(0);
+                        if (gather) {
+                            nulls = @splat(0);
+                            const bit = @as(u64, 1) << @intCast(op.column);
+                            for (r.slots[0..count], 0..) |slot, i| {
+                                const prefix = prefixes[slot];
+                                equal[i / 64] |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(i % 64);
+                                less[i / 64] |= @as(u64, @intFromBool(prefix < value)) << @intCast(i % 64);
+                                if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                            }
+                        } else {
+                            var word: usize = 0;
+                            while (word * 64 < count) : (word += 1) {
+                                const n: usize = @min(@as(usize, 64), count - word * 64);
+                                const lanes = prefixes[start + word * 64 ..][0..n];
+                                var e: u64 = 0;
+                                for (lanes, 0..) |prefix, j| e |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(j);
+                                equal[word] = e;
+                                if (ordered) {
+                                    var l: u64 = 0;
+                                    for (lanes, 0..) |prefix, j| l |= @as(u64, @intFromBool(prefix < value)) << @intCast(j);
+                                    less[word] = l;
+                                }
+                            }
+                            nulls = nullWords(table, op.column, start, count);
+                        }
+                        stats.column_bytes += count * 8;
+                        // A different prefix decides every comparison; an equal
+                        // one decides only a literal shorter than 8 bytes (LIKE:
+                        // a fixed part of at most 8), else the lane is a
+                        // candidate the row path confirms.
+                        var candidates: Mask = undefined;
+                        for (0..words) |w| {
+                            const same = equal[w];
+                            const same_true: u64 = if (exact) same else 0;
+                            const above = ~less[w] & ~same;
+                            const sure: u64 = switch (pred.op) {
+                                .eq, .like => same_true,
+                                .ne => ~same,
+                                .lt => less[w],
+                                .le => less[w] | same_true,
+                                .gt => above,
+                                .ge => above | same_true,
+                            };
+                            const maybe: u64 = if (exact) 0 else same;
+                            const live = ~nulls[w] & act[w];
+                            r.truths[op.dst][w] = (sure | maybe) & live;
+                            r.unknowns[op.dst][w] = nulls[w] & act[w];
+                            candidates[w] = maybe & live;
+                        }
+                        if (!exact) confirmPrefix(pred, pool, table, session, groups.source, r, start, gather, op.dst, &candidates, failure);
+                    },
                     .code_truth => {
                         const view = S.textCodes(table, op.column).?;
                         const states = groups.code_states[@intCast(op.value)];
@@ -1633,6 +1836,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                                 const n: usize = @min(@as(usize, 64), count - word * 64);
                                 var t: u64 = 0;
                                 for (codes[word * 64 ..][0..n], 0..) |code, j| t |= @as(u64, @intFromBool(code == k)) << @intCast(j);
+                                truths[word] = t;
+                            }
+                        } else if (groups.code_plain[@intCast(op.value)]) {
+                            // No entry is UNKNOWN or raises: TRUE bits, one word
+                            // read per lane.
+                            const true_bits = groups.code_true[@intCast(op.value)];
+                            while (word * 64 < count) : (word += 1) {
+                                const n: usize = @min(@as(usize, 64), count - word * 64);
+                                var t: u64 = 0;
+                                for (codes[word * 64 ..][0..n], 0..) |code, j| t |= ((true_bits[code >> 6] >> @intCast(code & 63)) & 1) << @intCast(j);
                                 truths[word] = t;
                             }
                         } else while (word * 64 < count) : (word += 1) {
@@ -2417,6 +2630,43 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             }
         }
 
+        /// Resolves each prefix predicate's literal: a comparison decides
+        /// exactly on the zero-padded prefix below 8 bytes; `LIKE 'fixed%'`
+        /// matches its first bytes exactly up to 8; past that, lanes whose
+        /// prefix equals the literal's are candidates the row path confirms.
+        /// Null when a LIKE pattern is not of that form (the statement keeps
+        /// its path).
+        pub fn prefixTables(program: *const Program, source: []const u8, pool: *const Ast.Pool, session: ?*const Session, groups: *Groups) ?void {
+            var quiet: Session = undefined;
+            const active = quietSession(session, &quiet) orelse &value_module.default_session;
+            groups.source = source;
+            for (program.prefix_preds[0..program.prefix_count], 0..) |pred, index| {
+                const ctx: E.Context = .{ .source = source, .pool = pool, .session = active };
+                // A long literal's bytes are read here and not kept.
+                const text = E.literalValue(&ctx, pool.nodes[pred.literal].text) catch return null;
+                const bytes = text.slice();
+                var fixed = bytes;
+                const like = pred.op == .like;
+                if (like) {
+                    // Only `fixed%`: no other wildcard, no backslash (the default
+                    // escape), the one `%` last.
+                    if (bytes.len == 0 or bytes[bytes.len - 1] != '%') return null;
+                    fixed = bytes[0 .. bytes.len - 1];
+                    for (fixed) |b| if (b == '%' or b == '_' or b == '\\') return null;
+                    if (fixed.len == 0) return null;
+                }
+                const k: usize = @min(fixed.len, 8);
+                groups.prefix_value[index] = S.textPrefix(fixed[0..k]);
+                if (like) {
+                    groups.prefix_mask[index] = if (k == 8) ~@as(u64, 0) else ~(~@as(u64, 0) >> @intCast(8 * k));
+                    groups.prefix_exact[index] = fixed.len <= 8;
+                } else {
+                    groups.prefix_mask[index] = ~@as(u64, 0);
+                    groups.prefix_exact[index] = fixed.len < 8;
+                }
+            }
+        }
+
         fn storedError(code: u16) Error!void {
             return @errorCast(@errorFromInt(code));
         }
@@ -2481,8 +2731,51 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     } else if (state != 0) others = false;
                 }
                 groups.code_single[index] = if (others and states[entries - 1] != 3) single else -1;
+                // TRUE bits by entry, 8-byte aligned after the states.
+                used = (used + 7) & ~@as(usize, 7);
+                const words_needed = (entries + 63) / 64;
+                if (used + words_needed * 8 > bytes.len) return null;
+                const true_bits: [*]u64 = @ptrCast(@alignCast(bytes.ptr + used));
+                used += words_needed * 8;
+                @memset(true_bits[0..words_needed], 0);
+                var plain = true;
+                for (states[0 .. entries - 1], 0..) |state, code| {
+                    if (state == 1) true_bits[code / 64] |= @as(u64, 1) << @intCast(code % 64);
+                    if (state >= 2) plain = false;
+                }
+                groups.code_true[index] = true_bits[0..words_needed];
+                groups.code_plain[index] = plain;
             }
             return used;
+        }
+
+        /// Candidate lanes of a prefix test: the predicate on the slot's
+        /// committed row (the projection's source), by the row path.
+        fn confirmPrefix(pred: PrefixPredicate, pool: *const Ast.Pool, table: *const S.Table, session: *const Session, source: []const u8,
+            r: *Registers, start: usize, gather: bool, reg: u8, candidates: *const Mask, failure: *Failure) void {
+            var quiet: Session = undefined;
+            const active = quietSession(session, &quiet).?;
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (0..words) |w| {
+                var bits = candidates[w];
+                while (bits != 0) {
+                    const lane = w * 64 + @ctz(bits);
+                    bits &= bits - 1;
+                    const slot: usize = if (gather) r.slots[lane] else start + lane;
+                    const version = S.visible(table, slot) orelse {
+                        r.truths[reg][w] &= ~(@as(u64, 1) << @intCast(lane % 64));
+                        continue;
+                    };
+                    const cells = S.borrowVersionRow(table, version, &row_scratch);
+                    var ctx: E.Context = .{ .source = source, .pool = pool, .session = active, .row = @ptrCast(cells) };
+                    const truth = E.truth(&ctx, pred.node) catch |err| {
+                        fail(failure, lane, storedError, .{@intFromError(err)});
+                        continue;
+                    };
+                    const holds = if (pred.flip) truth == false else truth == true;
+                    if (!holds) r.truths[reg][w] &= ~(@as(u64, 1) << @intCast(lane % 64));
+                }
+            }
         }
 
         fn internalError() Error!void {
