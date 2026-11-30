@@ -286,6 +286,15 @@ pub fn Exec(comptime config: types.Config) type {
             /// planner lane is checked against
             /// (tests/test_sql_decorrelate.sig).
             written_only: bool = false,
+            /// Which part of the workspace last refused an allocation
+            /// (types.Limit: cells, references, or the result's rows), for
+            /// the message of a statement that fails for want of room.
+            limit: types.Limit = .none,
+            /// What the innermost stage that met the refusal was holding
+            /// (types.Held; set as the error leaves that stage).
+            holding: types.Held = .none,
+            /// For Limit.matched_rows: how many fit.
+            limit_count: usize = 0,
             /// Room set aside for decorrelated blocks in class mode
             /// (planner lane, Exec.decorPartOpen): a quarter of the
             /// workspace that was free when the first one entered it, a
@@ -298,6 +307,28 @@ pub fn Exec(comptime config: types.Config) type {
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
                 return if (self.value_region.len != 0) self.value_region else &self.value_backing;
+            }
+
+            /// 54000 from the query workspace: which part was short is
+            /// recorded for the statement's message (Database.limitFailure
+            /// names it, what was held and the option that raises it).
+            pub fn short(self: *Work, limit: types.Limit) Error {
+                self.limit = limit;
+                self.holding = .none;
+                return error.WorkspaceCapacity;
+            }
+
+            /// Likewise, from a list of the workspace that holds `count`.
+            pub fn shortOf(self: *Work, limit: types.Limit, count: usize) Error {
+                self.limit_count = count;
+                return self.short(limit);
+            }
+
+            /// A workspace refusal of the single-table path that named no
+            /// part is its one list: the rows it matched (selectMode).
+            pub fn matched(self: *Work, err: Error) Error {
+                if (err == error.WorkspaceCapacity and self.limit == .none) self.limit = .matched_rows;
+                return err;
             }
 
             fn setupValues(self: *Work, session: *const value_module.Session) value_module.Session {
@@ -314,6 +345,8 @@ pub fn Exec(comptime config: types.Config) type {
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
                 self.stream_stats = .{};
                 self.read_stats = .{};
+                self.limit = .none;
+                self.holding = .none;
                 self.part_blocks = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
@@ -479,7 +512,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn cells(self: *Query, count: usize) Error!u32 {
                 try self.session.checkpoint();
                 const work = self.work;
-                if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+                if (work.cell_high - work.cell_low < count) return work.short(.work_cells);
                 const at = work.cell_low;
                 work.cell_low += count;
                 return @intCast(at);
@@ -487,7 +520,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn refs(self: *Query, count: usize) Error!u32 {
                 const work = self.work;
-                if (work.ref_high - work.ref_low < count) return error.WorkspaceCapacity;
+                if (work.ref_high - work.ref_low < count) return work.short(.work_refs);
                 const at = work.ref_low;
                 work.ref_low += count;
                 return @intCast(at);
@@ -515,7 +548,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn persist(self: *Query, list: List, width: usize) Error!List {
                 const work = self.work;
                 const cell_count = @as(usize, list.count) * width;
-                if (work.cell_high - work.cell_low < cell_count or work.ref_high - work.ref_low < list.count) return error.WorkspaceCapacity;
+                if (work.cell_high - work.cell_low < cell_count or work.ref_high - work.ref_low < list.count) return work.short(if (work.cell_high - work.cell_low < cell_count) .work_cells else .work_refs);
                 work.cell_high -= cell_count;
                 work.ref_high -= list.count;
                 const out: List = .{ .start = @intCast(work.ref_high), .count = list.count };
@@ -530,7 +563,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn concatPersistent(self: *Query, a: List, b: List) Error!List {
                 const work = self.work;
                 const total = @as(usize, a.count) + b.count;
-                if (work.ref_high - work.ref_low < total) return error.WorkspaceCapacity;
+                if (work.ref_high - work.ref_low < total) return work.short(.work_refs);
                 work.ref_high -= total;
                 const out: List = .{ .start = @intCast(work.ref_high), .count = @intCast(total) };
                 @memcpy(work.refs[out.start..][0..a.count], self.handles(a));
@@ -1174,6 +1207,10 @@ pub fn Exec(comptime config: types.Config) type {
             // ---- FROM items and joins ----------------------------------
 
             fn sourceRows(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
+                return self.sourceRowsBody(source, outer, synchronize_scan, source_index, predicate) catch |err| self.heldBy(.rows, err);
+            }
+
+            fn sourceRowsBody(self: *Query, source: *const B.Source, outer: ?*const E.Context, synchronize_scan: bool, source_index: usize, predicate: u16) Error!List {
                 if (source.sample_method != 0) return self.sampledRows(source, outer);
                 if (source.table) |index| {
                     const table = &self.tables[index];
@@ -1504,6 +1541,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// The join, continued after `start` when it holds the tuples
             /// of the first two items already (reverseStart).
             fn joinFrom(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
+                return self.joinFromBody(p, outer, start) catch |err| self.heldBy(.join, err);
+            }
+
+            fn joinFromBody(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
                 if (p.general_join) return self.joinGeneral(p, outer);
                 const enclosing = self.joining;
                 self.joining = p;
@@ -1643,8 +1684,16 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn workspaceShort(self: *Query, comptime what: []const u8) Error {
-                if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message(what ++ " does not fit the query workspace ({d} cells, {d} references; work_rows)", .{ self.work.cells.len, self.work.refs.len });
+                if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message(what ++ " did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ self.work.cells.len, self.work.refs.len });
                 return error.WorkspaceCapacity;
+            }
+
+            /// A stage that ends in a workspace refusal says what it was
+            /// holding, for the statement's message; the innermost stage's
+            /// answer stands (the place that refuses clears it, Work.short).
+            fn heldBy(self: *Query, what: types.Held, err: Error) Error {
+                if (err == error.WorkspaceCapacity and self.work.holding == .none) self.work.holding = what;
+                return err;
             }
 
             /// An equi-join stage whose inner rows fit the workspace
@@ -3167,7 +3216,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// fails with the limit named instead of slowing down silently.
             fn countRescan(self: *Query, cache: *Cache) Error!void {
                 if (cache.rescans == decor_rescans) {
-                    if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message("a correlated subquery does not fit the query workspace ({d} cells, {d} references; work_rows): it read its tables whole for {d} outer rows", .{ self.work.cells.len, self.work.refs.len, decor_rescans });
+                    if (self.session.report) |report| _ = report.begin(error.WorkspaceCapacity).message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ self.work.cells.len, self.work.refs.len, decor_rescans });
                     return error.WorkspaceCapacity;
                 }
                 cache.rescans += 1;
@@ -3187,7 +3236,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (!cache.written) {
                     const work = self.work;
                     const size = (@sizeOf(B.Plan) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
-                    if (work.cell_high - work.cell_low < size) return error.WorkspaceCapacity;
+                    if (work.cell_high - work.cell_low < size) return work.short(.work_cells);
                     work.cell_high -= size;
                     const written: *B.Plan = @ptrCast(@alignCast(&work.cells[work.cell_high]));
                     written.* = p.*;
@@ -3754,6 +3803,10 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn project(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                return self.projectBody(p, tuples, outer) catch |err| self.heldBy(.output, err);
+            }
+
+            fn projectBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 var out: List = .{ .start = @intCast(self.work.ref_low) };
@@ -3891,6 +3944,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// (NULLs equal) is one group. Without GROUP BY there is exactly
             /// one group, even over no rows.
             fn group(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
+                return self.groupBody(p, tuples, outer) catch |err| self.heldBy(.groups, err);
+            }
+
+            fn groupBody(self: *Query, p: *const B.Plan, tuples: Tuples, outer: ?*const E.Context) Error!List {
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 const n = tuples.count;
@@ -6680,7 +6737,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (list.count < 2 or keys.len == 0) return;
                 const at = self.mark();
                 defer self.release(at);
-                const scratch = try self.refs(list.count);
+                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
                 const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
                 _ = try sort_module.mergeSort(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
             }
@@ -7669,6 +7726,10 @@ pub fn Exec(comptime config: types.Config) type {
             fn core(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const saved = self.repeat;
                 defer self.repeat = saved;
+                // A refusal recorded before this block started was
+                // recovered from: it words no later one.
+                self.work.limit = .none;
+                self.work.holding = .none;
                 self.repeat = switch (self.poolState()) {
                     .plain => true,
                     .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
@@ -7678,7 +7739,11 @@ pub fn Exec(comptime config: types.Config) type {
                 // the class, so no operator that reads a table otherwise.
                 if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
                 if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
-                return self.coreBlock(p, outer);
+                const rows = try self.coreBlock(p, outer);
+                // Nor does one the block recovered from by itself.
+                self.work.limit = .none;
+                self.work.holding = .none;
+                return rows;
             }
 
             fn coreBlock(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
@@ -7687,13 +7752,13 @@ pub fn Exec(comptime config: types.Config) type {
                     const tuples = try self.join(p, outer);
                     return self.finish(p, try self.project(p, tuples, outer));
                 }
-                if(p.window_count!=0) return self.windowCore(p,outer);
-                if (p.grouping_sets != none) return self.groupingSets(p, outer);
+                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
+                if (p.grouping_sets != none) return self.groupingSets(p, outer) catch |err| self.heldBy(.groups, err);
                 if(p.rollup) {
                     if(comptime config.dimension_group_ids and S.compact_enabled) if(streamEligible(p) and self.repeatable() and !self.collectingPlan(p)) {
                         if (try self.tryDimensionGroup(.rollup, p, outer, &self.tables[p.sources[0].table.?])) |rows| return rows;
                     };
-                    return self.groupingRollup(p,outer);
+                    return self.groupingRollup(p, outer) catch |err| self.heldBy(.groups, err);
                 }
                 if (try self.indexAggregates(p, outer)) |rows| return self.finish(p, rows);
                 // The driving item is one row by its primary key: the join
@@ -7764,7 +7829,7 @@ pub fn Exec(comptime config: types.Config) type {
                         // cardinality. Preserve queries that fit the existing
                         // workspace by retrying that operator only when replay
                         // cannot repeat volatile functions or subquery effects.
-                        if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                        if (err != error.WorkspaceCapacity or !self.repeatable()) return self.heldBy(.groups, err);
                         self.release(at);
                         self.work.stream_stats = stats;
                         // ExecutionControl remains charged for the attempted
@@ -8280,7 +8345,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn setOperation(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const left = try self.run(p.left, outer);
                 const right = try self.run(p.right, outer);
-                const rows = if (p.set_op == .@"union" and p.set_all) try self.concat(left, right) else try self.combine(p.set_op, p.set_all, left, right, p.count);
+                const rows = (if (p.set_op == .@"union" and p.set_all) self.concat(left, right) else self.combine(p.set_op, p.set_all, left, right, p.count)) catch |err| return self.heldBy(.set_operation, err);
                 return self.finish(p, rows);
             }
 
@@ -8314,6 +8379,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// until a step adds nothing (UNION drops rows already present);
             /// a non-terminating recursion ends in WorkspaceCapacity.
             fn materializeCte(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
+                return self.materializeCteBody(id, outer) catch |err| self.heldBy(.with_query, err);
+            }
+
+            fn materializeCteBody(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
                 const state = &self.work.ctes[id];
                 if (self.plans.ctes[id].dml != B.no_dml) return self.work.dml_rows[self.plans.ctes[id].dml];
                 switch (state.state) {
@@ -8700,6 +8769,10 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
+                return subqueryBody(ptr, ctx, id) catch |err| @as(*Query, @ptrCast(@alignCast(ptr))).heldBy(.subquery, err);
+            }
+
+            fn subqueryBody(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
                 try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
                 const n = &self.pool.nodes[id];
@@ -8819,11 +8892,15 @@ pub fn Exec(comptime config: types.Config) type {
             // once the subqueries its WHERE compares are literals.
             if (plans.twin_root == root and (literal or plans.constant_root != root)) {
                 work.reset();
-                return selectMode(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work, null, plans.twin_skip);
+                return selectMode(tables, source, pool, &plans.twin, snap, result, NoLock{}, session, committed_only, &work.read_stats, work, null, plans.twin_skip) catch |err| work.matched(err);
             }
             const list = try executeSettled(tables, source, pool, plans, root, snap, session, work, committed_only, literal);
             const p = &plans.items[root];
-            if (list.count > result.rows.len) return error.RowCapacity;
+            if (list.count > result.rows.len) {
+                work.limit = .result_rows;
+                work.holding = .none;
+                return error.RowCapacity;
+            }
             result.clear(0);
             result.command = .select;
             result.column_count = p.count;
@@ -9018,7 +9095,7 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Reserves `count` statement-lifetime cells (RETURNING staging).
         pub fn stageCells(work: *Work, count: usize) Error!usize {
-            if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+            if (work.cell_high - work.cell_low < count) return work.short(.work_cells);
             const at = work.cell_low;
             work.cell_low += count;
             return at;
@@ -9777,7 +9854,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
         pub fn select(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
-            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0);
+            return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
         pub fn observeSelect(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
@@ -9827,7 +9904,8 @@ pub fn Exec(comptime config: types.Config) type {
             const locking = @TypeOf(locker).active;
             var inline_indices: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
             const index_capacity = if (config.external_workspace) @min(work.refs.len / 2, work.cells.len / (2 * config.columns)) else inline_indices.len;
-            if (index_capacity == 0) return error.WorkspaceCapacity;
+            work.limit_count = index_capacity;
+            if (index_capacity == 0) return work.shortOf(.matched_rows, 0);
             const indices = if (config.external_workspace) work.refs[0..index_capacity] else inline_indices[0..];
             var found: usize = 0;
             var column_order = true;
@@ -9904,7 +9982,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const slot = if (reverse) table.row_high - 1 - offset else offset;
                         const version = S.visibleAt(table, slot, snap) orelse continue;
                         if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
-                        if (found == indices.len) return error.WorkspaceCapacity;
+                        if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                         indices[found] = version;
                         found += 1;
                         if (found >= query.limit) break;
@@ -9946,7 +10024,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 }
                                 try sort_module.offerTopK(indices[0..@intCast(query.limit)], &found, version, &stable);
                             } else {
-                                if (found == indices.len) return error.WorkspaceCapacity;
+                                if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                                 indices[found] = version;
                                 found += 1;
                             }
@@ -9997,7 +10075,7 @@ pub fn Exec(comptime config: types.Config) type {
             const limited: usize = if (query.limit < found) @intCast(query.limit) else found;
             const skipped: usize = @intCast(@min(skip, @as(u64, limited)));
             const rows: usize = limited - skipped;
-            if (comptime !observing) if (rows > result.rows.len) return error.WorkspaceCapacity;
+            if (comptime !observing) if (rows > result.rows.len) return work.short(.result_rows);
             // A cursor's DECLARE keeps each output row's source row (B11
             // wave 5, WHERE CURRENT OF).
             if (comptime @hasDecl(@TypeOf(locker), "capture")) try locker.capture(table_index, indices[skipped..][0..rows]);

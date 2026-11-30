@@ -515,7 +515,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // Query blocks. Config.subqueries (16 here) bounds the plans a
     // statement binds to: the statement itself and each WITH query,
-    // derived table, set-operation branch and subquery. It may be written
+    // derived table, subquery, set operation and branch of one. It may be written
     // in twice as many blocks, because identical uncorrelated scalar
     // subqueries bind to one plan. So 31 copies of one subquery are 32
     // written blocks and two plans and run once; a 32nd copy is one

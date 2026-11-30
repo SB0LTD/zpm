@@ -189,7 +189,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindSources(context: *const Context, block: u16, scope: *Scope, root: *u16, offsets: *[config.relations]u16) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
             const q = &context.pool.queries[block];
-            if (q.item_count + 1 > config.relations) return error.StatementTooComplex;
+            if (q.item_count + 1 > config.relations) return over(context, .relations, error.StatementTooComplex);
             var sources = context.*;
             sources.star_exempt = block;
             const plan_id = try bindPlan(&sources, block, null, scope.ctes, false);
@@ -1345,11 +1345,28 @@ pub fn Binder(comptime config: types.Config) type {
         /// Describe the error about to be returned (messages lane).
         /// A new query block of the statement. Every block takes one of
         /// `Config.subqueries` plans: the statement itself and each WITH
-        /// query, derived table, set-operation branch and subquery. (An
+        /// query, derived table, subquery, set operation and branch of
+        /// one (a UNION of n branches is 2n - 1 blocks). (An
         /// uncorrelated scalar or EXISTS subquery identical to an earlier
         /// one gives its plan back: typeSubquery.)
         fn newPlan(context: *const Context) Error!u16 {
-            return plansOf(context).add() catch |err| return fail(context, err).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{config.subqueries}).raise();
+            return plansOf(context).add() catch |err| return fail(context, err).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}).raise();
+        }
+
+        /// A capacity refusal, with the limit that was met recorded for
+        /// the message that names it and its option (types.Limit).
+        fn over(context: *const Context, limit: types.Limit, err: Error) Error {
+            context.pool.limit = limit;
+            context.pool.limit_error = err;
+            return err;
+        }
+
+        /// A refusal from a list with no option of its own: `what` it
+        /// holds and how many.
+        fn overList(context: *const Context, comptime what: []const u8, max: usize, err: Error) Error {
+            context.pool.limit_what = what;
+            context.pool.limit_max = max;
+            return over(context, .fixed, err);
         }
 
         fn fail(context: *const Context, err: Error) messages.Builder {
@@ -2135,7 +2152,7 @@ pub fn Binder(comptime config: types.Config) type {
                         while (item != none) : (item = context.node(item).next) {
                             if (setCallIn(context, item) != none) return error.UnsupportedStatement;
                         }
-                        if (p.set_call_count == p.set_calls.len) return error.ColumnCapacity;
+                        if (p.set_call_count == p.set_calls.len) return over(context, .projection_columns, error.ColumnCapacity);
                         p.set_calls[p.set_call_count] = id;
                         p.set_call_count += 1;
                         return;
@@ -2539,7 +2556,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn jsonSetColumn(context: *const Context, p: *Plan, column: usize, column_name: V.Name, ty: ast.Type, typmod: i32) Error!void {
-            if (column >= p.names.len) return error.ColumnCapacity;
+            if (column >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
             p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = typmod, .constant = true });
             p.names[column] = column_name;
             p.tys[column] = ty;
@@ -2939,7 +2956,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // The call is one level above its (possibly wrapped) argument.
             const depth = context.node(args[0]).depth + 1;
-            if (depth > config.expr_depth) return error.StatementTooComplex;
+            if (depth > config.expr_depth) return over(context, .expr_depth, error.StatementTooComplex);
             n.depth = @max(n.depth, depth);
             finishBuiltin(context, n, args[0..1], .record, true);
             n.typmod = -1;
@@ -3394,7 +3411,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (item != none) : (item = context.node(item).next) tail = item;
             if (n.order != none) {
                 const spec = &context.pool.windows[n.order];
-                if (spec.order_count > 24) return error.ColumnCapacity;
+                if (spec.order_count > 24) return overList(context, "ORDER BY keys in one aggregate call", 24, error.ColumnCapacity);
                 layout.keys = spec.order_count;
                 for (spec.order[0..spec.order_count], 0..) |*key, index| {
                     try typeExpr(context, inner, key.expr);
@@ -3426,7 +3443,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// node with `layout`; it becomes n.b.
         fn linkAggregateInput(context: *const Context, n: *ast.Node, layout: ast.AggregateInput) Error!void {
             // The layout's fields hold at most 31 values and 24 keys.
-            if (layout.values > 31 or layout.keys > 24) return error.StatementTooComplex;
+            if (layout.values > 31 or layout.keys > 24) return overList(context, "arguments in one aggregate call (and 24 ORDER BY keys)", 31, error.StatementTooComplex);
             const input = try context.pool.add(.{ .kind = .function, .func = .aggregate_input, .b = n.b, .ty = .text, .name = n.name, .integer = layout.encode() });
             var item = n.b;
             while (item != none) : (item = context.node(item).next) try context.pool.raise(input, item);
@@ -3463,12 +3480,12 @@ pub fn Binder(comptime config: types.Config) type {
             inner.windows = false;
             inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
             const spec = &context.pool.windows[n.order];
-            if (spec.order_count > 24) return error.ColumnCapacity;
+            if (spec.order_count > 24) return overList(context, "ORDER BY keys in one aggregate call", 24, error.ColumnCapacity);
             var direct: [24]u16 = undefined;
             var direct_count: usize = 0;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
-                if (direct_count == direct.len) return error.ColumnCapacity;
+                if (direct_count == direct.len) return overList(context, "direct arguments in one ordered-set aggregate call", direct.len, error.ColumnCapacity);
                 try typeExpr(context, &inner, item);
                 direct[direct_count] = item;
                 direct_count += 1;
@@ -9113,7 +9130,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return described;
                 }
             } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
-            if (entry.index_count == S.index_capacity or !S.index_storage) return error.IndexCapacity;
+            if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
             var out = alterOf(context, index, .create_index);
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
@@ -9346,7 +9363,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (context.column_reads) |reads| reads.noteAll(index, entry.column_count);
                     for (entry.columns[0..entry.column_count], 0..) |*column, position| {
-                        if (out.count == config.columns) return error.ColumnCapacity;
+                        if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         out.targets[out.count] = try context.pool.add(.{ .kind = .column, .column = @intCast(position), .ty = types.typeOfData(column.data_type), .typmod = column.typmod });
                         out.names[out.count] = column.name;
                         out.types[out.count] = column.data_type;
@@ -9358,7 +9375,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     continue;
                 }
-                if (out.count == config.columns) return error.ColumnCapacity;
+                if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 try valueExpr(context, &scope, target.expr);
                 out.targets[out.count] = target.expr;
                 out.names[out.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
@@ -9563,7 +9580,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (field.ty == .void) return error.UndefinedFunction;
                 constant = constant and isConstant(context, item);
                 count += 1;
-                if (count > record_module.max_fields) return error.ColumnCapacity;
+                if (count > record_module.max_fields) return overList(context, "fields in one row value", record_module.max_fields, error.ColumnCapacity);
             }
             n.ty = .record;
             n.typmod = -1;
@@ -10462,7 +10479,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const entry = &context.tables[out.table.?];
                     if (context.column_reads) |reads| reads.noteAll(out.table.?, entry.column_count);
                     for (entry.columns[0..entry.column_count], 0..) |*column, index| {
-                        if (out.count == config.columns) return error.ColumnCapacity;
+                        if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         const data_type = projectedDataType(context, column.data_type);
                         const id = try context.pool.add(.{ .kind = .column, .column = @intCast(index), .ty = types.typeOfData(data_type), .typmod = column.typmod, .nominal = column.domain });
                         if (column.domain != 0 and domainArrayType(context, column.domain)) {
@@ -10485,7 +10502,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // `(a).*`: one output column per field (composite lane).
                     const width = try recordStarWidth(context, &scope, target.expr);
                     for (0..width) |index| {
-                        if (out.count == config.columns) return error.ColumnCapacity;
+                        if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                         const id = try recordStarField(context, &scope, target.expr, index);
                         out.targets[out.count] = id;
                         out.names[out.count] = try recordStarName(context, &scope, target.expr, index);
@@ -10495,7 +10512,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     continue;
                 }
-                if (out.count == config.columns) return error.ColumnCapacity;
+                if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 if (select.from == null and select.where == none and select.order_count == 0 and !select.limit_present) {
                     if (try bindUserTypeCast(context, &scope, target.expr)) |nominal| {
                         if (!out.has_nominal_types) @memset(&out.nominal_types, .{});
@@ -10992,7 +11009,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindInlineBody(context: *const Context, routine: *const RC.Routine, entry: InlineCall, from: bool) Error!u16 {
             var variables: RoutineVariables = .{};
             for (0..routine.arg_count) |input| {
-                if (variables.count == variables.items.len) return error.ColumnCapacity;
+                if (variables.count == variables.items.len) return overList(context, "arguments of an inlined function", variables.items.len, error.ColumnCapacity);
                 const typed = routineValueType(context, routine.arg_oids[input], routine.arg_typmods[input]) orelse return error.UndefinedFunction;
                 variables.items[variables.count] = .{ .name = routine.arg_names[input], .ty = typed.ty, .typmod = typed.typmod, .domain = typed.domain };
                 variables.count += 1;
@@ -11409,7 +11426,7 @@ pub fn Binder(comptime config: types.Config) type {
                 last = item;
                 try context.pool.raise(id, item);
                 count += 1;
-                if (count > record_module.max_fields) return error.ColumnCapacity;
+                if (count > record_module.max_fields) return overList(context, "fields in one row value", record_module.max_fields, error.ColumnCapacity);
             }
             const node = context.node(id);
             node.kind = .row_constructor;
@@ -11611,7 +11628,7 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             const p = &plans.items[id];
-            if (table.column_count > p.names.len) return error.ColumnCapacity;
+            if (table.column_count > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
             p.series = .transition;
             p.function = try context.pool.add(.{ .kind = .int_literal, .integer = @intCast(code), .ty = .int8, .constant = true });
             for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -12033,21 +12050,20 @@ pub fn Binder(comptime config: types.Config) type {
             while (node != none) : (node = context.node(node).next) {
                 const column = try listedColumn(context, p, count, node);
                 for (out[0..used.*]) |other| if (other == column) return error.DuplicateColumn;
-                if (used.* == config.columns) return error.ColumnCapacity;
+                if (used.* == config.columns) return over(context, .columns, error.ColumnCapacity);
                 out[used.*] = column;
                 used.* += 1;
             }
         }
 
         fn appendColumn(context: *const Context, p: *Plan, target: u16, name: V.Name, ty: ast.Type) Error!void {
-            if (p.count == config.columns) return error.ColumnCapacity;
+            if (p.count == config.columns) return over(context, .columns, error.ColumnCapacity);
             p.targets[p.count] = target;
             p.names[p.count] = name;
             p.tys[p.count] = ty;
             p.typmods[p.count] = -1;
             p.count += 1;
             p.width = p.count;
-            _ = context;
         }
 
         /// SEARCH / CYCLE (PostgreSQL rewriteSearchAndCycle, B11). The CTE
@@ -12160,7 +12176,7 @@ pub fn Binder(comptime config: types.Config) type {
             def.self_column = @intCast(user + count + 1);
             extras[count + 1] = .{ .name = hiddenName("\x00self"), .ty = .int8 };
             count += 2;
-            if (user + count > config.columns) return error.ColumnCapacity;
+            if (user + count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (extras[0..count], 0..) |extra, index| {
                 const column = user + index;
                 try appendColumn(context, p, none, extra.name, extra.ty);
@@ -12278,7 +12294,7 @@ pub fn Binder(comptime config: types.Config) type {
             var canonical: [64]u6 = undefined;
             var kept: usize = 0;
             var unique: [config.columns]u16 = undefined;
-            if (p.key_count > 64) return error.StatementTooComplex;
+            if (p.key_count > 64) return over(context, .group_keys, error.StatementTooComplex);
             for (p.keys[0..p.key_count], 0..) |key, index| {
                 var found: ?usize = null;
                 for (unique[0..kept], 0..) |other, position| if (sameExpr(context, other, key)) {
@@ -12491,7 +12507,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return @intCast(index);
                     };
                     if (forbid_resjunk) return error.InvalidColumnReference;
-                    if (p.width == p.targets.len) return error.StatementTooComplex;
+                    if (p.width == p.targets.len) return over(context, .projection_columns, error.StatementTooComplex);
                     p.targets[p.width] = id;
                     p.width += 1;
                     return @intCast(p.width - 1);
@@ -12629,7 +12645,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
-            if (p.agg_count == config.columns) return error.StatementTooComplex;
+            if (p.agg_count == config.columns) return over(context, .columns, error.StatementTooComplex);
             p.aggs[p.agg_count] = .{ .kind = n.agg, .arg = n.a, .filter = n.c, .distinct = n.distinct, .arg_ty = if (n.a == none) .unknown else context.node(n.a).ty, .ty = n.ty, .variant = variant, .typmod = n.typmod,
                 .indeterminate = n.input_ctype == .indeterminate };
             p.agg_count += 1;
@@ -12842,7 +12858,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn addTarget(context: *const Context, p: *Plan, id: u16, name: V.Name) Error!void {
-            if (p.count == p.names.len) return error.ColumnCapacity;
+            if (p.count == p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
             p.targets[p.count] = id;
             p.names[p.count] = name;
             p.tys[p.count] = context.node(id).ty;
@@ -12969,7 +12985,7 @@ pub fn Binder(comptime config: types.Config) type {
                 left = .{ rel_index, column };
             };
             const hit = left orelse return error.ColumnNotFound;
-            if (scope.using_count == config.columns) return error.ColumnCapacity;
+            if (scope.using_count == config.columns) return over(context, .columns, error.ColumnCapacity);
             scope.using[scope.using_count] = .{ .name = wanted, .left = @intCast(hit[0]), .left_column = @intCast(hit[1]), .right = @intCast(right_hit[0]), .right_column = @intCast(right_hit[1]), .join = join, .item = @intCast(index) };
             scope.using_count += 1;
             const a = try columnNode(context, scope, hit[0], hit[1]);
@@ -13044,7 +13060,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn naturalCandidate(context: *const Context, scope: *const Scope, index: usize, last: usize, name: V.Name, names: *[config.columns]V.Name, count: *usize) Error!void {
             for (names[0..count.*]) |*seen| if (types.same(seen.slice(), name.slice())) return;
             if (operandHas(context, scope, index, last, name.slice()) == 0) return;
-            if (count.* == config.columns) return error.ColumnCapacity;
+            if (count.* == config.columns) return over(context, .columns, error.ColumnCapacity);
             names[count.*] = name;
             count.* += 1;
         }
@@ -13184,18 +13200,18 @@ pub fn Binder(comptime config: types.Config) type {
                         const path_name = toName(context, n.name);
                         for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
                         for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
-                        if (path_name_count.* == path_names.len) return error.StatementTooComplex;
+                        if (path_name_count.* == path_names.len) return overList(context, "named paths in one JSON_TABLE", path_names.len, error.StatementTooComplex);
                         path_names[path_name_count.*] = path_name;
                         path_name_count.* += 1;
                     }
                     if (n.func == .json_table_path_name) continue;
-                    if (depth + 1 >= ast.json_table_nesting) return error.StatementTooComplex;
+                    if (depth + 1 >= ast.json_table_nesting) return overList(context, "nested levels in one JSON_TABLE", ast.json_table_nesting - 1, error.StatementTooComplex);
                     try typeExpr(context, inner, n.c);
                     try coerce(context, n.c, .jsonpath);
                     try bindJsonTableMembers(context, inner, p, n.b, count, path_names, path_name_count, depth + 1);
                     continue;
                 }
-                if (count.* == config.columns) return error.ColumnCapacity;
+                if (count.* == config.columns) return over(context, .columns, error.ColumnCapacity);
                 const name = toName(context, n.name);
                 for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
                 for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
@@ -13271,7 +13287,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (entry != none) : (entry = context.node(entry).next) {
                 const n = context.node(entry);
                 if (n.func != .xmltable_column) continue;
-                if (count == config.columns) return error.ColumnCapacity;
+                if (count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 const spec = ast.XmlTableColumn.decode(n.integer);
                 if (spec.ordinality) {
                     if (ordinality) return error.Syntax;
@@ -13494,7 +13510,7 @@ pub fn Binder(comptime config: types.Config) type {
             var count: usize = 0;
             var arg = call.b;
             while (arg != none) : (arg = context.node(arg).next) {
-                if (count == out.len) return error.ColumnCapacity;
+                if (count == out.len) return overList(context, "arguments of one unnest in FROM", out.len, error.ColumnCapacity);
                 try typeExpr(context, scope, arg);
                 const argument = context.node(arg).ty;
                 if (argument == .unknown) return error.AmbiguousFunction;
@@ -13643,7 +13659,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var fields = rowFields(context, @intCast(typmod)) orelse return error.UndefinedObject;
                     var column: usize = 0;
                     while (fields.next()) |field| : (column += 1) {
-                        if (column + @intFromBool(item.ordinality) >= p.names.len) return error.ColumnCapacity;
+                        if (column + @intFromBool(item.ordinality) >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
                         const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                         p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                         p.tys[column] = typed.ty;
@@ -13656,7 +13672,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (series == .unnest and unnest_count > 1) {
                 // Several arrays: every column is named unnest.
-                if (unnest_count > p.names.len) return error.ColumnCapacity;
+                if (unnest_count > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
                 p.names[0] = literalName("unnest");
                 for (1..unnest_count) |column| {
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = unnest_types[column], .constant = true });
@@ -13667,7 +13683,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.count = unnest_count;
             }
             if (series == .options_to_table) {
-                if (comptime p.names.len < 2) return error.ColumnCapacity;
+                if (comptime p.names.len < 2) return over(context, .projection_columns, error.ColumnCapacity);
                 p.names[0] = literalName("option_name");
                 p.targets[1] = try context.pool.add(.{ .kind = .null_literal, .ty = .text, .constant = true });
                 p.names[1] = literalName("option_value");
@@ -13677,7 +13693,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (item.ordinality) {
                 const column = p.count;
-                if (column == p.names.len) return error.ColumnCapacity;
+                if (column == p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
                 p.names[column] = literalName("ordinality");
                 p.tys[column] = .int8;
@@ -13703,7 +13719,7 @@ pub fn Binder(comptime config: types.Config) type {
                 var fields = rowFields(context, routine.return_oid) orelse return error.UndefinedObject;
                 var column: usize = 0;
                 while (fields.next()) |field| : (column += 1) {
-                    if (column + @intFromBool(item.ordinality) >= p.names.len) return error.ColumnCapacity;
+                    if (column + @intFromBool(item.ordinality) >= p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
                     const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                     p.tys[column] = typed.ty;
@@ -13714,7 +13730,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.split_record = true;
             } else {
                 const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
-                if (columns + @intFromBool(item.ordinality) > p.names.len) return error.ColumnCapacity;
+                if (columns + @intFromBool(item.ordinality) > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
                 for (0..columns) |column| {
                     const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
                     const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
@@ -13752,7 +13768,7 @@ pub fn Binder(comptime config: types.Config) type {
             p.series = .none;
             p.ordinality = item.ordinality;
             p.split_record = true;
-            if (SD.field_count + @intFromBool(item.ordinality) > p.names.len) return error.ColumnCapacity;
+            if (SD.field_count + @intFromBool(item.ordinality) > p.names.len) return over(context, .projection_columns, error.ColumnCapacity);
             for (0..SD.field_count) |column| {
                 const ty = SD.fieldType(column);
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = -1, .constant = true });
@@ -14836,7 +14852,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (nullableItem(c, index)) return lockingRefused(context, strength, "cannot be applied to the nullable side of an outer join");
                 c.carry_sources.set(index);
             }
-            if (count > lock_carry_capacity) return error.StatementTooComplex;
+            if (count > lock_carry_capacity) return overList(context, "locked relations in one query block, twice the relations limit", lock_carry_capacity, error.StatementTooComplex);
             c.carry = true;
             c.carry_count = @intCast(count);
         }
@@ -14881,7 +14897,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn windowInput(context:*const Context,input:*Plan,id:u16) Error!u16 {
             if(repeatableWindowInput(context,id)) for(input.targets[0..input.count],0..) |old,i| if(sameExpr(context,old,id)) return @intCast(i);
-            if(input.count==config.columns) return error.StatementTooComplex;
+            if (input.count==config.columns) return over(context, .columns, error.StatementTooComplex);
             const index=input.count;input.count+=1;input.targets[index]=try cloneTree(context,id);input.window_origins[index]=none;
             input.tys[index]=context.node(id).ty;input.typmods[index]=outputTypmod(context,id);
             input.names[index]=literalName("window_input");return @intCast(index);
@@ -14905,7 +14921,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.*=.{.kind=.column,.relation=0,.column=column,.ty=ty,.next=next};return;
             }
             if(n.window!=none) {
-                if(p.window_count==config.columns) return error.StatementTooComplex;
+                if (p.window_count==config.columns) return over(context, .columns, error.StatementTooComplex);
                 const spec=&context.pool.windows[n.window];
                 var win:Window=.{.frame=spec.frame,.start=spec.start,.end=spec.end,.exclude=spec.exclude,.output_node=id};
                 const name=toName(context,n.name);
@@ -16752,7 +16768,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
                     }
-                    if (out.count == config.columns) return error.ColumnCapacity;
+                    if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                     var column: V.Column = .{ .name = name, .not_null = definition.not_null, .typmod = definition.typmod, .default_kind = definition.default_kind };
                     column.data_type = columnType(context, definition);
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
@@ -16947,7 +16963,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var named = false;
                     for (out.constraints[0..out.constraint_count]) |*constraint| named = named or constraint.kind == .primary;
                     if (primary and !named) {
-                        if (out.constraint_count == config.table_constraints) return error.ColumnCapacity;
+                        if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                         var constraint: S.Constraint = .{ .kind = .primary, .name = objectName(out.name.slice(), "", "pkey"), .column_count = 1 };
                         for (out.columns[0..out.count], 0..) |*column, position| if (column.primary_key) {
                             constraint.columns[0] = @intCast(position);
@@ -17096,7 +17112,7 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                         const pkey = objectName(out.name.slice(), "", "pkey");
                         if (primary_column != null and S.primaryConstraint(entry) == null and types.same(pkey.slice(), from.slice())) {
-                            if (out.constraint_count == config.table_constraints) return error.ColumnCapacity;
+                            if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                             var constraint: S.Constraint = .{ .kind = .primary, .name = pkey, .column_count = 1 };
                             constraint.columns[0] = @intCast(primary_column.?);
                             out.constraints[out.constraint_count] = constraint;
@@ -17242,7 +17258,7 @@ pub fn Binder(comptime config: types.Config) type {
                         std_eql(own.keyColumns(), constraint.keyColumns())) present = true;
                 }
                 if (present) continue;
-                if (out.constraint_count == config.table_constraints) return error.ColumnCapacity;
+                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return error.InvalidTableDefinition;
                 var copy = constraint.*;
                 copy.oid = 0;
@@ -17528,7 +17544,7 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk chooseName(context, out.namespace, out.name.slice(), name2[0..name2_len], label, avoid[0 .. taken.len + named_count], definition.kind != .check and definition.kind != .foreign);
                     };
                 }
-                if (out.constraint_count == config.table_constraints) return error.ColumnCapacity;
+                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 out.constraints[out.constraint_count] = entry;
                 out.constraint_count += 1;
             }
@@ -17739,7 +17755,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (star) return error.UnsupportedStatement;
             }
             var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
-            if (plan.count > config.columns) return error.ColumnCapacity;
+            if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
                 // PostgreSQL: column has pseudo-type record (42P16).
@@ -17906,7 +17922,7 @@ pub fn Binder(comptime config: types.Config) type {
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
             if (create.as_column_count > plan.count) return error.Syntax;
-            if (plan.count > config.columns) return error.ColumnCapacity;
+            if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             var out: Create = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
@@ -17931,7 +17947,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindLike(context: *const Context, like: *const Ast.Like, out: *Create) Error!void {
             const source_index = try resolveQualified(context, like.table.schema, like.table.name);
             const source = &context.tables[source_index];
-            if (out.count + source.column_count > config.columns) return error.ColumnCapacity;
+            if (out.count + source.column_count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const at = like.position;
             const shift = source.column_count;
             // Own identity / SERIAL columns after the LIKE position move.
@@ -17987,7 +18003,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .foreign => false,
                 };
                 if (!wanted) continue;
-                if (out.constraint_count == config.table_constraints) return error.ColumnCapacity;
+                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 var copy = constraint.*;
                 for (copy.columns[0..copy.column_count]) |*column| column.* += offset;
                 // CHECK texts name columns, not positions: they keep theirs.
@@ -18010,7 +18026,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.constraint_count += 1;
             }
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
-                if (out.extras.index_count == S.index_capacity) return error.IndexCapacity;
+                if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
                 var copy = index.*;
                 copy.oid = 0;
                 for (copy.keys[0..copy.key_count]) |*key| if (key.* != S.expression_key) {
@@ -18111,7 +18127,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (entry.constraints[0..entry.constraint_count]) |*constraint| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
                         if (!constraint.deferrable) return error.WrongObjectType;
-                        if (out.count == out.names.len) return error.TableCapacity;
+                        if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
                         out.names[out.count] = .{ .oid = entry.oid, .name = name };
                         out.count += 1;
                         found = true;
@@ -18121,7 +18137,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.routines) |objects| for (objects.triggers[0..objects.triggers_end]) |*trigger| {
                     if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(context.snapshot) or !types.same(trigger.name.slice(), name.slice())) continue;
                     if (!trigger.deferrable) return error.WrongObjectType;
-                    if (out.count == out.names.len) return error.TableCapacity;
+                    if (out.count == out.names.len) return overList(context, "constraints named by one SET CONSTRAINTS", out.names.len, error.TableCapacity);
                     out.names[out.count] = .{ .oid = trigger.table_oid, .name = name };
                     out.count += 1;
                     found = true;
@@ -18279,7 +18295,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (out.tables[0..out.count]) |previous| {
                         if (previous == slot) break;
                     } else {
-                        if (out.count == out.tables.len) return error.TableCapacity;
+                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
                         out.tables[out.count] = @intCast(slot);
                         only[out.count] = true;
                         out.count += 1;
@@ -18298,7 +18314,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         break;
                     } else {
-                        if (out.count == out.tables.len) return error.TableCapacity;
+                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
                         out.tables[out.count] = @intCast(slot);
                         only[out.count] = false;
                         out.count += 1;

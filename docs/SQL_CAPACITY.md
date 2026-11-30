@@ -164,10 +164,11 @@ form and never fail a statement.
 plans a statement binds to, and `Config.ctes` (4 by default; RAMSQL 16)
 its WITH queries. Both are arrays in the statement workspace, sized when
 the server is built. One plan each is taken by the statement itself and
-by every WITH query, derived table, set-operation branch and subquery,
-whatever it does: a scalar subquery that only reads a WITH query is a
-block of its own, so sixteen WITH queries each read through a scalar
-subquery are 33 blocks.
+by every WITH query, derived table and subquery, whatever it does, and by
+every set operation and each of its branches: a UNION of n branches is
+2n - 1 blocks, so each further branch takes two. A scalar subquery that
+only reads a WITH query is a block of its own, so sixteen WITH queries
+each read through a scalar subquery are 33 blocks.
 
 A statement may be *written* in twice as many blocks as it may hold plans
 (`types.queryBlocks`): the parser gives every written block one of its
@@ -183,7 +184,7 @@ it, before anything runs:
 
     the statement is written in more than N query blocks (twice the
     subqueries limit): the statement, each WITH query, derived table,
-    set-operation branch and subquery is one
+    subquery, set operation and set-operation branch is one
 
     the statement has more than N query blocks (the subqueries limit):
     ...
@@ -234,6 +235,64 @@ statement had, 54 and 74.
 `tests/test_sql_equivalent_forms.sig` ("query blocks") pins the counts,
 the sharing, the three messages, and WITH lists of several blocks sharing
 the statement's list.
+
+## What a refusal says
+
+A statement refused for a capacity keeps its SQLSTATE (54000 or 54001) and
+says which limit it met and which option raises it. The place that refuses
+records the limit with one call and the database words it when the error
+leaves the statement (`Database.limitFailure`, `types.Limit`): the parser
+and the binder through `over(limit, error)`, or `overList(what, max, error)`
+for a list with no option of its own; the executor through `Work.short`,
+and each stage the error passes says what it was holding (`types.Held`;
+the innermost stage's answer stands). A message a deeper layer already
+wrote stands. Parse analysis (Describe) words its refusals the same way.
+
+Limits are named as the `Config` fields are. An embedding sets them when it
+builds (RAMSQL: `-Dexpr-nodes=...`, the field's name with dashes), except
+the ones it binds when the server starts: `work_rows` (`--work-rows`),
+`result_rows` (`--result-rows`), the tables' row budgets (`--rows`,
+`--table-rows`) and the query work limit (`--max-query-work`).
+
+| Limit met | SQLSTATE (error) | The message names |
+| --- | --- | --- |
+| expression nodes of one statement: operands, operators, IN-list members, VALUES cells; in the parser and while the binder lowers (`*`, views, rewrites) | 54001 (StatementTooComplex) | `expr_nodes` |
+| nesting of expressions and query blocks | 54001 | `expr_depth` |
+| query blocks as written, plans, WITH queries | 54001 | `subqueries` (twice it for written blocks), `ctes` |
+| FROM items of one query block | 54001 | `relations` |
+| output columns of one block: select list, `*`, set-returning calls, hidden ORDER BY and GROUP BY columns | 54000 (ColumnCapacity), 54001 for the hidden ones | `projection_columns` |
+| a table's columns; GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY, USING and column lists; aggregates and windows of one block; ALTER TABLE actions | 54000 (ColumnCapacity), 54001 | `columns` |
+| constraints of one table | 54000 (ColumnCapacity) | `table_constraints` |
+| tables named by one statement (TRUNCATE, LOCK, cascades) | 54000 (TableCapacity) | `tables` |
+| declared parameters of PREPARE | 54000 (SessionCapacity) | `statement_parameters` |
+| window definitions of one statement | 54001 | `columns` times `subqueries` |
+| lists with no option of their own: 64 GROUP BY keys, 4096 grouping sets, 12 CUBE elements, 8 MERGE WHEN clauses, 8 locking-clause names, 8 SET CONSTRAINTS names, 8 tables and 16 columns of a maintenance statement, 64 XML publishing arguments, 6 array dimensions, 24 ORDER BY keys and 31 arguments of an aggregate call, 255 fields of a row value, JSON_TABLE paths and nesting, collation names, indexes of one table | as before (54001, 54000) | what the list holds, how many, and that no option of its own raises it |
+| the query workspace: value cells or row references | 54000 (WorkspaceCapacity) | `work_rows` and `--work-rows`, which of the two was short and how many there are, and what the statement was holding: the rows of a FROM item, of a join, of a WITH query or subquery, a block's rows, the groups of a GROUP BY or DISTINCT, the rows being sorted or combined by a set operation |
+| the rows a single-table query matched (it holds them all until they are ordered and returned) | 54000 (WorkspaceCapacity) | `work_rows` and `--work-rows`, and how many fit |
+| the rows of one result (SELECT, RETURNING, FETCH) | 54000 (WorkspaceCapacity from the single-table path, RowCapacity otherwise) | `result_rows` and `--result-rows` |
+| the planner lane's own refusals (a join's output or one key's inner rows in a join in passes; a correlated subquery after 16 whole reads) | 54000 (WorkspaceCapacity) | what did not fit, the workspace's size, `work_rows` and `--work-rows` |
+| the query work limit | 54000 (QueryWorkLimit) | the limit and `--max-query-work` |
+
+A refusal that recorded no limit is worded from its error, which names the
+option but not the place: TextCapacity (`text_bytes` for a value; the
+text of a definition has a limit of its own), NameCapacity
+(`name_bytes`), NumericCapacity (`numeric_digits`), TableCapacity
+(`tables`: no free slot that fits, or a full list of tables; creating a
+table and rebuilding one for a new index or column each take a slot; a
+database out of object identifiers says that instead), RowCapacity (a table's row budget, or a
+result filled outside the executor), ColumnCapacity and StatementTooComplex
+from lists outside the parser and the binder, PredicateCapacity
+(`predicates`), and WorkspaceCapacity from a scan operator that fills its
+own table (the workspace's size and `work_rows`, without which part).
+SessionCapacity, IndexCapacity and ProgramLimitExceeded are left to the
+sites that know which slot they mean (prepared statements and too many
+parameters say so today); the others keep the wire layer's text for the
+condition. StackDepthExceeded keeps PostgreSQL's message and hint.
+
+`tests/test_sql_limits.sig` (`contract-sql-limits`) provokes each named
+limit in a small configuration, at its edge where it has one, and asserts
+the error, that no SQLSTATE is overridden, and that the message names the
+right option.
 
 ## Session state size
 
