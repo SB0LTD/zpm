@@ -513,14 +513,15 @@ pub fn main(init: std.process.Init) !void {
         if (!within(four.work, once.work, 110)) std.debug.print("repeated subquery (x{d}): work {d} once, {d} four times\n", .{ scale, once.work, four.work });
         try check(within(four.work, once.work, 110));
     }
-    // Query blocks. A statement may hold Config.subqueries blocks (16
-    // here): the statement itself and each WITH query, derived table,
-    // set-operation branch and subquery. The parser counts every written
-    // block; the binder keeps one plan for identical uncorrelated scalar
-    // subqueries. So fifteen copies of one subquery are two plans and run
-    // once, a sixteenth copy is one written block too many for the
-    // parser, and sixteen different subqueries are too many plans, which
-    // the binder says by name.
+    // Query blocks. Config.subqueries (16 here) bounds the plans a
+    // statement binds to: the statement itself and each WITH query,
+    // derived table, set-operation branch and subquery. It may be written
+    // in twice as many blocks, because identical uncorrelated scalar
+    // subqueries bind to one plan. So 31 copies of one subquery are 32
+    // written blocks and two plans and run once; a 32nd copy is one
+    // written block too many; fifteen different subqueries are sixteen
+    // plans and bind, a sixteenth is one plan too many. Each refusal
+    // names its limit.
     phase = "query blocks";
     {
         var wide: [4096]u8 = undefined;
@@ -528,35 +529,40 @@ pub fn main(init: std.process.Init) !void {
         const head = "SELECT ";
         @memcpy(wide[0..head.len], head);
         len = head.len;
-        for (0..15) |copy| {
+        for (0..31) |copy| {
             const piece = try std.fmt.bufPrint(wide[len..], "{s}(SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)", .{if (copy == 0) "" else " + "});
             len += piece.len;
         }
         const once = try run("SELECT (SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)");
         const count = r.rows[0].cells[0].integer;
-        const fifteen = try run(wide[0..len]);
-        try check(fifteen.rows == 1 and r.rows[0].cells[0].integer == count * 15);
-        // One run of the block, and fifteen bindings of its text.
-        try check(fifteen.work <= once.work + 15 * 64);
+        const copies = try run(wide[0..len]);
+        try check(copies.rows == 1 and r.rows[0].cells[0].integer == count * 31);
+        // One run of the block, and 31 bindings of its text.
+        try check(copies.work <= once.work + 31 * 64);
         quiet = true;
         defer quiet = false;
         const more = try std.fmt.bufPrint(wide[len..], " + (SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)", .{});
         if (run(wide[0 .. len + more.len])) |_| try check(false) else |err| try check(err == error.StatementTooComplex);
-        try check(std.mem.indexOf(u8, db.messages.text(.message), "16 query blocks (the subqueries limit)") != null);
-        // Fifteen different subqueries and the statement: sixteen blocks.
+        try check(std.mem.indexOf(u8, db.messages.text(.message), "written in more than 32 query blocks (twice the subqueries limit)") != null);
         len = head.len;
         for (0..15) |copy| {
             const piece = try std.fmt.bufPrint(wide[len..], "{s}(SELECT count(*) FROM f1 WHERE grp = {d})", .{ if (copy == 0) "" else " + ", copy });
             len += piece.len;
         }
         quiet = false;
-        // Fifteen different subqueries bind (sixteen plans); with a
-        // derived table more the plans run out.
         _ = try run(wide[0..len]);
         try check(r.row_count == 1);
         quiet = true;
+        const extra = try std.fmt.bufPrint(wide[len..], " + (SELECT count(*) FROM f1 WHERE grp = 15)", .{});
+        if (run(wide[0 .. len + extra.len])) |_| try check(false) else |err| try check(err == error.StatementTooComplex);
+        try check(std.mem.indexOf(u8, db.messages.text(.message), "more than 16 query blocks (the subqueries limit)") != null);
         if (run("WITH a AS (SELECT 1 AS v), b AS (SELECT 2 AS v), c AS (SELECT 3 AS v), d AS (SELECT 4 AS v), e AS (SELECT 5 AS v) SELECT a.v FROM a, b, c, d, e")) |_| try check(false) else |err| try check(err == error.StatementTooComplex);
         try check(std.mem.indexOf(u8, db.messages.text(.message), "4 WITH queries (the ctes limit)") != null);
+        // WITH lists of several blocks share the statement's list: one
+        // inside another's body, and one in a subquery beside it.
+        quiet = false;
+        _ = try run("WITH a AS (WITH b AS (SELECT 2 AS v) SELECT b.v + 3 AS v FROM b), d AS (SELECT 7 AS v) SELECT a.v, d.v, (WITH e AS (SELECT 11 AS v) SELECT e.v FROM e) FROM a, d");
+        try check(r.row_count == 1 and r.rows[0].cells[0].integer == 5 and r.rows[0].cells[1].integer == 7 and r.rows[0].cells[2].integer == 11);
     }
     // OFFSET n LIMIT k returns rows n .. n + k of the same order for the
     // work of LIMIT n + k: the scan keeps n + k rows, not its input.

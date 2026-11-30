@@ -230,6 +230,8 @@ pub fn Exec(comptime config: types.Config) type {
             fold_groups: usize = 0,
             /// Of the hash groups: those fed by the join as it ran.
             sink_groups: usize = 0,
+            /// Blocks read one class of a subquery's keys at a time.
+            class_orders: usize = 0,
             /// Equi-join stages run in passes over a part of their inner
             /// rows, and the passes (two rounds of the classes each), and
             /// IN lists searched sorted because their hash table did not
@@ -560,6 +562,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// into them as its last stage yields them (planner lane;
             /// sinkGroup).
             sink: ?Sink = null,
+            /// A block asked to be run again one class of a subquery's
+            /// keys at a time (planner lane; wantOrder, classOrdered).
+            reorder: ?Reorder = null,
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -2283,6 +2288,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const kept = &self.tables[first.table orelse return false];
                 const read = &self.tables[second.table orelse return false];
                 if (indexedSource(kept, first) or indexedSource(read, second)) return false;
+                return self.orderFree(p);
+            }
+
+            /// Whether grouped block `p` yields the same rows whatever the
+            /// order its input rows arrive in: keys of types whose equal
+            /// values are the same value, and aggregates that cannot tell
+            /// (counts, integer and numeric sums and averages, extremes
+            /// of such types, boolean and bitwise folds).
+            fn orderFree(self: *const Query, p: *const B.Plan) bool {
                 for (p.keys[0..p.key_count]) |key| if (!identical(self.pool.nodes[key].ty)) return false;
                 for (p.aggs[0..p.agg_count], 0..) |agg, index| {
                     if (!p.aggregate_required[index]) continue;
@@ -2601,6 +2615,10 @@ pub fn Exec(comptime config: types.Config) type {
                     // from here on the block runs for one class of its
                     // keys at a time instead of whole per outer row.
                     if (!(cache.limited and cache.memo != .built and cache.rescans != 0 and cache.parts == 0 and partable(p) and self.decorPartOpen(p, cache))) return self.decorPerKey(plan_id, p, cache, outer);
+                    // The enclosing block, when the order of its rows
+                    // cannot be seen, starts over and reads them one class
+                    // at a time.
+                    if (self.wantOrder(plan_id)) return error.WorkspaceCapacity;
                 }
                 var ctx = self.context(outer);
                 self.work.stream_stats.decor_probes += 1;
@@ -3181,14 +3199,21 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// The class of a key: `value` is its first cell, `code` its hash.
             fn partClass(cache: *const Cache, value: *const V.Cell, code: u64) u32 {
+                return partClassOf(cache, cache.parts, value, code);
+            }
+
+            /// The same among `parts` classes. Twice the classes split
+            /// each class in two (ranges halve; a hash class c becomes c
+            /// and c + parts), so a finer class lies within one coarser.
+            fn partClassOf(cache: *const Cache, parts: u32, value: *const V.Cell, code: u64) u32 {
                 if (cache.part_ranged and value.* == .integer) {
                     const key = value.integer;
                     if (key <= cache.part_low) return 0;
                     const offset: u128 = @intCast(@as(i128, key) - cache.part_low);
-                    if (offset >= cache.part_span) return cache.parts - 1;
-                    return @intCast(offset * cache.parts / cache.part_span);
+                    if (offset >= cache.part_span) return parts - 1;
+                    return @intCast(offset * parts / cache.part_span);
                 }
-                return @intCast(partOf(code, cache.parts));
+                return @intCast(partOf(code, parts));
             }
 
             /// Whether the joined row in `ctx` belongs to the class being
@@ -3538,6 +3563,7 @@ pub fn Exec(comptime config: types.Config) type {
                             cache.memo_keys = keys;
                             if (keys.count == 1) self.partRange(cache, table, keys.build[0], keys.probe[0]);
                             cache.memo = .parted;
+                            if (self.wantOrder(@intCast(plan_id))) return error.WorkspaceCapacity;
                         }
                     }
                 }
@@ -10466,6 +10492,15 @@ pub fn Exec(comptime config: types.Config) type {
                     // fit must not be read a second time half kept).
                     if (try self.sinkGroup(p, outer)) |rows| return self.finish(p, rows);
                     self.release(at);
+                    if (self.reorderOf(p)) {
+                        // A subquery of this block went into class mode
+                        // and the order of the block's rows cannot be
+                        // seen: they are read one class at a time.
+                        const sub = self.reorder.?.sub;
+                        self.reorder = null;
+                        if (try self.classOrdered(p, outer, sub)) |rows| return self.finish(p, rows);
+                        self.release(at);
+                    }
                     self.work.stream_stats = stats;
                     self.work.read_stats = reads;
                 }
@@ -10475,12 +10510,114 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             const Sink = struct { plan: *const B.Plan, groups: *Groups };
+            const Reorder = struct { block: *const B.Plan, sub: u16 };
+
+            fn reorderOf(self: *const Query, p: *const B.Plan) bool {
+                return if (self.reorder) |want| want.block == p else false;
+            }
+
+            /// Called when subquery `plan_id` enters class mode. In class
+            /// mode an outer row whose key is of another class than the
+            /// one held costs a run of the subquery, so the order the
+            /// outer rows arrive in decides the cost. When the block that
+            /// is evaluating the subquery reads one base table and feeds
+            /// an aggregation that cannot tell the order of its rows
+            /// (orderFree), that order is free: the block asks to start
+            /// over and read its rows one class at a time (classOrdered).
+            /// True when it did; the caller then fails the run under way.
+            fn wantOrder(self: *Query, plan_id: u16) bool {
+                if (self.reorder != null) return false;
+                const sink = self.sink orelse return false;
+                const block = self.joining orelse return false;
+                if (sink.plan != block or block.source_count != 1 or block.general_join or block.correlated) return false;
+                const source = &block.sources[0];
+                if (source.table == null or source.lateral or source.sample_method != 0) return false;
+                if (self.gate) |gate| if (gate.plan == block) return false;
+                if (!self.orderFree(block)) return false;
+                self.reorder = .{ .block = block, .sub = plan_id };
+                return true;
+            }
+
+            /// Block `p` (one base table, an order-free aggregation) read
+            /// one class of subquery `sub`'s keys at a time: for each
+            /// class, the rows whose key for the subquery falls in it are
+            /// judged by WHERE and added to their groups, so the subquery
+            /// builds each class once however the table's rows are
+            /// ordered. The work is classes x (the block's rows + the
+            /// subquery's cost). When the subquery halves its classes
+            /// meanwhile, the class under way is finished (its rows then
+            /// alternate between two halves) and the passes go on over
+            /// the finer classes. Null: the groups did not fit.
+            noinline fn classOrdered(self: *Query, p: *const B.Plan, outer: ?*const E.Context, sub: u16) Error!?List {
+                const child = &self.plans.items[sub];
+                const cache = &self.work.cache[sub];
+                const source = &p.sources[0];
+                var groups = try self.groupsOpen(p, if (p.key_count == 0) 1 else self.tables[source.table.?].row_high);
+                const rows = try self.sourceRows(source, outer, false, 0, none);
+                const ids: []const u16 = if (child.decor.count != 0) child.decor.outer[0..child.decor.count] else cache.memo_keys.probe[0..cache.memo_keys.count];
+                var ctx = self.context(outer);
+                var tuple_rows: TupleRows = undefined;
+                self.work.stream_stats.class_orders += 1;
+                // The first rows are read in table order until the subquery
+                // has built a class: only then is it known how many
+                // classes it needs (it halves them until one fits).
+                const all = self.handles(rows);
+                var settled: usize = 0;
+                while (settled < all.len and cache.part == no_part) : (settled += 1) {
+                    try self.session.checkpoint();
+                    ctx.tuple[0] = self.rowOf(source, all[settled], &tuple_rows[0]);
+                    ctx.row = null;
+                    if (!try keep(&ctx, p.where, null)) continue;
+                    self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                }
+                var class: u32 = 0;
+                while (class < cache.parts) {
+                    const parts = cache.parts;
+                    for (all[settled..]) |handle| {
+                        try self.session.checkpoint();
+                        ctx.tuple[0] = self.rowOf(source, handle, &tuple_rows[0]);
+                        ctx.row = null;
+                        // The subquery's key for this row, as the subquery
+                        // will read it; a NULL key asks nothing and goes
+                        // with the first class.
+                        var inner = self.context(&ctx);
+                        inner.row = null;
+                        var code: ?u64 = JH.seed;
+                        var first: V.Cell = .null_value;
+                        for (ids, 0..) |id, index| {
+                            var scratch: V.Cell = undefined;
+                            const cell = try E.evalRef(&inner, id, &scratch);
+                            if (code) |seen| code = JHP.cellCode(seen, cell);
+                            if (index == 0 and cache.part_ranged) first = cell.*;
+                        }
+                        if ((if (code) |known| partClassOf(cache, parts, &first, known) else 0) != class) continue;
+                        if (!try keep(&ctx, p.where, null)) continue;
+                        self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                    }
+                    class = (class + 1) * (cache.parts / parts);
+                }
+                if (p.key_count == 0 and groups.count == 0) {
+                    self.groupsStart(&groups) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    const empty = self.cells(groups.record_cells) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    for (self.accumulators(empty + @as(u32, @intCast(p.agg_count)), p.agg_count)) |*state| state.* = .{};
+                    self.work.refs[groups.tickets] = empty;
+                    groups.count = 1;
+                }
+                self.work.stream_stats.hash_groups += 1;
+                return self.groupsRows(p, &groups, outer) catch |err| if (err == error.WorkspaceCapacity) null else err;
+            }
 
             /// Whether grouped block `p` can take its join's rows one by
             /// one: hashGroupable's conditions, and also an aggregate
             /// without GROUP BY (one group, even over no rows).
-            fn sinkable(self: *const Query, p: *const B.Plan) bool {
-                if (!p.grouped or !self.repeatable() or self.collectingPlan(p)) return false;
+            ///
+            /// A block that evaluates subqueries qualifies too: the join
+            /// runs a second time only when the groups themselves did not
+            /// fit, and then every subquery it asked is answered from
+            /// what the first run kept. Not when a function in the
+            /// statement cannot be called again.
+            fn sinkable(self: *Query, p: *const B.Plan) bool {
+                if (!p.grouped or self.poolState() == .effects or self.collectingPlan(p)) return false;
                 for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
                 if (p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
                 return true;
@@ -10504,7 +10641,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.sink = .{ .plan = p, .groups = &groups };
                 const joined = self.join(p, outer);
                 self.sink = held;
-                const tuples = joined catch |err| return if (groups.full) null else err;
+                const tuples = joined catch |err| return if (groups.full or self.reorderOf(p)) null else err;
                 var ctx = self.context(outer);
                 ctx.row = null;
                 var tuple_rows: TupleRows = undefined;

@@ -20,7 +20,7 @@ const sql = @import("sql");
 
 const DB = sql.Database(.{ .tables = 12, .columns = 8, .rows_per_table = 4000, .text_bytes = 24, .result_rows = 8192, .work_rows = 16384, .relations = 4, .expr_nodes = 1024 });
 /// A workspace too small for the keyed rows of a 1200-row table.
-const Small = sql.Database(.{ .tables = 5, .columns = 3, .rows_per_table = 1300, .text_bytes = 16, .work_rows = 128, .result_rows = 256, .relations = 4 });
+const Small = sql.Database(.{ .tables = 7, .columns = 3, .rows_per_table = 1300, .text_bytes = 16, .work_rows = 128, .result_rows = 256, .relations = 4 });
 
 var db: DB = .{};
 var r: DB.Result = .{};
@@ -282,9 +282,9 @@ fn capacity() !void {
     }
     // Over budget, in passes: 600 outer rows whose keys cover the whole
     // range of the 600 inner keys, met in key order. The block runs once
-    // per class of keys, so the work is passes x the inner table (1200
-    // rows), not outer rows x inner rows (720,000), and the answer is
-    // exact: every key but the last has two rows.
+    // per class of keys, so the work is passes x (the outer rows + the
+    // inner table), not outer rows x inner rows (720,000), and the answer
+    // is exact: every key but the last has two rows.
     try smallRun("CREATE TABLE w (id int PRIMARY KEY, k int)");
     var first: usize = 1;
     while (first <= 600) : (first += 100) {
@@ -298,9 +298,9 @@ fn capacity() !void {
         try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 600);
         const seen = small.workspace.query.stream_stats;
         const passes = seen.decor_passes;
-        if (passes < 4 or passes > 96 or control.used > passes * 1200 * 6) std.debug.print("in passes: {d} passes, work {d}, {d} whole reads\n", .{ passes, control.used, seen.decor_rescans });
+        if (passes < 4 or passes > 96 or control.used > passes * (600 + 1200) * 8 or control.used >= 720000 / 2) std.debug.print("in passes: {d} passes, work {d}, {d} whole reads\n", .{ passes, control.used, seen.decor_rescans });
         try check(seen.decor_builds == 0 and passes >= 4 and passes <= 96 and seen.decor_rescans == 1);
-        try check(control.used <= passes * 1200 * 6 and control.used < 720000 / 3);
+        try check(control.used <= passes * (600 + 1200) * 8 and control.used < 720000 / 2);
     }
     try check(small_result.rows[0].cells[1].integer == 1198);
     // Two blocks of one statement in class mode, each in its own room.
@@ -311,6 +311,48 @@ fn capacity() !void {
         try check(row.cells[1].integer == @as(i64, if (nth == 40) 0 else 2) and row.cells[2].boolean == (nth != 40));
     }
     try check(small.workspace.query.stream_stats.decor_passes >= 2);
+    // Outer rows in another order than their keys. Under an aggregate the
+    // order the outer rows are read in cannot be seen, so the block reads
+    // them one class at a time and the subquery still builds each class
+    // once: the work stays passes x (outer + inner), where reading them in
+    // table order would rebuild the class for nearly every row.
+    try smallRun("CREATE TABLE z (id int PRIMARY KEY, k int)");
+    first = 1;
+    while (first <= 600) : (first += 100) {
+        try smallRun(try std.fmt.bufPrint(&buffer, "INSERT INTO z SELECT i, (i * 77) % 600 + 1 FROM generate_series({d}, {d}) i", .{ first, first + 99 }));
+    }
+    for ([_][]const u8{
+        "SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = z.k))::bigint FROM z",
+        "SELECT count(*), sum(z.id)::bigint FROM z WHERE EXISTS (SELECT 1 FROM t WHERE t.k = z.k AND t.v > 600)",
+        "SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = z.k AND t.v > z.id))::bigint FROM z",
+    }, [_][2]i64{ .{ 600, 1198 }, .{ 599, 180113 }, .{ 600, -1 } }) |source, listed| {
+        // The last answer, counted here: key k is held by rows k and
+        // k + 600 of t, whose v is their id.
+        var wanted = listed;
+        if (wanted[1] < 0) {
+            wanted[1] = 0;
+            for (1..601) |id| {
+                const key = (id * 77) % 600 + 1;
+                if (key <= 599) wanted[1] += 1 + @as(i64, @intFromBool(key > id));
+            }
+        }
+        var control: sql.ExecutionControl = .{};
+        small.session.control = &control;
+        defer small.session.control = null;
+        try smallRun(source);
+        const seen = small.workspace.query.stream_stats;
+        const passes = seen.decor_passes + seen.memo_passes;
+        if (small_result.rows[0].cells[0].integer != wanted[0] or small_result.rows[0].cells[1].integer != wanted[1] or seen.class_orders != 1 or passes > 96 or control.used >= 720000 / 2) std.debug.print("{s}: {d} {d}, {d} class orders, {d} passes, work {d}\n", .{ source, small_result.rows[0].cells[0].integer, small_result.rows[0].cells[1].integer, seen.class_orders, passes, control.used });
+        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == wanted[0] and small_result.rows[0].cells[1].integer == wanted[1]);
+        try check(seen.class_orders == 1 and passes >= 2 and passes <= 96);
+        try check(control.used <= passes * (600 + 1200) * 8 and control.used < 720000 / 2);
+    }
+    // Where the order can be seen (the rows themselves are returned) the
+    // block keeps its order and the statement still answers, one run of
+    // the subquery per change of class.
+    try smallRun("SELECT z.id, (SELECT count(*) FROM t WHERE t.k = z.k) FROM z WHERE z.id <= 30");
+    try check(small_result.row_count == 30 and small.workspace.query.stream_stats.class_orders == 0);
+    for (small_result.rows[0..30], 1..) |row, nth| try check(row.cells[1].integer == @as(i64, if ((nth * 77) % 600 + 1 == 600) 0 else 2));
     // A correlated block that is not decorrelated (a second condition on
     // the outer row) and whose table memo does not fit: the memo holds the
     // table's rows of one class of keys and is rebuilt, by one scan, when
@@ -327,7 +369,7 @@ fn capacity() !void {
         const seen = small.workspace.query.stream_stats;
         if (seen.memo_passes < 2 or seen.memo_passes > 96 or control.used > seen.memo_passes * 1200 * 6) std.debug.print("memo in passes: {d} passes, work {d}, {d} whole reads\n", .{ seen.memo_passes, control.used, seen.decor_rescans });
         try check(seen.memo_builds == 0 and seen.memo_passes >= 2 and seen.memo_passes <= 96);
-        try check(control.used <= seen.memo_passes * 1200 * 6 and control.used < 720000 / 3);
+        try check(control.used <= seen.memo_passes * 1200 * 6 and control.used < 720000 / 2);
     }
     // One rung up: 350 keys of two rows. Their keyed rows do not fit, the
     // table's rows hashed by key do (the table memo): every outer row

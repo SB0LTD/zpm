@@ -1412,8 +1412,8 @@ pub fn Database(comptime config: Config) type {
             // Each appended query remembers the view and parent that introduced
             // it. A repeated sibling is legal; a repeated ancestor is recursive
             // expansion (42P17), not generic query-workspace exhaustion.
-            var view_origins: [config.subqueries]u32 = undefined;
-            var view_parents: [config.subqueries]u16 = undefined;
+            var view_origins: [types.queryBlocks(config)]u32 = undefined;
+            var view_parents: [types.queryBlocks(config)]u16 = undefined;
             var tracked_queries: usize = 0;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
@@ -28674,7 +28674,7 @@ pub fn Database(comptime config: Config) type {
         /// what counts against it (planner lane, docs/SQL_CAPACITY.md).
         fn blocksFailure(self: *Self) void {
             _ = switch (self.workspace.nodes.block_limit) {
-                .queries => self.raiseWith(error.StatementTooComplex).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{config.subqueries}),
+                .queries => self.raiseWith(error.StatementTooComplex).message("the statement is written in more than {d} query blocks (twice the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{types.queryBlocks(config)}),
                 .ctes => self.raiseWith(error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
                 .none => return,
             };
