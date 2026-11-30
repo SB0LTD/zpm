@@ -85,6 +85,16 @@ fn repeated(head: []const u8, piece: []const u8, between: []const u8, count: usi
     return text[0 .. len + tail.len];
 }
 
+/// `SELECT ((((1))))`, `count` deep.
+fn nested(count: usize) []const u8 {
+    const head = "SELECT ";
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..][0..count], '(');
+    text[head.len + count] = '1';
+    @memset(text[head.len + count + 1 ..][0..count], ')');
+    return text[0 .. head.len + 2 * count + 1];
+}
+
 /// The largest `count` for which the repeated statement runs.
 fn largest(head: []const u8, piece: []const u8, between: []const u8, tail: []const u8, limit: usize) !usize {
     var count: usize = 1;
@@ -131,8 +141,14 @@ fn expressionNodes() !void {
 
 fn statementShape() !void {
     phase = "expression depth";
-    const fit = try largest("SELECT 1", " + 1", "", "", 40);
-    try refused(repeated("SELECT 1", " + 1", "", fit + 1, ""), error.StatementTooComplex, &.{"deeper than 12 (the expr_depth limit, a build option)"});
+    // Nesting counts: parentheses here. The length of a chain does not
+    // (tests/test_sql_chains.sig): three times the limit in one chain runs.
+    var deep: usize = 1;
+    while (deep < 40) : (deep += 1) db.execute(nested(deep), &r) catch break;
+    try check(deep > 1 and deep < 40);
+    try refused(nested(deep), error.StatementTooComplex, &.{"deeper than 12 (the expr_depth limit, a build option)"});
+    try run(repeated("SELECT 1", " + 1", "", 36, ""));
+    try check(r.rows[0].cells[0].integer == 37);
     phase = "relations";
     try run("SELECT count(*) FROM t x, t y, t z");
     try refused("SELECT count(*) FROM t x, t y, t z, t u", error.StatementTooComplex, &.{"more than 3 FROM items (the relations limit, a build option)"});

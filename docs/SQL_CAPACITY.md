@@ -236,6 +236,52 @@ statement had, 54 and 74.
 the sharing, the three messages, and WITH lists of several blocks sharing
 the statement's list.
 
+## Expression depth and chains
+
+`Config.expr_depth` (64 by default) bounds how deep an expression nests:
+parentheses, function arguments, NOT, CASE, subqueries. It is what keeps
+every recursive walker of the engine (the binder's passes, the evaluator,
+the deparsers, the scan compilers) inside a worker's stack, so raising it
+deepens recursion on every thread. Past it a statement is refused with
+54001 and "the statement nests expressions or query blocks deeper than N
+(the expr_depth limit, a build option)".
+
+The length of a chain is not depth. Generated SQL writes WHERE clauses of
+hundreds of predicates and long sums and concatenations; they are bounded
+by `expr_nodes` alone (`parser.sig` Balance and Runs, `Ast.chain_run`):
+
+- A chain of AND, or of OR, of up to 32 operands (half of `expr_depth`
+  when that is smaller) is the left-deep tree it always was. A longer one
+  is a balanced tree over the same operands in the same order: about
+  2 log2 n levels, 11 for 1,000 operands. Both operators are associative in
+  three-valued logic, and the operands are still evaluated left to right
+  up to the one that decides, so nothing a statement can observe changes.
+- A chain of binary operators of one precedence (`+ -`, `* / %`, `||` and
+  the operators beside it) of up to 32 operands is the left-deep tree it
+  always was. They are applied as written, left to right (overflow,
+  rounding and the type each step reaches depend on it), so a longer chain
+  is not regrouped: it is cut into runs of 8 terms. Each run is an
+  ordinary tree of binary operators; every run after the first starts
+  from a `chain_carry` leaf, the value of the run before, and the runs are
+  the arguments of one `chain` call (`ast.Func`) that the binder types run
+  by run and the evaluator runs in a loop. Such a chain nests 9 levels
+  whatever its length.
+
+A chain of n operands takes 2n - 1 expression nodes, and one more per
+seven operands once it is cut. What treats a cut chain as a call it does
+not know: the typed scan compilers (the row path evaluates it), expression
+index key programs, and `pg_get_viewdef` / `pg_get_expr`, which keep the
+stored text of an expression that holds one. Bind-time constant folding
+judges a chain whole, never one of its runs.
+
+`tests/test_sql_chains.sig` (`contract-sql-chains`, one of the 4 MiB stack
+gates in Debug and ReleaseSafe): 1,000-operand chains of AND, OR, `+ -`,
+`*` and `||` against computed values, NULL, FALSE and TRUE in every
+position of long AND and OR chains, evaluation order, overflow in the run
+it happens in, mixed chains with parentheses, chains in joins, grouping
+keys, key bounds and prepared statements, and nesting past `expr_depth`
+still refused with its message.
+
 ## What a refusal says
 
 A statement refused for a capacity keeps its SQLSTATE (54000 or 54001) and
@@ -257,7 +303,7 @@ the ones it binds when the server starts: `work_rows` (`--work-rows`),
 | Limit met | SQLSTATE (error) | The message names |
 | --- | --- | --- |
 | expression nodes of one statement: operands, operators, IN-list members, VALUES cells; in the parser and while the binder lowers (`*`, views, rewrites) | 54001 (StatementTooComplex) | `expr_nodes` |
-| nesting of expressions and query blocks | 54001 | `expr_depth` |
+| nesting of expressions and query blocks (not the length of a chain: see above) | 54001 | `expr_depth` |
 | query blocks as written, plans, WITH queries | 54001 | `subqueries` (twice it for written blocks), `ctes` |
 | FROM items of one query block | 54001 | `relations` |
 | output columns of one block: select list, `*`, set-returning calls, hidden ORDER BY and GROUP BY columns | 54000 (ColumnCapacity), 54001 for the hidden ones | `projection_columns` |

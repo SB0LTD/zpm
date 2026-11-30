@@ -265,7 +265,17 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     builtin_immutable, builtin_stable, builtin_volatile,
     // JSON set-returning functions and string_to_table (B11 wave 7,
     // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
-    json_set_call };
+    json_set_call,
+    // A long chain of binary operators of one precedence (planner lane,
+    // Ast.chain_run): `a + b - c ...` past chain_run operands is cut into
+    // runs of chain_step terms. Each run is an ordinary left-deep tree of
+    // binary nodes; the
+    // second and later ones start from a chain_carry leaf, the value of
+    // the run before. `chain` holds the runs as its arguments (`b`, then
+    // `next`) and is the value of the last: evaluated in a loop, with the
+    // operands in written order and every operator applied as written, so
+    // an expression's depth counts nesting and not the length of a chain.
+    chain, chain_carry };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -350,6 +360,8 @@ pub fn jsonFunction(func: Func) bool {
 pub fn canRepeatFunction(func: Func) bool {
     return switch (func) {
         .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // A chain repeats when its operands do (they are its arguments).
+        .chain, .chain_carry => true,
         // STABLE wave-7 built-ins repeat within a statement.
         .builtin_stable => true,
         else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
@@ -372,6 +384,9 @@ pub fn immutableFunction(func: Func) bool {
 pub fn immutableBuiltin(func: Func) bool {
     return switch (func) {
         .quote_ident, .quote_literal => true,
+        // A chain is as immutable as its operators and operands, which
+        // are its arguments and are judged one by one.
+        .chain, .chain_carry => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -789,6 +804,16 @@ pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
         pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+
+        /// Operands a chain of AND, of OR, or of binary operators of one
+        /// precedence may have and still parse as the left-deep tree it
+        /// always was (parser.sig Balance and Runs). A longer chain is
+        /// regrouped (AND, OR) or cut into runs of chain_step terms (the
+        /// others), and then nests a few levels deep however long it is:
+        /// every walker's recursion stays within expr_depth, and depth
+        /// counts nesting, not the length of a chain.
+        pub const chain_run: usize = @max(3, @min(32, config.expr_depth / 2));
+        pub const chain_step: usize = @min(8, chain_run);
 
         pub const Pool = struct {
             windows:[config.columns*config.subqueries]Window=undefined,

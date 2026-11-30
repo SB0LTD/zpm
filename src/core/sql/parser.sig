@@ -475,6 +475,168 @@ pub fn Parser(comptime config: types.Config) type {
             return self.over(.fixed, err);
         }
 
+        /// A chain of AND, or of OR. Both are associative in three-valued
+        /// logic and their operands are evaluated left to right, up to the
+        /// one that decides, however the chain is grouped. A chain of up
+        /// to Ast.chain_run operands is the left-deep tree it always was.
+        /// One operand more and its nodes are relinked into a balanced
+        /// tree (`prefix`), and the operands after it are joined pairwise
+        /// as they come (a binary counter: `stack[i]` holds 2^i of them
+        /// when bit i of `count` is set). So a chain of n operands nests
+        /// about 2 log2 n deep, and an expression's depth counts nesting.
+        const Balance = struct {
+            kind: ast.NodeKind,
+            terms: usize = 1,
+            /// The operators of the left-deep tree, bottom to top.
+            spine: [Ast.chain_run]u16 = undefined,
+            prefix: u16 = none,
+            count: usize = 0,
+            stack: [16]u16 = undefined,
+
+            fn link(self: *Balance, parser: *Self, left: u16, right: u16) Error!u16 {
+                if (self.prefix == none) {
+                    if (self.terms < Ast.chain_run) {
+                        const id = try parser.pool.add(.{ .kind = self.kind, .a = left, .b = right });
+                        self.spine[self.terms - 1] = id;
+                        self.terms += 1;
+                        return id;
+                    }
+                    self.rebalance(parser);
+                }
+                // The operands after the prefix: `left` stands for nothing
+                // until finish joins them.
+                var tree = right;
+                var level: usize = 0;
+                var joined = self.count;
+                while (joined & 1 == 1) : (joined >>= 1) {
+                    tree = try parser.pool.add(.{ .kind = self.kind, .a = self.stack[level], .b = tree });
+                    level += 1;
+                }
+                if (level == self.stack.len) return parser.over(.expr_nodes, error.StatementTooComplex);
+                self.stack[level] = tree;
+                self.count += 1;
+                return right;
+            }
+
+            /// The left-deep tree of chain_run operands becomes a balanced
+            /// one over the same operands in the same order, in its own
+            /// nodes.
+            fn rebalance(self: *Balance, parser: *Self) void {
+                const nodes = &parser.pool.nodes;
+                var items: [Ast.chain_run]u16 = undefined;
+                var n: usize = Ast.chain_run;
+                items[0] = nodes[self.spine[0]].a;
+                for (self.spine[0 .. n - 1], 1..) |id, index| items[index] = nodes[id].b;
+                var free: usize = 0;
+                while (n > 1) {
+                    var out: usize = 0;
+                    var index: usize = 0;
+                    while (index + 1 < n) : (index += 2) {
+                        const id = self.spine[free];
+                        free += 1;
+                        nodes[id].a = items[index];
+                        nodes[id].b = items[index + 1];
+                        nodes[id].depth = @max(nodes[items[index]].depth, nodes[items[index + 1]].depth) + 1;
+                        items[out] = id;
+                        out += 1;
+                    }
+                    if (index < n) {
+                        items[out] = items[index];
+                        out += 1;
+                    }
+                    n = out;
+                }
+                self.prefix = items[0];
+            }
+
+            fn finish(self: *Balance, parser: *Self, left: u16) Error!u16 {
+                if (self.prefix == none) return left;
+                var tree: u16 = none;
+                var level: usize = 0;
+                var joined = self.count;
+                while (joined != 0) : (joined >>= 1) {
+                    if (joined & 1 == 1) tree = if (tree == none) self.stack[level] else try parser.pool.add(.{ .kind = self.kind, .a = self.stack[level], .b = tree });
+                    level += 1;
+                }
+                return parser.pool.add(.{ .kind = self.kind, .a = self.prefix, .b = tree });
+            }
+        };
+
+        /// A chain of binary operators of one precedence (`+ -`, `* / %`,
+        /// `||` and the operators beside it). They are applied as written,
+        /// left to right, so the chain cannot be regrouped. A chain of up
+        /// to Ast.chain_run operands is the left-deep tree it always was.
+        /// One operand more and it is cut into runs of Ast.chain_step
+        /// terms: every run after the first starts from a chain_carry
+        /// leaf that stands for the value of the run before, and the runs
+        /// become the arguments of one `chain` call (ast.Func), evaluated
+        /// in a loop. So a chain of any length nests a run deep.
+        const Runs = struct {
+            terms: usize = 1,
+            /// The operators of the plain tree, bottom to top.
+            spine: [Ast.chain_run]u16 = undefined,
+            /// A node that is no operator of the chain stands in its tree
+            /// (a quantified comparison): it is not cut.
+            mixed: bool = false,
+            cut: bool = false,
+            head: u16 = none,
+            tail: u16 = none,
+
+            /// `node`: the operator over the chain so far (`a`) and its
+            /// right operand.
+            fn link(self: *Runs, parser: *Self, node: ast.Node) Error!u16 {
+                if (!self.cut) {
+                    if (self.terms < Ast.chain_run or self.mixed) {
+                        const id = try parser.pool.add(node);
+                        if (self.terms - 1 < self.spine.len) self.spine[self.terms - 1] = id;
+                        self.terms += 1;
+                        return id;
+                    }
+                    try self.cutPlain(parser);
+                }
+                var next = node;
+                if (self.terms == Ast.chain_step) {
+                    self.append(parser, node.a);
+                    next.a = try parser.pool.add(.{ .kind = .function, .func = .chain_carry });
+                    self.terms = 1;
+                }
+                self.terms += 1;
+                return parser.pool.add(next);
+            }
+
+            fn append(self: *Runs, parser: *Self, run: u16) void {
+                if (self.head == none) self.head = run else parser.pool.nodes[self.tail].next = run;
+                self.tail = run;
+            }
+
+            /// The plain tree of chain_run operands becomes runs: the
+            /// first chain_step operands, then chain_step - 1 after each
+            /// carry. The top run stays open for the operators to come.
+            fn cutPlain(self: *Runs, parser: *Self) Error!void {
+                const nodes = &parser.pool.nodes;
+                const top = Ast.chain_run - 2;
+                var at: usize = Ast.chain_step - 2;
+                var open: usize = Ast.chain_run;
+                while (at < top) : (at += Ast.chain_step - 1) {
+                    self.append(parser, self.spine[at]);
+                    nodes[self.spine[at + 1]].a = try parser.pool.add(.{ .kind = .function, .func = .chain_carry });
+                    open = top - at + 1;
+                }
+                for (self.spine[0 .. top + 1]) |id| nodes[id].depth = @max(nodes[nodes[id].a].depth, nodes[nodes[id].b].depth) + 1;
+                self.terms = open;
+                self.cut = true;
+            }
+
+            fn finish(self: *Runs, parser: *Self, left: u16) Error!u16 {
+                if (self.head == none) return left;
+                parser.pool.nodes[self.tail].next = left;
+                const chain = try parser.pool.add(.{ .kind = .function, .func = .chain, .b = self.head });
+                var run = parser.pool.nodes[self.head].next;
+                while (run != none) : (run = parser.pool.nodes[run].next) try parser.pool.raise(chain, run);
+                return chain;
+            }
+        };
+
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
             if (self.recursion > config.expr_depth) return self.over(.expr_depth, error.StatementTooComplex);
@@ -5213,20 +5375,22 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var left = try self.andExpr();
+            var chain: Balance = .{ .kind = .or_op };
             while (try self.takeWord("OR")) {
                 const right = try self.andExpr();
-                left = try self.pool.add(.{ .kind = .or_op, .a = left, .b = right });
+                left = try chain.link(self, left, right);
             }
-            return left;
+            return chain.finish(self, left);
         }
 
         fn andExpr(self: *Self) Error!u16 {
             var left = try self.notExpr();
+            var chain: Balance = .{ .kind = .and_op };
             while (try self.takeWord("AND")) {
                 const right = try self.notExpr();
-                left = try self.pool.add(.{ .kind = .and_op, .a = left, .b = right });
+                left = try chain.link(self, left, right);
             }
-            return left;
+            return chain.finish(self, left);
         }
 
         fn notExpr(self: *Self) Error!u16 {
@@ -5449,6 +5613,7 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn otherTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (true) {
                 const qualified = self.mode == .standard and self.tokens.dialect == .postgres and
                     self.rawWord("operator") and lparenNext(try self.peek());
@@ -5509,14 +5674,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
                         left = try self.quantified(left, comparison_operator);
+                        runs.mixed = true;
                         continue;
                     }
                 }
                 const right = try self.additive();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right,
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right,
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         fn additive(self: *Self) Error!u16 {
@@ -5525,13 +5691,14 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn additiveTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
                 try self.advance();
                 const right = try self.multiplicative();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         fn multiplicative(self: *Self) Error!u16 {
@@ -5540,13 +5707,14 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
             var left = initial;
+            var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
                 try self.advance();
                 const right = try self.atZone();
-                left = try self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
-            return left;
+            return runs.finish(self, left);
         }
 
         /// `x AT TIME ZONE z` binds tighter than `*` and looser than COLLATE.

@@ -328,6 +328,9 @@ pub fn Eval(comptime config: types.Config) type {
             /// The current value of each set-returning call of the select
             /// list (ProjectSet; B11 wave 5 composite lane): Exec.projectSets.
             set_values: []const SetValue = &.{},
+            /// The value a chain has reached, read by the chain_carry leaf
+            /// its next run starts from (evalChain).
+            carry: ?*const V.Cell = null,
         };
 
         /// A set-returning call node and its value for the current row.
@@ -2111,6 +2114,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .multirange_constructor, .multirange_of, .range_merge, .mr_call => return types_ext_eval.TypesExt(config, @This()).call(ctx, n),
                 .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => return types_ext_eval.TypesExt(config, @This()).xmlCall(ctx, n),
                 .xml_name, .xml_attribute => return error.UnsupportedStatement,
+                .chain, .chain_carry => unreachable,
                 // SQL/XML XPath, IS DOCUMENT and table mapping (B11 wave 5).
                 .xml_call => return xml_eval.XmlEval(config, @This()).call(ctx, n),
                 .xmltable, .xmltable_namespace, .xmltable_column => return error.UnsupportedStatement,
@@ -2262,7 +2266,24 @@ pub fn Eval(comptime config: types.Config) type {
             };
         }
 
+        /// A long chain of binary operators (ast.Func.chain): its runs in
+        /// order, each starting from the value of the one before. A loop,
+        /// so the chain's length costs no stack.
+        fn evalChain(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var value = try eval(ctx, n.b);
+            var local = ctx.*;
+            local.carry = &value;
+            var run = node(ctx, n.b).next;
+            while (run != none) : (run = node(ctx, run).next) {
+                const next = try eval(&local, run);
+                value = next;
+            }
+            return value;
+        }
+
         fn evalCallable(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            if (n.func == .chain) return evalChain(ctx, n);
+            if (n.func == .chain_carry) return (ctx.carry orelse return error.InternalError).*;
             // A set-returning call of the select list reads the current row.
             for (ctx.set_values) |slot| {
                 if (&ctx.pool.nodes[slot.node] == n) return slot.value.*;

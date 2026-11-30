@@ -391,6 +391,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // for the same work on the same access path, at two table sizes.
     _ = try addContract(ctx, test_sql, "contract-sql-equivalent-forms", "tests/test_sql_equivalent_forms.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-limits", "tests/test_sql_limits.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-chains", "tests/test_sql_chains.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Planner lane: the in-process cost probe (work units and time per
     // query shape at two table sizes); not part of `test`.
     _ = try ctx.addCompileStep(.{

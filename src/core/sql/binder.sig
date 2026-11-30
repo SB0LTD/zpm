@@ -543,6 +543,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
+            /// A chain is being judged whole (foldableScalar): the carry
+            /// its runs start from stands for the runs before it. Alone, a
+            /// run is never foldable: it has no value without them.
+            chain_whole: bool = false,
             constant_dependencies:?*[config.ctes]bool=null,
             describe_only:bool=false,
             // A definition without data may refer to an unpopulated relation.
@@ -4048,7 +4052,83 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// The chain_carry leaf a run of a chain starts from: the leftmost
+        /// operand of its left-deep operators (parser Runs), through what
+        /// typing may have put around it (a cast, an operator bound as a
+        /// call).
+        fn chainCarry(context: *const Context, run: u16) ?u16 {
+            var id = run;
+            var steps: usize = 0;
+            while (id != none and steps <= config.expr_depth) : (steps += 1) {
+                const node = context.node(id);
+                if (node.kind == .function and node.func == .chain_carry) return id;
+                id = if (node.a != none) node.a else node.b;
+            }
+            return null;
+        }
+
+        /// A long chain of binary operators (ast.Func.chain): its runs are
+        /// typed in order, each as the expression it is, with the carry it
+        /// starts from typed as the run before it. So every operator is
+        /// resolved against the type the chain has reached, exactly as in
+        /// one left-deep tree. The carry is never a constant, which keeps
+        /// a run from being evaluated without the runs before it; the
+        /// chain is one when all its operands are.
+        fn typeChain(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            var constant = true;
+            var previous: u16 = none;
+            var run = n.b;
+            while (run != none) : (run = context.node(run).next) {
+                if (previous != none) if (chainCarry(context, run)) |leaf| {
+                    const carry = context.node(leaf);
+                    const from = context.node(previous);
+                    carry.ty = from.ty;
+                    carry.typmod = from.typmod;
+                    carry.collation = from.collation;
+                    carry.collation_state = from.collation_state;
+                    carry.input_ctype = from.input_ctype;
+                    carry.nominal = from.nominal;
+                    carry.nominal_array = from.nominal_array;
+                };
+                try typeExpr(context, scope, run);
+                if (previous == none) {
+                    constant = context.node(run).constant;
+                } else {
+                    // The operands of the run: the right side of each
+                    // operator down to the carry. A link typing rewrote
+                    // into another shape is not known to be constant.
+                    var link = run;
+                    while (constant) {
+                        const node = context.node(link);
+                        if (node.kind == .function and node.func == .chain_carry) break;
+                        if (node.kind != .binary) {
+                            constant = false;
+                            break;
+                        }
+                        constant = isConstant(context, node.b);
+                        link = node.a;
+                    }
+                }
+                previous = run;
+            }
+            const last = context.node(previous);
+            n.ty = last.ty;
+            n.typmod = last.typmod;
+            n.collation = last.collation;
+            n.collation_state = last.collation_state;
+            n.input_ctype = last.input_ctype;
+            n.nominal = last.nominal;
+            n.nominal_array = last.nominal_array;
+            n.constant = constant;
+        }
+
         fn typeFunctionCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            if (n.func == .chain) return typeChain(context, scope, n);
+            if (n.func == .chain_carry) {
+                // Typed by typeChain before the run it starts.
+                n.constant = false;
+                return;
+            }
             // SQL/XML publishing parts (B11 wave 4): names, not calls.
             if (n.func == .xml_name) {
                 n.ty = .text;
@@ -4484,6 +4564,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .multirange_constructor, .multirange_of, .range_merge, .mr_call => try typeMultirangeFunction(context, n, count),
                 .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => try typeXmlFunction(context, n),
                 .xml_name, .xml_attribute => unreachable,
+                .chain, .chain_carry => unreachable,
                 .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => try typeRangeFunction(context, n, count),
                 .xmlparse => {
                     n.b = try convert(context, n.b, .text, -1, .implicit);
@@ -6691,6 +6772,12 @@ pub fn Binder(comptime config: types.Config) type {
             if(id==none) return true;
             const n=context.node(id);
             if(n.planned_null) return false;
+            if (n.kind == .function and n.func == .chain_carry) return context.chain_whole;
+            if (n.kind == .function and n.func == .chain and !context.chain_whole) {
+                var whole = context.*;
+                whole.chain_whole = true;
+                return foldableScalar(&whole, id);
+            }
             if(n.kind==.catalog_tableoid) return false;
             // A literal longer than a cell evaluates into statement scratch
             // at execution, never at bind time (value-heap lane).
@@ -7143,6 +7230,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// and a CASE's result comes from its THEN / ELSE values.
         fn deriveCollation(context: *const Context, id: u16) Error!void {
             const n = context.node(id);
+            // A chain and its carries take the collation of a run (typeChain).
+            if (n.kind == .function and (n.func == .chain or n.func == .chain_carry)) return;
             if (n.collate_clause) {
                 if (!collation.collatable(n.ty)) return error.TypeMismatch;
                 switch (n.collation_state) {
