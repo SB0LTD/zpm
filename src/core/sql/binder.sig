@@ -950,9 +950,13 @@ pub fn Binder(comptime config: types.Config) type {
             required:[2 * types.projectionColumns(config)]bool=@splat(true),
             demanded:bool=false,
             constant_source_safe:bool=false,
-            constant_outputs:[2 * types.projectionColumns(config)]V.Cell=undefined,
+            /// Where the plan's constant outputs are kept: `width` cells of
+            /// Plans.constant_cells (and rows of Plans.constant_deps) from
+            /// here, or none when the statement's pool had no room, in
+            /// which case no output of the plan is known constant.
+            constant_at:u16=none,
             constant_known:[2 * types.projectionColumns(config)]bool=@splat(false),
-            constant_dependencies:[2 * types.projectionColumns(config)][config.ctes]bool=@splat(@splat(false)),
+
             windows:[config.columns]Window=undefined,window_count:usize=0,
             window_late:[2 * types.projectionColumns(config)]bool=.{false}**(2 * types.projectionColumns(config)),
             window_origins:[config.columns]u16=.{none}**config.columns,
@@ -1083,6 +1087,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// What reads a query block: a scalar subquery, EXISTS, IN / ANY /
         /// ALL, or a LATERAL item of FROM.
         pub const Sublink = enum(u8) { none, scalar, exists, in, lateral };
+
+        /// Constant output cells a statement's plans share
+        /// (Plans.constant_cells): four full select lists and four
+        /// columns for every plan.
+        pub const constant_pool = 4 * types.projectionColumns(config) + 4 * config.subqueries;
 
         /// The one reference a block makes to an enclosing block, when it
         /// is a top-level WHERE conjunct `inner column op outer column`
@@ -1228,6 +1237,15 @@ pub fn Binder(comptime config: types.Config) type {
             /// Uncorrelated scalar and EXISTS sublink blocks bound so far:
             /// an identical later one reads the same block (sameBlock).
             shared: [config.subqueries]u16 = undefined,
+            /// The constant outputs of the statement's plans (planner
+            /// lane): each plan that has room takes a span of its width
+            /// (Plan.constant_at), a cell and a row of WITH-query
+            /// dependencies per output column. A statement has
+            /// `constant_pool` of them; a plan that finds no room folds
+            /// no constants, nothing else.
+            constant_cells: [constant_pool]V.Cell = undefined,
+            constant_deps: [constant_pool][config.ctes]bool = undefined,
+            constant_len: usize = 0,
             shared_count: usize = 0,
 
             pub fn reset(self: *Plans) void {
@@ -1241,6 +1259,18 @@ pub fn Binder(comptime config: types.Config) type {
                 self.constant_root = none;
                 self.constants_cover = false;
                 self.shared_count = 0;
+                self.constant_len = 0;
+            }
+
+            /// A span of `width` constant outputs, emptied; none when the
+            /// pool has less left.
+            fn constantSpan(self: *Plans, width: usize) u16 {
+                if (width == 0 or constant_pool - self.constant_len < width) return none;
+                const at = self.constant_len;
+                self.constant_len += width;
+                for (self.constant_cells[at..][0..width]) |*cell| cell.* = .null_value;
+                for (self.constant_deps[at..][0..width]) |*row| row.* = @splat(false);
+                return @intCast(at);
             }
 
             fn add(self: *Plans) Error!u16 {
@@ -6159,7 +6189,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.column>=child.count or !child.constant_known[n.column]) return false;
             // A dependency set, not recursive re-proof of a shared expression
             // DAG, invalidates a value when later consumers materialize a CTE.
-            const dependencies=&child.constant_dependencies[n.column];
+            const dependencies=&plansOf(context).constant_deps[child.constant_at+n.column];
             for(dependencies,0..) |needed,index| if(needed) {
                 const cte=&plansOf(context).ctes[index];if(cte.references>1 or cte.recursive) return false;
             };
@@ -6172,7 +6202,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn planningEvalContext(context:*const Context) E.Context {
             var out:E.Context=.{.source=context.source,.pool=context.pool,.session=context.session};
             if(context.planning_plan) |p| for(p.sources[0..p.source_count],0..) |source,index| {
-                if(source.plan!=none) {const child=&plansOf(context).items[source.plan];out.tuple[index]=&child.constant_outputs;}
+                if(source.plan!=none) {const child=&plansOf(context).items[source.plan];if(child.constant_at!=none) out.tuple[index]=@ptrCast(&plansOf(context).constant_cells[child.constant_at]);}
             };
             return out;
         }
@@ -14287,7 +14317,6 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..keys) |index| {
                     p.prunable[index] = false;
                     p.constant_known[index] = false;
-                    p.constant_dependencies[index] = @splat(false);
                     try addTarget(context, p, try cloneTree(context, inner[index]), literalName("key"));
                 }
                 p.width = p.count;
@@ -14553,18 +14582,22 @@ pub fn Binder(comptime config: types.Config) type {
             if(!context.describe_only) {
                 var planning=context.*;planning.planning_plan=p;
                 const constant_context=&planning;
-                for(p.constant_outputs[0..p.width]) |*cell| cell.*=.null_value;
+                // The plan's constant outputs live in the statement's pool
+                // (planner lane): a span of its width, or none.
+                const constants=plansOf(context);
+                p.constant_at=constants.constantSpan(p.width);
+                var no_dependencies:[config.ctes]bool=@splat(false);
                 var state:PlannedValidation=.{};
                 var pending:?Error=null;
                 for(p.targets[0..p.width],0..) |target,column| {
                     p.prunable[column]=immutableExpression(context,target,true);
-                    planning.constant_dependencies=&p.constant_dependencies[column];
+                    planning.constant_dependencies=if(p.constant_at!=none) &constants.constant_deps[p.constant_at+column] else &no_dependencies;
                     validateDiscardedConstants(constant_context,target) catch |err| {if(planningControlError(err)) return err;p.planned_targets[column]=err;};
                     if(p.planned_targets[column]==null) {
                         if(p.prunable[column] and (try foldableScalar(constant_context,target))) {
-                            if(generatedValue(constant_context,target)) |value_cell| {p.constant_outputs[column]=value_cell;p.constant_known[column]=true;}
+                            if(generatedValue(constant_context,target)) |value_cell| {if(p.constant_at!=none) {constants.constant_cells[p.constant_at+column]=value_cell;p.constant_known[column]=true;}}
                             else |err| {if(planningControlError(err)) return err;p.planned_targets[column]=err;}
-                        } else if(p.prunable[column] and context.node(target).planned_null) {p.constant_known[column]=true;p.constant_dependencies[column]=@splat(false);}
+                        } else if(p.prunable[column] and context.node(target).planned_null and p.constant_at!=none) {p.constant_known[column]=true;constants.constant_deps[p.constant_at+column]=@splat(false);}
                     }
                     planning.constant_dependencies=null;
                     validatePlannedWindowTree(constant_context,&state,target) catch |err| {if(planningControlError(err)) return err;if(pending==null) pending=err;};

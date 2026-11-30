@@ -160,39 +160,80 @@ form and never fail a statement.
 
 ## Query blocks and WITH queries per statement
 
-A bound statement holds its query blocks in a fixed array of
-`Config.subqueries` plans (16 by default) and its WITH queries in one of
-`Config.ctes` (4 by default); a server sets both when it is built
-(RAMSQL reports them as `subqueries` and `ctes`). One block each is taken
-by the statement itself and by every WITH query, derived table,
-set-operation branch and subquery, whatever it does: a scalar subquery
-that only reads a WITH query is a block of its own, so sixteen WITH
-queries each read through a scalar subquery are 33 blocks. Going past
-either limit is 54001 (StatementTooComplex) with a message naming the
-limit, before anything runs:
+`Config.subqueries` (16 by default; RAMSQL builds with 32) bounds the
+plans a statement binds to, and `Config.ctes` (4 by default; RAMSQL 16)
+its WITH queries. Both are arrays in the statement workspace, sized when
+the server is built. One plan each is taken by the statement itself and
+by every WITH query, derived table, set-operation branch and subquery,
+whatever it does: a scalar subquery that only reads a WITH query is a
+block of its own, so sixteen WITH queries each read through a scalar
+subquery are 33 blocks.
+
+A statement may be *written* in twice as many blocks as it may hold plans
+(`types.queryBlocks`): the parser gives every written block one of its
+parsed blocks, the binder gives every bound block a plan and takes one
+back when an uncorrelated scalar or EXISTS subquery over base tables is
+identical to one bound earlier in the statement (both read one plan). So
+a subquery written N times is two plans and N + 1 written blocks. A
+decorrelated block is the one block its subquery already was; its written
+form and its class of rows live in the query workspace, not in a plan.
+
+Going past a limit is 54001 (StatementTooComplex) with a message naming
+it, before anything runs:
+
+    the statement is written in more than N query blocks (twice the
+    subqueries limit): the statement, each WITH query, derived table,
+    set-operation branch and subquery is one
 
     the statement has more than N query blocks (the subqueries limit):
-    the statement, each WITH query, derived table, set-operation branch
-    and subquery is one
+    ...
 
     the statement has more than N WITH queries (the ctes limit)
 
-Two counters use the option. The parser gives every written query block
-one of its `Config.subqueries` blocks (they hold the parsed clauses, tens
-of KiB each with a server's relations and columns, so there are no more
-of them than plans). The binder gives every bound block a plan, and takes
-one back when an uncorrelated scalar or EXISTS subquery over base tables
-is identical to one bound earlier in the statement: both read one plan.
-The sharing therefore saves the work of the copies, not their count: a
-subquery written N times is two plans but N written blocks, and N + 1
-must not exceed the option. (Giving the parser's block back as well would
-mean binding one parsed block for two places in the statement, and
-binding writes each name's resolution into the parsed nodes, which
-differs between places for anything correlated.) A decorrelated block is
-the one block its subquery already was; its written form and its class
-of rows live in the query workspace, not in a plan.
+What the limits cost. Measured with a server's configuration (8 columns,
+48 projection columns, 8 relations, 8192 expression nodes, 128-byte
+text), bytes of one statement workspace; a database has one and every
+read context has one of its own:
+
+| | parsed block | plan | workspace at 32 / 16 | at 128 / 64 | at 256 / 64 |
+|---|---:|---:|---:|---:|---:|
+| before (parsed block and plan at 16 WITH slots; 34,048 and 27,320 at 64) | 13,696 | 22,712 | 2,790,312 | 9,777,384 | 17,878,760 |
+| now | 6,928 | 7,352 | 2,368,832 | 4,838,144 | 7,906,048 |
+
+- One more unit of `subqueries` costs 23,776 bytes per workspace: two
+  parsed blocks (2 x 6,928), one plan (7,352) and its share of the
+  statement pools (four constant cells, its cache entry and window
+  slots). It was 38,328 with half the written blocks.
+- One more unit of `ctes` costs 3,888 bytes per workspace (at 128
+  subqueries). It used to cost 424 bytes in every parsed block and 96 in
+  every plan: 68,896 bytes at 128 subqueries.
+
+How the blocks got smaller, and what the pools bound instead:
+
+- The WITH queries of all blocks are one list of `2 x ctes` entries in
+  the parsed statement (`Ast.Pool.ctes`); a block's own list is a run of
+  it. A block used to hold `ctes` entries itself. The statement's total
+  is still `ctes` (the binder counts them).
+- A plan's constant outputs (the cell and the WITH-query dependencies of
+  each output column the planner proved constant) are spans of one
+  statement pool, `4 x projection_columns + 4 x subqueries` cells
+  (`Binder.constant_pool`), instead of `2 x projection_columns` cells in
+  every plan. A plan that finds no room in the pool folds no constants:
+  it is planned as if its outputs were not constant, and nothing fails.
+
+The cost of a statement does not depend on the limits: `SELECT 1` takes
+about 1.5 microseconds and a statement with sixteen scalar subqueries
+about 87 at 32 / 16, 128 / 64 and 256 / 64 alike (92 before, at 32 / 16).
+A statement suspended for a nested one (a function's query) saves what it
+uses of these structures, not their capacity: its WITH list, its constant
+cells and the caches of the plans it has (`nested.sig`). Four calls of a
+PL/pgSQL function that runs a query take 48 microseconds at 32 / 16 and
+52 at 256 / 64; before, with every plan's cache saved whatever the
+statement had, 54 and 74.
+
 `tests/test_sql_equivalent_forms.sig` ("query blocks") pins the counts,
-the sharing and both messages.
+the sharing, the three messages, and WITH lists of several blocks sharing
+the statement's list.
 
 ## Session state size
 

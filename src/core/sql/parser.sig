@@ -3867,15 +3867,13 @@ pub fn Parser(comptime config: types.Config) type {
                 for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                 if (out.query != none) {
                     const target = &self.pool.queries[out.query];
-                    if (target.cte_count + block.cte_count > config.ctes) return error.StatementTooComplex;
+                    if (target.cte_count + block.cte_count > config.ctes) {
+                        self.pool.block_limit = .ctes;
+                        return error.StatementTooComplex;
+                    }
                     // The statement's WITH list comes first: the query's own
                     // entries may read it.
-                    var index = target.cte_count;
-                    while (index != 0) {
-                        index -= 1;
-                        target.ctes[index + block.cte_count] = target.ctes[index];
-                    }
-                    for (block.ctes[0..block.cte_count], 0..) |cte, position| target.ctes[position] = cte;
+                    target.ctes = try self.pool.cteJoin(block.ctes[0..block.cte_count], target.ctes[0..target.cte_count]);
                     target.cte_count += block.cte_count;
                     target.recursive = target.recursive or block.recursive;
                 } else out.with = with;
@@ -3903,7 +3901,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn query(self: *Self) Error!u16 {
             try self.enter();
             defer self.leave();
-            var ctes: [config.ctes]Ast.Cte = undefined;
+            // The block's WITH queries go to the statement's list as each
+            // is read; here only where they went.
+            var cte_slots: [config.ctes]u16 = undefined;
             var cte_count: usize = 0;
             var recursive = false;
             if (self.mode == .standard and try self.takeWord("WITH")) {
@@ -3957,7 +3957,7 @@ pub fn Parser(comptime config: types.Config) type {
                     } else cte.query = try self.query();
                     try self.expectSymbol(.rparen);
                     if (self.mode == .standard) try self.searchCycle(&cte);
-                    ctes[cte_count] = cte;
+                    cte_slots[cte_count] = try self.pool.newCte(&cte);
                     cte_count += 1;
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -3966,7 +3966,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.recursion == 1 and self.with_dml == none and (self.isWord("INSERT") or self.isWord("UPDATE") or self.isWord("DELETE"))) {
                     const with = try self.pool.newQuery();
                     const block = &self.pool.queries[with];
-                    block.ctes = ctes;
+                    block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
                     block.cte_count = cte_count;
                     block.recursive = recursive;
                     self.with_dml = with;
@@ -3978,7 +3978,7 @@ pub fn Parser(comptime config: types.Config) type {
             const has_core_limit = self.tokens.dialect == .tds and block.limit_present;
             if (cte_count != 0) {
                 if (block.cte_count != 0) return error.Syntax;
-                block.ctes = ctes;
+                block.ctes = try self.pool.cteRun(cte_slots[0..cte_count]);
                 block.cte_count = cte_count;
                 block.recursive = recursive;
             }

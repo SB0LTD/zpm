@@ -797,8 +797,23 @@ pub fn Ast(comptime config: types.Config) type {
             len: usize = 0,
             /// Query blocks of the statement (top query, subqueries, CTE
             /// bodies, set-operation branches).
-            queries: [config.subqueries]Select = undefined,
+            /// A statement may be written in twice as many blocks as it
+            /// may hold plans (types.queryBlocks): identical subqueries
+            /// share a plan, and a parsed block is the smaller of the two.
+            queries: [types.queryBlocks(config)]Select = undefined,
             query_len: usize = 0,
+            /// The WITH queries of every block of the statement. Twice
+            /// Config.ctes: a block whose entries were not read one after
+            /// the other (a WITH list inside one of their bodies) has them
+            /// copied to the end as one run. `cte_at[i]` is the length
+            /// this list had when block i was created, and `query_seen`
+            /// the blocks created since the list was last cut back: when
+            /// a caller drops the blocks of a nested parse (query_len set
+            /// back), their entries go with them at the next use.
+            ctes: [2 * config.ctes]Cte = undefined,
+            cte_len: usize = 0,
+            cte_at: [2 * config.subqueries]u16 = undefined,
+            query_seen: usize = 0,
             /// Which block counter refused the statement with 54001, for
             /// the message that names the limit (planner lane).
             block_limit: enum(u8) { none, queries, ctes } = .none,
@@ -832,6 +847,8 @@ pub fn Ast(comptime config: types.Config) type {
                 self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
+                self.cte_len = 0;
+                self.query_seen = 0;
                 self.block_limit = .none;
                 self.complex = false;
                 self.discarded_row_constants = false;
@@ -857,8 +874,66 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// A new default query block, initialized in place (blocks are
             /// large; they are never copied while parsing).
+            fn syncCtes(self: *Pool) void {
+                if (self.query_len < self.query_seen) {
+                    self.cte_len = self.cte_at[self.query_len];
+                    self.query_seen = self.query_len;
+                }
+            }
+
+            /// Appends one WITH query to the statement's list.
+            pub fn newCte(self: *Pool, cte: *const Cte) Error!u16 {
+                self.syncCtes();
+                if (self.cte_len == self.ctes.len) {
+                    self.block_limit = .ctes;
+                    return error.StatementTooComplex;
+                }
+                self.ctes[self.cte_len] = cte.*;
+                self.cte_len += 1;
+                return @intCast(self.cte_len - 1);
+            }
+
+            /// The entries `slots`, in that order, as one run of the list:
+            /// where they are when they follow each other, else copied to
+            /// its end.
+            pub fn cteRun(self: *Pool, slots: []const u16) Error![]Cte {
+                if (slots.len == 0) return &.{};
+                var adjacent = true;
+                for (slots[1..], slots[0 .. slots.len - 1]) |slot, previous| adjacent = adjacent and slot == previous + 1;
+                if (adjacent) return self.ctes[slots[0]..][0..slots.len];
+                if (self.ctes.len - self.cte_len < slots.len) {
+                    self.block_limit = .ctes;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (slots) |slot| {
+                    self.ctes[self.cte_len] = self.ctes[slot];
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..slots.len];
+            }
+
+            /// `first` then `second` as one run at the end of the list.
+            pub fn cteJoin(self: *Pool, first: []const Cte, second: []const Cte) Error![]Cte {
+                const total = first.len + second.len;
+                if (self.ctes.len - self.cte_len < total) {
+                    self.block_limit = .ctes;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (first) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                for (second) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..total];
+            }
+
             pub fn newQuery(self: *Pool) Error!u16 {
-                if (self.query_len == config.subqueries) {
+                if (self.query_len == self.queries.len) {
                     self.block_limit = .queries;
                     return error.StatementTooComplex;
                 }
@@ -867,7 +942,10 @@ pub fn Ast(comptime config: types.Config) type {
                 // block; its arrays default to undefined and are written
                 // before they are read, so only the defined defaults go in.
                 initDefined(Select, &self.queries[self.query_len]);
+                self.syncCtes();
+                self.cte_at[self.query_len] = @intCast(self.cte_len);
                 self.query_len += 1;
+                self.query_seen = self.query_len;
                 return @intCast(self.query_len - 1);
             }
 
@@ -1345,7 +1423,10 @@ pub fn Ast(comptime config: types.Config) type {
             set_all: bool = false,
             left: u16 = none,
             right: u16 = none,
-            ctes: [config.ctes]Cte = undefined,
+            /// The block's WITH queries: a run of the statement's list
+            /// (Pool.ctes), in the order written. A block holds no slots
+            /// of its own (they were Config.ctes entries in every block).
+            ctes: []Cte = &.{},
             cte_count: usize = 0,
             recursive: bool = false,
             // Query composition (B11).

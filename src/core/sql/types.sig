@@ -2183,3 +2183,11 @@ pub fn Values(comptime config: Config) type {
         }
     };
 }
+
+/// Query blocks a statement may be written in: twice Config.subqueries.
+/// Config.subqueries bounds the plans a statement binds to; identical
+/// uncorrelated subqueries share one plan, so more blocks can be written
+/// than plans exist, and a parsed block is a fraction of a plan's size.
+pub fn queryBlocks(comptime config: Config) usize {
+    return 2 * config.subqueries;
+}
