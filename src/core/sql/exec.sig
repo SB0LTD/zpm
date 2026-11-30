@@ -609,6 +609,8 @@ pub fn Exec(comptime config: types.Config) type {
             pool_state: PoolState = .unknown,
             /// The running block's operators may be replayed (repeatable).
             repeat: bool = false,
+            /// The workspace side that sized the group table being filled (groupsShort).
+            group_limit: types.Limit = .work_cells,
             /// The written form of a decorrelated block while it runs for
             /// one outer row: a plan copy standing for plan `alias_id`.
             alias: ?*const B.Plan = null,
@@ -709,7 +711,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// charge more than the row path, which reserves none of this.
             fn vectorCells(self: *Query, count: usize) Error!u32 {
                 const work = self.work;
-                if (work.cell_high - work.cell_low < count) return error.WorkspaceCapacity;
+                if (work.cell_high - work.cell_low < count) return work.short(.work_cells);
                 const at = work.cell_low;
                 work.cell_low += count;
                 return @intCast(at);
@@ -1903,6 +1905,18 @@ pub fn Exec(comptime config: types.Config) type {
             /// A stage that ends in a workspace refusal says what it was
             /// holding, for the statement's message; the innermost stage's
             /// answer stands (the place that refuses clears it, Work.short).
+            /// A group table that is full: the side of the workspace that sized
+            /// it (`group_limit`, set where its capacity is computed).
+            fn groupsShort(self: *Query) Error {
+                return self.work.short(self.group_limit);
+            }
+
+            /// The side that bounds a group table of `cells_part` records by
+            /// cells and `refs_part` by references.
+            fn groupLimit(cells_part: usize, refs_part: usize) types.Limit {
+                return if (cells_part <= refs_part) .work_cells else .work_refs;
+            }
+
             fn heldBy(self: *Query, what: types.Held, err: Error) Error {
                 if (err == error.WorkspaceCapacity and self.work.holding == .none) self.work.holding = what;
                 return err;
@@ -4611,7 +4625,7 @@ pub fn Exec(comptime config: types.Config) type {
                     ctx.tuple[0] = source_cells;
                     if (!try keep(&ctx, p.where, null)) continue;
                     if (groups == 0) {
-                        if (capacity == 0) return error.WorkspaceCapacity;
+                        if (capacity == 0) return self.groupsShort();
                         buckets = try self.refs(domain.span + 1);
                         @memset(self.work.refs[buckets..][0..domain.span + 1], absent);
                         tickets = try self.refs(capacity);
@@ -4621,7 +4635,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats.probes += 1;
                     var at = self.work.refs[buckets + bucket];
                     if (at == absent) {
-                        if (groups == capacity) return error.WorkspaceCapacity;
+                        if (groups == capacity) return self.groupsShort();
                         at = try self.cells(record_cells);
                         self.work.cells[at] = key.*;
                         for (self.accumulators(at + @as(u32, @intCast(1 + p.agg_count)), p.agg_count)) |*state| state.* = .{};
@@ -7926,7 +7940,7 @@ pub fn Exec(comptime config: types.Config) type {
                             self.work.stream_stats.probes += 1;
                             const found = self.work.refs[buckets + bucket];
                             if (found == absent) {
-                                if (group_ids == capacity) return error.WorkspaceCapacity;
+                                if (group_ids == capacity) return self.groupsShort();
                                 const record = try self.cells(record_cells);
                                 self.work.cells[record] = value.*;
                                 const bytes: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
@@ -8030,7 +8044,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats.probes += 1;
                     const found = self.work.refs[buckets + bucket];
                     if (found == absent) {
-                        if (group_ids.* == capacity) return error.WorkspaceCapacity;
+                        if (group_ids.* == capacity) return self.groupsShort();
                         const record = try self.cells(record_cells);
                         self.work.cells[record] = value.*;
                         const bytes: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
@@ -8199,7 +8213,7 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();self.work.stream_stats.probes+=1;
                         const found=self.work.refs[buckets+bucket];
                         if(found==absent) {
-                            if(group_ids==capacity) return error.WorkspaceCapacity;
+                            if(group_ids==capacity) return self.groupsShort();
                             const record=try self.cells(record_cells);self.work.cells[record]=value.*;
                             const bytes:[*]u8=@ptrCast(&self.work.cells[record+1]);@memset(bytes[0..(record_cells-1)*@sizeOf(V.Cell)],0);
                             self.work.refs[dictionary+group_ids]=record;self.work.refs[buckets+bucket]=record;
@@ -8294,6 +8308,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const record_sum=@addWithOverflow(record_base,distinct.cells);if(record_sum[1]!=0) return null;
                 const record_cells=record_sum[0];const output_sum=@addWithOverflow(record_cells,@as(usize,p.width));if(output_sum[1]!=0) return null;
                 const capacity=@min(span,@min(available_cells/output_sum[0],(available_refs-span)/8));if(capacity==0) return null;
+                self.group_limit = groupLimit(available_cells/output_sum[0], (available_refs-span)/8);
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
                 const map=try self.dimensionMap(p,p.keys[0],join_key.column,keys,span,capacity,record_cells);
                 const records_to=self.work.cell_low;
@@ -9081,6 +9096,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fixed_cells = switch (mode) { .numeric => 0, .date_format => fact_span, .rollup => output_width };
                 if (fixed_refs > available_refs - key_span or fixed_cells > available_cells) return null;
                 const capacity=@min(key_span,@min((available_cells-fixed_cells)/group_cells[0],(available_refs-key_span-fixed_refs)/group_refs[0]));
+                self.group_limit = groupLimit((available_cells-fixed_cells)/group_cells[0], (available_refs-key_span-fixed_refs)/group_refs[0]);
                 if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
                 const map=try self.dimensionMap(p,p.keys[dimension_position],join_column,keys,key_span,capacity,1+state_cells);
@@ -9219,7 +9235,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                    if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.factorGroup(p,outer,table)) |rows| return rows;
                 }
-                const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
+                const distinct=self.distinctLayout(p) orelse return self.work.short(.work_cells);
                 var ctx = self.context(outer);
                 var out: List = .{};
                 if (comptime config.summary_groups != 0) {
@@ -9273,13 +9289,14 @@ pub fn Exec(comptime config: types.Config) type {
 
                 const state_cells = accumulatorCells(p.agg_count);
                 const ordinary_cells=p.key_count+p.agg_count+state_cells;
-                if(distinct.cells>self.work.cell_high-self.work.cell_low or ordinary_cells>self.work.cell_high-self.work.cell_low-distinct.cells) return error.WorkspaceCapacity;
+                if(distinct.cells>self.work.cell_high-self.work.cell_low or ordinary_cells>self.work.cell_high-self.work.cell_low-distinct.cells) return self.work.short(.work_cells);
                 const record_cells = ordinary_cells+distinct.cells;
                 // Leave room for projection as well as group state. Ref budget
                 // covers rounded buckets, tickets, group sorting and final sort.
                 const cell_budget = self.work.cell_high - self.work.cell_low;
                 const ref_budget = self.work.ref_high - self.work.ref_low;
                 const capacity = @min(cell_budget / (record_cells + p.width), ref_budget / 8);
+                self.group_limit = groupLimit(cell_budget / (record_cells + p.width), ref_budget / 8);
                 var slots: usize = 2;
                 while (slots < capacity * 2) slots *= 2;
                 if(!distinct.active and p.source_count==1) if (self.denseDomain(p, table, slots)) |domain| return self.denseGroup(p, outer, table, domain, capacity, record_cells);
@@ -9301,7 +9318,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 while(try self.nextStreamTuple(p,&ctx,&cursor,early,false)) {
                     if (groups == 0) {
-                        if (capacity == 0) return error.WorkspaceCapacity;
+                        if (capacity == 0) return self.groupsShort();
                         buckets = try self.refs(slots);
                         @memset(self.work.refs[buckets..][0..slots], absent);
                         tickets = try self.refs(capacity);
@@ -9327,7 +9344,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.probes += 1;
                         const found = self.work.refs[buckets + bucket];
                         if (found == absent) {
-                            if (groups == capacity) return error.WorkspaceCapacity;
+                            if (groups == capacity) return self.groupsShort();
                             at = try self.cells(record_cells);
                             for (keys[0..p.key_count], 0..) |key, column| self.work.cells[at + column] = key.*;
                             for (self.accumulators(at + @as(u32, @intCast(p.key_count + p.agg_count)), p.agg_count)) |*state| state.* = .{};
@@ -9447,7 +9464,7 @@ pub fn Exec(comptime config: types.Config) type {
                         .float4, .float8 => try aggregate_stats.accumulateOne(acc.count - 1, if (input.* == .float4) input.float4 else input.float8, &acc.sx, &acc.sxx),
                         .numeric => |*x| {
                             if (comptime !packed_sums) {
-                                return error.WorkspaceCapacity;
+                                return self.work.short(.work_cells);
                             } else if (x.special != .finite) {
                                 acc.flag = true;
                             } else {
@@ -9467,7 +9484,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {
                         if (comptime config.text_bytes < 16) {
-                            return error.WorkspaceCapacity;
+                            return self.work.short(.work_cells);
                         } else {
                             const bytes = &input.text.bytes;
                             // Read back through u64 (see the writer in expr.sig).
@@ -10019,7 +10036,7 @@ pub fn Exec(comptime config: types.Config) type {
                     try self.session.checkpoint();self.work.stream_stats.probes+=1;
                     const found=self.work.refs[buckets+bucket];
                     if(found==absent) {
-                        if(groups.*==capacity) return error.WorkspaceCapacity;
+                        if(groups.*==capacity) return self.groupsShort();
                         const at=try self.cells(record_cells);
                         for(keys,0..) |key,column| self.work.cells[at+column]=if(column<prefix) key else .null_value;
                         self.work.cells[at+p.key_count+p.agg_count]=.{.integer=@intCast(prefix)};
@@ -10102,7 +10119,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const n = tuples.count;
                 const key_width: u32 = @intCast(p.key_count);
                 const amount = @mulWithOverflow(@as(usize, n), @as(usize, key_width));
-                if (amount[1] != 0) return error.WorkspaceCapacity;
+                if (amount[1] != 0) return self.work.short(.work_cells);
                 const keys = try self.cells(amount[0]);
                 for (0..n) |index| {
                     self.setTuple(p, &ctx, &tuple_rows, tuples, index);
@@ -10177,12 +10194,13 @@ pub fn Exec(comptime config: types.Config) type {
                     const argument=self.pool.nodes[agg.arg];
                     if(argument.kind!=.column or argument.level!=0 or argument.relation>=p.source_count or p.sources[argument.relation].table==null) return error.UnsupportedStatement;
                 };
-                const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
+                const distinct=self.distinctLayout(p) orelse return self.work.short(.work_cells);
                 const ordinary_cells=p.key_count+p.agg_count+1+accumulatorCells(p.agg_count);
-                const record_sum=@addWithOverflow(ordinary_cells,distinct.cells);if(record_sum[1]!=0) return error.WorkspaceCapacity;
+                const record_sum=@addWithOverflow(ordinary_cells,distinct.cells);if(record_sum[1]!=0) return self.work.short(.work_cells);
                 const record_cells=record_sum[0];
                 const capacity=@min((self.work.cell_high-self.work.cell_low)/(record_cells+p.width),(self.work.ref_high-self.work.ref_low)/8);
-                if(capacity==0) return error.WorkspaceCapacity;
+                self.group_limit = groupLimit((self.work.cell_high-self.work.cell_low)/(record_cells+p.width), (self.work.ref_high-self.work.ref_low)/8);
+                if(capacity==0) return self.groupsShort();
                 var slots:usize=2;while(slots<capacity*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);
                 const tickets=try self.refs(capacity);var groups:usize=0;
@@ -10283,7 +10301,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats.probes += 1;
                     const found = self.work.refs[buckets + bucket];
                     if (found == absent) {
-                        if (groups.* == capacity) return error.WorkspaceCapacity;
+                        if (groups.* == capacity) return self.groupsShort();
                         const at = try self.cells(record_cells);
                         for (keys, 0..) |key, column| self.work.cells[at + column] = if ((mask >> @intCast(column)) & 1 != 0) key else .null_value;
                         self.work.cells[at + p.key_count + p.agg_count] = .{ .integer = @intCast(set) };
@@ -10321,13 +10339,14 @@ pub fn Exec(comptime config: types.Config) type {
                     const argument = self.pool.nodes[agg.arg];
                     if (argument.kind != .column or argument.level != 0 or argument.relation >= p.source_count or p.sources[argument.relation].table == null) return error.UnsupportedStatement;
                 };
-                const distinct = self.distinctLayout(p) orelse return error.WorkspaceCapacity;
+                const distinct = self.distinctLayout(p) orelse return self.work.short(.work_cells);
                 const ordinary_cells = p.key_count + p.agg_count + 1 + accumulatorCells(p.agg_count);
                 const record_sum = @addWithOverflow(ordinary_cells, distinct.cells);
-                if (record_sum[1] != 0) return error.WorkspaceCapacity;
+                if (record_sum[1] != 0) return self.work.short(.work_cells);
                 const record_cells = record_sum[0];
                 const capacity = @min((self.work.cell_high - self.work.cell_low) / (record_cells + p.width), (self.work.ref_high - self.work.ref_low) / 8);
-                if (capacity == 0) return error.WorkspaceCapacity;
+                self.group_limit = groupLimit((self.work.cell_high - self.work.cell_low) / (record_cells + p.width), (self.work.ref_high - self.work.ref_low) / 8);
+                if (capacity == 0) return self.groupsShort();
                 var slots: usize = 2;
                 while (slots < capacity * 2) slots *= 2;
                 const buckets = try self.refs(slots);
@@ -10575,8 +10594,8 @@ pub fn Exec(comptime config: types.Config) type {
                 var fast=false;
                 var prefix:[]FactorAggregate=&.{};
                 if(eligible) {
-                    const bytes=@mulWithOverflow(@as(usize,rows.count)+1,@sizeOf(FactorAggregate));if(bytes[1]!=0) return error.WorkspaceCapacity;
-                    const rounded=@addWithOverflow(bytes[0],@sizeOf(V.Cell)-1);if(rounded[1]!=0) return error.WorkspaceCapacity;
+                    const bytes=@mulWithOverflow(@as(usize,rows.count)+1,@sizeOf(FactorAggregate));if(bytes[1]!=0) return self.work.short(.work_cells);
+                    const rounded=@addWithOverflow(bytes[0],@sizeOf(V.Cell)-1);if(rounded[1]!=0) return self.work.short(.work_cells);
                     if(rounded[0]/@sizeOf(V.Cell)<=self.work.cell_high-self.work.cell_low) {
                         const at=try self.cells(rounded[0]/@sizeOf(V.Cell));
                         const pointer:[*]FactorAggregate=@ptrCast(@alignCast(&self.work.cells[at]));prefix=pointer[0..@as(usize,rows.count)+1];fast=true;
@@ -10584,8 +10603,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var tree:?u32=null;
                 if(win.deferred_arg==none and win.deferred_filter==none and (win.aggregate.kind==.min or win.aggregate.kind==.max)) {
-                    var leaves:usize=1;while(leaves<rows.count) {const next=@mulWithOverflow(leaves,@as(usize,2));if(next[1]!=0) return error.WorkspaceCapacity;leaves=next[0];}
-                    const amount=@mulWithOverflow(leaves,@as(usize,2));if(amount[1]!=0) return error.WorkspaceCapacity;
+                    var leaves:usize=1;while(leaves<rows.count) {const next=@mulWithOverflow(leaves,@as(usize,2));if(next[1]!=0) return self.work.short(.work_cells);leaves=next[0];}
+                    const amount=@mulWithOverflow(leaves,@as(usize,2));if(amount[1]!=0) return self.work.short(.work_cells);
                     if(amount[0]<=self.work.ref_high-self.work.ref_low) tree=try self.refs(amount[0]);
                 }
                 var first:usize=0;
@@ -10720,7 +10739,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // Preserve input handles while sorting projected output.
                     // Contiguous output cells recover each selected input's
                     // ordinal without an extra Cell or per-row mapping array.
-                    const amount=@mulWithOverflow(@as(usize,rows.count),p.width);if(amount[1]!=0) return error.WorkspaceCapacity;
+                    const amount=@mulWithOverflow(@as(usize,rows.count),p.width);if(amount[1]!=0) return self.work.short(.work_cells);
                     const base=try self.cells(amount[0]);const inputs=self.handles(rows);
                     var out:List=.{.start=@intCast(self.work.ref_low)};var ctx=self.context(outer);
                     for(inputs,0..) |at,index| {

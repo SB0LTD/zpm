@@ -220,9 +220,10 @@ fn workspace() !void {
     try refused("SELECT count(*) FROM (SELECT x.id + y.id AS s FROM big x, big y OFFSET 0) q", error.WorkspaceCapacity, &.{ "896 row references", "to hold the rows of a join", work });
     phase = "work rows: groups";
     try refused("SELECT count(*) FROM (SELECT DISTINCT id, v, w FROM big) q", error.WorkspaceCapacity, &.{ "384 value cells", "to hold the groups of a GROUP BY or DISTINCT", work });
-    // An operator that fills a table of its own names the workspace and
+    // An operator that fills a table of its own names the side of the
+    // workspace that sized it (here the cells: 384 / record < 896 / 8) and
     // the stage it ran in.
-    try refused("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, &.{ "384 value cells and 896 row references", "to hold the groups of a GROUP BY or DISTINCT", work });
+    try refused("SELECT count(*) FROM (SELECT v, w, id, count(*) FROM big GROUP BY ROLLUP (v, w, id)) q", error.WorkspaceCapacity, &.{ "the 384 value cells of the query workspace", "to hold the groups of a GROUP BY or DISTINCT", work });
     phase = "work rows: a block's rows";
     try refused("SELECT count(*) FROM (SELECT id FROM big ORDER BY w, v, id OFFSET 0) q", error.WorkspaceCapacity, &.{ "384 value cells", "to hold a query block's rows", work });
     try refused("INSERT INTO big SELECT id + 1000, v, w FROM big", error.WorkspaceCapacity, &.{ "to hold a query block's rows", work });

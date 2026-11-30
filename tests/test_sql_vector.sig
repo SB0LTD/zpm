@@ -774,6 +774,66 @@ const keyed_joins = [_][]const u8{
     "SELECT COUNT(*) FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 1000",
 };
 
+/// Long chains (planner lane: AND/OR past 32 operands balanced, arithmetic
+/// past 32 terms cut into Func.chain runs): through the pipeline, every
+/// statement compared with the row path.
+var chain_text: [1 << 16]u8 = undefined;
+
+fn chainStatement(head: []const u8, piece: []const u8, count: usize, tail: []const u8) []const u8 {
+    var at: usize = 0;
+    @memcpy(chain_text[at..][0..head.len], head);
+    at += head.len;
+    for (0..count) |index| {
+        var buffer: [96]u8 = undefined;
+        const one = std.fmt.bufPrint(&buffer, "{s}", .{piece}) catch unreachable;
+        var written = one;
+        // `{i}` in a piece is the term's index.
+        if (std.mem.indexOf(u8, one, "{i}")) |mark| {
+            var number: [24]u8 = undefined;
+            const digits = std.fmt.bufPrint(&number, "{d}", .{index % 97}) catch unreachable;
+            var joined: [128]u8 = undefined;
+            @memcpy(joined[0..mark], one[0..mark]);
+            @memcpy(joined[mark..][0..digits.len], digits);
+            const rest = one[mark + 3 ..];
+            @memcpy(joined[mark + digits.len ..][0..rest.len], rest);
+            written = joined[0 .. mark + digits.len + rest.len];
+            @memcpy(chain_text[at..][0..written.len], written);
+            at += written.len;
+            continue;
+        }
+        @memcpy(chain_text[at..][0..written.len], written);
+        at += written.len;
+    }
+    @memcpy(chain_text[at..][0..tail.len], tail);
+    at += tail.len;
+    return chain_text[0..at];
+}
+
+fn chains() !void {
+    const before = vectorized;
+    var piped: usize = 0;
+    const cases = [_]struct { head: []const u8, piece: []const u8, count: usize, tail: []const u8 }{
+        // Arithmetic chains (Func.chain): sums, a product, mixed signs.
+        .{ .head = "SELECT SUM(a", .piece = " + {i} - 1", .count = 120, .tail = ") FROM v" },
+        .{ .head = "SELECT f, SUM(b", .piece = " - {i} + 2", .count = 80, .tail = ") FROM v GROUP BY f" },
+        .{ .head = "SELECT COUNT(*) FROM v WHERE e", .piece = " + 1", .count = 200, .tail = " > 150" },
+        .{ .head = "SELECT MIN(f", .piece = " * 1", .count = 70, .tail = "), MAX(f) FROM v" },
+        // Overflow where the written order overflows: at the first such row.
+        .{ .head = "SELECT SUM(c", .piece = " + c", .count = 40, .tail = ") FROM v" },
+        .{ .head = "SELECT COUNT(*) FROM v WHERE b", .piece = " + 2147483647", .count = 50, .tail = " > 0" },
+        // Long AND / OR chains (balanced past 32).
+        .{ .head = "SELECT COUNT(*) FROM v WHERE f > -100", .piece = " AND b <> {i}", .count = 90, .tail = "" },
+        .{ .head = "SELECT COUNT(*), SUM(e) FROM v WHERE f = 1000", .piece = " OR e = {i} - 50", .count = 60, .tail = "" },
+        .{ .head = "SELECT COUNT(*) FROM v WHERE (a > 0", .piece = " OR b > {i}", .count = 40, .tail = ") AND f < 10" },
+        .{ .head = "SELECT COUNT(*) FROM v WHERE e IS NOT NULL", .piece = " AND e + {i} > -100", .count = 70, .tail = "" },
+    };
+    for (cases) |case| {
+        const source = chainStatement(case.head, case.piece, case.count, case.tail);
+        if (try differential(source)) piped += 1 else std.debug.print("vector contract: chain not vectorized: {s}...\n", .{source[0..@min(source.len, 80)]});
+    }
+    try check(piped * 2 >= cases.len and vectorized - before == piped);
+}
+
 /// Dimension predicates by key on an attribute the arrays by key do not
 /// carry (text): evaluated once per key on the dimension's row.
 const text_dimension = [_][]const u8{
@@ -1136,6 +1196,7 @@ pub fn main(init: std.process.Init) !void {
     try inSets();
     try keyedJoins();
     try textDimension();
+    try chains();
     const before_join = vectorized;
     for (joins) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});

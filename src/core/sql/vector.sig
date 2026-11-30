@@ -127,7 +127,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         pub const block_rows: usize = 256;
         pub const words = block_rows / 64;
         pub const Mask = [words]u64;
-        pub const max_ops = 96;
+        pub const max_ops = 256;
         pub const max_values = 16;
         pub const max_bools = 16;
         pub const max_narrow = 32;
@@ -458,6 +458,12 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             program: *Program,
             free_values: u32 = (1 << max_values) - 1,
             free_bools: u32 = ((1 << max_bools) - 1) & ~@as(u32, 1),
+            /// A chain's value so far, read by its next run's `chain_carry` leaf.
+            carry: ?Value = null,
+            /// Operands of AND / OR chains being compiled (`flatten`), a
+            /// stack: each chain holds [base, flat_len) while it runs.
+            flat: [512]u16 = undefined,
+            flat_len: usize = 0,
             /// Column -> its decoded register (pinned for the program).
             loaded: [config.columns]u8 = @splat(no_reg),
             pinned: u32 = 0,
@@ -647,6 +653,28 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     },
                     .case_expr => return c.caseValue(n, act),
                     .coalesce => return c.coalesceValue(n, act),
+                    .function => switch (n.func) {
+                        // A long chain (planner lane, Func.chain): its runs in
+                        // written order, each a left-deep tree of at most
+                        // chain_step terms starting from the run before (the
+                        // `chain_carry` leaf). A loop over the runs: no new
+                        // recursion over the chain's length.
+                        .chain => {
+                            var run = n.b;
+                            if (run == none) return null;
+                            const saved = c.carry;
+                            defer c.carry = saved;
+                            var current = c.value(run, act) orelse return null;
+                            run = c.node(run).next;
+                            while (run != none) : (run = c.node(run).next) {
+                                c.carry = current;
+                                current = c.value(run, act) orelse return null;
+                            }
+                            return current;
+                        },
+                        .chain_carry => return c.carry,
+                        else => return null,
+                    },
                     .nullif => {
                         const kind = kindOf(n.ty) orelse return null;
                         // A comparison-only cast on the left keeps the row path.
@@ -979,6 +1007,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     (depth != 0 and c.readsDimension(n.next, depth + 1));
             }
 
+            /// Pushes the operands of an AND (OR) chain onto `flat`, in
+            /// written order: nodes of the other kinds are operands. Depth-
+            /// capped (a deeper chain node is one operand).
+            fn flatten(c: *Compiler, id: u16, kind: ast.NodeKind, depth: usize) bool {
+                const n = c.node(id);
+                if (n.kind == kind and depth < 64) return c.flatten(n.a, kind, depth + 1) and c.flatten(n.b, kind, depth + 1);
+                if (c.flat_len == c.flat.len) return false;
+                c.flat[c.flat_len] = id;
+                c.flat_len += 1;
+                return true;
+            }
+
             fn nonnullColumn(c: *const Compiler, column: u16) bool {
                 return c.table.summary.columns[column].nonnull == c.table.summary.rows;
             }
@@ -1092,14 +1132,26 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         else => return null,
                     },
                     .and_op, .or_op => {
-                        const left = c.truth(n.a, act) orelse return null;
-                        const right_act = c.boolReg() orelse return null;
-                        c.emit(.{ .code = if (n.kind == .and_op) .mask_not_false else .mask_not_true, .dst = right_act, .a = left.reg, .act = act }) orelse return null;
-                        const right = c.truth(n.b, right_act) orelse return null;
-                        c.freeBool(right_act);
-                        c.emit(.{ .code = if (n.kind == .and_op) .and_op else .or_op, .dst = left.reg, .a = left.reg, .b = right.reg, .act = act }) orelse return null;
-                        c.freeBool(right.reg);
-                        return .{ .reg = left.reg, .raises = left.raises or right.raises };
+                        // The operands of the chain in written order (a
+                        // balanced chain past 32 is the same chain), folded
+                        // left to right: each runs on the lanes the ones
+                        // before left undecided, as the row path evaluates
+                        // them, holding one register however long the chain.
+                        const base = c.flat_len;
+                        defer c.flat_len = base;
+                        if (!c.flatten(id, n.kind, 0)) return null;
+                        const end = c.flat_len;
+                        var acc = c.truth(c.flat[base], act) orelse return null;
+                        for (base + 1..end) |at| {
+                            const right_act = c.boolReg() orelse return null;
+                            c.emit(.{ .code = if (n.kind == .and_op) .mask_not_false else .mask_not_true, .dst = right_act, .a = acc.reg, .act = act }) orelse return null;
+                            const right = c.truth(c.flat[at], right_act) orelse return null;
+                            c.freeBool(right_act);
+                            c.emit(.{ .code = if (n.kind == .and_op) .and_op else .or_op, .dst = acc.reg, .a = acc.reg, .b = right.reg, .act = act }) orelse return null;
+                            c.freeBool(right.reg);
+                            acc.raises = acc.raises or right.raises;
+                        }
+                        return acc;
                     },
                     .not_op => {
                         const inner = c.truth(n.a, act) orelse return null;
@@ -1134,7 +1186,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         while (item != none) : (item = c.node(item).next) {
                             if (c.node(item).kind != .int_literal) return null;
                             count += 1;
-                            if (count > 64) return null;
+                            if (count > 255) return null;
                         }
                         if (count == 0) return null;
                         if (subject.column != null and subject.reg == no_reg and count <= 16) {
@@ -1233,10 +1285,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         /// leaves run before the program when no other conjunct can raise;
         /// returns the boolean register of the selected rows.
         fn compileWhere(c: *Compiler, where: u16) ?u8 {
-            var parts: [64]u16 = undefined;
+            var parts: [256]u16 = undefined;
             var part_count: usize = 0;
-            if (!conjuncts(c.pool, where, &parts, &part_count)) return null;
-            var leaf_part: [64]bool = @splat(false);
+            // Past 256 conjuncts: one part, its ANDs compiled as written, no
+            // leaf run first.
+            if (!conjuncts(c.pool, where, &parts, &part_count)) {
+                parts[0] = where;
+                part_count = 1;
+            }
+            var leaf_part: [256]bool = @splat(false);
             var leaf_total: usize = 0;
             for (parts[0..part_count], 0..) |id, index| {
                 var one: [1]Leaf = undefined;
