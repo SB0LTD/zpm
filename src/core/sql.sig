@@ -23242,7 +23242,7 @@ pub fn Database(comptime config: Config) type {
         /// The temporary space whose pg_toast_temp_N has `oid`.
         fn tempToastOf(self: *const Self, oid: u32) ?usize {
             if (oid < change_log.first_oid) return null;
-            for (&self.temp_spaces, 0..) |*space, index| if (space.toast_oid == oid) return index;
+            for (self.temp_spaces[0..self.temp_space_end], 0..) |*space, index| if (space.toast_oid == oid) return index;
             return null;
         }
 

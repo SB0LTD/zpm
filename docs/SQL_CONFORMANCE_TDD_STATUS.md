@@ -1,5 +1,31 @@
 # SQL conformance TDD checkpoint
 
+## 30 November 2026 consolidation candidate
+
+The candidate combines pending SQL/runtime PRs #372 and #391–#395, including
+the validated integration follow-ups through `1dafda72`. It preserves bounded
+result scans, fail-closed complete-frame WAL recovery and explicit PG16/PG18
+tooling profiles while adding narrow analytical scans, lane helpers, retained
+PK plans, lazy read-only transaction blocks, planner rewrites, capacity reports,
+typed statement-ending diagnostics and the CLI command-buffer fix.
+Temporary toast namespaces retain the merged snapshot visibility rules.
+
+Debug integration contracts pass: PostgreSQL 17,128 assertions, PK path 4,022,
+narrow scans 521,370, read diagnostics 159, temporary namespaces 721, equivalent
+forms 551 and decorrelation 475. Streaming runs 7,198 wire assertions plus
+854 core and 924 existing stream assertions, including both eager and lazy
+transaction blocks. Large fixtures use static caller-owned storage for the
+4 MiB stack gate. ReleaseSafe and full combined product CI remain required.
+
+Merge gates: stock PG16 and PG18 must complete unmodified plain/custom archive
+round trips in both directions, including large objects, privileges and recovery.
+A newer-server refusal is not a successful round trip under the selected
+matching tooling profile. Keep all 119 frozen dbMeter inputs, complete fetch-all
+through 1M, both actual sales datasets and the unchanged 16-case CI performance
+gate. Selected-query diagnostics and predecessor successes do not qualify the
+combined candidate. Full PostgreSQL conformance and general resumable filtered,
+sorted, joined or expression results remain open.
+
 Tooling version follow-up: PostgreSQL 16's unmodified pg_dump refuses servers
 advertising major 18. The candidate adds per-connection PG16/PG18 presentation profiles
 in the shared store, retaining PG18 as default. Startup ParameterStatus,

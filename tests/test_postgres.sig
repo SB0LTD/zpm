@@ -2292,62 +2292,72 @@ fn detachedCandidates() !void {
 }
 
 fn detachedTransactionDescriptions() !void {
-    var store: Store = .{};
-    var db: Store.Connection = .{ .store = &store, .id = 1 };
-    var session: StoreSession = .{};
-    var context: Raw.ReadContext = .{};
-    var result: Raw.Result = .{};
-    _ = try storeStartup(&session, &db, "");
-    _ = try storeQuery(&session, &db, "CREATE TABLE described (id INT PRIMARY KEY)");
-    _ = try storeQuery(&session, &db, "INSERT INTO described VALUES (1)");
-    _ = try storeQuery(&session, &db, "BEGIN");
+    const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+    const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1 };
+    const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+    const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+    const result = &struct { var fixture: Raw.Result = undefined; }.fixture;
+        result.* = .{};
+    _ = try storeStartup(session, db, "");
+    _ = try storeQuery(session, db, "CREATE TABLE described (id INT PRIMARY KEY)");
+    _ = try storeQuery(session, db, "INSERT INTO described VALUES (1)");
+    _ = try storeQuery(session, db, "BEGIN");
     try check(db.detachedReadEligible());
     context.session = db.detachedReadSession(&db.execution, null);
-    db.read_context = &context;
-    try db.describe("SELECT id FROM described", &result);
+    db.read_context = context;
+    try db.describe("SELECT id FROM described", result);
     try check(result.column_count == 1 and result.row_count == 0);
     db.read_context = null;
-    _ = try storeQuery(&session, &db, "UPDATE described SET id=2");
+    _ = try storeQuery(session, db, "UPDATE described SET id=2");
     try check(!db.detachedReadEligible());
-    db.read_context = &context;
-    if (db.describe("SELECT id FROM described", &result)) |_| return error.DetachedOwnWritesDescribed else |err| try check(err == error.InvalidParameterValue);
+    db.read_context = context;
+    if (db.describe("SELECT id FROM described", result)) |_| return error.DetachedOwnWritesDescribed else |err| try check(err == error.InvalidParameterValue);
     db.read_context = null;
-    _ = try storeQuery(&session, &db, "ROLLBACK");
-    _ = try storeQuery(&session, &db, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    _ = try storeQuery(session, db, "ROLLBACK");
+    _ = try storeQuery(session, db, "BEGIN ISOLATION LEVEL REPEATABLE READ");
     try check(!db.detachedReadEligible());
-    db.read_context = &context;
-    if (db.describe("SELECT id FROM described", &result)) |_| return error.DetachedOldSnapshotDescribed else |err| try check(err == error.InvalidParameterValue);
+    db.read_context = context;
+    if (db.describe("SELECT id FROM described", result)) |_| return error.DetachedOldSnapshotDescribed else |err| try check(err == error.InvalidParameterValue);
     db.read_context = null;
-    _ = try storeQuery(&session, &db, "ROLLBACK");
+    _ = try storeQuery(session, db, "ROLLBACK");
     db.disconnect();
 }
 
 fn postgresVersionProfiles() !void {
     for ([_]stores.PostgresVersion{ .pg16, .pg18 }) |profile_version| {
-        var store: Store = .{};
-        var db: Store.Connection = .{ .store = &store, .id = 1, .postgres_version = profile_version };
-        var session: StoreSession = .{};
-        var result: Raw.Result = .{};
-        var context: Raw.ReadContext = .{};
-        _ = try storeStartup(&session, &db, "");
+        const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+        const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1, .postgres_version = profile_version };
+        const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+        const result = &struct { var fixture: Raw.Result = undefined; }.fixture;
+        result.* = .{};
+        const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+        _ = try storeStartup(session, db, "");
         var buffer: [Store.Connection.parameter_value_bytes]u8 = undefined;
         try check(equal(db.parameterValue(6, &buffer), profile_version.text()));
         for ([_][]const u8{ "SHOW server_version", "SELECT current_setting('server_version')" }) |source| {
-            _ = try storeQuery(&session, &db, source);
+            _ = try storeQuery(session, db, source);
             try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.text()));
         }
-        _ = try storeQuery(&session, &db, "SHOW server_version_num");
+        _ = try storeQuery(session, db, "SHOW server_version_num");
         try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
-        _ = try storeQuery(&session, &db, "SELECT current_setting('server_version_num')");
+        _ = try storeQuery(session, db, "SELECT current_setting('server_version_num')");
         try check(equal(session.result.rows[0].cells[0].text.slice(), profile_version.numberText()));
-        _ = try storeQuery(&session, &db, "SELECT version()");
+        _ = try storeQuery(session, db, "SELECT version()");
         const prefix = if (profile_version == .pg16) "PostgreSQL 16.0 on " else "PostgreSQL 18.7 on ";
         try check(std.mem.startsWith(u8, session.result.rows[0].cells[0].text.slice(), prefix));
         context.session = db.detachedReadSession(&db.execution, null);
         try check(context.session.postgres_version_num == profile_version.number());
-        db.read_context = &context;
+        db.read_context = context;
         try context.prepare(&store.database, "SELECT version()", .{ .csn = store.database.csn });
-        try db.execute("SELECT version()", &result);
+        try db.execute("SELECT version()", result);
         try check(std.mem.startsWith(u8, result.rows[0].cells[0].text.slice(), prefix));
         db.read_context = null;
         db.disconnect();

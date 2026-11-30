@@ -129,9 +129,12 @@ pub fn runTests() !void {
     resetCounters(); validate_rows=false;
     try query("SELECT id,grp,val,name FROM t; SELECT id,grp,val,name FROM t");
     try check(errors==0 and rows==256 and commands==2 and connection.transactionStatus()=='I');
-    for ([_]bool{false,true}) |format| {
+    for ([_]bool{false,true}) |lazy| {
+      store.lazy_blocks_enabled = lazy;
+      for ([_]bool{false,true}) |format| {
         binary=format; resetCounters(); validate_rows=true;
         try query("BEGIN");
+        try check(connection.lazy_block == lazy);
         if (format) connection.settings.statement_timeout_ms=1;
         try prepare(); try execute(5); try sync();
         if (format) store.now_ns += 2000000; // A suspended portal is idle.
@@ -141,7 +144,10 @@ pub fn runTests() !void {
         try check(errors==0 and rows==128 and !connection.resultStreamActive());
         try check(std.mem.eql(u8,completion[0..completion_len],"SELECT 123"));
         try query("COMMIT");
+        try check(!connection.lazy_block and connection.tx == null);
+      }
     }
+    store.lazy_blocks_enabled = false;
     binary=false; validate_rows=false; resetCounters();
     try prepare(); interrupt_batch=.cancel; try execute(0); try sync();
     try check(errors==1 and !connection.resultStreamActive() and connection.transactionStatus()=='I');
