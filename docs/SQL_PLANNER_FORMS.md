@@ -106,6 +106,43 @@ free references (65536 slots, half used) and 1/8 of the free cells. When
 that is used it takes no new key and keeps answering the ones it holds.
 `StreamStats.keyed_hits` and `keyed_runs` record its use.
 
+### A range correlation (`Plan.range`, `exec.sig rangeRows`)
+
+A block whose one reference to its enclosing block is a top-level WHERE
+conjunct `inner column op outer column`, op one of `<`, `<=`, `>`, `>=`
+over integers, dates or timestamps (either way round), sees for an outer
+value v the inner rows whose key is below v, or above it: a prefix, or a
+suffix, of the inner rows sorted by key. Two kinds of block are answered
+from that order instead of once per distinct key:
+
+- a scalar aggregate without GROUP BY whose aggregates fold to the same
+  result in any order of their inputs (COUNT, SUM and AVG of integers and
+  numerics, MIN and MAX of types whose equal values are the same value,
+  boolean and bitwise folds; HAVING and any expression over them are
+  fine). The block's rows are read once without the range conjunct, sorted
+  by key, and the aggregates are folded along the order with their states
+  kept per position (`rangeKeyed`). An outer row finds its position by
+  binary search and the block's row is projected from the states there.
+  NULL keys are below and above nothing and are left out; a NULL outer
+  value sees no row, so COUNT is 0 and the others NULL.
+- EXISTS / NOT EXISTS: some key is below v exactly when the smallest is,
+  above v exactly when the largest is. Two cells are kept.
+
+The cost is one run and one sort of the inner block, then outer rows x
+log(inner rows), where the written form and the key memo cost distinct
+outer keys x inner rows. The block stays bound as written. The sorted
+form decides no error and no capacity failure: when the block cannot run
+this way (a volatile function, a data-modifying statement, an error on
+some row, no room for the keys and states) it runs per distinct key as
+before. `Work.written_only` turns it off; `StreamStats.range_builds` and
+`range_probes` record its use.
+
+The decorrelate contract checks it against PostgreSQL 16 (the "range
+count" case), against the written form for every operator, operand order,
+NULLs on both sides, HAVING, EXISTS and NOT EXISTS, a join inside and an
+empty inner set, and at two sizes: 4x the rows cost at most 6x, where the
+written form costs 16x.
+
 ### LATERAL
 
 A LATERAL block is decorrelated by the same rule (its hidden keys are not
@@ -344,16 +381,15 @@ predicate shape (requests for the scan lane):
   no index on the join column (`FROM d JOIN t ON t.k = d.id WHERE d.id =
   7`) reads `t` row by row; the typed filter scan of `t.k = 7` would need
   the driving row's value as its literal.
-- A correlation that is not an equality of two columns (`i.k < o.x`)
-  runs once per distinct value of the enclosing columns it reads (the key
-  memo). Its cost is distinct keys times the inner block's cost: linear
-  in the inner table while the keys repeat, and the product of the two
-  tables when every outer row brings a new key. The complexity contract
-  pins both (`tests/test_sql_decorrelate.sig`, the known class): 4x the
-  rows cost about 4x with a fixed set of keys and about 16x with keys
-  that grow with the table, and never more than the written form. A
-  sorted build side with prefix aggregates would answer a range key by
-  binary search; it is not implemented.
+- A correlation that is neither an equality of two columns nor the one
+  range comparison described under "A range correlation" (an expression
+  on either side, two outer references, a DISTINCT or collecting
+  aggregate, a block that returns rows instead of an aggregate) runs once
+  per distinct value of the enclosing columns it reads (the key memo).
+  Its cost is distinct keys times the inner block's cost: linear in the
+  inner table while the keys repeat, the product of the two tables when
+  every outer row brings a new key. The complexity contract pins it as
+  the known class that is not linear (4x the rows cost 12x to 20x).
 - An expression sort key of a bounded ORDER BY is evaluated row by row
   (about 40 ns a row); the typed top-n scan reads plain integer columns
   only.

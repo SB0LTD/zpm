@@ -78,6 +78,16 @@ pub fn Exec(comptime config: types.Config) type {
             /// keyed rows did not fit the workspace; `rescans` counts the
             /// runs that then read the block's tables whole).
             decor: enum(u8) { none, built, parted, per_key } = .none,
+            /// A block with one range correlation (Plan.range, planner
+            /// lane). EXISTS: the smallest and the largest key, two cells
+            /// at `range_keys`, `range_count` keys seen. An aggregate:
+            /// the `range_count` keys sorted, two references each, at
+            /// `range_keys`, and the aggregates' running values, one
+            /// record per position, at `range_states`.
+            range: enum(u8) { none, built, unusable } = .none,
+            range_keys: u32 = 0,
+            range_count: u32 = 0,
+            range_states: u32 = 0,
             /// Class mode (`parted`, planner lane): the block's keys are
             /// split into `parts` classes, by range of a single integer
             /// key (`part_low`, `part_span`) or by key hash; the rows of
@@ -189,6 +199,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// Runs of a decorrelated block for one class of its keys
             /// (class mode, planner lane).
             decor_passes: usize = 0,
+            /// Blocks with a range correlation sorted once, and outer rows
+            /// answered from them by binary search (planner lane).
+            range_builds: usize = 0,
+            range_probes: usize = 0,
             /// First joins driven from the second item (planner lane).
             reverse_joins: usize = 0,
             /// Joined rows grouped by hashed key instead of a sort, and
@@ -305,6 +319,7 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.memo = .none;
                     entry.decor = .none;
                     entry.limited = false;
+                    entry.range = .none;
                     entry.parts = 0;
                     entry.part_ranged = false;
                     entry.rescans = 0;
@@ -2425,6 +2440,315 @@ pub fn Exec(comptime config: types.Config) type {
                     error.WorkspaceCapacity => cache.limited = true,
                     else => {},
                 }
+            }
+
+            // ---- a range correlation (planner lane) -----------------------
+            //
+            // A block whose one reference to its enclosing block is `inner
+            // column op outer column`, op an ordering comparison, sees for
+            // an outer value v the inner rows whose key is below (or
+            // above) v: a prefix, or a suffix, of the inner rows sorted by
+            // key. The block's rows are read once without that conjunct,
+            // sorted by key, and the aggregates are folded along the
+            // order, their states kept per position. An outer row then
+            // costs a binary search: outer x log(inner) instead of outer
+            // keys x inner rows. EXISTS needs the smallest and the largest
+            // key only. The build decides no error and no capacity
+            // failure: when it cannot run or does not fit, the block runs
+            // per distinct key as before (keyedRows).
+
+            /// The rows of range block `plan_id` for the outer row in
+            /// `outer`, or null when the block is not served this way.
+            noinline fn rangeRows(self: *Query, plan_id: u16, p: *const B.Plan, outer: *const E.Context) Error!?List {
+                const cache = &self.work.cache[plan_id];
+                if (cache.range == .none) try self.rangeBuild(p, cache);
+                if (cache.range != .built) return null;
+                self.work.stream_stats.range_probes += 1;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var scratch: V.Cell = undefined;
+                const value = try E.evalRef(&ctx, p.range.outer, &scratch);
+                const n: usize = cache.range_count;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                const below = p.range.op < 2;
+                if (p.range.exists) {
+                    // Some key is below v when the smallest is; above v
+                    // when the largest is.
+                    if (n == 0 or value.* == .null_value) return list;
+                    const bound = &self.work.cells[cache.range_keys + @intFromBool(!below)];
+                    const order = V.compare(bound, value);
+                    const holds = switch (p.range.op) {
+                        0 => order < 0,
+                        1 => order <= 0,
+                        2 => order > 0,
+                        else => order >= 0,
+                    };
+                    if (holds) try self.push(&list, cache.range_keys);
+                    return list;
+                }
+                // Keys strictly below v, or up to v: the first position
+                // whose key is not.
+                const slots = self.work.refs[0..];
+                var position: usize = if (below) 0 else n;
+                if (value.* != .null_value) {
+                    const wanted = rangeBits(value) orelse return null;
+                    const strict = p.range.op == 0 or p.range.op == 3;
+                    var low: usize = 0;
+                    var high: usize = n;
+                    while (low < high) {
+                        try self.session.checkpoint();
+                        const middle = low + (high - low) / 2;
+                        const key = getBits(slots, cache.range_keys + middle * 2);
+                        if (key < wanted or (!strict and key == wanted)) low = middle + 1 else high = middle;
+                    }
+                    position = low;
+                }
+                // The aggregates' states at that position, as the fold of
+                // the rows below (or above) it would have left them.
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                var record: usize = cache.range_states + position * width;
+                var states: [config.columns]Accumulator = undefined;
+                for (p.aggs[0..p.agg_count], states[0..p.agg_count], 0..) |*agg, *state, index| {
+                    state.* = .{};
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => state.count = @intCast(if (below) position else n - position),
+                        .count => state.count = slots[record],
+                        .sum, .avg => {
+                            state.count = slots[record];
+                            const sum = getWide(slots, record + 1);
+                            if (agg.kind == .sum and agg.ty == .int8) state.integer = @intCast(sum) else state.wide = sum;
+                        },
+                        else => {
+                            state.count = slots[record];
+                            if (state.count != 0) state.value = rangeCell(agg.arg_ty, getBits(slots, record + 1));
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+                const at = try self.cells(p.agg_count);
+                try self.projectGroup(p, at, states[0..p.agg_count], outer, &list);
+                return list;
+            }
+
+            /// References one position's running value of `agg` takes: a
+            /// count, a count and a 128-bit sum, a count and an extreme.
+            fn rangeWidth(agg: *const B.Agg) usize {
+                return switch (agg.kind) {
+                    .count_star => 0,
+                    .count => 1,
+                    .sum, .avg => 5,
+                    else => 3,
+                };
+            }
+
+            /// A key or an extreme as 64 bits: integers, dates, timestamps.
+            fn rangeBits(cell: *const V.Cell) ?i64 {
+                return switch (cell.*) {
+                    .integer => |bits| bits,
+                    .date => |bits| bits,
+                    .timestamp => |bits| bits,
+                    .timestamptz => |bits| bits,
+                    else => null,
+                };
+            }
+
+            fn rangeCell(ty: ast.Type, bits: i64) V.Cell {
+                return switch (ty) {
+                    .date => .{ .date = @intCast(bits) },
+                    .timestamp => .{ .timestamp = bits },
+                    .timestamptz => .{ .timestamptz = bits },
+                    else => .{ .integer = bits },
+                };
+            }
+
+            fn putBits(slots: []u32, at: usize, bits: i64) void {
+                const raw: u64 = @bitCast(bits);
+                slots[at] = @truncate(raw);
+                slots[at + 1] = @truncate(raw >> 32);
+            }
+
+            fn getBits(slots: []const u32, at: usize) i64 {
+                return @bitCast(@as(u64, slots[at]) | (@as(u64, slots[at + 1]) << 32));
+            }
+
+            fn putWide(slots: []u32, at: usize, value: i128) void {
+                const raw: u128 = @bitCast(value);
+                for (0..4) |part| slots[at + part] = @truncate(raw >> @intCast(32 * part));
+            }
+
+            fn getWide(slots: []const u32, at: usize) i128 {
+                var raw: u128 = 0;
+                for (0..4) |part| raw |= @as(u128, slots[at + part]) << @intCast(32 * part);
+                return @bitCast(raw);
+            }
+
+            const RangeValue = struct { count: u32 = 0, sum: i128 = 0, bits: i64 = 0 };
+
+            /// Writes the running values of the required aggregates as
+            /// position record `at`.
+            fn rangeStore(self: *Query, p: *const B.Plan, at: usize, running: []const RangeValue) void {
+                const slots = self.work.refs[0..];
+                var record = at;
+                for (p.aggs[0..p.agg_count], running, 0..) |*agg, *value, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => {},
+                        .count => slots[record] = value.count,
+                        .sum, .avg => {
+                            slots[record] = value.count;
+                            putWide(slots, record + 1, value.sum);
+                        },
+                        else => {
+                            slots[record] = value.count;
+                            putBits(slots, record + 1, value.bits);
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+            }
+
+            /// Whether every aggregate of block `p` has a running value
+            /// that fits a few references per position and folds to the
+            /// same result in any order of its inputs (the fold runs in
+            /// key order, the written form in scan order): counts, sums
+            /// and averages of integers, extremes of integers, dates and
+            /// timestamps.
+            fn rangeAggregates(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or p.key_count != 0 or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    if (agg.distinct) return false;
+                    switch (agg.kind) {
+                        .count, .count_star => {},
+                        .sum, .avg => if (!value_module.integral(agg.arg_ty)) return false,
+                        .min, .max => switch (agg.arg_ty) {
+                            .int2, .int4, .int8, .date, .timestamp, .timestamptz => {},
+                            else => return false,
+                        },
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
+            noinline fn rangeBuild(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                cache.range = .unusable;
+                if (self.work.written_only or !self.memo_allowed or p.carry or p.locking or self.poolState() == .effects) return;
+                if (!p.range.exists and !self.rangeAggregates(p)) return;
+                const at = self.mark();
+                defer self.release(at);
+                // The block without its range conjunct reads no outer row.
+                const term: *ast.Node = @constCast(&self.pool.nodes[p.range.term]);
+                const written = term.*;
+                term.* = .{ .kind = .bool_literal, .ty = .boolean, .boolean = true, .constant = true, .next = written.next };
+                defer term.* = written;
+                if (self.rangeKeyed(p, cache)) |_| {
+                    cache.range = .built;
+                    self.work.stream_stats.range_builds += 1;
+                } else |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => {},
+                }
+            }
+
+            fn rangeKeyed(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                const tuples = try self.join(p, null);
+                var ctx = self.context(null);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                const work = self.work;
+                const n: usize = tuples.count;
+                if (p.range.exists) {
+                    // The smallest and the largest key that is not NULL.
+                    var least: V.Cell = .null_value;
+                    var most: V.Cell = .null_value;
+                    var seen: u32 = 0;
+                    for (0..n) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                        const key = try E.eval(&ctx, p.range.inner);
+                        if (key == .null_value) continue;
+                        if (seen == 0 or V.compare(&key, &least) < 0) least = key;
+                        if (seen == 0 or V.compare(&key, &most) > 0) most = key;
+                        seen += 1;
+                    }
+                    if (work.cell_high - work.cell_low < 2) return error.WorkspaceCapacity;
+                    work.cell_high -= 2;
+                    work.cells[work.cell_high] = least;
+                    work.cells[work.cell_high + 1] = most;
+                    cache.range_keys = @intCast(work.cell_high);
+                    cache.range_count = seen;
+                    return;
+                }
+                const keys = try self.cells(n);
+                for (0..n) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.work.cells[keys + index] = try E.eval(&ctx, p.range.inner);
+                }
+                const order = try self.refs(n);
+                for (0..n) |index| self.work.refs[order + index] = @intCast(index);
+                const scratch = try self.refs(n);
+                const sorter: KeySorter = .{ .query = self, .base = keys, .width = 1, .count = 1 };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
+                // NULL keys sort first and are below or above nothing.
+                var nulls: usize = 0;
+                while (nulls < n and self.work.cells[keys + self.work.refs[order + nulls]] == .null_value) nulls += 1;
+                const kept = n - nulls;
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                // Two references a key, one record a position (kept + 1).
+                const needed = kept * 2 + (kept + 1) * width;
+                if (work.ref_high - work.ref_low < needed) return error.WorkspaceCapacity;
+                work.ref_high -= needed;
+                const slots = work.refs[0..];
+                const sorted: usize = work.ref_high;
+                const records: usize = sorted + kept * 2;
+                for (0..kept) |index| {
+                    putBits(slots, sorted + index * 2, rangeBits(&work.cells[keys + slots[order + nulls + index]]) orelse return error.InternalError);
+                }
+                var running: [config.columns]RangeValue = undefined;
+                for (running[0..p.agg_count]) |*value| value.* = .{};
+                const below = p.range.op < 2;
+                // Below: record j holds the first j rows. Above: record j
+                // holds the rows from j on.
+                self.rangeStore(p, records + (if (below) 0 else kept) * width, running[0..p.agg_count]);
+                for (0..kept) |step| {
+                    try self.session.checkpoint();
+                    const index = if (below) step else kept - 1 - step;
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, slots[order + nulls + index]);
+                    for (p.aggs[0..p.agg_count], running[0..p.agg_count], 0..) |*agg, *value, which| {
+                        if (!p.aggregate_required[which] or agg.kind == .count_star) continue;
+                        if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
+                        var scratch_cell: V.Cell = undefined;
+                        const input = try E.evalRef(&ctx, agg.arg, &scratch_cell);
+                        if (input.* == .null_value) continue;
+                        switch (agg.kind) {
+                            .count => {},
+                            .sum, .avg => {
+                                value.sum += input.integer;
+                                // A bigint sum fails on a prefix that
+                                // overflows; whether one does depends on
+                                // the order, so the written form decides.
+                                if (agg.kind == .sum and agg.ty == .int8 and (value.sum > 0x7fffffffffffffff or value.sum < -0x8000000000000000)) return error.NumericValueOutOfRange;
+                            },
+                            else => {
+                                const bits = rangeBits(input) orelse return error.InternalError;
+                                if (value.count == 0 or (agg.kind == .min and bits < value.bits) or (agg.kind == .max and bits > value.bits)) value.bits = bits;
+                            },
+                        }
+                        value.count += 1;
+                    }
+                    self.rangeStore(p, records + (if (below) index + 1 else index) * width, running[0..p.agg_count]);
+                }
+                cache.range_keys = @intCast(sorted);
+                cache.range_count = @intCast(kept);
+                cache.range_states = @intCast(records);
             }
 
             // ---- a keyed block in class mode (planner lane) ---------------
@@ -8101,7 +8425,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.decor.count != 0) {
                     list = try self.decorRows(plan_id, ctx);
                 } else if (p.correlated) {
-                    list = try self.keyedRows(plan_id, p, ctx);
+                    list = if (p.range.term != none) (try self.rangeRows(plan_id, p, ctx)) orelse try self.keyedRows(plan_id, p, ctx) else try self.keyedRows(plan_id, p, ctx);
                 } else {
                     const cache = &self.work.cache[plan_id];
                     if (!cache.valid) {
