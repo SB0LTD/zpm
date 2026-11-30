@@ -117,6 +117,12 @@ fn cacheReader(raw: ?*anyopaque) void {
     }
 }
 
+/// The store hands the protocol a description of `err` that holds `needle`.
+fn described(connection: *Store.Connection, err: anyerror, needle: []const u8) bool {
+    const report = connection.errorReport(err) orelse return false;
+    return std.mem.indexOf(u8, report.text(.message), needle) != null;
+}
+
 fn resultCacheContracts() !void {
     const context = &contexts[0];
     const result = &results[0];
@@ -139,6 +145,33 @@ fn resultCacheContracts() !void {
     try connection.execute(grouped, result);
     try check(context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
     try check(result.column_types[2] == .integer and result.column_typmods[2] == -1 and std.mem.eql(u8, result.column_names[0].slice(), "category"));
+    // A detached statement refused for a capacity is described in its read
+    // context (a read cannot write the database's report), and the store
+    // hands the protocol that description: the limit and the option that
+    // raises it, as on the database path (tests/test_sql_limits.sig
+    // compares the two texts).
+    {
+        var refusing: Store.Connection = .{ .store = &store, .id = 73, .read_context = context };
+        defer refusing.read_context = null;
+        const blocks = "SELECT 0" ++ " + (SELECT 1)" ** 33;
+        try rejected(error.StatementTooComplex, context.prepare(db, blocks, .{ .csn = db.csn }));
+        try rejected(error.StatementTooComplex, refusing.execute(blocks, result));
+        try check(described(&refusing, error.StatementTooComplex, "more than 32 query blocks (twice the subqueries limit)"));
+        const rows = "SELECT id FROM points";
+        try context.prepare(db, rows, .{ .csn = db.csn });
+        try rejected(error.WorkspaceCapacity, refusing.execute(rows, result));
+        try check(described(&refusing, error.WorkspaceCapacity, "more than 32 rows at once (the result_rows limit, the --result-rows server option)"));
+        const join = "SELECT count(*) FROM (SELECT a.id + b.id + c.id AS s FROM points a, points b, points c OFFSET 0) q";
+        try context.prepare(db, join, .{ .csn = db.csn });
+        try rejected(error.WorkspaceCapacity, refusing.execute(join, result));
+        try check(described(&refusing, error.WorkspaceCapacity, "to hold the rows of a join (the work_rows limit, the --work-rows server option)"));
+        // The database's report is untouched, and a statement that runs
+        // leaves no description behind.
+        try check(db.errorReport(error.WorkspaceCapacity) == null and db.errorReport(error.StatementTooComplex) == null);
+        try context.prepare(db, grouped, .{ .csn = db.csn });
+        try refusing.execute(grouped, result);
+        try check(refusing.errorReport(error.WorkspaceCapacity) == null and result.row_count == 8);
+    }
     try cachedRead(&contexts[1], &results[1], grouped);
     try check(contexts[1].last_result_reused and results[1].rows[0].cells[2].integer == first_sum);
     results[1].rows[0].cells[2] = .{ .integer = -1 };

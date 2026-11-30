@@ -265,7 +265,17 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     builtin_immutable, builtin_stable, builtin_volatile,
     // JSON set-returning functions and string_to_table (B11 wave 7,
     // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
-    json_set_call };
+    json_set_call,
+    // A long chain of binary operators of one precedence (planner lane,
+    // Ast.chain_run): `a + b - c ...` past chain_run operands is cut into
+    // runs of chain_step terms. Each run is an ordinary left-deep tree of
+    // binary nodes; the
+    // second and later ones start from a chain_carry leaf, the value of
+    // the run before. `chain` holds the runs as its arguments (`b`, then
+    // `next`) and is the value of the last: evaluated in a loop, with the
+    // operands in written order and every operator applied as written, so
+    // an expression's depth counts nesting and not the length of a chain.
+    chain, chain_carry };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -350,6 +360,8 @@ pub fn jsonFunction(func: Func) bool {
 pub fn canRepeatFunction(func: Func) bool {
     return switch (func) {
         .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // A chain repeats when its operands do (they are its arguments).
+        .chain, .chain_carry => true,
         // STABLE wave-7 built-ins repeat within a statement.
         .builtin_stable => true,
         else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
@@ -372,6 +384,9 @@ pub fn immutableFunction(func: Func) bool {
 pub fn immutableBuiltin(func: Func) bool {
     return switch (func) {
         .quote_ident, .quote_literal => true,
+        // A chain is as immutable as its operators and operands, which
+        // are its arguments and are judged one by one.
+        .chain, .chain_carry => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -790,6 +805,16 @@ pub fn Ast(comptime config: types.Config) type {
         /// What a syntax error was found at (scan.l / gram.y messages).
         pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
 
+        /// Operands a chain of AND, of OR, or of binary operators of one
+        /// precedence may have and still parse as the left-deep tree it
+        /// always was (parser.sig Balance and Runs). A longer chain is
+        /// regrouped (AND, OR) or cut into runs of chain_step terms (the
+        /// others), and then nests a few levels deep however long it is:
+        /// every walker's recursion stays within expr_depth, and depth
+        /// counts nesting, not the length of a chain.
+        pub const chain_run: usize = @max(3, @min(32, config.expr_depth / 2));
+        pub const chain_step: usize = @min(8, chain_run);
+
         pub const Pool = struct {
             windows:[config.columns*config.subqueries]Window=undefined,
             window_len:usize=0,
@@ -814,9 +839,16 @@ pub fn Ast(comptime config: types.Config) type {
             cte_len: usize = 0,
             cte_at: [2 * config.subqueries]u16 = undefined,
             query_seen: usize = 0,
-            /// Which block counter refused the statement with 54001, for
-            /// the message that names the limit (planner lane).
-            block_limit: enum(u8) { none, queries, ctes } = .none,
+            /// Which capacity refused the statement, for the message that
+            /// names it (types.Limit; set by the parser and the binder).
+            limit: types.Limit = .none,
+            /// The error that limit was refused with: a later refusal of
+            /// another kind is not worded from it.
+            limit_error: Error = error.InternalError,
+            /// For Limit.fixed: what the list holds (a literal) and how
+            /// many.
+            limit_what: []const u8 = "",
+            limit_max: usize = 0,
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
@@ -849,7 +881,7 @@ pub fn Ast(comptime config: types.Config) type {
                 self.query_len = 0;
                 self.cte_len = 0;
                 self.query_seen = 0;
-                self.block_limit = .none;
+                self.limit = .none;
                 self.complex = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
@@ -859,7 +891,7 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Records a collation name; its slot (54001 past the capacity).
             pub fn addCollationName(self: *Pool, name: CollationName) Error!u32 {
-                if (self.collation_name_len == collation_name_capacity) return error.StatementTooComplex;
+                if (self.collation_name_len == collation_name_capacity) return self.overList("collation names", collation_name_capacity);
                 self.collation_names[self.collation_name_len] = name;
                 self.collation_name_len += 1;
                 return @intCast(self.collation_name_len - 1);
@@ -867,7 +899,7 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Records a catalog qualifier (54001 past the capacity).
             pub fn addCatalog(self: *Pool, ident: Ident) Error!void {
-                if (self.catalog_ref_len == catalog_ref_capacity) return error.StatementTooComplex;
+                if (self.catalog_ref_len == catalog_ref_capacity) return self.overList("names qualified by a database", catalog_ref_capacity);
                 self.catalog_refs[self.catalog_ref_len] = ident;
                 self.catalog_ref_len += 1;
             }
@@ -885,7 +917,8 @@ pub fn Ast(comptime config: types.Config) type {
             pub fn newCte(self: *Pool, cte: *const Cte) Error!u16 {
                 self.syncCtes();
                 if (self.cte_len == self.ctes.len) {
-                    self.block_limit = .ctes;
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
                     return error.StatementTooComplex;
                 }
                 self.ctes[self.cte_len] = cte.*;
@@ -902,7 +935,8 @@ pub fn Ast(comptime config: types.Config) type {
                 for (slots[1..], slots[0 .. slots.len - 1]) |slot, previous| adjacent = adjacent and slot == previous + 1;
                 if (adjacent) return self.ctes[slots[0]..][0..slots.len];
                 if (self.ctes.len - self.cte_len < slots.len) {
-                    self.block_limit = .ctes;
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
                     return error.StatementTooComplex;
                 }
                 const at = self.cte_len;
@@ -917,7 +951,8 @@ pub fn Ast(comptime config: types.Config) type {
             pub fn cteJoin(self: *Pool, first: []const Cte, second: []const Cte) Error![]Cte {
                 const total = first.len + second.len;
                 if (self.ctes.len - self.cte_len < total) {
-                    self.block_limit = .ctes;
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
                     return error.StatementTooComplex;
                 }
                 const at = self.cte_len;
@@ -934,7 +969,8 @@ pub fn Ast(comptime config: types.Config) type {
 
             pub fn newQuery(self: *Pool) Error!u16 {
                 if (self.query_len == self.queries.len) {
-                    self.block_limit = .queries;
+                    self.limit = .query_blocks;
+                    self.limit_error = error.StatementTooComplex;
                     return error.StatementTooComplex;
                 }
                 // `.{}` copied the block's whole default image (tens of KiB
@@ -949,16 +985,30 @@ pub fn Ast(comptime config: types.Config) type {
                 return @intCast(self.query_len - 1);
             }
 
+            /// 54001, with the limit that was met recorded for its message.
+            fn over(self: *Pool, limit: types.Limit) Error {
+                self.limit = limit;
+                self.limit_error = error.StatementTooComplex;
+                return error.StatementTooComplex;
+            }
+
+            /// 54001 from a list with no option of its own.
+            fn overList(self: *Pool, comptime what: []const u8, max: usize) Error {
+                self.limit_what = what;
+                self.limit_max = max;
+                return self.over(.fixed);
+            }
+
             /// Adds a node whose depth is one more than its deepest child.
             pub fn add(self: *Pool, node: Node) Error!u16 {
-                if (self.len == config.expr_nodes or self.len >= none) return error.StatementTooComplex;
+                if (self.len == config.expr_nodes or self.len >= none) return self.over(.expr_nodes);
                 var copy = node;
                 var depth: u16 = 0;
                 for ([_]u16{ node.a, node.b, node.c }) |child| {
                     if (child != none) depth = @max(depth, self.nodes[child].depth);
                 }
                 copy.depth = depth + 1;
-                if (copy.depth > config.expr_depth) return error.StatementTooComplex;
+                if (copy.depth > config.expr_depth) return self.over(.expr_depth);
                 self.nodes[self.len] = copy;
                 self.len += 1;
                 return @intCast(self.len - 1);
@@ -967,7 +1017,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// Links list members; the list's depth covers every member.
             pub fn raise(self: *Pool, owner: u16, member: u16) Error!void {
                 const depth = self.nodes[member].depth + 1;
-                if (depth > config.expr_depth) return error.StatementTooComplex;
+                if (depth > config.expr_depth) return self.over(.expr_depth);
                 if (depth > self.nodes[owner].depth) self.nodes[owner].depth = depth;
             }
         };

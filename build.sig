@@ -257,6 +257,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // scan keeps its order when the scan lane splits it across lanes.
     _ = try addContract(ctx, test_parallel, "contract-sql-integration-order", "tests/test_sql_integration_order.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-read-messages", "tests/test_sql_read_messages.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
     _ = try addContract(ctx, test_parallel, "contract-detached-temporal-zone", "tests/test_sql_detached_temporal_zone.sig", &.{
         importEntry("sql", "src/core/sql.sig"),
     });
@@ -407,6 +410,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // Planner lane: equivalent spellings of one query return the same rows
     // for the same work on the same access path, at two table sizes.
     _ = try addContract(ctx, test_sql, "contract-sql-equivalent-forms", "tests/test_sql_equivalent_forms.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-limits", "tests/test_sql_limits.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-chains", "tests/test_sql_chains.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // Planner lane: the in-process cost probe (work units and time per
     // query shape at two table sizes); not part of `test`.
     _ = try ctx.addCompileStep(.{
