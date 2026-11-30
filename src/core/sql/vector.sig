@@ -1919,7 +1919,17 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                                 var e: u64 = 0;
                                 var l: u64 = 0;
                                 var g: u64 = 0;
-                                if (!ordered) {
+                                if (vector_words and n == 64) {
+                                    const p: @Vector(64, u64) = lanes[0..64].*;
+                                    const v: @Vector(64, u64) = @splat(value);
+                                    if (!ordered) {
+                                        const m: @Vector(64, u64) = @splat(mask);
+                                        e = maskWord((p & m) == v);
+                                    } else {
+                                        if (want_below) l = maskWord(p < v);
+                                        if (want_above) g = maskWord(p > v);
+                                    }
+                                } else if (!ordered) {
                                     for (lanes, 0..) |prefix, j| e |= @as(u64, @intFromBool(prefix & mask == value)) << @intCast(j);
                                 } else if (want_below and want_above) {
                                     for (lanes, 0..) |prefix, j| {
@@ -1994,7 +2004,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                                     while (word * 64 < count) : (word += 1) {
                                         const n: usize = @min(@as(usize, 64), count - word * 64);
                                         var t: u64 = 0;
-                                        for (lanes[word * 64 ..][0..n], 0..) |x, j| {
+                                        if (vector_words and n == 64) {
+                                            const x: @Vector(64, i64) = lanes[word * 64 ..][0..64].*;
+                                            const d: @Vector(64, u64) = @bitCast(x -% @as(@Vector(64, i64), @splat(low)));
+                                            const six: @Vector(64, u6) = @splat(6);
+                                            const clamped = @min(d >> six, @as(@Vector(64, u64), @splat(last)));
+                                            var picked: [64]u8 = undefined;
+                                            const at: [64]u64 = clamped;
+                                            const shifts: [64]u64 = d & @as(@Vector(64, u64), @splat(63));
+                                            for (&picked, at, shifts) |*p, i, sh| p.* = @intCast((bits[@intCast(i)] >> @intCast(sh)) & 1);
+                                            const one: @Vector(64, u8) = picked;
+                                            t = maskWord(one != @as(@Vector(64, u8), @splat(0))) & maskWord(d < @as(@Vector(64, u64), @splat(span)));
+                                        } else for (lanes[word * 64 ..][0..n], 0..) |x, j| {
                                             const d: u64 = @bitCast(x -% low);
                                             const bit = (bits[@intCast(@min(d >> 6, last))] >> @intCast(d & 63)) & @intFromBool(d < span);
                                             t |= bit << @intCast(j);
@@ -2374,7 +2395,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         if (op.value == 1) {
                             const present = groups.dim_present;
                             var found: Mask = @splat(0);
-                            for (r.dim_index[0..count], 0..) |index, i| found[i / 64] |= @as(u64, present[index]) << @intCast(i % 64);
+                            var word: usize = 0;
+                            while (word * 64 < count) : (word += 1) {
+                                const n: usize = @min(@as(usize, 64), count - word * 64);
+                                if (vector_words and n == 64) {
+                                    found[word] = maskWord(gatherBytes(present, r.dim_index[word * 64 ..][0..64]) != @as(@Vector(64, u8), @splat(0)));
+                                } else for (r.dim_index[word * 64 ..][0..n], 0..) |index, j| found[word] |= @as(u64, present[index]) << @intCast(j);
+                            }
                             for (0..words) |w| r.truths[base_reg][w] &= found[w];
                         }
                     },
@@ -2384,7 +2411,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         var trues: Mask = @splat(0);
                         var unknowns: Mask = @splat(0);
                         var raising: Mask = @splat(0);
-                        if (groups.dim_plain[index]) {
+                        if (vector_words and count == block_rows) {
+                            for (0..words) |w| {
+                                const v = gatherBytes(states, r.dim_index[w * 64 ..][0..64]);
+                                trues[w] = maskWord(v == @as(@Vector(64, u8), @splat(1)));
+                                if (!groups.dim_plain[index]) {
+                                    unknowns[w] = maskWord(v == @as(@Vector(64, u8), @splat(2)));
+                                    raising[w] = maskWord(v == @as(@Vector(64, u8), @splat(3)));
+                                }
+                            }
+                        } else if (groups.dim_plain[index]) {
                             for (r.dim_index[0..count], 0..) |entry, i| trues[i / 64] |= @as(u64, states[entry]) << @intCast(i % 64);
                         } else for (r.dim_index[0..count], 0..) |entry, i| {
                             const state = states[entry];
@@ -3385,6 +3421,22 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 }
                 out[i / 64] = bits;
             }
+        }
+
+        /// Whether whole 64-lane words take vector compares (the LLVM backend).
+        const vector_words = builtin.zig_backend == .stage2_llvm;
+
+        /// 64 lanes' booleans as a mask word (lane j at bit j).
+        inline fn maskWord(hit: @Vector(64, bool)) u64 {
+            const bits: u64 = @bitCast(hit);
+            return if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(bits) else bits;
+        }
+
+        /// The bytes at `table[index[i]]` for 64 lanes (a gather), as a vector.
+        inline fn gatherBytes(table: []const u8, index: *const [64]u32) @Vector(64, u8) {
+            var bytes: [64]u8 = undefined;
+            for (&bytes, index) |*b, i| b.* = table[i];
+            return bytes;
         }
 
         fn compareImmediate(op: ast.Op, a: *const [block_rows]i64, k: i64, count: usize, out: *Mask) void {
