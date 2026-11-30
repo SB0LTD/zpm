@@ -812,6 +812,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// closeIdlePortals drops them all and resets it). Starts at the
         /// maximum, so the first close also scans slots kept from before.
         portal_high: usize = std.math.maxInt(usize),
+        /// A fused PK read inside a transaction block leaves the unnamed
+        /// portal deferred: its Bind body and row count, bound (and marked
+        /// complete) only when a later message could observe the portal.
+        /// Zero length: no deferred portal.
+        deferred_portal: [deferred_portal_capacity]u8 = undefined,
+        deferred_portal_len: u16 = 0,
+        deferred_portal_rows: u8 = 0,
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
@@ -1112,6 +1119,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return control;
         }
 
+        /// Largest Bind body a fused read in a block defers (pgjdbc's is
+        /// about 30 bytes); a longer one is bound at once.
+        const deferred_portal_capacity = 256;
+
         pub const DetachedKeyExchange = struct {
             key: DetachedPrimaryKey,
             formats: []const u8,
@@ -1187,14 +1198,24 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (!found) return null;
             // Inside a (lazy) transaction block the unnamed portal outlives
             // Sync, run to completion, until the next Bind or the block's
-            // end, as in PostgreSQL: bind it as the ordinary path does.
+            // end, as in PostgreSQL. This Bind replaces the old one; the new
+            // portal is bound only if a later message could observe it
+            // (settleDeferredPortal), a long Bind body at once.
             const in_block = if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() != 'I' else false;
+            const deferring = in_block and exchange.bind.len <= deferred_portal_capacity;
             if (in_block) {
-                var bind_reader: Reader = .{ .bytes = exchange.bind };
-                self.bind(db, &bind_reader, &w) catch |err| switch (err) {
-                    error.BufferTooSmall => return error.BufferTooSmall,
-                    else => return null,
-                };
+                self.deferred_portal_len = 0;
+                const unnamed = &self.portalSlots()[0];
+                if (deferring) {
+                    if (unnamed.live) self.dropPortal(unnamed);
+                    try w.empty('2');
+                } else {
+                    var bind_reader: Reader = .{ .bytes = exchange.bind };
+                    self.bind(db, &bind_reader, &w) catch |err| switch (err) {
+                        error.BufferTooSmall => return error.BufferTooSmall,
+                        else => return null,
+                    };
+                }
             } else try w.empty('2');
             const bind_end = w.at;
             const columns = if (comptime KeyView == void) self.result.column_count else
@@ -1205,15 +1226,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (execution_error == null) {
                 self.commit_rolled_back = false;
                 if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
-                    if (in_block) {
-                        const unnamed = &self.portalSlots()[0];
-                        unnamed.complete = true;
-                        unnamed.row = 0;
-                        unnamed.result_rows = row_count;
-                        unnamed.affected = 0;
-                        unnamed.rolled_back = false;
-                        unnamed.command = "select";
-                    }
+                    if (deferring) {
+                        @memcpy(self.deferred_portal[0..exchange.bind.len], exchange.bind);
+                        self.deferred_portal_len = @intCast(exchange.bind.len);
+                        self.deferred_portal_rows = @intCast(row_count);
+                    } else if (in_block) self.completeUnnamedPortal(row_count);
                 } else |err| {
                     w.at = bind_end;
                     execution_error = err;
@@ -1227,6 +1244,55 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.closeIdlePortals(db);
             try self.readyAfterDetachedRead(db, &w);
             return .{ .consumed = exchange.consumed, .written = w.at };
+        }
+
+        /// The unnamed portal after a fused PK read: run to completion.
+        fn completeUnnamedPortal(self: *Self, row_count: usize) void {
+            const unnamed = &self.portalSlots()[0];
+            unnamed.complete = true;
+            unnamed.row = 0;
+            unnamed.result_rows = row_count;
+            unnamed.affected = 0;
+            unnamed.rolled_back = false;
+            unnamed.command = "select";
+        }
+
+        /// Before a message that could observe the deferred unnamed portal,
+        /// bind it as the fused read's Bind would have. Sync and Flush leave
+        /// it alone; a simple Query, a Bind or a Close of the unnamed portal
+        /// replace or close it, so it is dropped unbound. Every other message
+        /// (Parse, Describe, Execute, Close of a statement, ...) binds it
+        /// first, while the statement and savepoint level are unchanged.
+        fn settleDeferredPortal(self: *Self, db: *DB, tag: u8, body: []const u8) !void {
+            switch (tag) {
+                'S', 'H' => return,
+                'Q' => {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                'B' => if (body.len != 0 and body[0] == 0) {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                'C' => if (body.len >= 2 and body[0] == 'P' and body[1] == 0) {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                else => {},
+            }
+            try self.bindDeferredPortal(db);
+        }
+
+        fn bindDeferredPortal(self: *Self, db: *DB) !void {
+            const len = self.deferred_portal_len;
+            if (len == 0) return;
+            self.deferred_portal_len = 0;
+            var r: Reader = .{ .bytes = self.deferred_portal[0..len] };
+            // Its BindComplete went out with the fused read.
+            var discarded: [8]u8 = undefined;
+            var sink: Writer = .{ .bytes = &discarded };
+            try self.bind(db, &r, &sink);
+            self.completeUnnamedPortal(self.deferred_portal_rows);
         }
 
         fn writeKeyResult(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: ?KeyView) !usize {
@@ -1966,6 +2032,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (statements.len != 0) self.dropStatement(&statements[0]);
             const portals = self.portalSlots();
             if (portals.len != 0) self.dropPortal(&portals[0]);
+            self.deferred_portal_len = 0;
         }
 
         fn abortSimpleBatch(self: *Self, db: *DB) error{BufferTooSmall}!void {
@@ -2146,6 +2213,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn dispatch(self: *Self, db: *DB, tag: u8, body: []const u8, w: *Writer) !bool {
+            if (self.deferred_portal_len != 0) try self.settleDeferredPortal(db, tag, body);
             var r: Reader = .{ .bytes = body };
             switch (tag) {
                 'Q' => {
@@ -2371,6 +2439,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 // exchange (no Bind since the last close) touches none.
                 for (slots[0..@min(self.portal_high, slots.len)]) |*p| self.dropPortal(p);
                 self.portal_high = 0;
+                self.deferred_portal_len = 0;
                 self.active_portal = null;
             }
         }

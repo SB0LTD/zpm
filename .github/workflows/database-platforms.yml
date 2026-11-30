@@ -172,6 +172,24 @@ jobs:
             throw 'Linux native grant concurrency must execute, not skip'
           }
 
+      - name: Execute native worker contracts with libc linked (pthreads)
+        if: runner.os != 'Windows'
+        run: |
+          & $env:SIG build test-workers test-resource-budget -Doptimize=ReleaseSafe -Dlink-libc=true -j2 --Sig-lib-dir $env:SIG_LIB_DIR *> libc-workers.log
+          $result = $LASTEXITCODE
+          Get-Content libc-workers.log
+          if ($result -ne 0) { exit $result }
+          if (Select-String -LiteralPath libc-workers.log -SimpleMatch 'SKIP native' -Quiet) {
+            throw 'libc-linked worker contracts must execute, not skip'
+          }
+          if (-not (Select-String -LiteralPath libc-workers.log -SimpleMatch 'native concurrent grants=80000' -Quiet)) {
+            throw 'libc-linked grant concurrency must execute, not skip'
+          }
+          $backend = if ($env:RUNNER_OS -eq 'macOS') { 'pthread+condvar-buckets' } else { 'pthread+futex' }
+          if (-not (Select-String -LiteralPath libc-workers.log -SimpleMatch "($backend, libc=true)" -Quiet)) {
+            throw "libc-linked workers must use the $backend backend"
+          }
+
       - name: Qualify 100M physical column values
         if: github.event_name == 'workflow_dispatch' && inputs.large_columns
         run: |
