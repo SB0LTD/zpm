@@ -187,7 +187,30 @@ scan of a table loaded in key order, the usual case) meet each class
 once: the work is classes x the block's cost, in the memory of one class.
 Outer rows in another order cost one run per change of class; they are
 still answered, and the statement's work limit bounds them as it bounds
-everything else. Up to four blocks of a statement share a quarter of the
+everything else.
+
+**Where the outer order cannot be seen** (`wantOrder`, `classOrdered`)
+the enclosing block makes the good case the only case. When the block
+that evaluates the subquery reads one base table and feeds an aggregation
+that cannot tell the order of its rows (counts, integer and numeric sums
+and averages, extremes and keys of types whose equal values are the same
+value), it starts over when the subquery enters class mode and reads its
+rows one class of the subquery's keys at a time: the first rows in table
+order until the subquery has built a class (which settles how many
+classes it needs), then one pass over the remaining rows per class, each
+row judged by WHERE and added to its group only in the pass of its class.
+The subquery builds every class once whatever the table's order: classes
+x (outer rows + the subquery's cost). The subquery may sit in WHERE or
+under an aggregate.
+
+What blocks the same for other enclosing blocks: a block that returns
+its rows (no aggregation) has an order that can be seen (the table's
+order, or the ties of an ORDER BY), so reading it by class would need
+every row's result held and put back in order, which is the memory class
+mode exists to avoid; an aggregate that depends on input order (a float
+sum, array_agg) has the same problem; and a block over a join would have
+to re-run the join per class. Those keep the per-row order and its cost
+of one run per change of class. Up to four blocks of a statement share a quarter of the
 workspace that was free when the first entered class mode; the rest stays
 scratch for their runs.
 
@@ -208,7 +231,10 @@ order are answered in passes whose work is at most passes x 1200 rows x
 6 and under a third of outer x inner (720,000); two blocks of one
 statement each hold their class; a block with a second, non-equality
 condition on the outer row is served through its table memo in class
-mode.
+mode; and over a table whose 600 keys are scattered (key = 77 x id mod
+600), three aggregating statements are answered in at most 96 passes for
+under half of outer x inner, where reading the table in its own order
+took 603 passes and four times the product's work.
 
 ### An equi-join whose inner rows do not fit (`partitionedStage`)
 
