@@ -295,12 +295,22 @@ the innermost stage's answer stands). A message a deeper layer already
 wrote stands. Parse analysis (Describe) words its refusals the same way.
 
 A detached read (`Database.ReadContext`, the read path of a server's
-workers) cannot write the database's report. Its context keeps the
-description instead (`ReadContext.errorReport`: 320 bytes of fixed storage,
-forgotten when the context's next statement starts), worded by the same
-`describeLimit` from the limit recorded in the context's own workspace,
-and `db_store`'s `Connection.errorReport` hands the protocol that one for
-a detached statement. The text is the database path's, byte for byte.
+workers) cannot write the database's report. Its context has a report of
+its own with the same storage (`Config.message_bytes` for the fields and
+the value formatter's scratch, so a message longer than that is cut at the
+same byte on both paths). The binder and the evaluator describe their
+errors there (message, DETAIL, HINT, position, the names an error
+carries); the parser's syntax message, the condition's own text and a
+capacity refusal are worded there by the functions the database uses
+(`describeSyntax`, `describeCondition`, `describeLimit`); and `db_store`'s
+`Connection.errorReport` hands the protocol that report for a detached
+statement. It is forgotten when the context's next statement starts. So a
+statement that fails on a read worker says what it says on the database
+path, byte for byte, and an error the engine leaves to the protocol's
+fixed text is left to it on both. The one difference is a statement a
+read does not run at all: a cast to a domain is checked through the
+serialized engine, so the read answers UnsupportedStatement and the
+statement, and its violation message, belong to the database path.
 
 Limits are named as the `Config` fields are. An embedding sets them when it
 builds (RAMSQL: `-Dexpr-nodes=...`, the field's name with dashes), except
@@ -349,7 +359,15 @@ the error, that no SQLSTATE is overridden, and that the message names the
 right option; then it runs 25 of the refusals on a read context and
 compares each text with the database path's. `contract-parallel-read`
 reads three of them (a block limit, the result's rows, the workspace)
-through a store connection.
+through a store connection. `tests/test_sql_read_messages.sig`
+(`contract-sql-read-messages`) fails 46 times three ways (the
+database, a read context, a store connection running the statement
+detached) and compares the error, every field of the description, the
+position and the SQLSTATE override: unknown and ambiguous names, unknown
+functions and operators with their hints, literals quoted in input
+errors, syntax errors, the data errors the evaluator describes and the
+ones it leaves to the protocol, a capacity refusal and a message cut at
+`message_bytes`.
 
 ## Session state size
 

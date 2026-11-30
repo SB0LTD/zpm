@@ -1681,16 +1681,26 @@ pub fn Database(comptime config: Config) type {
             /// Largest computed value a detached read may build out of line
             /// (bindValueMemory); 0 keeps every value within a text cell.
             max_value_bytes: usize = 0,
-            /// The description of a capacity refusal of this context's
-            /// statement (Database.describeLimit, the text the database
-            /// path gives): a detached read cannot write the database's
-            /// report, so `errorReport` hands the protocol this one. Fixed
-            /// storage, a longer message is cut; forgotten when the next
-            /// statement starts.
+            /// The description of this context's failed statement, as
+            /// the database path gives it: a detached read cannot write the
+            /// database's report, so the binder and the evaluator describe
+            /// their errors here (message, detail, hint, position, the
+            /// names an error carries), capacity refusals are worded here
+            /// (Database.describeLimit), and `errorReport` hands the
+            /// protocol this one. The storage is the database report's
+            /// (Config.message_bytes and the value formatter's scratch), so
+            /// a long message is cut at the same byte on both paths.
+            /// Forgotten when the context's next statement starts.
             messages: messages.Report = .{},
-            message_storage: [limit_message_bytes]u8 = undefined,
+            message_storage: [config.message_bytes]u8 = undefined,
+            message_scratch: [Io.format_bytes]u8 = undefined,
 
-            pub const limit_message_bytes = 320;
+            fn messageStorage(self: *Context) void {
+                self.messages.bytes = &self.message_storage;
+                self.messages.scratch = &self.message_scratch;
+                self.messages.positions = true;
+                self.session.report = &self.messages;
+            }
 
             /// The description of `err` when this context's statement
             /// recorded one.
@@ -1698,10 +1708,14 @@ pub fn Database(comptime config: Config) type {
                 return if (self.messages.describes(err)) &self.messages else null;
             }
 
-            /// The statement's error, after wording it when it is a
-            /// capacity refusal (Database.limitFailure for a read context).
-            fn limited(self: *Context, err: Error, result_rows: usize) Error {
-                self.messages.bytes = &self.message_storage;
+            /// The statement's error, after what Database.statement does
+            /// for one that failed: the parser's syntax message, the
+            /// condition's own text and schema name, and the wording of a
+            /// capacity refusal.
+            fn failed(self: *Context, err: Error, result_rows: usize) Error {
+                self.messageStorage();
+                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
+                if (self.database) |db| Self.describeCondition(&self.messages, db, err);
                 Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
                 return err;
             }
@@ -1837,6 +1851,7 @@ pub fn Database(comptime config: Config) type {
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
                 self.messages.active = false;
+                self.messageStorage();
                 self.workspace.query.limit = .none;
                 self.workspace.query.holding = .none;
                 try self.validate(db,source,null);
@@ -1855,7 +1870,7 @@ pub fn Database(comptime config: Config) type {
                 defer if (spills) {
                     self.session.value_bytes = null;
                 };
-                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return self.limited(err, 0);};
+                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return self.failed(err, 0);};
                 if (spills) work.floor_values = work.values.used;
             }
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
@@ -1871,7 +1886,7 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                const context:B.Context=.{.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
+                const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
                 var bound: B.Bound = undefined;
@@ -2111,17 +2126,19 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null) catch |err| self.limited(err, result.rows.len);
+                return self.runWithCache(result, null) catch |err| self.failed(err, result.rows.len);
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache) catch |err| self.limited(err, result.rows.len);
+                return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
             }
 
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
+                // The caller may have refilled the session since prepare.
+                self.messageStorage();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
@@ -28584,10 +28601,15 @@ pub fn Database(comptime config: Config) type {
         /// scan.l / gram.y's message for the syntax error the parser
         /// recorded in the statement's node pool.
         fn syntaxFailure(self: *Self, source: []const u8) void {
-            const pool = &self.workspace.nodes;
+            self.messageStorage();
+            describeSyntax(&self.messages, &self.workspace.nodes, source);
+        }
+
+        /// syntaxFailure for any report with storage (a read context's).
+        pub fn describeSyntax(out: *messages.Report, pool: *const A.Pool, source: []const u8) void {
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
             const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
-            const builder = self.raiseWith(error.Syntax).position(pool.syntax_start);
+            const builder = out.begin(error.Syntax).position(pool.syntax_start);
             _ = switch (pool.syntax_kind) {
                 .end_of_input => builder.message("syntax error at end of input", .{}),
                 .unterminated_string => builder.message("unterminated quoted string at or near \"{s}\"", .{near}),
@@ -28632,19 +28654,27 @@ pub fn Database(comptime config: Config) type {
         /// The routine context (CONTEXT, W) an error had where it was
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
-            // check_stack_depth's message and HINT (B12 wave 7, RB-01).
-            if (err == error.StackDepthExceeded and !(self.messages.active and self.messages.err == err)) {
-                const depth = stack_guard.depthKib();
-                const builder = self.raiseWith(err).message("stack depth limit exceeded", .{});
-                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
-            }
-            if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
-                self.messages.put(.schema, self.namespaceName(self.messages.namespace));
+            self.messageStorage();
+            describeCondition(&self.messages, self, err);
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
             const length = @min(self.context_bytes_len, self.context_bytes.len);
             if (length == 0) return;
             const builder = if (self.messages.active and self.messages.err == err) self.messages.amend(err) else self.raiseWith(err);
             _ = builder.field(.context, self.context_bytes[0..length]);
+        }
+
+        /// What a failed statement's description takes from the condition
+        /// itself, for any report with storage (a read context's):
+        /// check_stack_depth's message and HINT (B12 wave 7, RB-01), and
+        /// the name of the schema an error recorded by OID.
+        pub fn describeCondition(out: *messages.Report, db: *const Self, err: Error) void {
+            if (err == error.StackDepthExceeded and !(out.active and out.err == err)) {
+                const depth = stack_guard.depthKib();
+                const builder = out.begin(err).message("stack depth limit exceeded", .{});
+                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
+            }
+            if (out.active and out.err == err and out.namespace != 0 and out.text(.schema).len == 0)
+                out.put(.schema, db.namespaceName(out.namespace));
         }
 
         /// Forget the recorded description (a new statement or protocol
