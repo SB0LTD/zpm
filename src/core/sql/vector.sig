@@ -68,6 +68,22 @@ pub fn magicFor(d: i64) Magic {
     return .{ .multiplier = multiplier, .shift = @intCast(p - 64) };
 }
 
+/// Unsigned division of x in [0, 2^31) by 1 < d < 2^31: q = (x * m) >> s with
+/// m = ceil(2^(31 + l) / d), l = ceil(log2 d), m < 2^32 (Granlund-Montgomery,
+/// N = 31): exact for every such x, and the product fits u64.
+pub fn magic31For(d: i64) Magic {
+    const ud: u64 = @intCast(d);
+    const l: u6 = @intCast(64 - @clz(ud - 1));
+    const s: u6 = 31 + l;
+    const m: u64 = ((@as(u64, 1) << s) + ud - 1) / ud;
+    return .{ .multiplier = @intCast(m), .shift = s };
+}
+
+pub inline fn divide31(x: i64, magic: Magic) i64 {
+    const ux: u64 = @as(u32, @truncate(@as(u64, @bitCast(x))));
+    return @intCast((ux *% @as(u64, @intCast(magic.multiplier))) >> magic.shift);
+}
+
 /// Whether `magicFor` covers d.
 pub fn magicDivisor(d: i64) bool {
     return d != std.math.minInt(i64) and @abs(d) >= 2 and @abs(d) < (1 << 62);
@@ -140,6 +156,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             magic: bool = false,
             magic_multiplier: i64 = 0,
             magic_shift: u8 = 0,
+            /// The dividend's interval is within [0, 2^31) and 1 < d < 2^31:
+            /// `magic31For` (a 32x32->64 multiply) instead of `magicFor`.
+            magic31: bool = false,
             /// The left operand is column `column` at its stored width (not
             /// a register): `.arith` add/sub/mul with an immediate, no check.
             a_column: bool = false,
@@ -536,7 +555,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 var op: Op = .{ .code = .arith, .a = a, .act = act, .kind = kind, .check = check, .op = n.op };
                 if (right.literal) |k| {
                     op.value = k;
-                    if ((n.op == .div or n.op == .mod) and magicDivisor(k)) {
+                    if ((n.op == .div or n.op == .mod) and l.lo >= 0 and l.hi < (1 << 31) and k > 1 and k < (1 << 31)) {
+                        const magic = magic31For(k);
+                        op.magic = true;
+                        op.magic31 = true;
+                        op.magic_multiplier = magic.multiplier;
+                        op.magic_shift = magic.shift;
+                    } else if ((n.op == .div or n.op == .mod) and magicDivisor(k)) {
                         const magic = magicFor(k);
                         op.magic = true;
                         op.magic_multiplier = magic.multiplier;
@@ -1658,6 +1683,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         // slots) may hold the minimum, so -1 never divides.
                         .div => if (k == -1) {
                             for (a[0..count], out[0..count]) |x, *z| z.* = 0 -% x;
+                        } else if (op.magic31) {
+                            // Lanes outside the interval (unselected) get garbage, never read.
+                            const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
+                            for (a[0..count], out[0..count]) |x, *z| z.* = divide31(x, magic);
                         } else if (op.magic) {
                             const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
                             for (a[0..count], out[0..count]) |x, *z| z.* = divideMagic(x, k, magic);
@@ -1666,6 +1695,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         },
                         .mod => if (k == -1) {
                             @memset(out[0..count], 0);
+                        } else if (op.magic31) {
+                            const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
+                            for (a[0..count], out[0..count]) |x, *z| z.* = x -% divide31(x, magic) *% k;
                         } else if (op.magic) {
                             const magic: Magic = .{ .multiplier = op.magic_multiplier, .shift = @intCast(op.magic_shift) };
                             for (a[0..count], out[0..count]) |x, *z| z.* = x -% divideMagic(x, k, magic) *% k;

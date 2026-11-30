@@ -644,12 +644,40 @@ fn synchronizedScans() !void {
     }
 }
 
+/// Division of x in [0, 2^31) by 1 < d < 2^31 with a 32x32->64 multiply.
+fn magic31Division() !void {
+    const V = sql.vector_pipeline;
+    var r: Random = .{ .state = seed ^ 0x3131 };
+    for (0..4000) |index| {
+        const d: i64 = if (index < 1000) @intCast(index + 2) else @intCast(2 + r.below((1 << 31) - 2));
+        const magic = V.magic31For(d);
+        const edges = [_]i64{ 0, 1, d - 1, d, d + 1, (1 << 31) - 1, @divTrunc((1 << 31) - 1, d) * d, @divTrunc((1 << 31) - 1, d) * d - 1 };
+        for (edges) |x| {
+            if (x < 0 or x >= (1 << 31)) continue;
+            assertions += 1;
+            if (V.divide31(x, magic) != @divTrunc(x, d)) {
+                std.debug.print("vector contract: magic31 division {d} / {d}\n", .{ x, d });
+                return error.VectorContract;
+            }
+        }
+        for (0..16) |_| {
+            const x: i64 = @intCast(r.below(1 << 31));
+            assertions += 1;
+            if (V.divide31(x, magic) != @divTrunc(x, d)) {
+                std.debug.print("vector contract: magic31 division {d} / {d}\n", .{ x, d });
+                return error.VectorContract;
+            }
+        }
+    }
+}
+
 /// Random statements per run (CI); local runs raise it.
 const random_count: usize = 3000;
 
 pub fn main(init: std.process.Init) !void {
     _ = init;
     try magicDivision();
+    try magic31Division();
     var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = 64, .versions = 128 });
     budgets[0] = .{ .rows = rows + 64, .versions = rows + 4096 };
     budgets[1] = .{ .rows = 20064, .versions = 24096 };
