@@ -33,13 +33,22 @@ def main():
         actual = result.stderr.decode("ascii").splitlines()
         expected = [arg.encode("utf-8").hex() for arg in [*prefix, *forwarded]]
         assert actual == expected, (command, actual, expected)
-    for overflowing in [["x" * 4097], ["x"] * 257]:
-        result = subprocess.run([str(cli), "build", *overflowing], env=env, capture_output=True)
-        assert result.returncode == 2, (result.returncode, result.stderr)
+    # zpm keeps its arguments in Sig's process.Command_Buffer and refuses what
+    # does not fit with exit status 2. These overflow it in every Sig: up to
+    # 0.6.6 it holds 256 arguments of at most 4096 bytes, from 0.6.7 16,384
+    # arguments sharing 128 KiB. A Windows command line (32,767 UTF-16 units)
+    # can carry neither, and always fits the 0.6.7 buffer, so the cases run
+    # where the system can pass them.
+    if os.name != "nt":
+        for overflowing in [["x"] * 16_385, ["x" * 70_000] * 2]:
+            result = subprocess.run([str(cli), "build", *overflowing], env=env, capture_output=True)
+            assert result.returncode == 2, (result.returncode, result.stderr)
+            assert b"zpm: argument capacity exceeded" in result.stderr, result.stderr
     env["SIG"] = str(output / "missing-compiler")
     result = subprocess.run([str(cli), "build"], env=env, capture_output=True)
     assert result.returncode == 127, (result.returncode, result.stderr)
-    print("PASS real CLI forwarding: Unicode, quoting, empty/long arguments, run step, overflow and child exit status")
+    overflow = "overflow" if os.name != "nt" else "no overflow (Windows cannot pass one)"
+    print(f"PASS real CLI forwarding: Unicode, quoting, empty/long arguments, run step, {overflow} and child exit status")
 
 
 if __name__ == "__main__":
