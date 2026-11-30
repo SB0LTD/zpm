@@ -140,20 +140,59 @@ A correlated subquery is planned so that its cost does not grow with outer
 rows times inner rows (docs/SQL_PLANNER_FORMS.md): it runs once per
 statement keyed by its correlation columns, or once per distinct key, or
 through an index on the correlation key. The keyed rows and memos live in
-the statement's query workspace (`work_rows`). When none of them fits and
-no index serves the key, the subquery would have to read its tables whole
-for every outer row. The executor allows that for 16 outer rows per
-subquery and statement (`Exec.decor_rescans`), then fails the statement
-with 54000 (WorkspaceCapacity) and a message naming the workspace, instead
-of slowing down without saying so. Raise `work_rows` or index the
-correlation key. An equi-join stage never fails for want of room for its
-hash table: when its inner rows fit the workspace neither hashed nor
-sorted by key it runs in passes over a part of them at a time (passes x
-(outer + inner) rows of work); 54000 is left for a join's output that
-does not fit, or the inner rows of one key. The other planner limits (four key pairs per decorrelated
-block, eight enclosing columns and a bounded share of the workspace per
-key memo, four statement constants) fall back to the written form and
-never fail a statement.
+the statement's query workspace (`work_rows`). When they do not all fit,
+the block holds the rows of one class of its keys at a time and is run
+again when an outer row brings a key of another class (class mode): the
+work is classes x the block's cost when outer rows arrive in key order,
+and nothing fails. 54000 (WorkspaceCapacity, with a message naming the
+workspace) is left for a class of one key that does not fit, a block
+whose own scratch does not fit, and the few shapes class mode cannot run;
+those may read their tables whole for 16 outer rows per subquery and
+statement (`Exec.decor_rescans`) before failing. An equi-join stage never
+fails for want of room for its hash table: when its inner rows fit the
+workspace neither hashed nor sorted by key it runs in passes over a part
+of them at a time (passes x (outer + inner) rows of work); 54000 is left
+for a join's output that does not fit, or the inner rows of one key. The
+other planner limits (four key pairs per decorrelated block, eight
+enclosing columns and a bounded share of the workspace per key memo, four
+statement constants, four blocks in class mode) fall back to the written
+form and never fail a statement.
+
+## Query blocks and WITH queries per statement
+
+A bound statement holds its query blocks in a fixed array of
+`Config.subqueries` plans (16 by default) and its WITH queries in one of
+`Config.ctes` (4 by default); a server sets both when it is built
+(RAMSQL reports them as `subqueries` and `ctes`). One block each is taken
+by the statement itself and by every WITH query, derived table,
+set-operation branch and subquery, whatever it does: a scalar subquery
+that only reads a WITH query is a block of its own, so sixteen WITH
+queries each read through a scalar subquery are 33 blocks. Going past
+either limit is 54001 (StatementTooComplex) with a message naming the
+limit, before anything runs:
+
+    the statement has more than N query blocks (the subqueries limit):
+    the statement, each WITH query, derived table, set-operation branch
+    and subquery is one
+
+    the statement has more than N WITH queries (the ctes limit)
+
+Two counters use the option. The parser gives every written query block
+one of its `Config.subqueries` blocks (they hold the parsed clauses, tens
+of KiB each with a server's relations and columns, so there are no more
+of them than plans). The binder gives every bound block a plan, and takes
+one back when an uncorrelated scalar or EXISTS subquery over base tables
+is identical to one bound earlier in the statement: both read one plan.
+The sharing therefore saves the work of the copies, not their count: a
+subquery written N times is two plans but N written blocks, and N + 1
+must not exceed the option. (Giving the parser's block back as well would
+mean binding one parsed block for two places in the statement, and
+binding writes each name's resolution into the parsed nodes, which
+differs between places for anything correlated.) A decorrelated block is
+the one block its subquery already was; its written form and its class
+of rows live in the query workspace, not in a plan.
+`tests/test_sql_equivalent_forms.sig` ("query blocks") pins the counts,
+the sharing and both messages.
 
 ## Session state size
 

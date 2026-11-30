@@ -377,8 +377,13 @@ fn capacity() !void {
     for (0..20) |index| try db.execute(try std.fmt.bufPrint(&statement, "INSERT INTO a VALUES ({d}, {d})", .{ index, index % 3 }), &r);
     try db.execute("SELECT id FROM a WHERE id = 1", &r);
     try check(r.row_count == 1);
-    // 20 x 20 cross join needs more than 8 workspace rows: 54000, result kept.
-    try rejects(&db, &r, "SELECT COUNT(*) FROM a x, a y", error.WorkspaceCapacity);
+    // The 400 rows of a 20 x 20 cross join need more than 8 workspace
+    // rows as tuples: 54000, result kept. Counting them does not hold
+    // them (planner lane: an aggregate takes the join's rows as it runs).
+    try rejects(&db, &r, "SELECT x.id FROM a x, a y", error.WorkspaceCapacity);
+    try db.execute("SELECT COUNT(*) FROM a x, a y", &r);
+    try check(r.row_count == 1 and r.rows[0].cells[0].integer == 400);
+    try db.execute("SELECT id FROM a WHERE id = 1", &r);
     try rejects(&db, &r, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c", error.WorkspaceCapacity);
     try check(r.row_count == 1 and r.rows[0].cells[0].integer == 1);
     try db.execute("SELECT DISTINCT v FROM a ORDER BY v", &r);

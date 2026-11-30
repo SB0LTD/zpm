@@ -72,7 +72,7 @@ pub fn Exec(comptime config: types.Config) type {
             hash: enum(u8) { none, built, sorted, unusable } = .none,
             table: JH.Table = .{},
             has_null: bool = false,
-            memo: enum(u8) { none, built, unusable } = .none,
+            memo: enum(u8) { none, built, parted, unusable } = .none,
             memo_keys: JH.Keys = .{},
             /// A decorrelated block (binder Plan.decor, planner lane):
             /// `built` holds its rows for the statement in `rows`, hashed
@@ -80,7 +80,29 @@ pub fn Exec(comptime config: types.Config) type {
             /// form for each outer row instead (`limited`: because the
             /// keyed rows did not fit the workspace; `rescans` counts the
             /// runs that then read the block's tables whole).
-            decor: enum(u8) { none, built, per_key } = .none,
+            decor: enum(u8) { none, built, parted, per_key } = .none,
+            /// A block with one range correlation (Plan.range, planner
+            /// lane). EXISTS: the smallest and the largest key, two cells
+            /// at `range_keys`, `range_count` keys seen. An aggregate:
+            /// the `range_count` keys sorted, two references each, at
+            /// `range_keys`, and the aggregates' running values, one
+            /// record per position, at `range_states`.
+            range: enum(u8) { none, built, unusable } = .none,
+            range_keys: u32 = 0,
+            range_count: u32 = 0,
+            range_states: u32 = 0,
+            /// Class mode (`parted`, planner lane): the block's keys are
+            /// split into `parts` classes, by range of a single integer
+            /// key (`part_low`, `part_span`) or by key hash; the rows of
+            /// class `part` are the ones held, in the reserved cells and
+            /// references `part_cells` / `part_refs` (low, high).
+            parts: u32 = 0,
+            part: u32 = 0xffffffff,
+            part_ranged: bool = false,
+            part_low: i64 = 0,
+            part_span: u64 = 0,
+            part_cells: [2]u32 = .{ 0, 0 },
+            part_refs: [2]u32 = .{ 0, 0 },
             limited: bool = false,
             rescans: u32 = 0,
             /// The one row an aggregating block yields over no input,
@@ -169,6 +191,8 @@ pub fn Exec(comptime config: types.Config) type {
             hashed_in_lists: usize = 0,
             memo_builds: usize = 0,
             memo_probes: usize = 0,
+            /// Table memos rebuilt for one class of keys (planner lane).
+            memo_passes: usize = 0,
             /// Fact scans split across lanes, and the helper lanes they used.
             lane_scans: usize = 0,
             lane_helpers: usize = 0,
@@ -190,6 +214,13 @@ pub fn Exec(comptime config: types.Config) type {
             decor_builds: usize = 0,
             decor_probes: usize = 0,
             decor_rescans: usize = 0,
+            /// Runs of a decorrelated block for one class of its keys
+            /// (class mode, planner lane).
+            decor_passes: usize = 0,
+            /// Blocks with a range correlation sorted once, and outer rows
+            /// answered from them by binary search (planner lane).
+            range_builds: usize = 0,
+            range_probes: usize = 0,
             /// First joins driven from the second item (planner lane).
             reverse_joins: usize = 0,
             /// Joined rows grouped by hashed key instead of a sort, and
@@ -197,6 +228,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// (planner lane).
             hash_groups: usize = 0,
             fold_groups: usize = 0,
+            /// Of the hash groups: those fed by the join as it ran.
+            sink_groups: usize = 0,
             /// Equi-join stages run in passes over a part of their inner
             /// rows, and the passes (two rounds of the classes each), and
             /// IN lists searched sorted because their hash table did not
@@ -372,6 +405,14 @@ pub fn Exec(comptime config: types.Config) type {
             /// planner lane is checked against
             /// (tests/test_sql_decorrelate.sig).
             written_only: bool = false,
+            /// Room set aside for decorrelated blocks in class mode
+            /// (planner lane, Exec.decorPartOpen): a quarter of the
+            /// workspace that was free when the first one entered it, a
+            /// quarter of which each of up to four blocks of the statement
+            /// uses for the one class of rows it holds.
+            part_cells: [2]usize = .{ 0, 0 },
+            part_refs: [2]usize = .{ 0, 0 },
+            part_blocks: u8 = 0,
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
@@ -392,6 +433,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
                 self.stream_stats = .{};
                 self.read_stats = .{};
+                self.part_blocks = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
                 for (&self.cache) |*entry| {
@@ -400,6 +442,9 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.memo = .none;
                     entry.decor = .none;
                     entry.limited = false;
+                    entry.range = .none;
+                    entry.parts = 0;
+                    entry.part_ranged = false;
                     entry.rescans = 0;
                     entry.empty = .unknown;
                     entry.written = false;
@@ -506,6 +551,15 @@ pub fn Exec(comptime config: types.Config) type {
             /// The root block when every subquery it evaluates has been
             /// settled into a literal for this run (settle), else none.
             settled_root: u16 = none,
+            /// The block whose join is running, and the class filter of a
+            /// decorrelated block being run for one class of its keys
+            /// (planner lane; decorPartBuild).
+            joining: ?*const B.Plan = null,
+            gate: ?Gate = null,
+            /// The groups of a grouped block whose join's rows go straight
+            /// into them as its last stage yields them (planner lane;
+            /// sinkGroup).
+            sink: ?Sink = null,
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -1570,8 +1624,20 @@ pub fn Exec(comptime config: types.Config) type {
                 return !self.availableWithin(id, first, stage, require_infallible) or (try E.truth(ctx, id)) == true;
             }
 
-            fn joinKeep(self: *const Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
-                if (last) return keep(ctx, id, null);
+            fn joinKeep(self: *Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
+                if (last) {
+                    // A block run for one class of its keys keeps the
+                    // complete rows of that class only.
+                    if (self.gate) |*gate| if (gate.plan == self.joining and !try self.gatePass(gate, ctx)) return false;
+                    if (!try keep(ctx, id, null)) return false;
+                    // A grouped block's complete row goes into its group
+                    // here and is not kept as a tuple (sinkGroup).
+                    if (self.sink) |sink| if (sink.plan == self.joining) {
+                        try self.groupAdd(sink.plan, ctx, sink.groups);
+                        return false;
+                    };
+                    return true;
+                }
                 return !early or try self.earlyKeep(ctx, id, stage, false);
             }
 
@@ -1604,6 +1670,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// of the first two items already (reverseStart).
             fn joinFrom(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
                 if (p.general_join) return self.joinGeneral(p, outer);
+                const enclosing = self.joining;
+                self.joining = p;
+                defer self.joining = enclosing;
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 if (p.source_count == 0) {
@@ -1648,6 +1717,10 @@ pub fn Exec(comptime config: types.Config) type {
                                 // release them and join again, when nothing
                                 // in the statement can observe a rerun.
                                 if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                                // Rows the stage handed to a sink are in
+                                // their groups: the sink's caller starts
+                                // over, not this stage.
+                                if (last) if (self.sink) |sink| if (sink.plan == p) return err;
                                 self.release(before_build);
                                 if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
                             }
@@ -1657,6 +1730,11 @@ pub fn Exec(comptime config: types.Config) type {
                         // over a part of them at a time (planner lane),
                         // unless a second evaluation could be observed.
                         if (self.repeatable()) {
+                            // The passes count and then place the stage's
+                            // rows: a sink receives them afterwards.
+                            const held = self.sink;
+                            self.sink = null;
+                            defer self.sink = held;
                             current = try self.partitionedStage(keys, visit, &ctx, &tuple_rows);
                             continue;
                         }
@@ -1995,25 +2073,69 @@ pub fn Exec(comptime config: types.Config) type {
                 slots: usize,
                 capacity: usize,
                 record_cells: usize,
+                /// Groups the first table has room for (groupsStart).
+                first: usize = 64,
                 count: usize = 0,
+                /// A record or a larger table did not fit (and nothing
+                /// else failed): the caller may group another way.
+                full: bool = false,
             };
 
-            /// Room for the groups of at most `rows` input rows.
+            /// A table for the groups of at most `rows` input rows. It
+            /// starts small and grows with the groups (groupsGrow), so its
+            /// size follows them and not the input or the workspace.
             fn groupsOpen(self: *Query, p: *const B.Plan, rows: usize) Error!Groups {
                 const record_cells = p.key_count + p.agg_count + accumulatorCells(p.agg_count);
-                const cell_budget = self.work.cell_high - self.work.cell_low;
-                const ref_budget = self.work.ref_high - self.work.ref_low;
-                // A group's projection takes p.width cells more; the
-                // references cover the buckets, the tickets, their sort and
-                // the output list.
-                const capacity = @min(@max(rows, 1), @min(cell_budget / (record_cells + p.width), ref_budget / 8));
-                if (capacity == 0) return error.WorkspaceCapacity;
+                _ = self;
+                // Nothing is taken before the first group: a block whose
+                // sources need the whole workspace first still reads them.
+                return .{ .buckets = 0, .tickets = 0, .slots = 0, .capacity = 0, .record_cells = record_cells, .first = @min(@max(rows, 1), 64) };
+            }
+
+            fn groupsStart(self: *Query, groups: *Groups) Error!void {
+                const capacity = groups.first;
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const buckets = try self.refs(slots);
+                @memset(self.work.refs[buckets..][0..slots], absent);
+                groups.tickets = try self.refs(capacity);
+                groups.buckets = buckets;
+                groups.slots = slots;
+                groups.capacity = capacity;
+            }
+
+            fn groupCode(self: *const Query, p: *const B.Plan, at: u32) usize {
+                var code: usize = 2166136261;
+                for (0..p.key_count) |column| {
+                    const key = &self.work.cells[at + column];
+                    const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+                    code = (code ^ hash) *% 16777619;
+                }
+                return code;
+            }
+
+            /// Four times the room: a new table at the top of the scratch
+            /// references, the records where they are. Only callers that
+            /// keep no growing reference list of their own while they add
+            /// groups use these tables.
+            fn groupsGrow(self: *Query, p: *const B.Plan, groups: *Groups) Error!void {
+                const capacity = groups.capacity * 4;
                 var slots: usize = 2;
                 while (slots < capacity * 2) slots *= 2;
                 const buckets = try self.refs(slots);
                 @memset(self.work.refs[buckets..][0..slots], absent);
                 const tickets = try self.refs(capacity);
-                return .{ .buckets = buckets, .tickets = tickets, .slots = slots, .capacity = capacity, .record_cells = record_cells };
+                for (0..groups.count) |index| {
+                    const at = self.work.refs[groups.tickets + index];
+                    var bucket = self.groupCode(p, at) & (slots - 1);
+                    while (self.work.refs[buckets + bucket] != absent) bucket = (bucket + 1) & (slots - 1);
+                    self.work.refs[buckets + bucket] = at;
+                    self.work.refs[tickets + index] = at;
+                }
+                groups.buckets = buckets;
+                groups.tickets = tickets;
+                groups.slots = slots;
+                groups.capacity = capacity;
             }
 
             /// Adds the row in `ctx` to its group: the record of its key
@@ -2029,14 +2151,28 @@ pub fn Exec(comptime config: types.Config) type {
                     code = (code ^ hash) *% 16777619;
                 }
                 const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                if (groups.slots == 0) self.groupsStart(groups) catch |err| {
+                    groups.full = err == error.WorkspaceCapacity;
+                    return err;
+                };
                 var bucket = code & (groups.slots - 1);
                 var at: u32 = undefined;
                 while (true) {
                     try self.session.checkpoint();
                     const found = self.work.refs[groups.buckets + bucket];
                     if (found == absent) {
-                        if (groups.count == groups.capacity) return error.WorkspaceCapacity;
-                        at = try self.cells(groups.record_cells);
+                        if (groups.count == groups.capacity) {
+                            self.groupsGrow(p, groups) catch |err| {
+                                groups.full = err == error.WorkspaceCapacity;
+                                return err;
+                            };
+                            bucket = code & (groups.slots - 1);
+                            continue;
+                        }
+                        at = self.cells(groups.record_cells) catch |err| {
+                            groups.full = err == error.WorkspaceCapacity;
+                            return err;
+                        };
                         for (keys[0..p.key_count], 0..) |key, column| self.work.cells[at + column] = key.*;
                         for (self.accumulators(at + states_at, p.agg_count)) |*state| state.* = .{};
                         self.work.refs[groups.tickets + groups.count] = at;
@@ -2459,10 +2595,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const p = &self.plans.items[plan_id];
                 const cache = &self.work.cache[plan_id];
                 if (cache.decor == .none) try self.decorBuild(plan_id, p, cache);
-                if (cache.decor == .per_key) return self.decorPerKey(plan_id, p, cache, outer);
+                if (cache.decor == .per_key) {
+                    // The keyed rows did not fit and the first outer row
+                    // found neither an index nor room for the table memo:
+                    // from here on the block runs for one class of its
+                    // keys at a time instead of whole per outer row.
+                    if (!(cache.limited and cache.memo != .built and cache.rescans != 0 and cache.parts == 0 and partable(p) and self.decorPartOpen(p, cache))) return self.decorPerKey(plan_id, p, cache, outer);
+                }
                 var ctx = self.context(outer);
                 self.work.stream_stats.decor_probes += 1;
-                var list: List = .{ .start = @intCast(self.work.ref_low) };
                 const count: usize = p.decor.count;
                 var scratch: [B.decor_capacity]V.Cell = undefined;
                 var values: [B.decor_capacity]*const V.Cell = undefined;
@@ -2471,6 +2612,41 @@ pub fn Exec(comptime config: types.Config) type {
                     values[index] = try E.evalRef(&ctx, p.decor.outer[index], &scratch[index]);
                     if (code) |seen| code = JHP.cellCode(seen, values[index]);
                 }
+                // Class mode: the rows held are those of one class of keys;
+                // a key of another class has the block run for its class.
+                // A class that does not fit halves (twice the classes).
+                if (cache.decor == .parted) if (code) |wanted| {
+                    while (true) {
+                        const class = partClass(cache, values[0], wanted);
+                        if (class == cache.part) break;
+                        if (self.decorPartBuild(plan_id, p, cache, class)) |_| break else |err| switch (err) {
+                            error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                            error.WorkspaceCapacity => if (cache.parts < part_limit) {
+                                cache.parts *= 2;
+                            } else {
+                                // Not even one key's class fits: the
+                                // written form runs per outer row, with
+                                // the room back when no other block uses
+                                // it and nothing was kept below it since.
+                                cache.decor = .per_key;
+                                cache.limited = true;
+                                const work = self.work;
+                                if (work.part_blocks == 1 and work.cell_high == work.part_cells[0] and work.ref_high == work.part_refs[0]) {
+                                    work.cell_high = work.part_cells[1];
+                                    work.ref_high = work.part_refs[1];
+                                    work.part_blocks = 0;
+                                }
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                            // The written form decides any other outcome.
+                            else => {
+                                cache.decor = .per_key;
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                        }
+                    }
+                };
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
                 if (code) |wanted| {
                     const slots = self.work.refs[0..];
                     var position = cache.table.head(slots, wanted);
@@ -2514,6 +2690,560 @@ pub fn Exec(comptime config: types.Config) type {
                     error.WorkspaceCapacity => cache.limited = true,
                     else => {},
                 }
+            }
+
+            // ---- a range correlation (planner lane) -----------------------
+            //
+            // A block whose one reference to its enclosing block is `inner
+            // column op outer column`, op an ordering comparison, sees for
+            // an outer value v the inner rows whose key is below (or
+            // above) v: a prefix, or a suffix, of the inner rows sorted by
+            // key. The block's rows are read once without that conjunct,
+            // sorted by key, and the aggregates are folded along the
+            // order, their states kept per position. An outer row then
+            // costs a binary search: outer x log(inner) instead of outer
+            // keys x inner rows. EXISTS needs the smallest and the largest
+            // key only. The build decides no error and no capacity
+            // failure: when it cannot run or does not fit, the block runs
+            // per distinct key as before (keyedRows).
+
+            /// The rows of range block `plan_id` for the outer row in
+            /// `outer`, or null when the block is not served this way.
+            noinline fn rangeRows(self: *Query, plan_id: u16, p: *const B.Plan, outer: *const E.Context) Error!?List {
+                const cache = &self.work.cache[plan_id];
+                if (cache.range == .none) try self.rangeBuild(p, cache);
+                if (cache.range != .built) return null;
+                self.work.stream_stats.range_probes += 1;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var scratch: V.Cell = undefined;
+                const value = try E.evalRef(&ctx, p.range.outer, &scratch);
+                const n: usize = cache.range_count;
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
+                const below = p.range.op < 2;
+                if (p.range.exists) {
+                    // Some key is below v when the smallest is; above v
+                    // when the largest is.
+                    if (n == 0 or value.* == .null_value) return list;
+                    const bound = &self.work.cells[cache.range_keys + @intFromBool(!below)];
+                    const order = V.compare(bound, value);
+                    const holds = switch (p.range.op) {
+                        0 => order < 0,
+                        1 => order <= 0,
+                        2 => order > 0,
+                        else => order >= 0,
+                    };
+                    if (holds) try self.push(&list, cache.range_keys);
+                    return list;
+                }
+                // Keys strictly below v, or up to v: the first position
+                // whose key is not.
+                const slots = self.work.refs[0..];
+                var position: usize = if (below) 0 else n;
+                if (value.* != .null_value) {
+                    const wanted = rangeBits(value) orelse return null;
+                    const strict = p.range.op == 0 or p.range.op == 3;
+                    var low: usize = 0;
+                    var high: usize = n;
+                    while (low < high) {
+                        try self.session.checkpoint();
+                        const middle = low + (high - low) / 2;
+                        const key = getBits(slots, cache.range_keys + middle * 2);
+                        if (key < wanted or (!strict and key == wanted)) low = middle + 1 else high = middle;
+                    }
+                    position = low;
+                }
+                // The aggregates' states at that position, as the fold of
+                // the rows below (or above) it would have left them.
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                var record: usize = cache.range_states + position * width;
+                var states: [config.columns]Accumulator = undefined;
+                for (p.aggs[0..p.agg_count], states[0..p.agg_count], 0..) |*agg, *state, index| {
+                    state.* = .{};
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => state.count = @intCast(if (below) position else n - position),
+                        .count => state.count = slots[record],
+                        .sum, .avg => {
+                            state.count = slots[record];
+                            const sum = getWide(slots, record + 1);
+                            if (agg.kind == .sum and agg.ty == .int8) state.integer = @intCast(sum) else state.wide = sum;
+                        },
+                        else => {
+                            state.count = slots[record];
+                            if (state.count != 0) state.value = rangeCell(agg.arg_ty, getBits(slots, record + 1));
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+                const at = try self.cells(p.agg_count);
+                try self.projectGroup(p, at, states[0..p.agg_count], outer, &list);
+                return list;
+            }
+
+            /// References one position's running value of `agg` takes: a
+            /// count, a count and a 128-bit sum, a count and an extreme.
+            fn rangeWidth(agg: *const B.Agg) usize {
+                return switch (agg.kind) {
+                    .count_star => 0,
+                    .count => 1,
+                    .sum, .avg => 5,
+                    else => 3,
+                };
+            }
+
+            /// A key or an extreme as 64 bits: integers, dates, timestamps.
+            fn rangeBits(cell: *const V.Cell) ?i64 {
+                return switch (cell.*) {
+                    .integer => |bits| bits,
+                    .date => |bits| bits,
+                    .timestamp => |bits| bits,
+                    .timestamptz => |bits| bits,
+                    else => null,
+                };
+            }
+
+            fn rangeCell(ty: ast.Type, bits: i64) V.Cell {
+                return switch (ty) {
+                    .date => .{ .date = @intCast(bits) },
+                    .timestamp => .{ .timestamp = bits },
+                    .timestamptz => .{ .timestamptz = bits },
+                    else => .{ .integer = bits },
+                };
+            }
+
+            fn putBits(slots: []u32, at: usize, bits: i64) void {
+                const raw: u64 = @bitCast(bits);
+                slots[at] = @truncate(raw);
+                slots[at + 1] = @truncate(raw >> 32);
+            }
+
+            fn getBits(slots: []const u32, at: usize) i64 {
+                return @bitCast(@as(u64, slots[at]) | (@as(u64, slots[at + 1]) << 32));
+            }
+
+            fn putWide(slots: []u32, at: usize, value: i128) void {
+                const raw: u128 = @bitCast(value);
+                for (0..4) |part| slots[at + part] = @truncate(raw >> @intCast(32 * part));
+            }
+
+            fn getWide(slots: []const u32, at: usize) i128 {
+                var raw: u128 = 0;
+                for (0..4) |part| raw |= @as(u128, slots[at + part]) << @intCast(32 * part);
+                return @bitCast(raw);
+            }
+
+            const RangeValue = struct { count: u32 = 0, sum: i128 = 0, bits: i64 = 0 };
+
+            /// Writes the running values of the required aggregates as
+            /// position record `at`.
+            fn rangeStore(self: *Query, p: *const B.Plan, at: usize, running: []const RangeValue) void {
+                const slots = self.work.refs[0..];
+                var record = at;
+                for (p.aggs[0..p.agg_count], running, 0..) |*agg, *value, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    switch (agg.kind) {
+                        .count_star => {},
+                        .count => slots[record] = value.count,
+                        .sum, .avg => {
+                            slots[record] = value.count;
+                            putWide(slots, record + 1, value.sum);
+                        },
+                        else => {
+                            slots[record] = value.count;
+                            putBits(slots, record + 1, value.bits);
+                        },
+                    }
+                    record += rangeWidth(agg);
+                }
+            }
+
+            /// Whether every aggregate of block `p` has a running value
+            /// that fits a few references per position and folds to the
+            /// same result in any order of its inputs (the fold runs in
+            /// key order, the written form in scan order): counts, sums
+            /// and averages of integers, extremes of integers, dates and
+            /// timestamps.
+            fn rangeAggregates(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or p.key_count != 0 or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                    if (!p.aggregate_required[index]) continue;
+                    if (agg.distinct) return false;
+                    switch (agg.kind) {
+                        .count, .count_star => {},
+                        .sum, .avg => if (!value_module.integral(agg.arg_ty)) return false,
+                        .min, .max => switch (agg.arg_ty) {
+                            .int2, .int4, .int8, .date, .timestamp, .timestamptz => {},
+                            else => return false,
+                        },
+                        else => return false,
+                    }
+                }
+                return true;
+            }
+
+            noinline fn rangeBuild(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                cache.range = .unusable;
+                if (self.work.written_only or !self.memo_allowed or p.carry or p.locking or self.poolState() == .effects) return;
+                if (!p.range.exists and !self.rangeAggregates(p)) return;
+                const at = self.mark();
+                defer self.release(at);
+                // The block without its range conjunct reads no outer row.
+                const term: *ast.Node = @constCast(&self.pool.nodes[p.range.term]);
+                const written = term.*;
+                term.* = .{ .kind = .bool_literal, .ty = .boolean, .boolean = true, .constant = true, .next = written.next };
+                defer term.* = written;
+                if (self.rangeKeyed(p, cache)) |_| {
+                    cache.range = .built;
+                    self.work.stream_stats.range_builds += 1;
+                } else |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => {},
+                }
+            }
+
+            fn rangeKeyed(self: *Query, p: *const B.Plan, cache: *Cache) Error!void {
+                const tuples = try self.join(p, null);
+                var ctx = self.context(null);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                const work = self.work;
+                const n: usize = tuples.count;
+                if (p.range.exists) {
+                    // The smallest and the largest key that is not NULL.
+                    var least: V.Cell = .null_value;
+                    var most: V.Cell = .null_value;
+                    var seen: u32 = 0;
+                    for (0..n) |index| {
+                        try self.session.checkpoint();
+                        self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                        const key = try E.eval(&ctx, p.range.inner);
+                        if (key == .null_value) continue;
+                        if (seen == 0 or V.compare(&key, &least) < 0) least = key;
+                        if (seen == 0 or V.compare(&key, &most) > 0) most = key;
+                        seen += 1;
+                    }
+                    if (work.cell_high - work.cell_low < 2) return error.WorkspaceCapacity;
+                    work.cell_high -= 2;
+                    work.cells[work.cell_high] = least;
+                    work.cells[work.cell_high + 1] = most;
+                    cache.range_keys = @intCast(work.cell_high);
+                    cache.range_count = seen;
+                    return;
+                }
+                const keys = try self.cells(n);
+                for (0..n) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.work.cells[keys + index] = try E.eval(&ctx, p.range.inner);
+                }
+                const order = try self.refs(n);
+                for (0..n) |index| self.work.refs[order + index] = @intCast(index);
+                const scratch = try self.refs(n);
+                const sorter: KeySorter = .{ .query = self, .base = keys, .width = 1, .count = 1 };
+                _ = try sort_module.mergeSort(self.work.refs[order..][0..n], self.work.refs[scratch..][0..n], &sorter);
+                // NULL keys sort first and are below or above nothing.
+                var nulls: usize = 0;
+                while (nulls < n and self.work.cells[keys + self.work.refs[order + nulls]] == .null_value) nulls += 1;
+                const kept = n - nulls;
+                var width: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
+                    if (p.aggregate_required[index]) width += rangeWidth(agg);
+                }
+                // Two references a key, one record a position (kept + 1).
+                const needed = kept * 2 + (kept + 1) * width;
+                if (work.ref_high - work.ref_low < needed) return error.WorkspaceCapacity;
+                work.ref_high -= needed;
+                const slots = work.refs[0..];
+                const sorted: usize = work.ref_high;
+                const records: usize = sorted + kept * 2;
+                for (0..kept) |index| {
+                    putBits(slots, sorted + index * 2, rangeBits(&work.cells[keys + slots[order + nulls + index]]) orelse return error.InternalError);
+                }
+                var running: [config.columns]RangeValue = undefined;
+                for (running[0..p.agg_count]) |*value| value.* = .{};
+                const below = p.range.op < 2;
+                // Below: record j holds the first j rows. Above: record j
+                // holds the rows from j on.
+                self.rangeStore(p, records + (if (below) 0 else kept) * width, running[0..p.agg_count]);
+                for (0..kept) |step| {
+                    try self.session.checkpoint();
+                    const index = if (below) step else kept - 1 - step;
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, slots[order + nulls + index]);
+                    for (p.aggs[0..p.agg_count], running[0..p.agg_count], 0..) |*agg, *value, which| {
+                        if (!p.aggregate_required[which] or agg.kind == .count_star) continue;
+                        if (agg.filter != none and (try E.truth(&ctx, agg.filter)) != true) continue;
+                        var scratch_cell: V.Cell = undefined;
+                        const input = try E.evalRef(&ctx, agg.arg, &scratch_cell);
+                        if (input.* == .null_value) continue;
+                        switch (agg.kind) {
+                            .count => {},
+                            .sum, .avg => {
+                                value.sum += input.integer;
+                                // A bigint sum fails on a prefix that
+                                // overflows; whether one does depends on
+                                // the order, so the written form decides.
+                                if (agg.kind == .sum and agg.ty == .int8 and (value.sum > 0x7fffffffffffffff or value.sum < -0x8000000000000000)) return error.NumericValueOutOfRange;
+                            },
+                            else => {
+                                const bits = rangeBits(input) orelse return error.InternalError;
+                                if (value.count == 0 or (agg.kind == .min and bits < value.bits) or (agg.kind == .max and bits > value.bits)) value.bits = bits;
+                            },
+                        }
+                        value.count += 1;
+                    }
+                    self.rangeStore(p, records + (if (below) index + 1 else index) * width, running[0..p.agg_count]);
+                }
+                cache.range_keys = @intCast(sorted);
+                cache.range_count = @intCast(kept);
+                cache.range_states = @intCast(records);
+            }
+
+            // ---- a keyed block in class mode (planner lane) ---------------
+            //
+            // When the keyed rows of a decorrelated block do not fit the
+            // workspace, and its written form found neither an index nor
+            // room for the table memo, the block is run for a class of its
+            // keys at a time and holds that class's rows only. An outer row whose key
+            // falls in another class has the block run again for that
+            // class, into the same room. A single integer key is classed
+            // by range, so outer rows that arrive in key order (a scan of
+            // a table loaded in key order) meet each class once: the work
+            // is classes x the block's cost, in the memory of one class.
+            // Outer rows in another order cost one run per change of class
+            // and still answer; nothing fails but a class of one key that
+            // does not fit, or the block's own scratch.
+
+            const Gate = struct { plan: *const B.Plan, cache: *const Cache, part: u32 };
+            const no_part: u32 = 0xffffffff;
+            /// Classes a block may be split into before its written form
+            /// runs per outer row instead.
+            const part_limit: u32 = 1 << 16;
+
+            /// Whether block `p` can run for one class of its keys: its
+            /// rows all pass the last stage of joinFrom, where the class
+            /// is judged.
+            fn partable(p: *const B.Plan) bool {
+                return p.set_op == .none and p.values == none and p.function == none and !p.general_join and p.source_count != 0 and
+                    p.window_count == 0 and p.grouping_sets == none and !p.rollup and p.unnest_column == none and
+                    p.limit_expr == none and p.offset_expr == none;
+            }
+
+            /// Key `index` of a decorrelated block as an expression over
+            /// its joined row (a grouped block's hidden key outputs name
+            /// its trailing GROUP BY keys).
+            fn decorKey(self: *const Query, p: *const B.Plan, index: usize) u16 {
+                const target = p.targets[p.decor.column + index];
+                return if (p.grouped) p.keys[self.pool.nodes[target].column] else target;
+            }
+
+            /// Blocks of one statement that may be in class mode at once.
+            const part_blocks = 4;
+
+            /// Gives `cache` its room for one class of rows. The first
+            /// block of a statement to ask sets a quarter of the free
+            /// workspace aside (the rest stays scratch for the blocks'
+            /// runs, which list their tables' rows); each block gets a
+            /// quarter of that. False when four blocks hold one already.
+            fn partSlot(self: *Query, cache: *Cache) bool {
+                const work = self.work;
+                if (work.part_blocks == part_blocks) return false;
+                if (work.part_blocks == 0) {
+                    const cell_room = (work.cell_high - work.cell_low) / 4;
+                    const ref_room = (work.ref_high - work.ref_low) / 4;
+                    work.part_cells = .{ work.cell_high - cell_room, work.cell_high };
+                    work.part_refs = .{ work.ref_high - ref_room, work.ref_high };
+                    work.cell_high -= cell_room;
+                    work.ref_high -= ref_room;
+                }
+                const slot: usize = work.part_blocks;
+                const cell_share = (work.part_cells[1] - work.part_cells[0]) / part_blocks;
+                const ref_share = (work.part_refs[1] - work.part_refs[0]) / part_blocks;
+                cache.part_cells = .{ @intCast(work.part_cells[0] + slot * cell_share), @intCast(work.part_cells[0] + (slot + 1) * cell_share) };
+                cache.part_refs = .{ @intCast(work.part_refs[0] + slot * ref_share), @intCast(work.part_refs[0] + (slot + 1) * ref_share) };
+                work.part_blocks += 1;
+                cache.parts = 2;
+                cache.part = no_part;
+                cache.part_ranged = false;
+                return true;
+            }
+
+            /// Classes by range when the one key is an integer column of a
+            /// base table whose bounds are known (`key`), probed by an
+            /// integer (`probe`).
+            fn partRange(self: *const Query, cache: *Cache, table: ?*const S.Table, key: u16, probe: u16) void {
+                const column = &self.pool.nodes[key];
+                const bounded = table orelse return;
+                if (column.kind != .column or !value_module.integral(column.ty) or !value_module.integral(self.pool.nodes[probe].ty)) return;
+                const bounds = bounded.integer_bounds[column.column];
+                if (!bounds.known or bounds.high < bounds.low) return;
+                cache.part_ranged = true;
+                cache.part_low = bounds.low;
+                cache.part_span = @intCast(@as(i128, bounds.high) - bounds.low + 1);
+            }
+
+            /// The class of the key the expressions `ids` have in `ctx`;
+            /// null when one is NULL.
+            fn keysClass(cache: *const Cache, ctx: *const E.Context, ids: []const u16) Error!?u32 {
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (ids, 0..) |id, index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, id, &scratch);
+                    code = JHP.cellCode(code, cell) orelse return null;
+                    if (index == 0 and cache.part_ranged) first = cell.*;
+                }
+                return partClass(cache, &first, code);
+            }
+
+            /// Enters class mode for a decorrelated block.
+            fn decorPartOpen(self: *Query, p: *const B.Plan, cache: *Cache) bool {
+                if (!self.partSlot(cache)) return false;
+                if (p.decor.count == 1) {
+                    const id = self.decorKey(p, 0);
+                    const key = &self.pool.nodes[id];
+                    if (key.kind == .column and key.level == 0 and key.relation < p.source_count) {
+                        self.partRange(cache, if (p.sources[key.relation].table) |index| &self.tables[index] else null, id, p.decor.outer[0]);
+                    }
+                }
+                cache.decor = .parted;
+                return true;
+            }
+
+            // ---- a table memo in class mode (planner lane) ----------------
+            //
+            // The table memo of a correlated single-table block (PERF-02)
+            // lists every row of the table and hashes them by key. When
+            // that does not fit, the memo holds the rows of one class of
+            // keys and is rebuilt, by one scan of the table, when an outer
+            // row brings a key of another class: the same classes and the
+            // same room as a keyed block's.
+
+            /// The memo of `cache` holds the class of the outer row's key
+            /// (true), or class mode is given up (false).
+            noinline fn memoPart(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, outer: ?*const E.Context) Error!bool {
+                var ctx = self.context(outer);
+                ctx.row = null;
+                const keys = &cache.memo_keys;
+                while (true) {
+                    // A NULL key finds nothing in any class.
+                    const class = (try keysClass(cache, &ctx, keys.probe[0..keys.count])) orelse return true;
+                    if (class == cache.part) return true;
+                    if (try self.memoPartBuild(cache, source, table, &ctx, class)) return true;
+                    if (cache.parts >= part_limit) {
+                        cache.memo = .unusable;
+                        return false;
+                    }
+                    cache.parts *= 2;
+                }
+            }
+
+            /// Lists and hashes the table's rows of class `class` in the
+            /// memo's room. False when they do not fit.
+            fn memoPartBuild(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, ctx: *E.Context, class: u32) Error!bool {
+                cache.part = no_part;
+                self.work.stream_stats.memo_passes += 1;
+                const slots = self.work.refs[0..];
+                const low: usize = cache.part_refs[0];
+                const room: usize = cache.part_refs[1] - cache.part_refs[0];
+                const keys = &cache.memo_keys;
+                var row_scratch: S.VersionRowScratch = undefined;
+                var n: usize = 0;
+                var scan = S.PhysicalScan.init(table, false);
+                while (scan.next(table, table.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        ctx.tuple[0] = self.rowOf(source, version, &row_scratch);
+                        if (((try keysClass(cache, ctx, keys.build[0..keys.count])) orelse continue) != class) continue;
+                        if (n == room) return false;
+                        slots[low + n] = version;
+                        n += 1;
+                    }
+                }
+                if (room < n + JH.Table.refsNeeded(n)) return false;
+                const hashed = JH.Table.init(slots, low + n, n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    ctx.tuple[0] = self.rowOf(source, slots[low + position], &row_scratch);
+                    if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                        hashed.insert(slots, @intCast(position), code);
+                    } else hashed.skip(slots, @intCast(position));
+                }
+                cache.rows = .{ .start = @intCast(low), .count = @intCast(n) };
+                cache.table = hashed;
+                cache.part = class;
+                return true;
+            }
+
+            /// The class of a key: `value` is its first cell, `code` its hash.
+            fn partClass(cache: *const Cache, value: *const V.Cell, code: u64) u32 {
+                if (cache.part_ranged and value.* == .integer) {
+                    const key = value.integer;
+                    if (key <= cache.part_low) return 0;
+                    const offset: u128 = @intCast(@as(i128, key) - cache.part_low);
+                    if (offset >= cache.part_span) return cache.parts - 1;
+                    return @intCast(offset * cache.parts / cache.part_span);
+                }
+                return @intCast(partOf(code, cache.parts));
+            }
+
+            /// Whether the joined row in `ctx` belongs to the class being
+            /// built. A row with a NULL key answers no outer row.
+            fn gatePass(self: *const Query, gate: *const Gate, ctx: *E.Context) Error!bool {
+                const p = gate.plan;
+                ctx.row = null;
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (0..p.decor.count) |index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, self.decorKey(p, index), &scratch);
+                    code = JHP.cellCode(code, cell) orelse return false;
+                    if (index == 0 and gate.cache.part_ranged) first = cell.*;
+                }
+                return partClass(gate.cache, &first, code) == gate.part;
+            }
+
+            /// Runs the block for class `class` of its keys and hashes the
+            /// rows into the reserved room, in place of the class held.
+            noinline fn decorPartBuild(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache, class: u32) Error!void {
+                cache.part = no_part;
+                const at = self.mark();
+                defer self.release(at);
+                const saved = self.gate;
+                defer self.gate = saved;
+                self.gate = .{ .plan = p, .cache = cache, .part = class };
+                self.work.stream_stats.decor_passes += 1;
+                const list = try self.run(plan_id, null);
+                const work = self.work;
+                const n: usize = list.count;
+                const table_refs = JH.Table.refsNeeded(n);
+                if (@as(usize, cache.part_cells[1] - cache.part_cells[0]) < n * p.width or @as(usize, cache.part_refs[1] - cache.part_refs[0]) < n + table_refs) return error.WorkspaceCapacity;
+                const slots = work.refs[0..];
+                const rows: List = .{ .start = @intCast(cache.part_refs[1] - n), .count = list.count };
+                for (self.handles(list), 0..) |offset, index| {
+                    const to = cache.part_cells[0] + index * p.width;
+                    for (0..p.width) |column| work.cells[to + column] = work.cells[offset + column];
+                    slots[rows.start + index] = @intCast(to);
+                }
+                const hashed = JH.Table.init(slots, cache.part_refs[0], n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    const keys = work.cells[slots[rows.start + position] + p.decor.column ..][0..p.decor.count];
+                    var code: ?u64 = JH.seed;
+                    for (keys) |*key| {
+                        if (code) |seen| code = JHP.cellCode(seen, key);
+                    }
+                    if (code) |known| hashed.insert(slots, @intCast(position), known) else hashed.skip(slots, @intCast(position));
+                }
+                try self.session.checkpoints(n);
+                cache.rows = rows;
+                cache.table = hashed;
+                cache.part = class;
             }
 
             fn decorKeyed(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
@@ -2615,7 +3345,7 @@ pub fn Exec(comptime config: types.Config) type {
                     cache.written = true;
                 }
                 const written: *const B.Plan = @ptrCast(@alignCast(&self.work.cells[cache.written_at]));
-                if (cache.limited and cache.memo != .built) {
+                if (cache.limited and cache.memo != .built and cache.memo != .parted) {
                     try self.countRescan(cache);
                 } else self.work.stream_stats.decor_rescans += 1;
                 const saved = self.alias;
@@ -2799,9 +3529,20 @@ pub fn Exec(comptime config: types.Config) type {
                     cache.memo = .unusable;
                     var keys: JH.Keys = .{};
                     if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
-                    if (!try self.buildMemo(cache, source, table, keys, outer)) cache.limited = true;
+                    if (!try self.buildMemo(cache, source, table, keys, outer)) {
+                        cache.limited = true;
+                        // Not all its rows fit hashed: a class of keys at
+                        // a time (memoPart). The written form of a
+                        // decorrelated block has its own class mode.
+                        if (cache.parts == 0 and self.alias != p and self.partSlot(cache)) {
+                            cache.memo_keys = keys;
+                            if (keys.count == 1) self.partRange(cache, table, keys.build[0], keys.probe[0]);
+                            cache.memo = .parted;
+                        }
+                    }
                 }
                 if (cache.memo == .built) return cache;
+                if (cache.memo == .parted and try self.memoPart(cache, source, table, outer)) return cache;
                 // The memo did not fit: this run scans the table (the
                 // written form of a decorrelated block counts its own).
                 if (counted and cache.limited and self.alias != p) try self.countRescan(cache);
@@ -9418,6 +10159,9 @@ pub fn Exec(comptime config: types.Config) type {
                     .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
                     else => false,
                 };
+                // A block run for one class of its keys: the join filters
+                // the class, so no operator that reads a table otherwise.
+                if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
                 if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
                 return self.coreBlock(p, outer);
             }
@@ -9709,9 +10453,78 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn joinedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                // A grouped block whose aggregates keep fixed-size states
+                // groups its join's rows as they are produced: nothing the
+                // size of the join is held.
+                if (!self.work.written_only and self.sinkable(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    const reads = self.work.read_stats;
+                    // Null: the groups themselves did not fit. The join
+                    // runs again for the sorted operator. Any other
+                    // failure is the statement's (a source that does not
+                    // fit must not be read a second time half kept).
+                    if (try self.sinkGroup(p, outer)) |rows| return self.finish(p, rows);
+                    self.release(at);
+                    self.work.stream_stats = stats;
+                    self.work.read_stats = reads;
+                }
                 const tuples = try self.join(p, outer);
                 const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                 return self.finish(p, rows);
+            }
+
+            const Sink = struct { plan: *const B.Plan, groups: *Groups };
+
+            /// Whether grouped block `p` can take its join's rows one by
+            /// one: hashGroupable's conditions, and also an aggregate
+            /// without GROUP BY (one group, even over no rows).
+            fn sinkable(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or !self.repeatable() or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
+                if (p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
+                return true;
+            }
+
+            /// Groups the rows of block `p`'s join while the join runs: its
+            /// last stage hands each complete row that passes WHERE to the
+            /// row's group (joinKeep) instead of keeping a tuple for it,
+            /// in the order the tuples would have had. The memory is the
+            /// groups, whatever the size of the join. Rows a stage could
+            /// not hand over one by one (a parenthesized join tree, a
+            /// stage run in passes, a join driven from its second item)
+            /// come back as tuples and are added afterwards.
+            noinline fn sinkGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                var estimate: usize = 0;
+                for (p.sources[0..p.source_count]) |source| {
+                    estimate +|= if (source.table) |index| @as(usize, self.tables[index].row_high) else 1 << 16;
+                }
+                var groups = self.groupsOpen(p, if (p.key_count == 0) 1 else estimate) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                const held = self.sink;
+                self.sink = .{ .plan = p, .groups = &groups };
+                const joined = self.join(p, outer);
+                self.sink = held;
+                const tuples = joined catch |err| return if (groups.full) null else err;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                }
+                if (p.key_count == 0 and groups.count == 0) {
+                    // No GROUP BY: the one group exists over no rows too.
+                    self.groupsStart(&groups) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    const empty = self.cells(groups.record_cells) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    for (self.accumulators(empty + @as(u32, @intCast(p.agg_count)), p.agg_count)) |*state| state.* = .{};
+                    self.work.refs[groups.tickets] = empty;
+                    groups.count = 1;
+                }
+                self.work.stream_stats.hash_groups += 1;
+                self.work.stream_stats.sink_groups += 1;
+                // The groups' rows not fitting is the groups not fitting:
+                // every source is read, nothing is half kept.
+                return self.groupsRows(p, &groups, outer) catch |err| if (err == error.WorkspaceCapacity) null else err;
             }
 
             fn repeatable(self: *const Query) bool {
@@ -10272,7 +11085,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.decor.count != 0) {
                     list = try self.decorRows(plan_id, ctx);
                 } else if (p.correlated) {
-                    list = try self.keyedRows(plan_id, p, ctx);
+                    list = if (p.range.term != none) (try self.rangeRows(plan_id, p, ctx)) orelse try self.keyedRows(plan_id, p, ctx) else try self.keyedRows(plan_id, p, ctx);
                 } else {
                     const cache = &self.work.cache[plan_id];
                     if (!cache.valid) {

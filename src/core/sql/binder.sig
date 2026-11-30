@@ -1063,6 +1063,7 @@ pub fn Binder(comptime config: types.Config) type {
             /// The decorrelated form of a correlated sublink or LATERAL
             /// block (docs/SQL_PLANNER_FORMS.md).
             decor: Decor = .{},
+            range: Range = .{},
             /// No expression of this block, or of a block whose rows it
             /// reads, evaluates a subquery (selfContained): its operators
             /// may be replayed whatever the rest of the statement holds.
@@ -1082,6 +1083,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// What reads a query block: a scalar subquery, EXISTS, IN / ANY /
         /// ALL, or a LATERAL item of FROM.
         pub const Sublink = enum(u8) { none, scalar, exists, in, lateral };
+
+        /// The one reference a block makes to an enclosing block, when it
+        /// is a top-level WHERE conjunct `inner column op outer column`
+        /// with an ordering operator (rangeCorrelation, planner lane): the
+        /// conjunct, its two columns and the operator read as `inner op
+        /// outer` (0 <, 1 <=, 2 >, 3 >=). `exists`: the block is an EXISTS
+        /// sublink; otherwise a scalar aggregate without GROUP BY. The
+        /// block stays bound as written; the executor may answer it from
+        /// the inner rows sorted by that column (Exec.rangeRows).
+        pub const Range = struct { term: u16 = none, inner: u16 = none, outer: u16 = none, op: u8 = 0, exists: bool = false };
 
         /// One enclosing column a correlated block reads: `level` blocks
         /// above the block (1: the block that evaluates it).
@@ -1302,6 +1313,15 @@ pub fn Binder(comptime config: types.Config) type {
         // ---- client messages (B11 wave 6, messages.sig) ------------------
 
         /// Describe the error about to be returned (messages lane).
+        /// A new query block of the statement. Every block takes one of
+        /// `Config.subqueries` plans: the statement itself and each WITH
+        /// query, derived table, set-operation branch and subquery. (An
+        /// uncorrelated scalar or EXISTS subquery identical to an earlier
+        /// one gives its plan back: typeSubquery.)
+        fn newPlan(context: *const Context) Error!u16 {
+            return plansOf(context).add() catch |err| return fail(context, err).message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{config.subqueries}).raise();
+        }
+
         fn fail(context: *const Context, err: Error) messages.Builder {
             const report = context.report orelse return .{ .report = null, .err = err };
             return report.begin(err);
@@ -11559,7 +11579,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindTransition(context: *const Context, code: u64) Error!u16 {
             const table = context.variables.?.transition_table orelse return error.TableNotFound;
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             const p = &plans.items[id];
             if (table.column_count > p.names.len) return error.ColumnCapacity;
             p.series = .transition;
@@ -11699,7 +11719,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// output columns or positions.
         fn bindValuesBlock(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env };
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
@@ -11819,7 +11839,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// iterated to a fixpoint by the executor.
         fn bindCte(context: *const Context, q: *const Ast.Select, cte: *const Ast.Cte, parent: ?*const Scope, local: *CteEnv) Error!void {
             const plans = plansOf(context);
-            if (plans.cte_len == config.ctes) return error.StatementTooComplex;
+            if (plans.cte_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}).raise();
             const name = toName(context, cte.name);
             for (local.ids[0..local.count]) |other| if (types.same(plans.ctes[other].name.slice(), name.slice())) return error.Syntax;
             const id: u8 = @intCast(plans.cte_len);
@@ -11835,7 +11855,7 @@ pub fn Binder(comptime config: types.Config) type {
             const body = &context.pool.queries[cte.query];
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
                 if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
-                const plan_id = try plans.add();
+                const plan_id = try newPlan(context);
                 // The non-recursive term sees the query only to reject a
                 // reference to it (42P19).
                 var self_env = local.*;
@@ -11933,7 +11953,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// RETURNING is 0A000.
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8) Error!void {
             const plans = plansOf(context);
-            if (plans.dml_len == config.ctes) return error.StatementTooComplex;
+            if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
             const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
             var nested = context.*;
             nested.nested_dml = true;
@@ -11952,7 +11972,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .update => |*update| &update.returning,
                 .delete => |*delete| &delete.returning,
             };
-            const plan_id = try plans.add();
+            const plan_id = try newPlan(context);
             const p = &plans.items[plan_id];
             p.dml = @intCast(k);
             for (0..returning.count) |column| {
@@ -12316,7 +12336,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindSetOp(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             const left = try bindPlan(context, q.left, parent, env, true);
             const right = try bindPlan(context, q.right, parent, env, true);
             const l = &plans.items[left];
@@ -13092,7 +13112,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// 42601. Exec.jsonTableRows produces the rows (json_eval.sig).
         fn bindJsonTable(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
             try typeExpr(context, &inner, table.a);
@@ -13207,7 +13227,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// Exec.xmlTableRows produces the rows (xml_eval.sig).
         fn bindXmlTable(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
             try typeExpr(context, &inner, table.c);
@@ -13499,7 +13519,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(item.function).func == .json_table) return bindJsonTable(context, scope, item, env);
             if (context.node(item.function).func == .xmltable) return bindXmlTable(context, scope, item, env);
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const call = context.node(item.function);
             if (call.window != none) return error.WindowingError;
@@ -13801,7 +13821,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// `SELECT *` over one relation as a plan of its own.
         fn wrapRelation(context: *const Context, rel: *const Relation, source: Source) Error!u16 {
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .plan = id };
             scope.rels[0] = rel.*;
             scope.rel_count = 1;
@@ -14140,6 +14160,69 @@ pub fn Binder(comptime config: types.Config) type {
         /// the key columns, which decorOutputs appends as hidden outputs
         /// unless the block is a plain EXISTS (its outputs are the keys
         /// already; inner[0] is then none).
+        /// Marks a block whose only reference to an enclosing block is one
+        /// top-level conjunct `inner column < / <= / > / >= outer column`
+        /// over integers, dates or timestamps (Plan.range). For such a
+        /// block the rows an outer row sees are a prefix or a suffix of
+        /// the inner rows sorted by that column, so COUNT, SUM, AVG, MIN
+        /// and MAX over them are read from running aggregates at a
+        /// position found by binary search, and EXISTS from the smallest
+        /// or largest value. The same conditions as decorrelation keep the
+        /// block's shape plain; nothing here changes how it is bound.
+        fn rangeCorrelation(context: *const Context, q: *const Ast.Select, p: *Plan, sublink: Sublink, aggregated: bool) void {
+            if ((sublink != .scalar and sublink != .exists) or !p.correlated or p.outer_refs != 1 or p.where == none) return;
+            if (p.general_join or p.unnest_column != none or p.set_call_count != 0 or p.source_count == 0 or p.grouping_sets != none) return;
+            if (q.distinct or q.distinct_on_count != 0 or q.order_count != 0 or q.limit_present or q.offset_present or
+                q.limit_expr != none or q.offset_expr != none or q.window_defs != none or q.grouping_sets != none or q.rollup or
+                q.with_ties or q.lock.strength != .none or q.group_count != 0) return;
+            for (p.sources[0..p.source_count]) |*source| if (source.sample_method != 0 or source.lateral) return;
+            for (p.targets[0..p.count]) |target| if (containsWindow(context, target)) return;
+            if (p.planned_error != null or p.key_count != 0) return;
+            for (p.planned_targets[0..p.count]) |pending| if (pending != null) return;
+            if (p.source_count == 1 and pathReadsOuter(context, &p.sources[0].index)) return;
+            const exists = sublink == .exists;
+            if (exists == aggregated or (exists and p.having != none)) return;
+            var terms: [index_conjuncts]u16 = undefined;
+            const count = conjunctsOf(context, p.where, &terms) orelse return;
+            var found: u16 = none;
+            for (terms[0..count]) |term| if (referencesOuter(context, term)) {
+                if (found != none) return;
+                found = term;
+            };
+            if (found == none) return;
+            const n = context.node(found);
+            if (n.kind != .binary or n.input_ctype == .indeterminate) return;
+            var op: u8 = switch (n.op) {
+                .lt => 0,
+                .le => 1,
+                .gt => 2,
+                .ge => 3,
+                else => return,
+            };
+            const left = JHP.keyColumn(context.pool, n.a) orelse return;
+            const right = JHP.keyColumn(context.pool, n.b) orelse return;
+            const a = context.node(left);
+            const b = context.node(right);
+            const ordered = switch (a.ty) {
+                .int2, .int4, .int8, .date, .timestamp, .timestamptz => true,
+                else => false,
+            };
+            if (!ordered or V.cellTag(types.dataTypeOf(a.ty)) != V.cellTag(types.dataTypeOf(b.ty))) return;
+            if (a.relation >= config.relations or b.relation >= config.relations) return;
+            if (a.level == 0 and b.level != 0) {
+                p.range = .{ .term = found, .inner = left, .outer = right, .op = op, .exists = exists };
+            } else if (b.level == 0 and a.level != 0) {
+                // `outer op inner` reads `inner op' outer` with the operator turned round.
+                op = switch (op) {
+                    0 => 2,
+                    1 => 3,
+                    2 => 0,
+                    else => 1,
+                };
+                p.range = .{ .term = found, .inner = right, .outer = left, .op = op, .exists = exists };
+            }
+        }
+
         fn decorrelate(context: *const Context, q: *const Ast.Select, p: *Plan, sublink: Sublink, aggregated: bool, inner: *[decor_capacity]u16) Error!void {
             if (sublink == .none or !p.correlated or p.outer_refs == 0 or p.outer_refs > decor_capacity or p.where == none) return;
             if (p.general_join or p.unnest_column != none or p.set_call_count != 0 or p.source_count == 0 or p.grouping_sets != none) return;
@@ -14266,7 +14349,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (q.having != none) return lockingRefused(context, q.lock.strength, "is not allowed with HAVING clause");
             }
             const plans = plansOf(context);
-            const id = try plans.add();
+            const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
             for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or item.function != none) {
                 plans.items[id].general_join = true;
@@ -14506,6 +14589,7 @@ pub fn Binder(comptime config: types.Config) type {
             var decor_inner: [decor_capacity]u16 = undefined;
             const user_keys = p.key_count;
             try decorrelate(context, q, p, sublink, saw, &decor_inner);
+            if (p.decor.count == 0) rangeCorrelation(context, q, p, sublink, saw);
             const distinct_grouped = try distinctAsGroup(context, q, p, saw);
             p.rollup=q.rollup;
             p.grouped = q.rollup or p.key_count != 0 or saw or p.having != none or p.grouping_sets != none;
@@ -14933,7 +15017,7 @@ pub fn Binder(comptime config: types.Config) type {
             for(p.targets[0..p.width]) |target| active=active or containsWindow(context,target);
             if(!active) return;
             for(p.targets[0..p.width]) |target| {if(generatedConstant(context,target)) _=try generatedValue(context,target);}
-            const child=try plans.add();const input=&plans.items[child];input.*=p.*;
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;
             input.planned_checked=true;input.planned_error=null;input.planned_targets=@splat(null);input.constant_known=@splat(false);
             input.count=0;input.width=0;input.window_count=0;input.order_count=0;input.distinct=.none;
             input.limit=0xffffffffffffffff;input.offset=0;

@@ -106,6 +106,43 @@ free references (65536 slots, half used) and 1/8 of the free cells. When
 that is used it takes no new key and keeps answering the ones it holds.
 `StreamStats.keyed_hits` and `keyed_runs` record its use.
 
+### A range correlation (`Plan.range`, `exec.sig rangeRows`)
+
+A block whose one reference to its enclosing block is a top-level WHERE
+conjunct `inner column op outer column`, op one of `<`, `<=`, `>`, `>=`
+over integers, dates or timestamps (either way round), sees for an outer
+value v the inner rows whose key is below v, or above it: a prefix, or a
+suffix, of the inner rows sorted by key. Two kinds of block are answered
+from that order instead of once per distinct key:
+
+- a scalar aggregate without GROUP BY whose aggregates fold to the same
+  result in any order of their inputs (COUNT, SUM and AVG of integers and
+  numerics, MIN and MAX of types whose equal values are the same value,
+  boolean and bitwise folds; HAVING and any expression over them are
+  fine). The block's rows are read once without the range conjunct, sorted
+  by key, and the aggregates are folded along the order with their states
+  kept per position (`rangeKeyed`). An outer row finds its position by
+  binary search and the block's row is projected from the states there.
+  NULL keys are below and above nothing and are left out; a NULL outer
+  value sees no row, so COUNT is 0 and the others NULL.
+- EXISTS / NOT EXISTS: some key is below v exactly when the smallest is,
+  above v exactly when the largest is. Two cells are kept.
+
+The cost is one run and one sort of the inner block, then outer rows x
+log(inner rows), where the written form and the key memo cost distinct
+outer keys x inner rows. The block stays bound as written. The sorted
+form decides no error and no capacity failure: when the block cannot run
+this way (a volatile function, a data-modifying statement, an error on
+some row, no room for the keys and states) it runs per distinct key as
+before. `Work.written_only` turns it off; `StreamStats.range_builds` and
+`range_probes` record its use.
+
+The decorrelate contract checks it against PostgreSQL 16 (the "range
+count" case), against the written form for every operator, operand order,
+NULLs on both sides, HAVING, EXISTS and NOT EXISTS, a join inside and an
+empty inner set, and at two sizes: 4x the rows cost at most 6x, where the
+written form costs 16x.
+
 ### LATERAL
 
 A LATERAL block is decorrelated by the same rule (its hidden keys are not
@@ -120,35 +157,58 @@ every left tuple.
 
 ### When the workspace is short
 
-Nothing here degrades without saying so. If the keyed rows of a
-decorrelated block do not fit the workspace, the block's written form
-runs per outer row; a single-table block then uses the table memo of
-PERF-02 (`memoRows`, about three references per table row) if that fits.
-If neither fits and no index serves the correlation key, each outer row
-makes the block read its tables whole, which costs outer rows times inner
-rows. The executor allows that for `Exec.decor_rescans` (16) outer rows
-per block and statement; the next one fails the statement with 54000
-(WorkspaceCapacity) and the message
-
-    a correlated subquery does not fit the query workspace (N cells, M
-    references; work_rows): it read its tables whole for 16 outer rows
-
-The same limit applies to a correlated single-table block that is left as
-written and whose table memo does not fit. The ways out are a larger
-`work_rows`, or an index on the correlation key: an indexed key is read
-through the index for each outer row and needs no workspace.
-
-The whole ladder, in the order tried, and the test that pins each rung
-(`tests/test_sql_decorrelate.sig`, `capacity`, a database of 128 work
-rows):
+Nothing here degrades without saying so, and a correlated block does not
+fail for want of room for all its rows. The ladder, in the order tried,
+with the test that pins each rung (`tests/test_sql_decorrelate.sig`,
+`capacity`, a database of 128 work rows):
 
 | What is tried | Fits when | Otherwise |
 |---|---|---|
 | An index on the correlation key | it exists | next rung |
-| The block's rows keyed and hashed (`decorBuild`) | the block's result and its hash table fit | the written form per outer row, next rungs |
-| The table memo: the inner table's rows hashed by key (`memoRows`) | about three references per table row fit | next rung (350 keys of two rows: served for all 40 outer rows, pinned) |
+| The block's rows keyed and hashed (`decorBuild`) | the block's result and its hash table fit | the written form runs for the first outer row, next rungs |
+| The table memo of a single-table block: the table's rows hashed by key (`memoRows`) | about three references per table row fit | next rung (350 keys of two rows: served for all 40 outer rows, pinned) |
+| Class mode | one class of keys fits (the classes halve until one does) | see below |
 | The key memo of any other correlated block (`keyedRows`) | its share of the workspace has room | it closes and keeps answering from what it holds; new keys run the block |
-| Reading the tables whole for an outer row | at most 16 outer rows a block and statement | 54000 naming `work_rows` (the 17th outer row, pinned with its message) |
+
+**Class mode** (`decorPartOpen`, `decorPartBuild`, `memoPart`). The keys
+are split into classes: by range when the key is one integer column of a
+base table whose bounds are known, by key hash otherwise. The block holds
+the rows of one class only. An outer row whose key falls in another class
+has that class built in the same room:
+
+- a decorrelated block is run again with a class filter on the complete
+  rows of its join (`gatePass`, judged at the last join stage, before
+  grouping), so its groups and its result are those of the class;
+- the table memo of a block left as written is rebuilt by one scan of the
+  table that keeps the class's rows.
+
+Range classes follow key order, so outer rows that arrive in key order (a
+scan of a table loaded in key order, the usual case) meet each class
+once: the work is classes x the block's cost, in the memory of one class.
+Outer rows in another order cost one run per change of class; they are
+still answered, and the statement's work limit bounds them as it bounds
+everything else. Up to four blocks of a statement share a quarter of the
+workspace that was free when the first entered class mode; the rest stays
+scratch for their runs.
+
+What is left to fail (54000, naming `work_rows`): a class of one key that
+does not fit, a block's own scratch (its tables' row handles, one
+reference per row), a fifth block in class mode, and a block class mode
+cannot run (set operations, VALUES, table functions, parenthesized join
+trees, windows, grouping sets). Those read their tables whole for at most
+`Exec.decor_rescans` (16) outer rows per block and statement and then
+fail with
+
+    a correlated subquery does not fit the query workspace (N cells, M
+    references; work_rows): it read its tables whole for 16 outer rows
+
+Pinned (`capacity`): 600 keys of two rows in 128 work rows. 17 and 40
+outer rows are served (the 17th used to fail); 600 outer rows in key
+order are answered in passes whose work is at most passes x 1200 rows x
+6 and under a third of outer x inner (720,000); two blocks of one
+statement each hold their class; a block with a second, non-equality
+condition on the outer row is served through its table memo in class
+mode.
 
 ### An equi-join whose inner rows do not fit (`partitionedStage`)
 
@@ -298,13 +358,20 @@ the equivalent-forms contract compares every shape with that oracle.
   instead of dropping the row. WHERE is judged on the complete row. The
   operators that read a join as an inner one (the dimension and factor
   groups) do not run for these blocks.
-- **Hashed** (`groupTuples`, `hashGroup`): any other grouped join whose
-  aggregates have a fixed-size state (no DISTINCT, no collecting
-  aggregate) and that nothing forbids evaluating twice. The join's rows
-  are read once, in the join's order, into one record per group, so each
-  aggregate sees its inputs in the order the stable sort handed them
-  over; the result is the sorted operator's. When the records do not fit
-  the sorted operator runs.
+- **Hashed as the join runs** (`sinkGroup`, `joinKeep`): any other
+  grouped join whose aggregates have a fixed-size state (no DISTINCT, no
+  collecting aggregate) and that nothing forbids evaluating twice, with or
+  without GROUP BY. The last stage of the join hands each complete row
+  that passes WHERE to the row's group instead of keeping a tuple for it,
+  in the order the tuples would have had, so each aggregate sees its
+  inputs in the order the stable sort handed them over and the result is
+  the sorted operator's. Nothing the size of the join is held: the memory
+  is the groups, whose table starts small and grows with them
+  (`groupsGrow`). A stage that cannot hand its rows over one by one (a
+  parenthesized join tree, a stage run in passes, a join driven from its
+  second item) returns tuples, which are grouped by hash afterwards
+  (`hashGroup`). When the groups do not fit, the join runs again and the
+  sorted operator groups its tuples.
 
 Groups leave all three in key order, as from the sort.
 
@@ -321,16 +388,15 @@ predicate shape (requests for the scan lane):
   no index on the join column (`FROM d JOIN t ON t.k = d.id WHERE d.id =
   7`) reads `t` row by row; the typed filter scan of `t.k = 7` would need
   the driving row's value as its literal.
-- A correlation that is not an equality of two columns (`i.k < o.x`)
-  runs once per distinct value of the enclosing columns it reads (the key
-  memo). Its cost is distinct keys times the inner block's cost: linear
-  in the inner table while the keys repeat, and the product of the two
-  tables when every outer row brings a new key. The complexity contract
-  pins both (`tests/test_sql_decorrelate.sig`, the known class): 4x the
-  rows cost about 4x with a fixed set of keys and about 16x with keys
-  that grow with the table, and never more than the written form. A
-  sorted build side with prefix aggregates would answer a range key by
-  binary search; it is not implemented.
+- A correlation that is neither an equality of two columns nor the one
+  range comparison described under "A range correlation" (an expression
+  on either side, two outer references, a DISTINCT or collecting
+  aggregate, a block that returns rows instead of an aggregate) runs once
+  per distinct value of the enclosing columns it reads (the key memo).
+  Its cost is distinct keys times the inner block's cost: linear in the
+  inner table while the keys repeat, the product of the two tables when
+  every outer row brings a new key. The complexity contract pins it as
+  the known class that is not linear (4x the rows cost 12x to 20x).
 - An expression sort key of a bounded ORDER BY is evaluated row by row
   (about 40 ns a row); the typed top-n scan reads plain integer columns
   only.

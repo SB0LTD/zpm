@@ -513,6 +513,51 @@ pub fn main(init: std.process.Init) !void {
         if (!within(four.work, once.work, 110)) std.debug.print("repeated subquery (x{d}): work {d} once, {d} four times\n", .{ scale, once.work, four.work });
         try check(within(four.work, once.work, 110));
     }
+    // Query blocks. A statement may hold Config.subqueries blocks (16
+    // here): the statement itself and each WITH query, derived table,
+    // set-operation branch and subquery. The parser counts every written
+    // block; the binder keeps one plan for identical uncorrelated scalar
+    // subqueries. So fifteen copies of one subquery are two plans and run
+    // once, a sixteenth copy is one written block too many for the
+    // parser, and sixteen different subqueries are too many plans, which
+    // the binder says by name.
+    phase = "query blocks";
+    {
+        var wide: [4096]u8 = undefined;
+        var len: usize = 0;
+        const head = "SELECT ";
+        @memcpy(wide[0..head.len], head);
+        len = head.len;
+        for (0..15) |copy| {
+            const piece = try std.fmt.bufPrint(wide[len..], "{s}(SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)", .{if (copy == 0) "" else " + "});
+            len += piece.len;
+        }
+        const once = try run("SELECT (SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)");
+        const count = r.rows[0].cells[0].integer;
+        const fifteen = try run(wide[0..len]);
+        try check(fifteen.rows == 1 and r.rows[0].cells[0].integer == count * 15);
+        // One run of the block, and fifteen bindings of its text.
+        try check(fifteen.work <= once.work + 15 * 64);
+        quiet = true;
+        defer quiet = false;
+        const more = try std.fmt.bufPrint(wide[len..], " + (SELECT count(*) FROM f1 WHERE grp = 3 AND val > 900000)", .{});
+        if (run(wide[0 .. len + more.len])) |_| try check(false) else |err| try check(err == error.StatementTooComplex);
+        try check(std.mem.indexOf(u8, db.messages.text(.message), "16 query blocks (the subqueries limit)") != null);
+        // Fifteen different subqueries and the statement: sixteen blocks.
+        len = head.len;
+        for (0..15) |copy| {
+            const piece = try std.fmt.bufPrint(wide[len..], "{s}(SELECT count(*) FROM f1 WHERE grp = {d})", .{ if (copy == 0) "" else " + ", copy });
+            len += piece.len;
+        }
+        quiet = false;
+        // Fifteen different subqueries bind (sixteen plans); with a
+        // derived table more the plans run out.
+        _ = try run(wide[0..len]);
+        try check(r.row_count == 1);
+        quiet = true;
+        if (run("WITH a AS (SELECT 1 AS v), b AS (SELECT 2 AS v), c AS (SELECT 3 AS v), d AS (SELECT 4 AS v), e AS (SELECT 5 AS v) SELECT a.v FROM a, b, c, d, e")) |_| try check(false) else |err| try check(err == error.StatementTooComplex);
+        try check(std.mem.indexOf(u8, db.messages.text(.message), "4 WITH queries (the ctes limit)") != null);
+    }
     // OFFSET n LIMIT k returns rows n .. n + k of the same order for the
     // work of LIMIT n + k: the scan keeps n + k rows, not its input.
     phase = "offset";
@@ -613,6 +658,31 @@ pub fn main(init: std.process.Init) !void {
         const passes = answer.path.partition_passes;
         if (passes < 4 or passes > 256 or answer.work > passes * (300 + 1500) * 4) std.debug.print("{s}: {d} passes, work {d}\n", .{ shape, passes, answer.work });
         try check(passes >= 4 and passes <= 256 and answer.work <= passes * (300 + 1500) * 4);
+    }
+    // A grouped join groups its rows as the join produces them: the
+    // memory is the groups. 400 x 400 rows joined on a column of ten
+    // values are 16,000 join rows, 32,000 references as tuples in a
+    // workspace of 4608, and ten groups.
+    phase = "grouped join larger than the workspace";
+    for ([_][]const u8{
+        "SELECT a.x, count(*), sum(b.id), min(b.label) FROM d4 a JOIN d4 b ON b.x = a.x GROUP BY a.x ORDER BY a.x",
+        "SELECT a.x, b.x, count(*), max(a.id + b.id) FROM d4 a LEFT JOIN d4 b ON b.x = a.x AND b.id <> a.id GROUP BY a.x, b.x ORDER BY a.x, b.x",
+        "SELECT a.x, count(*) AS n FROM d4 a, d4 b WHERE b.x = a.x GROUP BY a.x ORDER BY a.x",
+        "SELECT count(*), sum(q.n), max(q.x) FROM (SELECT a.x, count(*) AS n FROM d4 a JOIN d4 b ON b.x = a.x GROUP BY a.x) q",
+        "SELECT count(*), sum(q.n), max(q.x) FROM (SELECT a.x, count(*) AS n FROM d4 a, d4 b WHERE b.x = a.x GROUP BY a.x) q",
+        "SELECT count(*), sum(b.id), count(b.label) FROM d4 a JOIN d4 b ON b.x = a.x WHERE a.id <> b.id",
+        "SELECT count(*), max(b.id) FROM d4 a JOIN d4 b ON b.x = a.x WHERE a.id < 0",
+    }) |shape| {
+        const roomy = try run(shape);
+        active = &tight;
+        const narrow = run(shape);
+        active = &db;
+        const answer = try narrow;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work });
+        try check(answer.rows == roomy.rows and answer.sequence == roomy.sequence);
+        try check(answer.path.hash_groups >= 1 and roomy.path.hash_groups >= 1);
+        // And for the work of the join, not of a retry.
+        try check(answer.work <= roomy.work + roomy.work / 4 + 64);
     }
     // An IN list whose hash table does not fit there is sorted where it
     // lies and searched: the same answers for the work of the subquery
