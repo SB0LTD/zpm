@@ -557,12 +557,15 @@ kernel keeps its place.
     path evaluates). No other error can then come first, and the work
     charged before the subquery runs is never more than the row path's.
   - Forms: a bit per value when the span is at most max(64 x count + 4096,
-    min(2^20, 16 x the table's slots)) and at most 2^24. Otherwise the
-    sorted values. Both sit at the persistent top, past the cells the
-    groups' output needs. When neither fits, the subquery's row handles are
-    sorted in place and binary-searched (membership does not depend on
-    their order). Building charges nothing; the row path's hash build
-    charges a unit per row.
+    min(2^20, 16 x the table's slots)) and at most 2^24, tested without a
+    branch. Otherwise a hash table (twice the values' slots, power of two,
+    Fibonacci hashing, linear probing, an empty marker just outside the
+    values' range), or the sorted values when no marker exists. These sit
+    at the persistent top, past the cells the groups' output needs. When
+    none fits, the subquery's row handles are sorted in place and
+    binary-searched (membership does not depend on their order). Building
+    charges nothing; the row path's hash build charges a unit per row. The
+    contract forces the sorted and the handle forms too.
   - Semantics as the row path: no row gives FALSE (NOT IN: TRUE) whatever
     the subject; a NULL subject gives NULL; a match gives TRUE (FALSE); no
     match gives NULL when a row is NULL, else FALSE (TRUE).
@@ -570,6 +573,16 @@ kernel keeps its place.
     operators retry on capacity by replaying). Such a block runs as one
     vector program when its subqueries are the program's IN sets: the
     program never replays.
+- **Dimension predicates by key** (implemented). A boolean expression over
+  the joined dimension's columns alone (any type: the row path evaluates
+  it) and constants is evaluated once per key while the arrays by key are
+  built: a state byte per entry (FALSE, TRUE, NULL, raises with its error),
+  the absent entry evaluated on the NULL-extended row. Lanes read their
+  key's state through the key index; a raising state raises at its first
+  selected row. When no state is NULL or raising, the state is the TRUE bit.
+  On `WHERE d.w > 5` it measures the same as loading the attribute and
+  comparing; it admits predicates on attributes the arrays do not carry
+  (text, other types) and evaluates costly expressions once per key.
 - **Item E: a PK-driven join into a filter program** (implemented). A join
   stage driven by one row (the first item fixed by its primary key) whose
   inner table is read whole, its join column having no index, with `ON

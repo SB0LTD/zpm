@@ -4751,8 +4751,9 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     const span: u128 = @intCast(@as(i128, high) - low + 1);
                     const any_form = !vector_module.set_handles_only;
+                    const fast_form = any_form and !vector_module.set_sorted_only;
                     const dense_span = @max(64 * @as(u128, count) + 4096, @min(@as(u128, 1) << 20, 16 * @as(u128, sets.slots)));
-                    if (any_form and span <= vector_set_span and span <= dense_span) {
+                    if (fast_form and span <= vector_set_span and span <= dense_span) {
                         const word_count: usize = @intCast((span + 63) / 64);
                         if (sets.top(word_count)) |bits| {
                             @memset(bits[0..word_count], 0);
@@ -4767,6 +4768,28 @@ pub fn Exec(comptime config: types.Config) type {
                             return;
                         }
                     }
+                    // Hash: twice the values' slots, rounded to a power of two;
+                    // the empty marker is a value outside [low, high].
+                    var table_bits: u6 = 1;
+                    while ((@as(usize, 1) << table_bits) < 2 * count) table_bits += 1;
+                    const marker: ?i64 = if (low > -0x7fffffffffffffff - 1) low - 1 else if (high < 0x7fffffffffffffff) high + 1 else null;
+                    if (fast_form and marker != null) if (sets.top(@as(usize, 1) << table_bits)) |words| {
+                        const slots: [*]i64 = @ptrCast(words);
+                        const size = @as(usize, 1) << table_bits;
+                        @memset(slots[0..size], marker.?);
+                        const shift: u6 = @intCast(64 - @as(u7, table_bits));
+                        for (members) |offset| if (rows[offset] == .integer) {
+                            const x = rows[offset].integer;
+                            var at = VX.setSlot(x, shift);
+                            while (slots[at] != marker.? and slots[at] != x) at = (at + 1) & (size - 1);
+                            slots[at] = x;
+                        };
+                        groups.set_keys[index] = slots[0..size];
+                        groups.set_shift[index] = shift;
+                        groups.set_low[index] = marker.?;
+                        groups.set_form[index] = .hash;
+                        return;
+                    };
                     if (if (any_form) sets.top(count) else null) |words| {
                         const keys: [*]i64 = @ptrCast(words);
                         var at: usize = 0;
@@ -4845,7 +4868,8 @@ pub fn Exec(comptime config: types.Config) type {
                     if (span > vector_dim_span or span > 4 * (table.scan_high + dim.scan_high) + 4096) return null;
                     const entries = span + 1;
                     const attributes: usize = @popCount(program.dim_columns);
-                    const bytes = entries * (1 + attributes * (@sizeOf(i64) + 1)) + 8 * (1 + attributes);
+                    // Per dimension predicate: u16 errors and u8 states by entry.
+                    const bytes = entries * (1 + attributes * (@sizeOf(i64) + 1)) + 8 * (1 + attributes) + program.dim_pred_count * (entries * 3 + 8);
                     const map_cells = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                     if (map_cells + register_cells > budget) return null;
                     const base: [*]u8 = @ptrCast(&self.work.cells[try self.vectorCells(map_cells)]);
@@ -4859,6 +4883,16 @@ pub fn Exec(comptime config: types.Config) type {
                         @memset(values[0..entries], 0);
                         groups.dim_values[column] = values[0..entries];
                         next += entries * @sizeOf(i64);
+                    }
+                    for (0..program.dim_pred_count) |index| {
+                        next = (next + 1) & ~@as(usize, 1);
+                        const errors: [*]u16 = @ptrCast(@alignCast(base + next));
+                        groups.dim_errors[index] = errors[0..entries];
+                        next += entries * 2;
+                    }
+                    for (0..program.dim_pred_count) |index| {
+                        groups.dim_states[index] = base[next..][0..entries];
+                        next += entries;
                     }
                     const present = base[next..][0..entries];
                     @memset(present, 0);
@@ -4874,6 +4908,17 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     const dim_dense = dim.summary.rows == @as(i64, @intCast(dim.scan_high));
                     const pk_bit = @as(u64, 1) << @intCast(pk);
+                    // Dimension predicates: every entry starts as the
+                    // NULL-extended row (no row for the key); keys with a row
+                    // take that row's states below.
+                    if (program.dim_pred_count != 0) {
+                        VX.dimTruth(&program, self.source, self.pool, self.session, null, entries - 1, &groups);
+                        for (0..program.dim_pred_count) |index| {
+                            @memset(@constCast(groups.dim_states[index]), groups.dim_states[index][entries - 1]);
+                            @memset(@constCast(groups.dim_errors[index]), groups.dim_errors[index][entries - 1]);
+                        }
+                    }
+                    var dim_scratch: S.VersionRowScratch = undefined;
                     var start: usize = 0;
                     while (start < dim.scan_high) : (start += 64) {
                         const count = @min(@as(usize, 64), dim.scan_high - start);
@@ -4886,6 +4931,11 @@ pub fn Exec(comptime config: types.Config) type {
                             if (key < low or key > high) continue;
                             const index: usize = @intCast(key - low);
                             present[index] = 1;
+                            if (program.dim_pred_count != 0) {
+                                const version = S.visible(dim, slot) orelse return error.InternalError;
+                                const dim_cells: [*]const V.Cell = @ptrCast(S.borrowVersionRow(dim, version, &dim_scratch));
+                                VX.dimTruth(&program, self.source, self.pool, self.session, dim_cells, index, &groups);
+                            }
                             columns = program.dim_columns;
                             while (columns != 0) {
                                 const column: u6 = @intCast(@ctz(columns));
@@ -4897,6 +4947,11 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                     groups.dim_present = present;
+                    for (0..program.dim_pred_count) |index| {
+                        groups.dim_plain[index] = for (groups.dim_states[index]) |state| {
+                            if (state > 1) break false;
+                        } else true;
+                    }
                     groups.dim_low = low;
                     self.work.stream_stats.vector_joins += 1;
                 }

@@ -42,6 +42,9 @@ pub var enabled: bool = true;
 /// On: IN sets use their last form (sorted row handles) whatever fits, so
 /// the differential contract runs it.
 pub var set_handles_only: bool = false;
+/// On: IN sets that are not row handles are sorted values (no bitmap, no
+/// hash), for the same reason.
+pub var set_sorted_only: bool = false;
 
 /// Signed division by an invariant divisor d, 2 <= |d| < 2^62, as a
 /// multiply-high and a shift (Hacker's Delight, figure 10-1): the same
@@ -147,7 +150,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             copy, set_null, nullif,
             accumulate,
             group_ids, group_count, top_k, collect,
-            dim_probe, dim_load, code_truth, prefix_test, in_set,
+            dim_probe, dim_load, dim_truth, code_truth, prefix_test, in_set,
         };
 
         pub const Op = struct {
@@ -217,10 +220,17 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         pub const SetPredicate = struct { node: u16, plan: u16 };
         pub const max_sets = 4;
 
-        /// An IN set once loaded: a bit per value from `low` (`bits`), or
-        /// the sorted values (`keys`), or, when neither fit the workspace,
-        /// the subquery's sorted row handles over `cells` (`handles`).
-        pub const SetForm = enum(u8) { unloaded, bits, keys, handles, failed };
+        /// An IN set once loaded: a bit per value from `low` (`bits`), or a
+        /// hash table of the values (`hash`: power-of-two slots, linear
+        /// probing, `set_low` the empty marker), or the sorted values
+        /// (`keys`, when no marker exists), or, when none fit the
+        /// workspace, the subquery's sorted row handles over `cells`.
+        pub const SetForm = enum(u8) { unloaded, bits, hash, keys, handles, failed };
+
+        /// The hash form's slot for a value (Fibonacci hashing).
+        pub inline fn setSlot(x: i64, shift: u6) usize {
+            return @intCast((@as(u64, @bitCast(x)) *% 0x9e3779b97f4a7c15) >> shift);
+        }
 
         /// Loads IN set `index` into `groups` (the executor's callback).
         pub const SetLoader = *const fn (context: *anyopaque, index: usize, groups: *Groups) Error!void;
@@ -277,6 +287,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// 3 raises with `code_errors`), one more entry for a NULL value.
             code_states: [8][]const u8 = undefined,
             code_errors: [8][]const u16 = undefined,
+            /// Per dimension predicate (`dim_truth`), by key entry: 0 FALSE,
+            /// 1 TRUE, 2 NULL, 3 raises (`dim_errors`); the last entry is
+            /// the NULL-extended row (no dimension row).
+            dim_states: [8][]const u8 = undefined,
+            dim_errors: [8][]const u16 = undefined,
+            /// No entry is NULL or raises: a state is the TRUE bit.
+            dim_plain: [8]bool = @splat(false),
             /// The one entry a predicate holds for (all others FALSE, none
             /// raising), or -1: then a code compare stands for the table.
             code_single: [8]i32 = @splat(-1),
@@ -300,6 +317,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             set_cells: [*]const V.Cell = undefined,
             set_low: [max_sets]i64 = undefined,
             set_span: [max_sets]u64 = undefined,
+            set_shift: [max_sets]u6 = undefined,
             /// The subquery returned no row / a NULL among its rows.
             set_empty: [max_sets]bool = undefined,
             set_has_null: [max_sets]bool = undefined,
@@ -349,6 +367,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             synchronize: bool = false,
             /// Predicates over one dictionary column (`code_truth` by index).
             code_preds: [8]CodePredicate = undefined,
+            /// Predicates over the joined dimension's columns alone
+            /// (`dim_truth` by index): their nodes, evaluated once per key.
+            dim_preds: [8]u16 = undefined,
+            dim_pred_count: usize = 0,
             code_count: usize = 0,
             /// A comparison, BETWEEN or prefix LIKE over a prefix-form text
             /// column (`prefix_test` by index); literals are resolved by the
@@ -925,6 +947,38 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 return if (root) column.* != null else true;
             }
 
+            /// A boolean expression over the joined dimension's columns alone
+            /// (at least one) and constants, through nodes whose value
+            /// depends on their inputs alone: its value is the key's.
+            fn dimensionNodes(c: *const Compiler, id: u16, depth: usize, root: bool) bool {
+                if (id == none) return !root;
+                if (depth > 32) return false;
+                const n = c.node(id);
+                var seen = false;
+                switch (n.kind) {
+                    .column => {
+                        if (n.level != 0 or n.relation != 1) return false;
+                        seen = true;
+                    },
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .param => {},
+                    .unary, .binary, .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like, .cast,
+                    .case_expr, .when_arm, .coalesce, .nullif => {},
+                    else => return false,
+                }
+                if (!c.dimensionNodes(n.a, depth + 1, false) or !c.dimensionNodes(n.b, depth + 1, false) or
+                    !c.dimensionNodes(n.c, depth + 1, false)) return false;
+                if (!root and !c.dimensionNodes(n.next, depth + 1, false)) return false;
+                return if (root) seen or c.readsDimension(id, 0) else true;
+            }
+
+            fn readsDimension(c: *const Compiler, id: u16, depth: usize) bool {
+                if (id == none or depth > 32) return false;
+                const n = c.node(id);
+                if (n.kind == .column) return n.relation == 1;
+                return c.readsDimension(n.a, depth + 1) or c.readsDimension(n.b, depth + 1) or c.readsDimension(n.c, depth + 1) or
+                    (depth != 0 and c.readsDimension(n.next, depth + 1));
+            }
+
             fn nonnullColumn(c: *const Compiler, column: u16) bool {
                 return c.table.summary.columns[column].nonnull == c.table.summary.rows;
             }
@@ -976,6 +1030,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         if (n.negated) c.emit(.{ .code = .not_op, .dst = result.?, .a = result.?, .act = act }) orelse return null;
                         return .{ .reg = result.?, .raises = false };
                     }
+                }
+                if (c.dim != null and c.dimensionNodes(id, 0, true)) {
+                    if (c.program.dim_pred_count == c.program.dim_preds.len) return null;
+                    const index = c.program.dim_pred_count;
+                    c.program.dim_preds[index] = id;
+                    c.program.dim_pred_count += 1;
+                    const reg = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .dim_truth, .dst = reg, .act = act, .value = @intCast(index) }) orelse return null;
+                    // A key whose row raises raises at its first selected row.
+                    return .{ .reg = reg, .raises = true };
                 }
                 if (c.dictionaryPredicate(id)) |column| {
                     if (c.program.code_count == c.program.code_preds.len) return null;
@@ -1920,13 +1984,43 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                             for (0..words) |w| probe[w] = act[w] & ~value_nulls[w];
                             switch (form) {
                                 .bits => {
+                                    // Branch-free: the word index is clamped and
+                                    // the bit masked by the range test.
                                     const bits = groups.set_bits[index];
                                     const low = groups.set_low[index];
                                     const span = groups.set_span[index];
-                                    for (lanes, 0..) |x, i| {
-                                        const d: u64 = @bitCast(x -% low);
-                                        const hit = d < span and (bits[@intCast(d >> 6)] >> @intCast(d & 63)) & 1 != 0;
-                                        hits[i / 64] |= @as(u64, @intFromBool(hit)) << @intCast(i % 64);
+                                    const last: u64 = bits.len - 1;
+                                    var word: usize = 0;
+                                    while (word * 64 < count) : (word += 1) {
+                                        const n: usize = @min(@as(usize, 64), count - word * 64);
+                                        var t: u64 = 0;
+                                        for (lanes[word * 64 ..][0..n], 0..) |x, j| {
+                                            const d: u64 = @bitCast(x -% low);
+                                            const bit = (bits[@intCast(@min(d >> 6, last))] >> @intCast(d & 63)) & @intFromBool(d < span);
+                                            t |= bit << @intCast(j);
+                                        }
+                                        hits[word] = t;
+                                    }
+                                },
+                                .hash => {
+                                    const slots = groups.set_keys[index];
+                                    const shift = groups.set_shift[index];
+                                    const marker = groups.set_low[index];
+                                    const mask = slots.len - 1;
+                                    for (0..words) |w| {
+                                        var bits = probe[w];
+                                        while (bits != 0) {
+                                            const i = w * 64 + @ctz(bits);
+                                            bits &= bits - 1;
+                                            const x = lanes[i];
+                                            var at = setSlot(x, shift);
+                                            const found = while (true) : (at = (at + 1) & mask) {
+                                                const k = slots[at];
+                                                if (k == marker) break false;
+                                                if (k == x) break true;
+                                            };
+                                            if (found) hits[w] |= @as(u64, 1) << @intCast(i % 64);
+                                        }
                                     }
                                 },
                                 .keys => {
@@ -2282,6 +2376,32 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                             var found: Mask = @splat(0);
                             for (r.dim_index[0..count], 0..) |index, i| found[i / 64] |= @as(u64, present[index]) << @intCast(i % 64);
                             for (0..words) |w| r.truths[base_reg][w] &= found[w];
+                        }
+                    },
+                    .dim_truth => {
+                        const index: usize = @intCast(op.value);
+                        const states = groups.dim_states[index];
+                        var trues: Mask = @splat(0);
+                        var unknowns: Mask = @splat(0);
+                        var raising: Mask = @splat(0);
+                        if (groups.dim_plain[index]) {
+                            for (r.dim_index[0..count], 0..) |entry, i| trues[i / 64] |= @as(u64, states[entry]) << @intCast(i % 64);
+                        } else for (r.dim_index[0..count], 0..) |entry, i| {
+                            const state = states[entry];
+                            const at: u6 = @intCast(i % 64);
+                            trues[i / 64] |= @as(u64, @intFromBool(state == 1)) << at;
+                            unknowns[i / 64] |= @as(u64, @intFromBool(state == 2)) << at;
+                            raising[i / 64] |= @as(u64, @intFromBool(state == 3)) << at;
+                        }
+                        stats.column_bytes += count;
+                        for (0..words) |w| {
+                            r.truths[op.dst][w] = trues[w] & act[w];
+                            r.unknowns[op.dst][w] = unknowns[w] & act[w];
+                            raising[w] &= act[w];
+                        }
+                        if (!empty(raising)) {
+                            const lane = firstLane(raising);
+                            fail(failure, lane, storedError, .{groups.dim_errors[index][r.dim_index[lane]]});
                         }
                     },
                     .dim_load => {
@@ -2955,6 +3075,28 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 groups.code_plain[index] = plain;
             }
             return used;
+        }
+
+        /// The dimension predicates' states for key entry `entry`, from the
+        /// dimension row `row` (null: the NULL-extended row). Evaluated
+        /// without charging work (the row path evaluates them per row).
+        pub fn dimTruth(program: *const Program, source: []const u8, pool: *const Ast.Pool, session: ?*const Session,
+            row: ?[*]const V.Cell, entry: usize, groups: *Groups) void {
+            var quiet: Session = undefined;
+            const active = quietSession(session, &quiet) orelse &value_module.default_session;
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = active };
+            ctx.tuple[1] = row;
+            for (program.dim_preds[0..program.dim_pred_count], 0..) |node, index| {
+                const states: [*]u8 = @constCast(groups.dim_states[index].ptr);
+                const errors: [*]u16 = @constCast(groups.dim_errors[index].ptr);
+                errors[entry] = 0;
+                if (E.truth(&ctx, node)) |truth| {
+                    states[entry] = if (truth) |value| @intFromBool(value) else 2;
+                } else |err| {
+                    states[entry] = 3;
+                    errors[entry] = @intFromError(err);
+                }
+            }
         }
 
         /// Candidate lanes of a prefix test: the predicate on the slot's

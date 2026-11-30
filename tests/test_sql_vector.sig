@@ -687,6 +687,17 @@ const joins = [_][]const u8{
     "SELECT COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE v.b / dm.y > 10",
     "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE v.b / dm.y > 10",
     "SELECT dm.y, SUM(dm.x) FILTER (WHERE v.e > 0) FROM v JOIN dm ON dm.id = v.f GROUP BY dm.y HAVING COUNT(*) > 10",
+    // Predicates over the dimension alone: once per key.
+    "SELECT COUNT(*), SUM(v.b) FROM v JOIN dm ON dm.id = v.f WHERE dm.x > 500",
+    "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE dm.x IS NULL OR dm.y = 3",
+    "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE COALESCE(dm.x, -1) < 0",
+    "SELECT dm.y, COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE 100 / dm.y > 30 GROUP BY dm.y",
+    "SELECT dm.y, COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE dm.y > 0 AND 100 / dm.y > 30 GROUP BY dm.y",
+    "SELECT SUM(v.b) FILTER (WHERE dm.y BETWEEN 2 AND 4), COUNT(*) FROM v JOIN dm ON dm.id = v.f",
+    "SELECT COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE dm.dd > DATE '2025-01-02'",
+    "SELECT COUNT(*), MAX(v.c) FROM v JOIN dm ON dm.id = v.f WHERE dm.y > 2 AND v.e > 0",
+    "SELECT COUNT(*) FROM v LEFT JOIN dm ON dm.id = v.f WHERE dm.y IN (1, 3, 5)",
+    "SELECT COUNT(*) FROM v JOIN dm ON dm.id = v.f WHERE v.e > 0 AND 10 / (dm.y - 3) > 1",
 };
 
 /// Uncorrelated IN (subquery): the set loads where the row path runs the
@@ -732,7 +743,10 @@ fn inSets() !void {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
         loaded += fast_outcome.sets;
     }
-    // The last form (sorted row handles), whatever fits.
+    // The other forms, whatever fits: sorted values, then sorted row handles.
+    sql.vector_pipeline.set_sorted_only = true;
+    for (in_sets) |source| _ = try differential(source);
+    sql.vector_pipeline.set_sorted_only = false;
     sql.vector_pipeline.set_handles_only = true;
     defer sql.vector_pipeline.set_handles_only = false;
     for (in_sets) |source| _ = try differential(source);
@@ -759,6 +773,28 @@ const keyed_joins = [_][]const u8{
     "SELECT COUNT(*) FROM dm RIGHT JOIN v ON v.f = dm.y WHERE dm.id = 5",
     "SELECT COUNT(*) FROM dm JOIN v ON v.f = dm.y WHERE dm.id = 1000",
 };
+
+/// Dimension predicates by key on an attribute the arrays by key do not
+/// carry (text): evaluated once per key on the dimension's row.
+const text_dimension = [_][]const u8{
+    "SELECT COUNT(*), SUM(v.b) FROM v JOIN dn ON dn.id = v.f WHERE dn.label LIKE 'l-1%'",
+    "SELECT COUNT(*) FROM v LEFT JOIN dn ON dn.id = v.f WHERE dn.label IS NULL",
+    "SELECT COUNT(*) FROM v JOIN dn ON dn.id = v.f WHERE dn.label = 'l-7' OR dn.k > 3",
+    "SELECT dn.k, COUNT(*) FROM v JOIN dn ON dn.id = v.f WHERE dn.label >= 'l-2' GROUP BY dn.k",
+    "SELECT COUNT(*) FROM v LEFT JOIN dn ON dn.id = v.f WHERE CASE WHEN dn.label IS NULL THEN 1 / (dn.k - dn.k) ELSE 1 END = 1",
+};
+
+fn textDimension() !void {
+    // Table 6: ids -30..40, every fifth label NULL.
+    try exec("CREATE TABLE dn(id INT PRIMARY KEY, label TEXT, k INT)");
+    try exec("INSERT INTO dn SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE 'l-' || i END, i % 7 FROM generate_series(-30, 40) i");
+    var by_key: usize = 0;
+    for (text_dimension) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+        by_key += @intFromBool(fast_outcome.joined);
+    }
+    try check(by_key * 2 >= text_dimension.len);
+}
 
 fn keyedJoins() !void {
     var keyed: usize = 0;
@@ -1050,6 +1086,7 @@ pub fn main(init: std.process.Init) !void {
     budgets[3] = .{ .rows = 2064, .versions = 4096 };
     budgets[4] = .{ .rows = 2064, .versions = 4096 };
     budgets[5] = .{ .rows = 768, .versions = 2048 };
+    budgets[6] = .{ .rows = 256, .versions = 512 };
     const refs = try Db.queryReferenceCount(work_rows);
     const bytes = try Db.backingBytesFor(budgets, refs);
     if (bytes > storage.len) {
@@ -1098,6 +1135,7 @@ pub fn main(init: std.process.Init) !void {
     try prefixForm();
     try inSets();
     try keyedJoins();
+    try textDimension();
     const before_join = vectorized;
     for (joins) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
