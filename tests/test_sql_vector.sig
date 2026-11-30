@@ -13,7 +13,9 @@
 //! Grouped statements compare every row in order: key expressions with
 //! NULLs and errors, empty and all-NULL groups, HAVING and ORDER BY. Top-K
 //! statements (ORDER BY expressions LIMIT k [OFFSET m]) compare every row:
-//! ties in slot order, NULL placement, errors in keys, k past 256.
+//! ties in slot order, NULL placement, errors in keys, k past 256. Plain
+//! SELECT statements compare every row: LIMIT cuts with errors before and
+//! after the cut.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -40,6 +42,7 @@ var vectorized: usize = 0;
 var grouped_vectorized: usize = 0;
 var hashed_vectorized: usize = 0;
 var top_vectorized: usize = 0;
+var filter_vectorized: usize = 0;
 var statements: usize = 0;
 var current_seed: u64 = seed;
 var current_index: usize = 0;
@@ -69,6 +72,7 @@ const Outcome = struct {
     groups: usize = 0,
     hashed: usize = 0,
     top: bool = false,
+    filtered: bool = false,
 };
 var fast_outcome: Outcome = .{};
 var slow_outcome: Outcome = .{};
@@ -88,6 +92,7 @@ fn run(source: []const u8, vector: bool, outcome: *Outcome) void {
     outcome.groups = db.workspace.query.stream_stats.vector_groups;
     outcome.hashed = db.workspace.query.stream_stats.vector_hashed_groups;
     outcome.top = db.workspace.query.stream_stats.vector_top_rows != 0;
+    outcome.filtered = db.workspace.query.stream_stats.vector_filter_rows != 0;
     outcome.rows = result.row_count;
     outcome.columns = result.column_count;
     var at: usize = 0;
@@ -105,15 +110,22 @@ fn sameCell(a: *const Db.Cell, b: *const Db.Cell) bool {
 }
 
 /// Both paths, compared. Returns whether the vector path ran.
+/// A synchronized scan's shared start for table 1 before each run (null:
+/// leave it).
+var scan_hint: ?u32 = null;
+
 fn differential(source: []const u8) !bool {
     statements += 1;
+    if (scan_hint) |hint| db.tables[1].seqscan_hint.slot = hint;
     run(source, true, &fast_outcome);
+    if (scan_hint) |hint| db.tables[1].seqscan_hint.slot = hint;
     run(source, false, &slow_outcome);
     const fast = &fast_outcome;
     const slow = &slow_outcome;
     if (fast.vector and fast.groups != 0) grouped_vectorized += 1;
     if (fast.vector and fast.hashed != 0) hashed_vectorized += 1;
     if (fast.vector and fast.top) top_vectorized += 1;
+    if (fast.vector and fast.filtered) filter_vectorized += 1;
     assertions += 1;
     if (slow.vector) return fail(source, "the row path reported a vector plan");
     if (fast.failed != null or slow.failed != null) {
@@ -367,6 +379,16 @@ fn groupedStatement(r: *Random, t: *Text) void {
     }
 }
 
+fn filterStatement(r: *Random, t: *Text) void {
+    t.add("SELECT id, ");
+    integer(r, t, 1);
+    t.add(" FROM v WHERE ");
+    if (r.below(3) == 0) t.add("f = 7 AND ");
+    boolean(r, t, 1 + r.below(3));
+    const tails = [_][]const u8{ " LIMIT 1", " LIMIT 5", " LIMIT 60", " LIMIT 250", " ORDER BY id LIMIT 300", "" };
+    t.add(tails[r.below(tails.len)]);
+}
+
 fn topStatement(r: *Random, t: *Text) void {
     var keys: [2]Text = .{ .{}, .{} };
     const key_count = 1 + r.below(2);
@@ -441,6 +463,14 @@ const explicit = [_][]const u8{
     "SELECT SUM(b) FILTER (WHERE e > NULL), COUNT(*) FILTER (WHERE a IS NULL), MIN(f) FILTER (WHERE e = 0) FROM v",
     "SELECT COUNT(*), SUM(b), MIN(b), MAX(c), AVG(f), COUNT(e) FROM v WHERE f > 1000",
     "SELECT COUNT(*), SUM(b) FILTER (WHERE f > 1000), AVG(c) FILTER (WHERE false) FROM v",
+    // A CASE whose other arm is 0 or NULL inside COUNT/SUM/AVG (a masked add).
+    "SELECT SUM(CASE WHEN e > 0 THEN b ELSE 0 END), COUNT(CASE WHEN e > 0 THEN b ELSE 0 END), AVG(CASE WHEN e > 0 THEN a ELSE 0 END) FROM v",
+    "SELECT SUM(CASE WHEN e > 0 THEN b END), COUNT(CASE WHEN f > 0 THEN a END), AVG(CASE WHEN f < 0 THEN c / 1000 END) FROM v",
+    "SELECT SUM(CASE WHEN f > 1000 THEN b ELSE 0 END), SUM(CASE WHEN f > 1000 THEN b END), COUNT(CASE WHEN f > 1000 THEN b ELSE 0 END) FROM v",
+    "SELECT SUM(CASE WHEN e <> 0 THEN f / e ELSE 0 END), SUM(CASE WHEN e IS NULL THEN 1 ELSE 0 END) FROM v",
+    "SELECT SUM(CASE WHEN e = 0 THEN f / e ELSE 0 END) FROM v",
+    "SELECT SUM(CASE WHEN a > 0 THEN a ELSE 0 END) FILTER (WHERE f > 0), COUNT(CASE WHEN a > 0 THEN a ELSE 0 END) FILTER (WHERE e IS NULL) FROM v",
+    "SELECT SUM(CASE WHEN NULL THEN b ELSE 0 END), SUM(CASE WHEN e > 0 THEN NULL ELSE 0 END) FROM v",
     // DATE columns.
     "SELECT MIN(d), MAX(d), COUNT(d) FROM v WHERE d > DATE '2025-02-01'",
     "SELECT COUNT(*) FROM v WHERE d BETWEEN DATE '2025-01-10' AND DATE '2025-02-20' AND f > 0",
@@ -470,6 +500,8 @@ const grouped = [_][]const u8{
     "SELECT e, SUM(f) AS s FROM v GROUP BY e ORDER BY s DESC LIMIT 3",
     "SELECT e, COUNT(*) FROM v GROUP BY e HAVING MAX(a) > 900",
     "SELECT (f + 50) / 10, COUNT(*), AVG(b) FROM v WHERE a > 0 GROUP BY (f + 50) / 10",
+    "SELECT e, SUM(CASE WHEN a > 0 THEN a ELSE 0 END), COUNT(CASE WHEN b > 0 THEN b ELSE 0 END), AVG(CASE WHEN f > 0 THEN c / 1000 END) FROM v GROUP BY e",
+    "SELECT f % 5, SUM(CASE WHEN e > 0 THEN b ELSE 0 END) FILTER (WHERE a IS NOT NULL), SUM(CASE WHEN f > 1000 THEN b ELSE 0 END) FROM v GROUP BY f % 5",
     // Hashed ids: wide key domains, few groups, sorted like the row path.
     "SELECT e * 100000, COUNT(*), SUM(f), MIN(b) FROM v GROUP BY e * 100000",
     "SELECT f * 1000003, e, COUNT(*), MAX(c) FROM v WHERE f < -40 GROUP BY f * 1000003, e",
@@ -501,6 +533,25 @@ const top = [_][]const u8{
     "SELECT id FROM v ORDER BY c % 1000 DESC LIMIT 257 OFFSET 7",
     "SELECT id, b FROM v WHERE b IS NULL ORDER BY b + 0 LIMIT 5",
     "SELECT id FROM v WHERE f = 7 ORDER BY b * 3 LIMIT 6",
+};
+
+/// Plain SELECT: every row in scan order.
+const filters = [_][]const u8{
+    "SELECT id, b FROM v WHERE e = 1 OR f > 48",
+    "SELECT id, b * 2 FROM v WHERE b + 0 > 999000",
+    "SELECT id FROM v WHERE NOT (e = 0) AND f = 7",
+    "SELECT id, a FROM v WHERE CASE WHEN e > 0 THEN a ELSE b END < -999000",
+    // LIMIT stops the scan: an error past the cut is never reached.
+    "SELECT id FROM v WHERE f / e > 0 LIMIT 1",
+    "SELECT id FROM v WHERE f / e > 0 LIMIT 2",
+    "SELECT id FROM v WHERE f / e > 0 LIMIT 3",
+    "SELECT id FROM v WHERE e IS NULL OR 100 / e > 30 LIMIT 40",
+    "SELECT id FROM v WHERE (a * 1000)::smallint > 0 LIMIT 1",
+    // Sparse (gathered) selections, a LIMIT inside a gathered batch.
+    "SELECT id, c FROM v WHERE f = 7 OR f = -3 LIMIT 70",
+    "SELECT id, d FROM v WHERE f = 7 OR e IS NULL AND f = 8",
+    // ORDER BY after the collect: the sort runs on every selected row.
+    "SELECT id, b FROM v WHERE f = 7 OR f = 8 ORDER BY b DESC",
 };
 
 fn groupedParameters() !void {
@@ -567,6 +618,32 @@ fn magicDivision() !void {
     }
 }
 
+/// A table past `synchronized_scan_rows`: a plain SELECT without ORDER BY
+/// starts at the shared hint and wraps, on both paths; LIMIT cuts and
+/// errors then depend on that start.
+fn synchronizedScans() !void {
+    try exec("CREATE TABLE w(id INT PRIMARY KEY, g INT NOT NULL, x INT)");
+    try exec("INSERT INTO w SELECT i, i % 10, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 7919) % 100003 END FROM generate_series(1, 10000) i");
+    try exec("INSERT INTO w SELECT i, i % 10, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 7919) % 100003 END FROM generate_series(10001, 20000) i");
+    const sources = [_][]const u8{
+        "SELECT id, x FROM w WHERE x + 0 > 99950",
+        "SELECT id FROM w WHERE g = 3 AND x > 99000 OR x < 10 LIMIT 7",
+        "SELECT id FROM w WHERE x / (g - 3) > 50000 LIMIT 3",
+        "SELECT id FROM w WHERE x / (g - 3) > 40000 LIMIT 30",
+        "SELECT id, g FROM w WHERE NOT (x > 50) LIMIT 100",
+    };
+    var ran: usize = 0;
+    for ([_]u32{ 0, 256 * 9, 256 * 70 }) |hint| {
+        scan_hint = hint;
+        for (sources) |source| ran += @intFromBool(try differential(source));
+    }
+    scan_hint = null;
+    if (ran * 2 < sources.len * 3) {
+        std.debug.print("vector contract: only {d} synchronized-scan statements vectorized\n", .{ran});
+        return error.VectorContract;
+    }
+}
+
 /// Random statements per run (CI); local runs raise it.
 const random_count: usize = 3000;
 
@@ -575,6 +652,7 @@ pub fn main(init: std.process.Init) !void {
     try magicDivision();
     var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = 64, .versions = 128 });
     budgets[0] = .{ .rows = rows + 64, .versions = rows + 4096 };
+    budgets[1] = .{ .rows = 20064, .versions = 24096 };
     const refs = try Db.queryReferenceCount(work_rows);
     const bytes = try Db.backingBytesFor(budgets, refs);
     if (bytes > storage.len) {
@@ -602,6 +680,7 @@ pub fn main(init: std.process.Init) !void {
         return error.VectorContract;
     }
     try parameters();
+    try synchronizedScans();
     const before_grouped = vectorized;
     for (grouped) |source| {
         // Plain column keys and arguments keep the grouped kernels in front.
@@ -612,6 +691,14 @@ pub fn main(init: std.process.Init) !void {
         return error.VectorContract;
     }
     try groupedParameters();
+    const before_filter = vectorized;
+    for (filters) |source| {
+        if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
+    }
+    if ((vectorized - before_filter) * 2 < filters.len) {
+        std.debug.print("vector contract: only {d} of {d} filter cases vectorized\n", .{ vectorized - before_filter, filters.len });
+        return error.VectorContract;
+    }
     const before_top = vectorized;
     for (top) |source| {
         if (!try differential(source)) std.debug.print("vector contract: not vectorized (kernel or row path): {s}\n", .{source});
@@ -641,9 +728,10 @@ pub fn main(init: std.process.Init) !void {
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        switch (index % 4) {
+        switch (index % 5) {
             2 => groupedStatement(&r, &text),
             3 => topStatement(&r, &text),
+            4 => filterStatement(&r, &text),
             else => randomStatement(&r, &text),
         }
         if (text.overflow) continue;
@@ -654,15 +742,17 @@ pub fn main(init: std.process.Init) !void {
     for (explicit) |source| _ = try differential(source);
     for (grouped) |source| _ = try differential(source);
     for (top) |source| _ = try differential(source);
+    for (filters) |source| _ = try differential(source);
     r = .{ .state = seed ^ 0xa5a5 };
     for (0..random_count / 4) |index| {
         current_index = index;
         current_seed = r.state;
         text.len = 0;
         text.overflow = false;
-        switch (index % 4) {
+        switch (index % 5) {
             2 => groupedStatement(&r, &text),
             3 => topStatement(&r, &text),
+            4 => filterStatement(&r, &text),
             else => randomStatement(&r, &text),
         }
         if (text.overflow) continue;
@@ -672,9 +762,9 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("vector contract: only {d} of {d} statements vectorized\n", .{ vectorized, statements });
         return error.VectorContract;
     }
-    if (grouped_vectorized * 12 < statements or hashed_vectorized * 80 < statements or top_vectorized * 20 < statements) {
-        std.debug.print("vector contract: only {d} grouped ({d} hashed) and {d} top-K statements vectorized of {d}\n", .{ grouped_vectorized, hashed_vectorized, top_vectorized, statements });
+    if (grouped_vectorized * 16 < statements or hashed_vectorized * 80 < statements or top_vectorized * 20 < statements or filter_vectorized * 20 < statements) {
+        std.debug.print("vector contract: only {d} grouped ({d} hashed), {d} top-K and {d} filter statements vectorized of {d}\n", .{ grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, statements });
         return error.VectorContract;
     }
-    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"grouped_vectorized\":{d},\"hashed_vectorized\":{d},\"top_vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, grouped_vectorized, hashed_vectorized, top_vectorized, assertions, seed });
+    std.debug.print("{{\"suite\":\"sql-vector\",\"pass\":true,\"statements\":{d},\"vectorized\":{d},\"grouped_vectorized\":{d},\"hashed_vectorized\":{d},\"top_vectorized\":{d},\"filter_vectorized\":{d},\"assertions\":{d},\"seed\":\"0x{x}\"}}\n", .{ statements, vectorized, grouped_vectorized, hashed_vectorized, top_vectorized, filter_vectorized, assertions, seed });
 }

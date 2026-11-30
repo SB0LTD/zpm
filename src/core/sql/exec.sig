@@ -221,6 +221,8 @@ pub fn Exec(comptime config: types.Config) type {
             vector_hashed_groups: usize = 0,
             /// Rows a vector top-K kept (its output before OFFSET).
             vector_top_rows: usize = 0,
+            /// Rows a vector WHERE of a plain SELECT selected.
+            vector_filter_rows: usize = 0,
             /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
             compact_folds: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
@@ -4596,8 +4598,9 @@ pub fn Exec(comptime config: types.Config) type {
                     program.hashed = !(program.domain <= VX.max_dense_groups and program.domain <= 16 * table.scan_high + 4096);
                     program.groups = @intCast(if (program.hashed) @min(program.domain, visible) else program.domain);
                     const n = program.groups;
+                    const m = n;
                     var slot_count: usize = 0;
-                    var words = n * (1 + 2 * program.agg_count);
+                    var words = m * (1 + 2 * program.agg_count);
                     var refs_needed: usize = 0;
                     if (program.hashed) {
                         if (n == 0) return null;
@@ -4616,13 +4619,13 @@ pub fn Exec(comptime config: types.Config) type {
                     if (refs_needed > self.work.ref_high - self.work.ref_low) return null;
                     const base: [*]i64 = @ptrCast(@alignCast(&self.work.cells[try self.cells(state_cells)]));
                     var next: usize = 0;
-                    groups.rows = base[next..][0..n];
-                    next += n;
+                    groups.rows = base[next..][0..m];
+                    next += m;
                     for (0..program.agg_count) |index| {
-                        groups.counts[index] = base[next..][0..n];
-                        next += n;
-                        groups.totals[index] = base[next..][0..n];
-                        next += n;
+                        groups.counts[index] = base[next..][0..m];
+                        next += m;
+                        groups.totals[index] = base[next..][0..m];
+                        next += m;
                     }
                     if (program.hashed) {
                         for (0..program.key_count) |index| {
@@ -4731,7 +4734,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         emitted = n;
                     }
-                } else for (groups.rows, 0..) |rows, id| {
+                } else for (groups.rows[0..program.groups], 0..) |rows, id| {
                     if (rows == 0) continue;
                     try self.session.checkpoint();
                     const at = try self.cells(p.key_count + p.agg_count);
@@ -12031,6 +12034,47 @@ pub fn Exec(comptime config: types.Config) type {
             return groups.used;
         }
 
+        /// A plain SELECT's WHERE through the vector pipeline: the selected
+        /// rows in scan order (slots for a slot projection, else versions), up
+        /// to LIMIT when there is no ORDER BY, as the row path reads them.
+        noinline fn vectorFilter(ctx: *E.Context, table: *const S.Table, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, session: *const value_module.Session, work: *Work, slots: bool, synchronize: bool) Error!?usize {
+            const VX = Query.VX;
+            if (comptime !S.compact_enabled) return null;
+            if (!vector_module.enabled or query.where == none) return null;
+            if (!(S.hasCompactScan(table) and committed_only and table.summary.valid and table.summary.rows >= 0 and
+                table.summary.csn <= snap.csn and table.scan_high == table.row_high)) return null;
+            if (table.scan_high < Query.vector_min_rows) return null;
+            var program: VX.Program = .{};
+            VX.compileFilter(&program, ctx.pool, query.where, table, session) orelse return null;
+            program.synchronize = synchronize;
+            const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+            if (work.cell_high < work.cell_low or register_cells > work.cell_high - work.cell_low) return null;
+            const low = work.cell_low;
+            work.cell_low = low + register_cells;
+            defer work.cell_low = low;
+            const register_align: usize = @alignOf(VX.Registers);
+            const registers: *VX.Registers = @ptrFromInt((@intFromPtr(&work.cells[low]) + register_align - 1) & ~(register_align - 1));
+            // Without ORDER BY the scan stops at LIMIT rows; with it every
+            // selected row is collected and the caller sorts.
+            const limit: usize = if (query.order_count == 0) @intCast(@min(query.limit, @as(u64, indices.len) + 1)) else indices.len + 1;
+            var groups: VX.Groups = .{ .out = indices, .limit = limit };
+            var stats: VX.Stats = .{};
+            work.stream_stats.vector_plans += 1;
+            var no_results: [0]VX.AggResult = .{};
+            try VX.runAggregates(&program, ctx.pool, table, session, registers, no_results[0..], &groups, &stats);
+            work.stream_stats.vector_blocks += stats.blocks;
+            work.stream_stats.vector_skipped_blocks += stats.skipped_blocks;
+            work.stream_stats.vector_ops += stats.ops;
+            work.stream_stats.vector_column_bytes += stats.column_bytes;
+            work.stream_stats.vector_gathered += stats.gathered_batches;
+            work.stream_stats.rows += stats.rows;
+            if (!slots) for (indices[0..groups.out_count]) |*index| {
+                index.* = S.visibleAt(table, index.*, snap) orelse return error.InternalError;
+            };
+            work.stream_stats.vector_filter_rows += groups.out_count;
+            return groups.out_count;
+        }
+
         noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
             var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
             var keys: [config.columns]IntegerOrder = undefined;
@@ -12912,6 +12956,17 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comptime observing) observation.operation = .compact_filter;
                     found=count;slot_rows=use_slots;break :scan;
                   };
+                  // WHERE the kernels' filter scan declines (OR, NOT, CASE,
+                  // arithmetic): the vector pipeline, in the same physical
+                  // order (a synchronized scan's shared start included).
+                  if (!locking and !top_k) {
+                    if (try vectorFilter(&ctx, table, query, snap, indices, committed_only, session, work, use_slots, synchronize_scan)) |count| {
+                        if (comptime observing) observation.operation = .compact_filter;
+                        found = count;
+                        slot_rows = use_slots;
+                        break :scan;
+                    }
+                  }
                   // Expression keys, DATE keys, or k past the integer kernel's
                   // capacity: the vector pipeline's heap (the kernel keeps
                   // integer column keys).

@@ -7,7 +7,8 @@
 //! Stage 1: one table, integral and DATE columns, WHERE, aggregates and
 //! GROUP BY (dense group ids from the keys' intervals, or a hash table when
 //! the key domain is wide but the groups fit), and ORDER BY ... LIMIT k as a
-//! bounded heap over the key registers.
+//! bounded heap over the key registers, and WHERE for a plain SELECT (the
+//! selected slots, in scan order, up to LIMIT).
 //!
 //! Values are virtual until an operation needs their lanes: a plain column
 //! compared with a constant (or an IN list) never leaves its stored width
@@ -116,7 +117,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             mask_true, mask_not_false, mask_not_true, mask_null, mask_copy,
             copy, set_null, nullif,
             accumulate,
-            group_ids, group_count, top_k,
+            group_ids, group_count, top_k, collect,
         };
 
         pub const Op = struct {
@@ -190,6 +191,12 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// key_values / key_nulls, with each entry's slot; one spare entry.
             heap_slots: []u32 = &.{},
             limit: usize = 0,
+            /// Collect: the selected slots in scan order, at most `limit`; the
+            /// scan stops once `done`. `overflow`: a row past `out`'s room.
+            out: []u32 = &.{},
+            out_count: usize = 0,
+            done: bool = false,
+            overflow: bool = false,
         };
 
         pub const AggResult = struct {
@@ -224,6 +231,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             groups: usize = 0,
             /// ORDER BY ... LIMIT: `keys` are the sort keys.
             top: bool = false,
+            /// A plain SELECT's WHERE: `selection` is the selected rows'
+            /// register, read by the LIMIT cut of a raising block.
+            collect: bool = false,
+            selection: u8 = 0,
+            /// Scan from a synchronized scan's shared start (a plain SELECT
+            /// without ORDER BY, as the row path's physical scan).
+            synchronize: bool = false,
         };
 
         pub const Stats = struct {
@@ -917,8 +931,30 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 var spec: AggSpec = .{ .kind = agg.kind, .int8_result = false, .date = false, .block_i64 = false };
                 var arg_reg: u8 = no_reg;
                 var arg: ?Value = null;
+                // COUNT/SUM/AVG of a searched CASE with one arm whose other
+                // value is 0 or NULL: evaluate WHEN on the aggregate's rows and
+                // THEN only where it holds (as CASE does), then add THEN's
+                // value where it holds. With ELSE 0 the other rows are inputs
+                // that add nothing; with no ELSE (NULL) they are not inputs.
+                var value_mask: u8 = no_reg;
+                var argument = agg.arg;
+                if (agg.kind == .count or agg.kind == .sum or agg.kind == .avg) if (maskedArm(pool, agg.arg)) |arm| {
+                    const t = c.truth(arm.when, act) orelse return null;
+                    const chosen = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .mask_true, .dst = chosen, .a = t.reg, .act = act }) orelse return null;
+                    c.freeBool(t.reg);
+                    argument = arm.then;
+                    if (arm.zero_else) {
+                        value_mask = chosen;
+                    } else {
+                        // CASE ... END without ELSE: a FILTER on the arm.
+                        if (filter_reg != no_reg) c.freeBool(filter_reg);
+                        filter_reg = chosen;
+                        act = chosen;
+                    }
+                };
                 if (agg.kind != .count_star) {
-                    var v = c.value(agg.arg, act) orelse return null;
+                    var v = c.value(argument, if (value_mask != no_reg) value_mask else act) orelse return null;
                     arg_reg = c.materialize(&v) orelse return null;
                     arg = v;
                     spec.date = v.kind == .date;
@@ -942,13 +978,31 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 rows_counted = rows_counted or counts_rows;
                 program.aggs[program.agg_count] = spec;
                 program.agg_index[program.agg_count] = @intCast(index);
-                c.emit(.{ .code = .accumulate, .a = arg_reg, .act = act, .value = @intCast(program.agg_count), .check = counts_rows }) orelse return null;
+                c.emit(.{ .code = .accumulate, .a = arg_reg, .b = value_mask, .act = act, .value = @intCast(program.agg_count), .check = counts_rows }) orelse return null;
                 program.agg_count += 1;
                 if (arg) |v| c.release(v);
                 if (filter_reg != no_reg) c.freeBool(filter_reg);
+                if (value_mask != no_reg) c.freeBool(value_mask);
             }
             if (program.key_count != 0 and !rows_counted) c.emit(.{ .code = .group_count, .act = selection }) orelse return null;
             c.freeBool(selection);
+        }
+
+        const MaskedArm = struct { when: u16, then: u16, zero_else: bool };
+
+        /// `CASE WHEN p THEN x ELSE 0 END` or `CASE WHEN p THEN x END`.
+        fn maskedArm(pool: *const Ast.Pool, id: u16) ?MaskedArm {
+            const n = &pool.nodes[id];
+            if (n.kind != .case_expr or n.a != none or n.b == none) return null;
+            const arm = &pool.nodes[n.b];
+            if (arm.kind != .when_arm or arm.next != none) return null;
+            if (n.c == none) return .{ .when = arm.a, .then = arm.b, .zero_else = false };
+            const otherwise = &pool.nodes[n.c];
+            if (otherwise.kind != .int_literal or otherwise.integer != 0) return null;
+            // The ELSE 0 lanes must be integers of the CASE's type (not a
+            // DATE or another type the row path would cast).
+            if (!value_module.integral(n.ty)) return null;
+            return .{ .when = arm.a, .then = arm.b, .zero_else = true };
         }
 
         /// WHERE and ORDER BY keys for a bounded top-K: every key of a row
@@ -971,6 +1025,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             program.key_count = order.len;
             program.top = true;
             c.freeBool(selection);
+        }
+
+        /// WHERE alone: the selected slots are collected in scan order.
+        pub fn compileFilter(program: *Program, pool: *const Ast.Pool, where: u16, table: *const S.Table, session: ?*const Session) ?void {
+            if (where == none) return null;
+            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            const selection = compileWhere(&c, where) orelse return null;
+            // Only leaves: the kernels' filter scan already declined; the
+            // pipeline still runs them (with OR/CASE elsewhere it would not).
+            c.emit(.{ .code = .collect, .act = selection }) orelse return null;
+            program.collect = true;
+            program.selection = selection;
         }
 
         // ---- interpreter --------------------------------------------------
@@ -1158,12 +1224,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
 
         pub fn runAggregates(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
             registers: *Registers, results: []AggResult, groups: *Groups, stats: *Stats) Error!void {
-            const high = table.scan_high;
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
             var gathered: usize = 0;
-            var start: usize = 0;
-            while (start < high) : (start += block_rows) {
-                const count: usize = @min(block_rows, high - start);
+            // The row path's physical order: blocks from slot 0, or from a
+            // synchronized scan's shared start (a multiple of 256) with wrap.
+            var physical = S.PhysicalScan.init(table, program.synchronize);
+            while (physical.next(table, block_rows)) |range| {
+                if (groups.done) return;
+                const start = range.start;
+                const count: usize = range.end - range.start;
                 try session.checkpoints(count);
                 stats.blocks += 1;
                 var selection = liveWords(table, start, count, dense);
@@ -1188,7 +1257,10 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 if (selected * 8 <= count) {
                     // Sparse: gather the slots; a full batch runs densely over
                     // the selected rows only, still in slot order.
-                    if (gathered + selected > block_rows) try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                    if (gathered + selected > block_rows) {
+                        try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                        if (groups.done) return;
+                    }
                     for (selection, 0..) |w, i| {
                         var bits = w;
                         while (bits != 0) {
@@ -1197,15 +1269,24 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                             bits &= bits - 1;
                         }
                     }
+                    // A collect with LIMIT: once the batch may reach it, run it
+                    // now, so the scan stops where the row path's would.
+                    if (program.collect and gathered >= groups.limit - groups.out_count) {
+                        try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                        if (groups.done) return;
+                    }
                     continue;
                 }
                 // Earlier (gathered) slots first: errors keep slot order.
                 try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
+                if (groups.done) return;
                 registers.truths[base_reg] = selection;
                 registers.unknowns[base_reg] = @splat(0);
                 var failure: Failure = .{};
                 execute(program, pool, table, session, registers, start, count, false, results, groups, &failure, stats);
-                if (failure.lane < block_rows) return failure.err;
+                if (failure.lane < block_rows and !limitCut(program, registers, start, false, failure.lane, groups)) return failure.err;
+                if (groups.overflow) return error.WorkspaceCapacity;
+                if (groups.done) return;
             }
             try flushGathered(program, pool, table, session, registers, &gathered, results, groups, stats);
         }
@@ -1220,7 +1301,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             registers.unknowns[base_reg] = @splat(0);
             var failure: Failure = .{};
             execute(program, pool, table, session, registers, 0, count, true, results, groups, &failure, stats);
-            if (failure.lane < block_rows) return failure.err;
+            if (failure.lane < block_rows and !limitCut(program, registers, 0, true, failure.lane, groups)) return failure.err;
+            if (groups.overflow) return error.WorkspaceCapacity;
         }
 
         inline fn laneBit(mask: Mask, i: usize) bool {
@@ -1438,9 +1520,13 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         if (failure.lane < block_rows) continue;
                         probeGroups(program, r, act, groups, failure);
                     } else denseIds(program, r, count),
+                    .collect => {
+                        if (failure.lane < block_rows) continue;
+                        collectLanes(r, start, gather, act, groups);
+                    },
                     .top_k => {
                         if (failure.lane < block_rows) continue;
-                        offerLanes(program, r, start, gather, act, groups);
+                        offerLanes(program, r, start, count, gather, act, groups);
                     },
                     .group_count => {
                         if (failure.lane < block_rows) continue;
@@ -1598,10 +1684,23 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 return;
             }
             var present: Mask = undefined;
-            for (0..words) |w| present[w] = act[w] & ~r.nulls[op.a][w];
+            var inputs: usize = undefined;
+            if (op.b == no_reg) {
+                for (0..words) |w| present[w] = act[w] & ~r.nulls[op.a][w];
+                inputs = popcount(present);
+            } else {
+                // ELSE 0: every lane of `act` is an input; only the value
+                // mask's non-NULL lanes add.
+                var null_inputs: Mask = undefined;
+                for (0..words) |w| {
+                    present[w] = r.truths[op.b][w] & ~r.nulls[op.a][w];
+                    null_inputs[w] = r.truths[op.b][w] & r.nulls[op.a][w];
+                }
+                inputs = popcount(act) - popcount(null_inputs);
+            }
+            out.count += @intCast(inputs);
             const n = popcount(present);
             if (n == 0) return;
-            out.count += @intCast(n);
             const a = &r.values[op.a];
             switch (spec.kind) {
                 .count => {},
@@ -1752,11 +1851,68 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             groups.heap_slots[e] = slot;
         }
 
-        /// Each selected lane, in slot order, enters the heap while it has
-        /// room, then only when it sorts before the worst kept entry.
-        fn offerLanes(program: *const Program, r: *const Registers, start: usize, gather: bool, act: Mask, groups: *Groups) void {
+        /// The lanes of `act`, in slot order, until `limit`.
+        fn collectLanes(r: *const Registers, start: usize, gather: bool, act: Mask, groups: *Groups) void {
             for (0..words) |w| {
                 var bits = act[w];
+                while (bits != 0) {
+                    const lane = w * 64 + @ctz(bits);
+                    bits &= bits - 1;
+                    if (groups.out_count == groups.limit) {
+                        groups.done = true;
+                        return;
+                    }
+                    if (groups.out_count == groups.out.len) {
+                        groups.overflow = true;
+                        groups.done = true;
+                        return;
+                    }
+                    groups.out[groups.out_count] = if (gather) r.slots[lane] else @intCast(start + lane);
+                    groups.out_count += 1;
+                }
+            }
+            if (groups.out_count == groups.limit) groups.done = true;
+        }
+
+        /// A raising block of a plain SELECT with LIMIT: the row path stops
+        /// reading once LIMIT rows passed, so the error counts only when
+        /// fewer than that passed before the raising lane. Returns whether
+        /// the error is past the cut (those rows are then collected).
+        fn limitCut(program: *const Program, r: *const Registers, start: usize, gather: bool, lane: usize, groups: *Groups) bool {
+            if (!program.collect) return false;
+            const selection = r.truths[program.selection];
+            var before: Mask = undefined;
+            for (0..words) |w| {
+                const from = w * 64;
+                before[w] = if (lane >= from + 64) selection[w] else if (lane > from) selection[w] & ((@as(u64, 1) << @intCast(lane - from)) - 1) else 0;
+            }
+            if (groups.out_count + popcount(before) < groups.limit) return false;
+            collectLanes(r, start, gather, before, groups);
+            groups.done = true;
+            return true;
+        }
+
+        /// Each selected lane, in slot order, enters the heap while it has
+        /// room, then only when it sorts before the worst kept entry.
+        fn offerLanes(program: *const Program, r: *const Registers, start: usize, count: usize, gather: bool, act: Mask, groups: *Groups) void {
+            var candidates = act;
+            if (groups.used == groups.limit and groups.limit != 0) {
+                // A full heap: only lanes whose first key sorts before or with
+                // the root's can enter. The root only improves while the block
+                // is offered, so this superset is checked exactly per lane.
+                const key = program.keys[0];
+                const nulls = r.nulls[key.reg];
+                if (groups.key_nulls[0] & 1 == 0) {
+                    var hits: Mask = @splat(0);
+                    compareImmediate(if (key.descending) .ge else .le, &r.values[key.reg], groups.key_values[0][0], count, &hits);
+                    for (0..words) |w| candidates[w] = act[w] & ((hits[w] & ~nulls[w]) | (if (key.nulls_first) nulls[w] else 0));
+                } else if (key.nulls_first) {
+                    // The root's key is NULL and NULLs sort first: only NULLs tie it.
+                    for (0..words) |w| candidates[w] = act[w] & nulls[w];
+                }
+            }
+            for (0..words) |w| {
+                var bits = candidates[w];
                 while (bits != 0) {
                     const lane = w * 64 + @ctz(bits);
                     bits &= bits - 1;
@@ -1817,7 +1973,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     while (true) {
                         const found = groups.slots[slot];
                         if (found == 0) {
-                            if (groups.used == groups.rows.len) {
+                            if (groups.used == program.groups) {
                                 fail(failure, i, internalError, .{});
                                 return;
                             }
@@ -1866,9 +2022,11 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             }
             var nulls: Mask = undefined;
             var present: Mask = undefined;
+            // The lanes that add: the value mask's (ELSE 0) or the aggregate's.
+            const adds = if (op.b == no_reg) act else r.truths[op.b];
             for (0..words) |w| {
-                nulls[w] = act[w] & r.nulls[op.a][w];
-                present[w] = act[w] & ~r.nulls[op.a][w];
+                nulls[w] = adds[w] & r.nulls[op.a][w];
+                present[w] = adds[w] & ~r.nulls[op.a][w];
             }
             const a = &r.values[op.a];
             const all = popcount(present) == count;
@@ -1893,7 +2051,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 return;
             }
             if (op.check) countLanes(groups.rows, ids, act, count);
-            if (spec.full) countMasked(counts, ids, nulls) else countLanes(counts, ids, present, count);
+            if (spec.full) {
+                countMasked(counts, ids, nulls);
+            } else if (op.b == no_reg) {
+                countLanes(counts, ids, present, count);
+            } else {
+                // ELSE 0: the aggregate's lanes are inputs but NULL THEN values.
+                var inputs: Mask = undefined;
+                for (0..words) |w| inputs[w] = act[w] & ~nulls[w];
+                countLanes(counts, ids, inputs, count);
+            }
             if (spec.kind == .count) return;
             switch (spec.kind) {
                 .sum, .avg => {

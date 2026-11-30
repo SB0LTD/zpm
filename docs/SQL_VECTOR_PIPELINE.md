@@ -6,7 +6,7 @@ Status: stage 1 in progress on ZPM `perf/vector` (based on `bench/integration`).
 |---|---|---|
 | 1 | done | WHERE and ungrouped aggregates |
 | 2 | done | GROUP BY: dense ids, hashed ids (passes deferred, see section 5) |
-| 3 | in progress | top-K done; projection (WHERE for plain SELECT) next |
+| 3 | done | top-K; WHERE for a plain SELECT (projection by the existing code) |
 
 Stage 2 (section 11) is a proposal.
 
@@ -177,6 +177,14 @@ for any one row program order is that row's evaluation order.
   - `MIN`, `MAX`, `AVG` (i128 sum and count).
   - `COUNT(DISTINCT x)` (section 6).
   - `FILTER (WHERE ..)` as a per-aggregate mask.
+  - COUNT/SUM/AVG of `CASE WHEN p THEN x ELSE 0 END` or `CASE WHEN p THEN x END`
+    is a masked add (implemented). WHEN is evaluated on the aggregate's rows
+    and THEN only where it holds, exactly as CASE evaluates them, and x is
+    added where it holds.
+    - With ELSE 0, the other rows are inputs that add nothing, so they count
+      for COUNT and AVG, and SUM over them is 0, not NULL.
+    - Without ELSE, they are not inputs: the same as `FILTER (WHERE p)` on x.
+    - MIN and MAX keep the CASE, since the 0 competes there.
   
   The pipeline fills the existing `Accumulator` per group and hands it to
   `projectGroup` and `finish()`, so finalization (AVG scale, numeric results,
@@ -282,10 +290,18 @@ rule as section 5.
   - The row path charges per evaluated node, so a vectorized statement charges
     less work than the same statement on the row path. Equivalent forms that
     both vectorize charge equal work.
+  - With LIMIT, the block that meets the limit is charged in full: at most 256
+    slots over the row path. Gathered batches run as soon as they could meet
+    the limit, so a sparse LIMIT stops where the row path does.
   - The planner lane's `contract-sql-decorrelate` and
-    `contract-sql-equivalent-forms` assert work within factors. They are run on
-    each milestone, and any assertion that needs widening is reported with its
-    reason.
+    `contract-sql-equivalent-forms` pass unchanged.
+  - Two assertions were widened:
+    - `contract-sql-projected-filter`'s exact work equality (compact against
+      scalar database). It now holds for statements the kernels run; for one
+      the pipeline runs, work must be above 0 and at most the row path's
+      + 256.
+    - `contract-sql-parallel-read`'s gathered-row count for a vectorized SUM.
+      It now accepts `vector_plans == 1` with the same visible row count.
 - **Cancellation and work limits** stop lane 0 at the next block and helpers at
   their next chunk.
 - **Memory.** Everything comes from the statement workspace and is
@@ -294,10 +310,21 @@ rule as section 5.
 
 ## 8. Projection, top-K and late materialization
 
-- A non-aggregate SELECT compiles WHERE to the selection mask and its targets to
-  value registers.
-- Plain column targets keep the slot projection: tag and value cells, written
-  only for selected rows.
+- A non-aggregate SELECT whose WHERE the kernels' filter scan declines (OR,
+  NOT, CASE, arithmetic) compiles WHERE alone (implemented).
+  - The selected slots are collected in the row path's physical order: from
+    slot 0, or from a synchronized scan's shared start (a multiple of 256) with
+    wrap, through the same `PhysicalScan`, which also reports the shared
+    position.
+  - Without ORDER BY the scan stops at LIMIT rows. A block that raises counts
+    its error only when fewer than LIMIT rows passed before the raising lane;
+    otherwise those rows are collected and the scan ends, as the row path
+    never reads past them.
+  - With ORDER BY and no top-K, every selected row is collected and the
+    existing sort runs (its keys evaluated for every candidate).
+  - Targets are projected by the existing code: plain column targets keep the
+    slot projection (tag and value cells written only for selected rows), and
+    others are evaluated once per output row.
 - `ORDER BY expr [, ..] LIMIT k` (implemented) keeps a k-entry max-heap over the
   key registers, with slot order as the final tie-break (the row path's stable
   order). NULL placement follows each key's NULLS FIRST/LAST or the default.
