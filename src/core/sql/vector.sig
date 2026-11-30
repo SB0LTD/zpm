@@ -4,6 +4,9 @@
 //! A statement whose every node compiles runs here; any other statement is
 //! not admitted and keeps the existing path unchanged.
 //!
+//! Stage 2: a dimension joined on its primary key from a fact column (inner
+//! or LEFT): its attributes are gathers through a dense key -> slot map.
+//!
 //! Stage 1: one table, integral and DATE columns, WHERE, aggregates and
 //! GROUP BY (dense group ids from the keys' intervals, or a hash table when
 //! the key domain is wide but the groups fit), and ORDER BY ... LIMIT k as a
@@ -134,6 +137,7 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             copy, set_null, nullif,
             accumulate,
             group_ids, group_count, top_k, collect,
+            dim_probe, dim_load,
         };
 
         pub const Op = struct {
@@ -222,6 +226,11 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// The slot of the last collected lane (or of the one past the
             /// room when `overflow`): where the row path's scan stopped.
             last_slot: u32 = 0,
+            /// The joined dimension: its table and the dense map from a key
+            /// (`dim_low` + index) to its slot + 1 (0: no row).
+            dim: ?*const S.Table = null,
+            dim_map: []const u32 = &.{},
+            dim_low: i64 = 0,
         };
 
         pub const AggResult = struct {
@@ -263,6 +272,11 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// Scan from a synchronized scan's shared start (a plain SELECT
             /// without ORDER BY, as the row path's physical scan).
             synchronize: bool = false,
+            /// Some WHERE conjunct may raise (one over fact columns alone).
+            where_raises: bool = false,
+            fact_where_raises: bool = false,
+            /// A joined dimension (`dim_probe` / `dim_load`).
+            joined: bool = false,
         };
 
         pub const Stats = struct {
@@ -308,6 +322,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
         const Value = struct {
             reg: u8 = no_reg,
             column: ?u16 = null,
+            /// A dimension column not gathered yet.
+            dim_column: ?u16 = null,
             literal: ?i64 = null,
             is_null: bool = false,
             kind: Kind,
@@ -326,6 +342,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// Column -> its decoded register (pinned for the program).
             loaded: [config.columns]u8 = @splat(no_reg),
             pinned: u32 = 0,
+            /// The joined dimension (relation 1), when the program has one.
+            dim: ?*const S.Table = null,
+            dim_loaded: [config.columns]u8 = @splat(no_reg),
 
             fn node(c: *const Compiler, id: u16) *const ast.Node {
                 return &c.pool.nodes[id];
@@ -366,6 +385,16 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             /// The value's lanes in a register.
             fn materialize(c: *Compiler, v: *Value) ?u8 {
                 if (v.reg != no_reg) return v.reg;
+                if (v.dim_column) |column| {
+                    if (c.dim_loaded[column] == no_reg) {
+                        const reg = c.valueReg() orelse return null;
+                        c.emit(.{ .code = .dim_load, .dst = reg, .column = column, .kind = v.kind }) orelse return null;
+                        c.dim_loaded[column] = reg;
+                        c.pinned |= @as(u32, 1) << @intCast(reg);
+                    }
+                    v.reg = c.dim_loaded[column];
+                    return v.reg;
+                }
                 if (v.column) |column| {
                     if (c.loaded[column] == no_reg) {
                         const reg = c.valueReg() orelse return null;
@@ -417,6 +446,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 if (n.date_bound and n.ty == .date) return literal(.date, n.integer);
                 switch (n.kind) {
                     .column => {
+                        if (n.relation == 1 and n.level == 0) {
+                            const dim = c.dim orelse return null;
+                            if (n.column >= dim.column_count) return null;
+                            const kind: Kind = switch (dim.columns[n.column].data_type) {
+                                .integer, .integer32, .smallint => kindOf(n.ty) orelse return null,
+                                .date => if (n.ty == .date) .date else return null,
+                                else => return null,
+                            };
+                            const codec = dim.scan_codec[n.column];
+                            const range: Interval = if (codec.known) .{ .lo = codec.low, .hi = codec.high } else .{ .lo = 0, .hi = 0 };
+                            return .{ .dim_column = n.column, .kind = kind, .range = range };
+                        }
                         const kind = c.columnKind(n) orelse return null;
                         const codec = c.table.scan_codec[n.column];
                         const range: Interval = if (codec.known) .{ .lo = codec.low, .hi = codec.high } else .{ .lo = 0, .hi = 0 };
@@ -862,13 +903,18 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             // conjunct keeps its place, so each runs on exactly the rows the row
             // path evaluates it for (its NOT FALSE prefix).
             var any_raise = false;
+            var fact_raise = false;
+            defer c.program.where_raises = any_raise;
+            defer c.program.fact_where_raises = fact_raise;
             {
                 var probe_program: Program = .{};
-                var probe: Compiler = .{ .pool = c.pool, .table = c.table, .session = c.session, .program = &probe_program };
+                var probe: Compiler = .{ .pool = c.pool, .table = c.table, .session = c.session, .program = &probe_program, .dim = c.dim };
                 for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
                     if (leaf) continue;
                     const t = probe.truth(id, base_reg) orelse return null;
                     any_raise = any_raise or t.raises;
+                    // A conjunct over fact columns alone may run before the join.
+                    if (t.raises and !referencesDimension(c.pool, id, 0)) fact_raise = true;
                     probe.freeBool(t.reg);
                 }
             }
@@ -915,12 +961,19 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             return selection;
         }
 
-        pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session) ?void {
+        pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session, dimension_join: ?DimJoin) ?void {
             // Compiling charges no work (the row path's evaluation is what
             // the pipeline's per-slot charge stands in for).
             var quiet: Session = undefined;
             var c: Compiler = .{ .pool = pool, .table = table, .session = quietSession(session, &quiet), .program = program };
+            if (dimension_join) |dimension| {
+                compileDimension(&c, dimension) orelse return null;
+                program.joined = true;
+            }
             const selection = compileWhere(&c, p.where) orelse return null;
+            // An inner join's row path may test fact-only conjuncts before the
+            // probe: a conjunct that can raise keeps the row path.
+            if (dimension_join) |dimension| if (dimension.inner and program.fact_where_raises) return null;
             // GROUP BY keys, in order, on the selected rows (the row path
             // evaluates every key of a row before its aggregates).
             if (p.key_count != 0) {
@@ -1031,6 +1084,17 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             c.freeBool(selection);
         }
 
+        /// Whether an expression reads a column of the joined dimension
+        /// (relation 1). Children it does not visit only make the answer
+        /// "no", which keeps the conservative path.
+        fn referencesDimension(pool: *const Ast.Pool, id: u16, depth: usize) bool {
+            if (id == none or depth > 64) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .column) return n.relation == 1;
+            return referencesDimension(pool, n.a, depth + 1) or referencesDimension(pool, n.b, depth + 1) or
+                referencesDimension(pool, n.c, depth + 1) or referencesDimension(pool, n.next, depth + 1);
+        }
+
         const MaskedArm = struct { when: u16, then: u16, zero_else: bool };
 
         /// `CASE WHEN p THEN x ELSE 0 END` or `CASE WHEN p THEN x END`.
@@ -1088,6 +1152,21 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             program.selection = selection;
         }
 
+        /// The join to a dimension: `key` is the fact column equal to the
+        /// dimension's primary key; an inner join drops facts with no row.
+        pub const DimJoin = struct {
+            table: *const S.Table,
+            key: u16,
+            inner: bool,
+        };
+
+        /// Emitted first: each lane's dimension slot (an inner join keeps only
+        /// lanes with a row, before WHERE, as the row path joins first).
+        fn compileDimension(c: *Compiler, dimension: DimJoin) ?void {
+            c.dim = dimension.table;
+            c.emit(.{ .code = .dim_probe, .column = dimension.key, .value = @intFromBool(dimension.inner) }) orelse return null;
+        }
+
         // ---- interpreter --------------------------------------------------
 
         pub const Registers = struct {
@@ -1095,6 +1174,8 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             slots: [block_rows]u32 = undefined,
             /// Dense group id of each lane (grouped programs).
             ids: [block_rows]u32 = undefined,
+            /// Each lane's dimension slot + 1 (0: no dimension row).
+            dim_slots: [block_rows]u32 = undefined,
             values: [max_values][block_rows]i64 align(64) = undefined,
             nulls: [max_values]Mask = undefined,
             truths: [max_bools]Mask = undefined,
@@ -1643,6 +1724,63 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     .collect => {
                         if (failure.lane < block_rows) continue;
                         collectLanes(r, start, gather, act, groups);
+                    },
+                    .dim_probe => {
+                        const map = groups.dim_map;
+                        const low = groups.dim_low;
+                        var keys: [block_rows]i64 = undefined;
+                        var key_nulls: Mask = undefined;
+                        stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &keys, &key_nulls)
+                            else loadColumn(table, op.column, start, count, &keys, &key_nulls);
+                        const len: u64 = map.len;
+                        for (keys[0..count], r.dim_slots[0..count]) |key, *slot| {
+                            const index: u64 = @bitCast(key -% low);
+                            slot.* = if (index < len) map[@intCast(index)] else 0;
+                        }
+                        // A NULL key names no row.
+                        for (0..words) |w| {
+                            var bits = key_nulls[w] & countMask(count)[w];
+                            while (bits != 0) {
+                                r.dim_slots[w * 64 + @ctz(bits)] = 0;
+                                bits &= bits - 1;
+                            }
+                        }
+                        // An inner join keeps only facts with a dimension row.
+                        if (op.value == 1) {
+                            var found: Mask = @splat(0);
+                            for (r.dim_slots[0..count], 0..) |slot, i| found[i / 64] |= @as(u64, @intFromBool(slot != 0)) << @intCast(i % 64);
+                            for (0..words) |w| r.truths[base_reg][w] &= found[w];
+                        }
+                    },
+                    .dim_load => {
+                        const dim = groups.dim.?;
+                        const out = r.values[op.dst][0..count];
+                        const slots = r.dim_slots[0..count];
+                        const view = S.scanColumn(dim, op.column);
+                        // Slot 0 (no row) reads slot 0's value and is NULL below.
+                        switch (view.width) {
+                            inline 1, 2, 4 => |width| {
+                                const stored = switch (width) {
+                                    1 => view.bytes,
+                                    2 => view.wide16(),
+                                    else => view.wide32(),
+                                };
+                                for (slots, out) |slot, *z| z.* = view.base +% @as(i64, stored[slot -| 1]);
+                            },
+                            else => {
+                                const raw = view.raw();
+                                for (slots, out) |slot, *z| z.* = raw[slot -| 1];
+                            },
+                        }
+                        var nulls: Mask = @splat(0);
+                        const nullable = dim.summary.columns[op.column].nonnull != dim.summary.rows;
+                        const bit = @as(u64, 1) << @intCast(op.column);
+                        for (slots, 0..) |slot, i| {
+                            const missing = slot == 0 or (nullable and dim.scan_nonnull[slot -| 1] & bit == 0);
+                            nulls[i / 64] |= @as(u64, @intFromBool(missing)) << @intCast(i % 64);
+                        }
+                        r.nulls[op.dst] = nulls;
+                        stats.column_bytes += count * @as(usize, view.width);
                     },
                     .top_k => {
                         if (failure.lane < block_rows) continue;

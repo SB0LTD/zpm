@@ -420,9 +420,27 @@ kernel keeps its place.
 
 ## 11. Stage 2 (proposal)
 
-- **Keys through a foreign key.** A dimension attribute becomes a gather through
-  a small dictionary (the projected dimension map: join value to record
-  ordinal), so the dimension and factor folds become pipeline programs.
+- **Keys through a foreign key** (implemented: one dimension). A plan whose
+  second item joins on its primary key from a fact column
+  (`ON dim.pk = fact.col`, inner or LEFT, read from a current projection) runs
+  on the pipeline.
+  - A dense map from key to dimension slot + 1 is built per statement over the
+    keys both hulls allow. It covers at most 2^22 keys and at most
+    4 x (fact + dimension rows) + 4096, from the statement workspace.
+  - The first operation, `dim_probe`, gives each lane its dimension slot. An
+    inner join drops lanes with no row before WHERE, as the row path joins
+    first; a NULL key names no row. `dim_load` gathers an attribute from the
+    dimension's narrow projection. A lane with no row (LEFT) reads NULL.
+  - Dimension attributes are values like any other: expressions, WHERE,
+    GROUP BY keys (dense or hashed), aggregate arguments, FILTER, HAVING.
+  - An inner join's row path may test conjuncts over fact columns alone
+    before probing. One that can raise keeps the row path (decided at
+    compile), so errors stay those of the row path.
+  - The dimension kernels (`tryDimensionGroup`, factor folds) keep their
+    place in front. The pipeline takes what they decline: expressions over
+    attributes, filters on attributes, LEFT JOIN.
+  - Next: more than one dimension (a chain through the first dimension's
+    key), and attribute arrays by key to save the slot indirection.
 - **Compact text.** Equality and prefix predicates on dictionary-coded TEXT
   compare u16 codes (prefix: code ranges from a sorted dictionary) instead of
   216-byte cells. `GROUP BY name` gets dense ids from codes.

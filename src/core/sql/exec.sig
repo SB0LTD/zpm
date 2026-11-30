@@ -219,6 +219,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// Groups emitted by grouped vector programs (and by hashed ones).
             vector_groups: usize = 0,
             vector_hashed_groups: usize = 0,
+            /// Vector programs over a joined dimension.
+            vector_joins: usize = 0,
             /// Rows a vector top-K kept (its output before OFFSET).
             vector_top_rows: usize = 0,
             /// Rows a vector WHERE of a plain SELECT selected.
@@ -4586,20 +4588,75 @@ pub fn Exec(comptime config: types.Config) type {
             /// Smallest table the pipeline takes: below it the fixed cost of a
             /// program and its registers is not worth a block.
             const vector_min_rows: usize = 64;
+            /// Largest key span of a dimension's key -> slot map.
+            const vector_dim_span: usize = 1 << 22;
+
+            /// The second item of a plan joined on its primary key from a fact
+            /// column (`ON dim.pk = fact.col`, inner or LEFT), read from a
+            /// current projection; anything else keeps the existing path.
+            fn vectorJoin(self: *const Query, p: *const B.Plan, table: *const S.Table) ?VX.DimJoin {
+                const source = p.sources[1];
+                if (source.join != .inner and source.join != .left) return null;
+                // A reverse probe lets the row path drive from the dimension
+                // when it is much the smaller: scanning the fact would cost more.
+                if (source.key != none or source.probe == none or p.sources[0].reverse != none or p.sources[0].key != none) return null;
+                const dim = &self.tables[source.table orelse return null];
+                const pk = dim.primary_column orelse return null;
+                if (!self.currentProjection(dim) or !keyColumn(dim, pk) or !self.onIsProbe(source, pk, 1)) return null;
+                const probe = self.pool.nodes[source.probe];
+                if (probe.kind != .column or probe.level != 0 or probe.relation != 0 or !keyColumn(table, probe.column)) return null;
+                return .{ .table = dim, .key = @intCast(probe.column), .inner = source.join == .inner };
+            }
 
             /// Ungrouped aggregates over one table through the vector pipeline.
             /// Null when the statement does not compile: nothing ran.
             noinline fn vectorAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
                 if (comptime !S.compact_enabled) return null;
                 if (!vector_module.enabled) return null;
-                if (outer != null or p.correlated or p.rollup or p.source_count != 1 or p.agg_count == 0) return null;
+                if (outer != null or p.correlated or p.rollup or p.source_count > 2 or p.agg_count == 0) return null;
                 if (!self.currentProjection(table) or table.scan_high < vector_min_rows) return null;
+                const dimension_join = if (p.source_count == 2) (self.vectorJoin(p, table) orelse return null) else null;
                 var program: VX.Program = .{};
-                VX.compileAggregates(&program, self.pool, p, table, self.session) orelse return null;
+                VX.compileAggregates(&program, self.pool, p, table, self.session, dimension_join) orelse return null;
                 const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell) + (@alignOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
                 const budget = self.work.cell_high - self.work.cell_low;
                 if (budget < register_cells + p.agg_count + 1) return null;
                 var groups: VX.Groups = .{};
+                if (dimension_join) |dimension| {
+                    // The dense key -> slot map over the keys both hulls allow.
+                    const fact_codec = table.scan_codec[dimension.key];
+                    const dim_codec = dimension.table.scan_codec[dimension.table.primary_column.?];
+                    if (!fact_codec.known or !dim_codec.known) return null;
+                    const low = @max(fact_codec.low, dim_codec.low);
+                    const high = @min(fact_codec.high, dim_codec.high);
+                    const span: usize = if (high < low) 0 else @intCast(@as(i128, high) - low + 1);
+                    if (span > vector_dim_span or span > 4 * (table.scan_high + dimension.table.scan_high) + 4096) return null;
+                    const map_cells = (span * @sizeOf(u32) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                    if (map_cells + register_cells > budget) return null;
+                    const map: [*]u32 = @ptrCast(@alignCast(&self.work.cells[try self.vectorCells(map_cells)]));
+                    @memset(map[0..span], 0);
+                    const dim = dimension.table;
+                    const pk: u16 = @intCast(dim.primary_column.?);
+                    const dim_dense = dim.summary.rows == @as(i64, @intCast(dim.scan_high));
+                    const pk_bit = @as(u64, 1) << @intCast(pk);
+                    var start: usize = 0;
+                    while (start < dim.scan_high) : (start += 64) {
+                        const count = @min(@as(usize, 64), dim.scan_high - start);
+                        var live = liveMask(dim, start, count, dim_dense);
+                        while (live != 0) {
+                            const slot = start + @ctz(live);
+                            live &= live - 1;
+                            if (dim.scan_nonnull[slot] & pk_bit == 0) continue;
+                            const key = S.scanValue(dim, pk, slot);
+                            if (key < low or key > high) continue;
+                            map[@intCast(key - low)] = @intCast(slot + 1);
+                        }
+                    }
+                    groups.dim = dim;
+                    groups.dim_map = map[0..span];
+                    groups.dim_low = low;
+                    self.work.stream_stats.vector_joins += 1;
+                }
                 if (program.key_count != 0) {
                     // Dense ids clear every possible group: only while that
                     // stays in proportion to the scan. Otherwise a hash table
@@ -8776,7 +8833,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
                 }
-                if (compact_scan and p.source_count == 1 and !distinct.active and (p.key_count != 0 or !self.summaryEligible(p, table))) {
+                if (compact_scan and (p.source_count == 1 or p.source_count == 2) and !distinct.active and (p.key_count != 0 or !self.summaryEligible(p, table))) {
                     if (try self.vectorAggregates(p, outer, table)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
