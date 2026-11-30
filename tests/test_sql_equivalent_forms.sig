@@ -659,6 +659,31 @@ pub fn main(init: std.process.Init) !void {
         if (passes < 4 or passes > 256 or answer.work > passes * (300 + 1500) * 4) std.debug.print("{s}: {d} passes, work {d}\n", .{ shape, passes, answer.work });
         try check(passes >= 4 and passes <= 256 and answer.work <= passes * (300 + 1500) * 4);
     }
+    // A grouped join groups its rows as the join produces them: the
+    // memory is the groups. 400 x 400 rows joined on a column of ten
+    // values are 16,000 join rows, 32,000 references as tuples in a
+    // workspace of 4608, and ten groups.
+    phase = "grouped join larger than the workspace";
+    for ([_][]const u8{
+        "SELECT a.x, count(*), sum(b.id), min(b.label) FROM d4 a JOIN d4 b ON b.x = a.x GROUP BY a.x ORDER BY a.x",
+        "SELECT a.x, b.x, count(*), max(a.id + b.id) FROM d4 a LEFT JOIN d4 b ON b.x = a.x AND b.id <> a.id GROUP BY a.x, b.x ORDER BY a.x, b.x",
+        "SELECT a.x, count(*) AS n FROM d4 a, d4 b WHERE b.x = a.x GROUP BY a.x ORDER BY a.x",
+        "SELECT count(*), sum(q.n), max(q.x) FROM (SELECT a.x, count(*) AS n FROM d4 a JOIN d4 b ON b.x = a.x GROUP BY a.x) q",
+        "SELECT count(*), sum(q.n), max(q.x) FROM (SELECT a.x, count(*) AS n FROM d4 a, d4 b WHERE b.x = a.x GROUP BY a.x) q",
+        "SELECT count(*), sum(b.id), count(b.label) FROM d4 a JOIN d4 b ON b.x = a.x WHERE a.id <> b.id",
+        "SELECT count(*), max(b.id) FROM d4 a JOIN d4 b ON b.x = a.x WHERE a.id < 0",
+    }) |shape| {
+        const roomy = try run(shape);
+        active = &tight;
+        const narrow = run(shape);
+        active = &db;
+        const answer = try narrow;
+        if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work });
+        try check(answer.rows == roomy.rows and answer.sequence == roomy.sequence);
+        try check(answer.path.hash_groups >= 1 and roomy.path.hash_groups >= 1);
+        // And for the work of the join, not of a retry.
+        try check(answer.work <= roomy.work + roomy.work / 4 + 64);
+    }
     // An IN list whose hash table does not fit there is sorted where it
     // lies and searched: the same answers for the work of the subquery
     // plus a search per outer row, not the list per outer row (400 x 1030).

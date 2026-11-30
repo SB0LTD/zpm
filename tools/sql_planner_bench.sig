@@ -204,6 +204,8 @@ const cases = [_]Case{
     .{ .name = "left_join_group_keys", .sql = "SELECT COUNT(*), SUM(q.c) FROM (SELECT d.id, COUNT(t.id) AS c FROM {d} d LEFT JOIN {t} t ON t.k = d.id GROUP BY d.id) q" },
     .{ .name = "left_join_group_sum", .sql = "SELECT d.x, COUNT(*), SUM(t.val), MIN(t.val) FROM {d} d LEFT JOIN {t} t ON t.k = d.id GROUP BY d.x" },
     .{ .name = "inner_join_group", .sql = "SELECT d.x, COUNT(t.id) FROM {d} d JOIN {t} t ON t.k = d.id GROUP BY d.x" },
+    .{ .name = "join_group_many", .sql = "SELECT d.x, COUNT(*), SUM(t.val) FROM {d} d JOIN {t} t ON t.grp = d.x WHERE d.id <= 500 GROUP BY d.x" },
+    .{ .name = "join_count_many", .sql = "SELECT COUNT(*), SUM(t.val) FROM {d} d JOIN {t} t ON t.grp = d.x WHERE d.id <= 500" },
     .{ .name = "left_join_group_fact_first", .sql = "SELECT t.grp, COUNT(d.id) FROM {t} t LEFT JOIN {d} d ON d.id = t.k GROUP BY t.grp" },
 };
 

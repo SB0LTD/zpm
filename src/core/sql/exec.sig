@@ -210,6 +210,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// (planner lane).
             hash_groups: usize = 0,
             fold_groups: usize = 0,
+            /// Of the hash groups: those fed by the join as it ran.
+            sink_groups: usize = 0,
             /// Equi-join stages run in passes over a part of their inner
             /// rows, and the passes (two rounds of the classes each), and
             /// IN lists searched sorted because their hash table did not
@@ -433,6 +435,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// (planner lane; decorPartBuild).
             joining: ?*const B.Plan = null,
             gate: ?Gate = null,
+            /// The groups of a grouped block whose join's rows go straight
+            /// into them as its last stage yields them (planner lane;
+            /// sinkGroup).
+            sink: ?Sink = null,
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -1448,12 +1454,19 @@ pub fn Exec(comptime config: types.Config) type {
                 return !self.availableWithin(id, first, stage, require_infallible) or (try E.truth(ctx, id)) == true;
             }
 
-            fn joinKeep(self: *const Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
+            fn joinKeep(self: *Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
                 if (last) {
                     // A block run for one class of its keys keeps the
                     // complete rows of that class only.
                     if (self.gate) |*gate| if (gate.plan == self.joining and !try self.gatePass(gate, ctx)) return false;
-                    return keep(ctx, id, null);
+                    if (!try keep(ctx, id, null)) return false;
+                    // A grouped block's complete row goes into its group
+                    // here and is not kept as a tuple (sinkGroup).
+                    if (self.sink) |sink| if (sink.plan == self.joining) {
+                        try self.groupAdd(sink.plan, ctx, sink.groups);
+                        return false;
+                    };
+                    return true;
                 }
                 return !early or try self.earlyKeep(ctx, id, stage, false);
             }
@@ -1534,6 +1547,10 @@ pub fn Exec(comptime config: types.Config) type {
                                 // release them and join again, when nothing
                                 // in the statement can observe a rerun.
                                 if (err != error.WorkspaceCapacity or !self.repeatable()) return err;
+                                // Rows the stage handed to a sink are in
+                                // their groups: the sink's caller starts
+                                // over, not this stage.
+                                if (last) if (self.sink) |sink| if (sink.plan == p) return err;
                                 self.release(before_build);
                                 if (tracks) @memset(self.work.refs[matched..][0..rows.count], 0);
                             }
@@ -1543,6 +1560,11 @@ pub fn Exec(comptime config: types.Config) type {
                         // over a part of them at a time (planner lane),
                         // unless a second evaluation could be observed.
                         if (self.repeatable()) {
+                            // The passes count and then place the stage's
+                            // rows: a sink receives them afterwards.
+                            const held = self.sink;
+                            self.sink = null;
+                            defer self.sink = held;
                             current = try self.partitionedStage(keys, visit, &ctx, &tuple_rows);
                             continue;
                         }
@@ -1881,25 +1903,69 @@ pub fn Exec(comptime config: types.Config) type {
                 slots: usize,
                 capacity: usize,
                 record_cells: usize,
+                /// Groups the first table has room for (groupsStart).
+                first: usize = 64,
                 count: usize = 0,
+                /// A record or a larger table did not fit (and nothing
+                /// else failed): the caller may group another way.
+                full: bool = false,
             };
 
-            /// Room for the groups of at most `rows` input rows.
+            /// A table for the groups of at most `rows` input rows. It
+            /// starts small and grows with the groups (groupsGrow), so its
+            /// size follows them and not the input or the workspace.
             fn groupsOpen(self: *Query, p: *const B.Plan, rows: usize) Error!Groups {
                 const record_cells = p.key_count + p.agg_count + accumulatorCells(p.agg_count);
-                const cell_budget = self.work.cell_high - self.work.cell_low;
-                const ref_budget = self.work.ref_high - self.work.ref_low;
-                // A group's projection takes p.width cells more; the
-                // references cover the buckets, the tickets, their sort and
-                // the output list.
-                const capacity = @min(@max(rows, 1), @min(cell_budget / (record_cells + p.width), ref_budget / 8));
-                if (capacity == 0) return error.WorkspaceCapacity;
+                _ = self;
+                // Nothing is taken before the first group: a block whose
+                // sources need the whole workspace first still reads them.
+                return .{ .buckets = 0, .tickets = 0, .slots = 0, .capacity = 0, .record_cells = record_cells, .first = @min(@max(rows, 1), 64) };
+            }
+
+            fn groupsStart(self: *Query, groups: *Groups) Error!void {
+                const capacity = groups.first;
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                const buckets = try self.refs(slots);
+                @memset(self.work.refs[buckets..][0..slots], absent);
+                groups.tickets = try self.refs(capacity);
+                groups.buckets = buckets;
+                groups.slots = slots;
+                groups.capacity = capacity;
+            }
+
+            fn groupCode(self: *const Query, p: *const B.Plan, at: u32) usize {
+                var code: usize = 2166136261;
+                for (0..p.key_count) |column| {
+                    const key = &self.work.cells[at + column];
+                    const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+                    code = (code ^ hash) *% 16777619;
+                }
+                return code;
+            }
+
+            /// Four times the room: a new table at the top of the scratch
+            /// references, the records where they are. Only callers that
+            /// keep no growing reference list of their own while they add
+            /// groups use these tables.
+            fn groupsGrow(self: *Query, p: *const B.Plan, groups: *Groups) Error!void {
+                const capacity = groups.capacity * 4;
                 var slots: usize = 2;
                 while (slots < capacity * 2) slots *= 2;
                 const buckets = try self.refs(slots);
                 @memset(self.work.refs[buckets..][0..slots], absent);
                 const tickets = try self.refs(capacity);
-                return .{ .buckets = buckets, .tickets = tickets, .slots = slots, .capacity = capacity, .record_cells = record_cells };
+                for (0..groups.count) |index| {
+                    const at = self.work.refs[groups.tickets + index];
+                    var bucket = self.groupCode(p, at) & (slots - 1);
+                    while (self.work.refs[buckets + bucket] != absent) bucket = (bucket + 1) & (slots - 1);
+                    self.work.refs[buckets + bucket] = at;
+                    self.work.refs[tickets + index] = at;
+                }
+                groups.buckets = buckets;
+                groups.tickets = tickets;
+                groups.slots = slots;
+                groups.capacity = capacity;
             }
 
             /// Adds the row in `ctx` to its group: the record of its key
@@ -1915,14 +1981,28 @@ pub fn Exec(comptime config: types.Config) type {
                     code = (code ^ hash) *% 16777619;
                 }
                 const states_at: u32 = @intCast(p.key_count + p.agg_count);
+                if (groups.slots == 0) self.groupsStart(groups) catch |err| {
+                    groups.full = err == error.WorkspaceCapacity;
+                    return err;
+                };
                 var bucket = code & (groups.slots - 1);
                 var at: u32 = undefined;
                 while (true) {
                     try self.session.checkpoint();
                     const found = self.work.refs[groups.buckets + bucket];
                     if (found == absent) {
-                        if (groups.count == groups.capacity) return error.WorkspaceCapacity;
-                        at = try self.cells(groups.record_cells);
+                        if (groups.count == groups.capacity) {
+                            self.groupsGrow(p, groups) catch |err| {
+                                groups.full = err == error.WorkspaceCapacity;
+                                return err;
+                            };
+                            bucket = code & (groups.slots - 1);
+                            continue;
+                        }
+                        at = self.cells(groups.record_cells) catch |err| {
+                            groups.full = err == error.WorkspaceCapacity;
+                            return err;
+                        };
                         for (keys[0..p.key_count], 0..) |key, column| self.work.cells[at + column] = key.*;
                         for (self.accumulators(at + states_at, p.agg_count)) |*state| state.* = .{};
                         self.work.refs[groups.tickets + groups.count] = at;
@@ -7862,9 +7942,78 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn joinedRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                // A grouped block whose aggregates keep fixed-size states
+                // groups its join's rows as they are produced: nothing the
+                // size of the join is held.
+                if (!self.work.written_only and self.sinkable(p)) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    const reads = self.work.read_stats;
+                    // Null: the groups themselves did not fit. The join
+                    // runs again for the sorted operator. Any other
+                    // failure is the statement's (a source that does not
+                    // fit must not be read a second time half kept).
+                    if (try self.sinkGroup(p, outer)) |rows| return self.finish(p, rows);
+                    self.release(at);
+                    self.work.stream_stats = stats;
+                    self.work.read_stats = reads;
+                }
                 const tuples = try self.join(p, outer);
                 const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                 return self.finish(p, rows);
+            }
+
+            const Sink = struct { plan: *const B.Plan, groups: *Groups };
+
+            /// Whether grouped block `p` can take its join's rows one by
+            /// one: hashGroupable's conditions, and also an aggregate
+            /// without GROUP BY (one group, even over no rows).
+            fn sinkable(self: *const Query, p: *const B.Plan) bool {
+                if (!p.grouped or !self.repeatable() or self.collectingPlan(p)) return false;
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return false;
+                if (p.key_count != 0 and p.limit != 0xffffffffffffffff and p.order_count == 0 and p.distinct == .none) return false;
+                return true;
+            }
+
+            /// Groups the rows of block `p`'s join while the join runs: its
+            /// last stage hands each complete row that passes WHERE to the
+            /// row's group (joinKeep) instead of keeping a tuple for it,
+            /// in the order the tuples would have had. The memory is the
+            /// groups, whatever the size of the join. Rows a stage could
+            /// not hand over one by one (a parenthesized join tree, a
+            /// stage run in passes, a join driven from its second item)
+            /// come back as tuples and are added afterwards.
+            noinline fn sinkGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                var estimate: usize = 0;
+                for (p.sources[0..p.source_count]) |source| {
+                    estimate +|= if (source.table) |index| @as(usize, self.tables[index].row_high) else 1 << 16;
+                }
+                var groups = self.groupsOpen(p, if (p.key_count == 0) 1 else estimate) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                const held = self.sink;
+                self.sink = .{ .plan = p, .groups = &groups };
+                const joined = self.join(p, outer);
+                self.sink = held;
+                const tuples = joined catch |err| return if (groups.full) null else err;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var tuple_rows: TupleRows = undefined;
+                for (0..tuples.count) |index| {
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    self.groupAdd(p, &ctx, &groups) catch |err| return if (groups.full) null else err;
+                }
+                if (p.key_count == 0 and groups.count == 0) {
+                    // No GROUP BY: the one group exists over no rows too.
+                    self.groupsStart(&groups) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    const empty = self.cells(groups.record_cells) catch |err| return if (err == error.WorkspaceCapacity) null else err;
+                    for (self.accumulators(empty + @as(u32, @intCast(p.agg_count)), p.agg_count)) |*state| state.* = .{};
+                    self.work.refs[groups.tickets] = empty;
+                    groups.count = 1;
+                }
+                self.work.stream_stats.hash_groups += 1;
+                self.work.stream_stats.sink_groups += 1;
+                // The groups' rows not fitting is the groups not fitting:
+                // every source is read, nothing is half kept.
+                return self.groupsRows(p, &groups, outer) catch |err| if (err == error.WorkspaceCapacity) null else err;
             }
 
             fn repeatable(self: *const Query) bool {

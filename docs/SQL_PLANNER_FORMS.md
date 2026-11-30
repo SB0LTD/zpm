@@ -358,13 +358,20 @@ the equivalent-forms contract compares every shape with that oracle.
   instead of dropping the row. WHERE is judged on the complete row. The
   operators that read a join as an inner one (the dimension and factor
   groups) do not run for these blocks.
-- **Hashed** (`groupTuples`, `hashGroup`): any other grouped join whose
-  aggregates have a fixed-size state (no DISTINCT, no collecting
-  aggregate) and that nothing forbids evaluating twice. The join's rows
-  are read once, in the join's order, into one record per group, so each
-  aggregate sees its inputs in the order the stable sort handed them
-  over; the result is the sorted operator's. When the records do not fit
-  the sorted operator runs.
+- **Hashed as the join runs** (`sinkGroup`, `joinKeep`): any other
+  grouped join whose aggregates have a fixed-size state (no DISTINCT, no
+  collecting aggregate) and that nothing forbids evaluating twice, with or
+  without GROUP BY. The last stage of the join hands each complete row
+  that passes WHERE to the row's group instead of keeping a tuple for it,
+  in the order the tuples would have had, so each aggregate sees its
+  inputs in the order the stable sort handed them over and the result is
+  the sorted operator's. Nothing the size of the join is held: the memory
+  is the groups, whose table starts small and grows with them
+  (`groupsGrow`). A stage that cannot hand its rows over one by one (a
+  parenthesized join tree, a stage run in passes, a join driven from its
+  second item) returns tuples, which are grouped by hash afterwards
+  (`hashGroup`). When the groups do not fit, the join runs again and the
+  sorted operator groups its tuples.
 
 Groups leave all three in key order, as from the sort.
 
