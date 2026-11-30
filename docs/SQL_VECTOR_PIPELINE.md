@@ -76,7 +76,10 @@ existing path, unchanged.
     and blend operations.
   - **Algebraic identities.** `x + 0`, `x - 0`, `x * 1` and `x / 1` fold away,
     so `val + 0 > c` is a narrow leaf. Integer casts the column hull already
-    fits are free.
+    fits are free. A multiply by a power of two is a shift.
+  - **Fused reads.** A column not decoded yet, under `+`, `-` or `*` with a
+    constant that cannot raise, is read at its stored width by that operation
+    (one pass instead of a load and an arithmetic pass).
 - **Loading a column.** The stored offsets (u8/u16/u32/raw i64) are widened to
   i64 with the column base added, which is one loop per width. The NULL mask
   comes from `scan_nonnull`. A column is decoded at most once per block (pinned
@@ -413,3 +416,20 @@ kernel keeps its place.
   straight into the send buffer by the server lane's codec. This is compatible
   with #391's bounded batches. The server lane measured the transport floor at
   15-19K 1,000-row responses per second, so the wire is not the limit.
+- **Planner inputs.**
+  - Uncorrelated `x IN (subquery)` becomes an IN-set operation: the planner
+    lane hands over the subquery's integer result once, as a sorted array or
+    a bounded hash set, and the operation probes it per lane. It needs a hook
+    in the planner's subquery region, so it is stage 2.
+  - A PK-driven join with an unindexed join column becomes a filter program
+    whose literal is the driving row's value (item E), also through the
+    planner's join region.
+- **Work units.** The kernels charge the row path's exact work, while the
+  pipeline charges one unit per scanned slot (section 7). An exact emulation
+  is possible: per operation, popcount(active) times the row path's
+  checkpoints for that node. It is left for the case where work limits must
+  trigger at the same row on every path.
+- **Speed.** Fused reads exist for arithmetic with a constant (section 2).
+  Extending them to compares and column-column operations, and i32 lanes where
+  the intervals fit (half the lanes' bytes), are the next steps. Each is
+  measured before it is kept.

@@ -140,6 +140,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
             magic: bool = false,
             magic_multiplier: i64 = 0,
             magic_shift: u8 = 0,
+            /// The left operand is column `column` at its stored width (not
+            /// a register): `.arith` add/sub/mul with an immediate, no check.
+            a_column: bool = false,
         };
 
         pub const Interval = struct { lo: i128, hi: i128 };
@@ -520,6 +523,15 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     else => return null,
                 }
                 if (!fits(range, kind_ranges[@intFromEnum(kind)])) check = true;
+                // A column not decoded yet under + - * with a constant that
+                // cannot raise: read at its stored width by this operation.
+                if (!check and right.literal != null and left.column != null and left.reg == no_reg and
+                    c.loaded[left.column.?] == no_reg and (n.op == .add or n.op == .sub or n.op == .mul))
+                {
+                    const dst = c.valueReg() orelse return null;
+                    c.emit(.{ .code = .arith, .dst = dst, .a = no_reg, .act = act, .kind = kind, .op = n.op, .value = right.literal.?, .column = left.column.?, .a_column = true }) orelse return null;
+                    return .{ .reg = dst, .kind = kind, .range = clamp(range, kind), .raises = left.raises or right.raises };
+                }
                 const a = c.materialize(&left) orelse return null;
                 var op: Op = .{ .code = .arith, .a = a, .act = act, .kind = kind, .check = check, .op = n.op };
                 if (right.literal) |k| {
@@ -1326,7 +1338,9 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                         @memset(r.values[op.dst][0..count], 0);
                         r.nulls[op.dst] = full;
                     },
-                    .arith => arithmetic(op, r, count, act, failure),
+                    .arith => if (op.a_column) {
+                        stats.column_bytes += columnImmediate(op, table, start, count, gather, r);
+                    } else arithmetic(op, r, count, act, failure),
                     .neg => {
                         const a = &r.values[op.a];
                         if (op.check) {
@@ -1544,6 +1558,73 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                     },
                 }
             }
+        }
+
+        /// `column op k` into `op.dst`, reading the column at its stored
+        /// width (or by slot for a gathered batch). Returns the bytes read.
+        fn columnImmediate(op: Op, table: *const S.Table, start: usize, count: usize, gather: bool, r: *Registers) usize {
+            const view = S.scanColumn(table, op.column);
+            const out = r.values[op.dst][0..count];
+            const k = op.value;
+            const shift: ?u6 = if (op.op == .mul and k > 0 and k & (k - 1) == 0) @intCast(@ctz(k)) else null;
+            if (gather) {
+                const slots = r.slots[0..count];
+                for (slots, out) |slot, *z| {
+                    const x = S.scanValue(table, op.column, slot);
+                    z.* = switch (op.op) {
+                        .add => x +% k,
+                        .sub => x -% k,
+                        else => x *% k,
+                    };
+                }
+                r.nulls[op.dst] = @splat(0);
+                if (table.summary.columns[op.column].nonnull != table.summary.rows) {
+                    const bit = @as(u64, 1) << @intCast(op.column);
+                    for (slots, 0..) |slot, i| {
+                        if (table.scan_nonnull[slot] & bit == 0) r.nulls[op.dst][i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                    }
+                }
+                return count * @as(usize, view.width);
+            }
+            switch (view.width) {
+                inline 1, 2, 4 => |width| {
+                    const stored = switch (width) {
+                        1 => view.bytes[start..][0..count],
+                        2 => view.wide16()[start..][0..count],
+                        else => view.wide32()[start..][0..count],
+                    };
+                    const base = view.base;
+                    switch (op.op) {
+                        .add => for (stored, out) |x, *z| {
+                            z.* = (base +% @as(i64, x)) +% k;
+                        },
+                        .sub => for (stored, out) |x, *z| {
+                            z.* = (base +% @as(i64, x)) -% k;
+                        },
+                        else => if (shift) |bits| {
+                            for (stored, out) |x, *z| z.* = (base +% @as(i64, x)) << bits;
+                        } else for (stored, out) |x, *z| {
+                            z.* = (base +% @as(i64, x)) *% k;
+                        },
+                    }
+                },
+                else => {
+                    const raw = view.raw()[start..][0..count];
+                    switch (op.op) {
+                        .add => for (raw, out) |x, *z| {
+                            z.* = x +% k;
+                        },
+                        .sub => for (raw, out) |x, *z| {
+                            z.* = x -% k;
+                        },
+                        else => for (raw, out) |x, *z| {
+                            z.* = x *% k;
+                        },
+                    }
+                },
+            }
+            r.nulls[op.dst] = nullWords(table, op.column, start, count);
+            return count * @as(usize, view.width);
         }
 
         fn arithmetic(op: Op, r: *Registers, count: usize, act: Mask, failure: *Failure) void {
