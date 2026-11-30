@@ -69,7 +69,7 @@ pub fn Exec(comptime config: types.Config) type {
             hash: enum(u8) { none, built, sorted, unusable } = .none,
             table: JH.Table = .{},
             has_null: bool = false,
-            memo: enum(u8) { none, built, unusable } = .none,
+            memo: enum(u8) { none, built, parted, unusable } = .none,
             memo_keys: JH.Keys = .{},
             /// A decorrelated block (binder Plan.decor, planner lane):
             /// `built` holds its rows for the statement in `rows`, hashed
@@ -77,7 +77,19 @@ pub fn Exec(comptime config: types.Config) type {
             /// form for each outer row instead (`limited`: because the
             /// keyed rows did not fit the workspace; `rescans` counts the
             /// runs that then read the block's tables whole).
-            decor: enum(u8) { none, built, per_key } = .none,
+            decor: enum(u8) { none, built, parted, per_key } = .none,
+            /// Class mode (`parted`, planner lane): the block's keys are
+            /// split into `parts` classes, by range of a single integer
+            /// key (`part_low`, `part_span`) or by key hash; the rows of
+            /// class `part` are the ones held, in the reserved cells and
+            /// references `part_cells` / `part_refs` (low, high).
+            parts: u32 = 0,
+            part: u32 = 0xffffffff,
+            part_ranged: bool = false,
+            part_low: i64 = 0,
+            part_span: u64 = 0,
+            part_cells: [2]u32 = .{ 0, 0 },
+            part_refs: [2]u32 = .{ 0, 0 },
             limited: bool = false,
             rescans: u32 = 0,
             /// The one row an aggregating block yields over no input,
@@ -166,12 +178,17 @@ pub fn Exec(comptime config: types.Config) type {
             hashed_in_lists: usize = 0,
             memo_builds: usize = 0,
             memo_probes: usize = 0,
+            /// Table memos rebuilt for one class of keys (planner lane).
+            memo_passes: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
             /// their probes, and runs of a block's written form for one
             /// outer row.
             decor_builds: usize = 0,
             decor_probes: usize = 0,
             decor_rescans: usize = 0,
+            /// Runs of a decorrelated block for one class of its keys
+            /// (class mode, planner lane).
+            decor_passes: usize = 0,
             /// First joins driven from the second item (planner lane).
             reverse_joins: usize = 0,
             /// Joined rows grouped by hashed key instead of a sort, and
@@ -251,6 +268,14 @@ pub fn Exec(comptime config: types.Config) type {
             /// planner lane is checked against
             /// (tests/test_sql_decorrelate.sig).
             written_only: bool = false,
+            /// Room set aside for decorrelated blocks in class mode
+            /// (planner lane, Exec.decorPartOpen): a quarter of the
+            /// workspace that was free when the first one entered it, a
+            /// quarter of which each of up to four blocks of the statement
+            /// uses for the one class of rows it holds.
+            part_cells: [2]usize = .{ 0, 0 },
+            part_refs: [2]usize = .{ 0, 0 },
+            part_blocks: u8 = 0,
 
             /// The statement value region: the bound scratch, else inline.
             pub fn valueBacking(self: *Work) []u8 {
@@ -271,6 +296,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
                 self.stream_stats = .{};
                 self.read_stats = .{};
+                self.part_blocks = 0;
                 for (&self.ctes) |*cte| cte.* = .{};
                 // Only the flags: the other fields are read once they say so.
                 for (&self.cache) |*entry| {
@@ -279,6 +305,8 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.memo = .none;
                     entry.decor = .none;
                     entry.limited = false;
+                    entry.parts = 0;
+                    entry.part_ranged = false;
                     entry.rescans = 0;
                     entry.empty = .unknown;
                     entry.written = false;
@@ -385,6 +413,11 @@ pub fn Exec(comptime config: types.Config) type {
             /// The root block when every subquery it evaluates has been
             /// settled into a literal for this run (settle), else none.
             settled_root: u16 = none,
+            /// The block whose join is running, and the class filter of a
+            /// decorrelated block being run for one class of its keys
+            /// (planner lane; decorPartBuild).
+            joining: ?*const B.Plan = null,
+            gate: ?Gate = null,
 
             /// `plain`: no subquery and only repeatable functions (every
             /// operator may be replayed); `sublinks`: subqueries, only
@@ -1401,7 +1434,12 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn joinKeep(self: *const Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
-                if (last) return keep(ctx, id, null);
+                if (last) {
+                    // A block run for one class of its keys keeps the
+                    // complete rows of that class only.
+                    if (self.gate) |*gate| if (gate.plan == self.joining and !try self.gatePass(gate, ctx)) return false;
+                    return keep(ctx, id, null);
+                }
                 return !early or try self.earlyKeep(ctx, id, stage, false);
             }
 
@@ -1434,6 +1472,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// of the first two items already (reverseStart).
             fn joinFrom(self: *Query, p: *const B.Plan, outer: ?*const E.Context, start: ?Tuples) Error!Tuples {
                 if (p.general_join) return self.joinGeneral(p, outer);
+                const enclosing = self.joining;
+                self.joining = p;
+                defer self.joining = enclosing;
                 var ctx = self.context(outer);
                 var tuple_rows: TupleRows = undefined;
                 if (p.source_count == 0) {
@@ -2289,10 +2330,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const p = &self.plans.items[plan_id];
                 const cache = &self.work.cache[plan_id];
                 if (cache.decor == .none) try self.decorBuild(plan_id, p, cache);
-                if (cache.decor == .per_key) return self.decorPerKey(plan_id, p, cache, outer);
+                if (cache.decor == .per_key) {
+                    // The keyed rows did not fit and the first outer row
+                    // found neither an index nor room for the table memo:
+                    // from here on the block runs for one class of its
+                    // keys at a time instead of whole per outer row.
+                    if (!(cache.limited and cache.memo != .built and cache.rescans != 0 and cache.parts == 0 and partable(p) and self.decorPartOpen(p, cache))) return self.decorPerKey(plan_id, p, cache, outer);
+                }
                 var ctx = self.context(outer);
                 self.work.stream_stats.decor_probes += 1;
-                var list: List = .{ .start = @intCast(self.work.ref_low) };
                 const count: usize = p.decor.count;
                 var scratch: [B.decor_capacity]V.Cell = undefined;
                 var values: [B.decor_capacity]*const V.Cell = undefined;
@@ -2301,6 +2347,41 @@ pub fn Exec(comptime config: types.Config) type {
                     values[index] = try E.evalRef(&ctx, p.decor.outer[index], &scratch[index]);
                     if (code) |seen| code = JHP.cellCode(seen, values[index]);
                 }
+                // Class mode: the rows held are those of one class of keys;
+                // a key of another class has the block run for its class.
+                // A class that does not fit halves (twice the classes).
+                if (cache.decor == .parted) if (code) |wanted| {
+                    while (true) {
+                        const class = partClass(cache, values[0], wanted);
+                        if (class == cache.part) break;
+                        if (self.decorPartBuild(plan_id, p, cache, class)) |_| break else |err| switch (err) {
+                            error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected, error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                            error.WorkspaceCapacity => if (cache.parts < part_limit) {
+                                cache.parts *= 2;
+                            } else {
+                                // Not even one key's class fits: the
+                                // written form runs per outer row, with
+                                // the room back when no other block uses
+                                // it and nothing was kept below it since.
+                                cache.decor = .per_key;
+                                cache.limited = true;
+                                const work = self.work;
+                                if (work.part_blocks == 1 and work.cell_high == work.part_cells[0] and work.ref_high == work.part_refs[0]) {
+                                    work.cell_high = work.part_cells[1];
+                                    work.ref_high = work.part_refs[1];
+                                    work.part_blocks = 0;
+                                }
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                            // The written form decides any other outcome.
+                            else => {
+                                cache.decor = .per_key;
+                                return self.decorPerKey(plan_id, p, cache, outer);
+                            },
+                        }
+                    }
+                };
+                var list: List = .{ .start = @intCast(self.work.ref_low) };
                 if (code) |wanted| {
                     const slots = self.work.refs[0..];
                     var position = cache.table.head(slots, wanted);
@@ -2344,6 +2425,251 @@ pub fn Exec(comptime config: types.Config) type {
                     error.WorkspaceCapacity => cache.limited = true,
                     else => {},
                 }
+            }
+
+            // ---- a keyed block in class mode (planner lane) ---------------
+            //
+            // When the keyed rows of a decorrelated block do not fit the
+            // workspace, and its written form found neither an index nor
+            // room for the table memo, the block is run for a class of its
+            // keys at a time and holds that class's rows only. An outer row whose key
+            // falls in another class has the block run again for that
+            // class, into the same room. A single integer key is classed
+            // by range, so outer rows that arrive in key order (a scan of
+            // a table loaded in key order) meet each class once: the work
+            // is classes x the block's cost, in the memory of one class.
+            // Outer rows in another order cost one run per change of class
+            // and still answer; nothing fails but a class of one key that
+            // does not fit, or the block's own scratch.
+
+            const Gate = struct { plan: *const B.Plan, cache: *const Cache, part: u32 };
+            const no_part: u32 = 0xffffffff;
+            /// Classes a block may be split into before its written form
+            /// runs per outer row instead.
+            const part_limit: u32 = 1 << 16;
+
+            /// Whether block `p` can run for one class of its keys: its
+            /// rows all pass the last stage of joinFrom, where the class
+            /// is judged.
+            fn partable(p: *const B.Plan) bool {
+                return p.set_op == .none and p.values == none and p.function == none and !p.general_join and p.source_count != 0 and
+                    p.window_count == 0 and p.grouping_sets == none and !p.rollup and p.unnest_column == none and
+                    p.limit_expr == none and p.offset_expr == none;
+            }
+
+            /// Key `index` of a decorrelated block as an expression over
+            /// its joined row (a grouped block's hidden key outputs name
+            /// its trailing GROUP BY keys).
+            fn decorKey(self: *const Query, p: *const B.Plan, index: usize) u16 {
+                const target = p.targets[p.decor.column + index];
+                return if (p.grouped) p.keys[self.pool.nodes[target].column] else target;
+            }
+
+            /// Blocks of one statement that may be in class mode at once.
+            const part_blocks = 4;
+
+            /// Gives `cache` its room for one class of rows. The first
+            /// block of a statement to ask sets a quarter of the free
+            /// workspace aside (the rest stays scratch for the blocks'
+            /// runs, which list their tables' rows); each block gets a
+            /// quarter of that. False when four blocks hold one already.
+            fn partSlot(self: *Query, cache: *Cache) bool {
+                const work = self.work;
+                if (work.part_blocks == part_blocks) return false;
+                if (work.part_blocks == 0) {
+                    const cell_room = (work.cell_high - work.cell_low) / 4;
+                    const ref_room = (work.ref_high - work.ref_low) / 4;
+                    work.part_cells = .{ work.cell_high - cell_room, work.cell_high };
+                    work.part_refs = .{ work.ref_high - ref_room, work.ref_high };
+                    work.cell_high -= cell_room;
+                    work.ref_high -= ref_room;
+                }
+                const slot: usize = work.part_blocks;
+                const cell_share = (work.part_cells[1] - work.part_cells[0]) / part_blocks;
+                const ref_share = (work.part_refs[1] - work.part_refs[0]) / part_blocks;
+                cache.part_cells = .{ @intCast(work.part_cells[0] + slot * cell_share), @intCast(work.part_cells[0] + (slot + 1) * cell_share) };
+                cache.part_refs = .{ @intCast(work.part_refs[0] + slot * ref_share), @intCast(work.part_refs[0] + (slot + 1) * ref_share) };
+                work.part_blocks += 1;
+                cache.parts = 2;
+                cache.part = no_part;
+                cache.part_ranged = false;
+                return true;
+            }
+
+            /// Classes by range when the one key is an integer column of a
+            /// base table whose bounds are known (`key`), probed by an
+            /// integer (`probe`).
+            fn partRange(self: *const Query, cache: *Cache, table: ?*const S.Table, key: u16, probe: u16) void {
+                const column = &self.pool.nodes[key];
+                const bounded = table orelse return;
+                if (column.kind != .column or !value_module.integral(column.ty) or !value_module.integral(self.pool.nodes[probe].ty)) return;
+                const bounds = bounded.integer_bounds[column.column];
+                if (!bounds.known or bounds.high < bounds.low) return;
+                cache.part_ranged = true;
+                cache.part_low = bounds.low;
+                cache.part_span = @intCast(@as(i128, bounds.high) - bounds.low + 1);
+            }
+
+            /// The class of the key the expressions `ids` have in `ctx`;
+            /// null when one is NULL.
+            fn keysClass(cache: *const Cache, ctx: *const E.Context, ids: []const u16) Error!?u32 {
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (ids, 0..) |id, index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, id, &scratch);
+                    code = JHP.cellCode(code, cell) orelse return null;
+                    if (index == 0 and cache.part_ranged) first = cell.*;
+                }
+                return partClass(cache, &first, code);
+            }
+
+            /// Enters class mode for a decorrelated block.
+            fn decorPartOpen(self: *Query, p: *const B.Plan, cache: *Cache) bool {
+                if (!self.partSlot(cache)) return false;
+                if (p.decor.count == 1) {
+                    const id = self.decorKey(p, 0);
+                    const key = &self.pool.nodes[id];
+                    if (key.kind == .column and key.level == 0 and key.relation < p.source_count) {
+                        self.partRange(cache, if (p.sources[key.relation].table) |index| &self.tables[index] else null, id, p.decor.outer[0]);
+                    }
+                }
+                cache.decor = .parted;
+                return true;
+            }
+
+            // ---- a table memo in class mode (planner lane) ----------------
+            //
+            // The table memo of a correlated single-table block (PERF-02)
+            // lists every row of the table and hashes them by key. When
+            // that does not fit, the memo holds the rows of one class of
+            // keys and is rebuilt, by one scan of the table, when an outer
+            // row brings a key of another class: the same classes and the
+            // same room as a keyed block's.
+
+            /// The memo of `cache` holds the class of the outer row's key
+            /// (true), or class mode is given up (false).
+            noinline fn memoPart(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, outer: ?*const E.Context) Error!bool {
+                var ctx = self.context(outer);
+                ctx.row = null;
+                const keys = &cache.memo_keys;
+                while (true) {
+                    // A NULL key finds nothing in any class.
+                    const class = (try keysClass(cache, &ctx, keys.probe[0..keys.count])) orelse return true;
+                    if (class == cache.part) return true;
+                    if (try self.memoPartBuild(cache, source, table, &ctx, class)) return true;
+                    if (cache.parts >= part_limit) {
+                        cache.memo = .unusable;
+                        return false;
+                    }
+                    cache.parts *= 2;
+                }
+            }
+
+            /// Lists and hashes the table's rows of class `class` in the
+            /// memo's room. False when they do not fit.
+            fn memoPartBuild(self: *Query, cache: *Cache, source: *const B.Source, table: *const S.Table, ctx: *E.Context, class: u32) Error!bool {
+                cache.part = no_part;
+                self.work.stream_stats.memo_passes += 1;
+                const slots = self.work.refs[0..];
+                const low: usize = cache.part_refs[0];
+                const room: usize = cache.part_refs[1] - cache.part_refs[0];
+                const keys = &cache.memo_keys;
+                var row_scratch: S.VersionRowScratch = undefined;
+                var n: usize = 0;
+                var scan = S.PhysicalScan.init(table, false);
+                while (scan.next(table, table.row_high)) |range| {
+                    for (range.start..range.end) |slot| {
+                        try self.session.checkpoint();
+                        const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                        ctx.tuple[0] = self.rowOf(source, version, &row_scratch);
+                        if (((try keysClass(cache, ctx, keys.build[0..keys.count])) orelse continue) != class) continue;
+                        if (n == room) return false;
+                        slots[low + n] = version;
+                        n += 1;
+                    }
+                }
+                if (room < n + JH.Table.refsNeeded(n)) return false;
+                const hashed = JH.Table.init(slots, low + n, n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    ctx.tuple[0] = self.rowOf(source, slots[low + position], &row_scratch);
+                    if (try keyCode(ctx, keys.build[0..keys.count])) |code| {
+                        hashed.insert(slots, @intCast(position), code);
+                    } else hashed.skip(slots, @intCast(position));
+                }
+                cache.rows = .{ .start = @intCast(low), .count = @intCast(n) };
+                cache.table = hashed;
+                cache.part = class;
+                return true;
+            }
+
+            /// The class of a key: `value` is its first cell, `code` its hash.
+            fn partClass(cache: *const Cache, value: *const V.Cell, code: u64) u32 {
+                if (cache.part_ranged and value.* == .integer) {
+                    const key = value.integer;
+                    if (key <= cache.part_low) return 0;
+                    const offset: u128 = @intCast(@as(i128, key) - cache.part_low);
+                    if (offset >= cache.part_span) return cache.parts - 1;
+                    return @intCast(offset * cache.parts / cache.part_span);
+                }
+                return @intCast(partOf(code, cache.parts));
+            }
+
+            /// Whether the joined row in `ctx` belongs to the class being
+            /// built. A row with a NULL key answers no outer row.
+            fn gatePass(self: *const Query, gate: *const Gate, ctx: *E.Context) Error!bool {
+                const p = gate.plan;
+                ctx.row = null;
+                var code: u64 = JH.seed;
+                var first: V.Cell = .null_value;
+                for (0..p.decor.count) |index| {
+                    var scratch: V.Cell = undefined;
+                    const cell = try E.evalRef(ctx, self.decorKey(p, index), &scratch);
+                    code = JHP.cellCode(code, cell) orelse return false;
+                    if (index == 0 and gate.cache.part_ranged) first = cell.*;
+                }
+                return partClass(gate.cache, &first, code) == gate.part;
+            }
+
+            /// Runs the block for class `class` of its keys and hashes the
+            /// rows into the reserved room, in place of the class held.
+            noinline fn decorPartBuild(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache, class: u32) Error!void {
+                cache.part = no_part;
+                const at = self.mark();
+                defer self.release(at);
+                const saved = self.gate;
+                defer self.gate = saved;
+                self.gate = .{ .plan = p, .cache = cache, .part = class };
+                self.work.stream_stats.decor_passes += 1;
+                const list = try self.run(plan_id, null);
+                const work = self.work;
+                const n: usize = list.count;
+                const table_refs = JH.Table.refsNeeded(n);
+                if (@as(usize, cache.part_cells[1] - cache.part_cells[0]) < n * p.width or @as(usize, cache.part_refs[1] - cache.part_refs[0]) < n + table_refs) return error.WorkspaceCapacity;
+                const slots = work.refs[0..];
+                const rows: List = .{ .start = @intCast(cache.part_refs[1] - n), .count = list.count };
+                for (self.handles(list), 0..) |offset, index| {
+                    const to = cache.part_cells[0] + index * p.width;
+                    for (0..p.width) |column| work.cells[to + column] = work.cells[offset + column];
+                    slots[rows.start + index] = @intCast(to);
+                }
+                const hashed = JH.Table.init(slots, cache.part_refs[0], n);
+                var position = n;
+                while (position != 0) {
+                    position -= 1;
+                    const keys = work.cells[slots[rows.start + position] + p.decor.column ..][0..p.decor.count];
+                    var code: ?u64 = JH.seed;
+                    for (keys) |*key| {
+                        if (code) |seen| code = JHP.cellCode(seen, key);
+                    }
+                    if (code) |known| hashed.insert(slots, @intCast(position), known) else hashed.skip(slots, @intCast(position));
+                }
+                try self.session.checkpoints(n);
+                cache.rows = rows;
+                cache.table = hashed;
+                cache.part = class;
             }
 
             fn decorKeyed(self: *Query, plan_id: u16, p: *const B.Plan, cache: *Cache) Error!void {
@@ -2445,7 +2771,7 @@ pub fn Exec(comptime config: types.Config) type {
                     cache.written = true;
                 }
                 const written: *const B.Plan = @ptrCast(@alignCast(&self.work.cells[cache.written_at]));
-                if (cache.limited and cache.memo != .built) {
+                if (cache.limited and cache.memo != .built and cache.memo != .parted) {
                     try self.countRescan(cache);
                 } else self.work.stream_stats.decor_rescans += 1;
                 const saved = self.alias;
@@ -2629,9 +2955,20 @@ pub fn Exec(comptime config: types.Config) type {
                     cache.memo = .unusable;
                     var keys: JH.Keys = .{};
                     if (!JHP.collect(self.pool, p.where, 0, &keys)) return null;
-                    if (!try self.buildMemo(cache, source, table, keys, outer)) cache.limited = true;
+                    if (!try self.buildMemo(cache, source, table, keys, outer)) {
+                        cache.limited = true;
+                        // Not all its rows fit hashed: a class of keys at
+                        // a time (memoPart). The written form of a
+                        // decorrelated block has its own class mode.
+                        if (cache.parts == 0 and self.alias != p and self.partSlot(cache)) {
+                            cache.memo_keys = keys;
+                            if (keys.count == 1) self.partRange(cache, table, keys.build[0], keys.probe[0]);
+                            cache.memo = .parted;
+                        }
+                    }
                 }
                 if (cache.memo == .built) return cache;
+                if (cache.memo == .parted and try self.memoPart(cache, source, table, outer)) return cache;
                 // The memo did not fit: this run scans the table (the
                 // written form of a decorrelated block counts its own).
                 if (counted and cache.limited and self.alias != p) try self.countRescan(cache);
@@ -6907,6 +7244,9 @@ pub fn Exec(comptime config: types.Config) type {
                     .sublinks => p.self_contained or (self.settled_root != none and p == &self.plans.items[self.settled_root]),
                     else => false,
                 };
+                // A block run for one class of its keys: the join filters
+                // the class, so no operator that reads a table otherwise.
+                if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
                 if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
                 return self.coreBlock(p, outer);
             }

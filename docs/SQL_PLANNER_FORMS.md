@@ -120,35 +120,58 @@ every left tuple.
 
 ### When the workspace is short
 
-Nothing here degrades without saying so. If the keyed rows of a
-decorrelated block do not fit the workspace, the block's written form
-runs per outer row; a single-table block then uses the table memo of
-PERF-02 (`memoRows`, about three references per table row) if that fits.
-If neither fits and no index serves the correlation key, each outer row
-makes the block read its tables whole, which costs outer rows times inner
-rows. The executor allows that for `Exec.decor_rescans` (16) outer rows
-per block and statement; the next one fails the statement with 54000
-(WorkspaceCapacity) and the message
-
-    a correlated subquery does not fit the query workspace (N cells, M
-    references; work_rows): it read its tables whole for 16 outer rows
-
-The same limit applies to a correlated single-table block that is left as
-written and whose table memo does not fit. The ways out are a larger
-`work_rows`, or an index on the correlation key: an indexed key is read
-through the index for each outer row and needs no workspace.
-
-The whole ladder, in the order tried, and the test that pins each rung
-(`tests/test_sql_decorrelate.sig`, `capacity`, a database of 128 work
-rows):
+Nothing here degrades without saying so, and a correlated block does not
+fail for want of room for all its rows. The ladder, in the order tried,
+with the test that pins each rung (`tests/test_sql_decorrelate.sig`,
+`capacity`, a database of 128 work rows):
 
 | What is tried | Fits when | Otherwise |
 |---|---|---|
 | An index on the correlation key | it exists | next rung |
-| The block's rows keyed and hashed (`decorBuild`) | the block's result and its hash table fit | the written form per outer row, next rungs |
-| The table memo: the inner table's rows hashed by key (`memoRows`) | about three references per table row fit | next rung (350 keys of two rows: served for all 40 outer rows, pinned) |
+| The block's rows keyed and hashed (`decorBuild`) | the block's result and its hash table fit | the written form runs for the first outer row, next rungs |
+| The table memo of a single-table block: the table's rows hashed by key (`memoRows`) | about three references per table row fit | next rung (350 keys of two rows: served for all 40 outer rows, pinned) |
+| Class mode | one class of keys fits (the classes halve until one does) | see below |
 | The key memo of any other correlated block (`keyedRows`) | its share of the workspace has room | it closes and keeps answering from what it holds; new keys run the block |
-| Reading the tables whole for an outer row | at most 16 outer rows a block and statement | 54000 naming `work_rows` (the 17th outer row, pinned with its message) |
+
+**Class mode** (`decorPartOpen`, `decorPartBuild`, `memoPart`). The keys
+are split into classes: by range when the key is one integer column of a
+base table whose bounds are known, by key hash otherwise. The block holds
+the rows of one class only. An outer row whose key falls in another class
+has that class built in the same room:
+
+- a decorrelated block is run again with a class filter on the complete
+  rows of its join (`gatePass`, judged at the last join stage, before
+  grouping), so its groups and its result are those of the class;
+- the table memo of a block left as written is rebuilt by one scan of the
+  table that keeps the class's rows.
+
+Range classes follow key order, so outer rows that arrive in key order (a
+scan of a table loaded in key order, the usual case) meet each class
+once: the work is classes x the block's cost, in the memory of one class.
+Outer rows in another order cost one run per change of class; they are
+still answered, and the statement's work limit bounds them as it bounds
+everything else. Up to four blocks of a statement share a quarter of the
+workspace that was free when the first entered class mode; the rest stays
+scratch for their runs.
+
+What is left to fail (54000, naming `work_rows`): a class of one key that
+does not fit, a block's own scratch (its tables' row handles, one
+reference per row), a fifth block in class mode, and a block class mode
+cannot run (set operations, VALUES, table functions, parenthesized join
+trees, windows, grouping sets). Those read their tables whole for at most
+`Exec.decor_rescans` (16) outer rows per block and statement and then
+fail with
+
+    a correlated subquery does not fit the query workspace (N cells, M
+    references; work_rows): it read its tables whole for 16 outer rows
+
+Pinned (`capacity`): 600 keys of two rows in 128 work rows. 17 and 40
+outer rows are served (the 17th used to fail); 600 outer rows in key
+order are answered in passes whose work is at most passes x 1200 rows x
+6 and under a third of outer x inner (720,000); two blocks of one
+statement each hold their class; a block with a second, non-equality
+condition on the outer row is served through its table memo in class
+mode.
 
 ### An equi-join whose inner rows do not fit (`partitionedStage`)
 

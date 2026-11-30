@@ -261,18 +261,71 @@ fn capacity() !void {
     while (low <= 1200) : (low += 100) {
         try smallRun(try std.fmt.bufPrint(&buffer, "INSERT INTO t SELECT i, i % 600, i FROM generate_series({d}, {d}) i", .{ low, low + 99 }));
     }
-    // 600 keys of two rows: neither the keyed rows nor the table memo fit.
-    try smallRun("SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s WHERE s.id <= 16");
-    try check(small_result.row_count == 16 and small_result.rows[15].cells[1].integer == 2);
-    try check(small.workspace.query.stream_stats.decor_rescans == 16 and small.workspace.query.stream_stats.decor_builds == 0);
-    if (small.execute("SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s WHERE s.id <= 17", &small_result)) |_| {
-        return error.DecorrelateContractFailed;
-    } else |err| try check(err == error.WorkspaceCapacity);
-    // The error names the limit to raise and what the statement did.
-    try check(small.messages.describes(error.WorkspaceCapacity));
-    try check(std.mem.indexOf(u8, small.messages.text(.message), "work_rows") != null and std.mem.indexOf(u8, small.messages.text(.message), "16 outer rows") != null);
-    // The failed statement left the previous result in place.
-    try check(small_result.row_count == 16);
+    // 600 keys of two rows: neither the keyed rows nor the table memo fit,
+    // and no index serves the key. The first outer row reads the table;
+    // from the second on the block runs for one class of its keys at a
+    // time (class mode). Every outer row is served, where the 17th used
+    // to fail with 54000.
+    for ([_][]const u8{ "SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s WHERE s.id <= 17", "SELECT s.id, (SELECT count(*) FROM t WHERE t.k = s.k) FROM s" }, [_]usize{ 17, 40 }) |source, rows| {
+        small.execute(source, &small_result) catch |err| {
+            const failed = small.workspace.query.stream_stats;
+            std.debug.print("{s}: {s} after {d} passes, {d} whole reads, {d} probes\n", .{ source, @errorName(err), failed.decor_passes, failed.decor_rescans, failed.decor_probes });
+            return err;
+        };
+        try check(small_result.row_count == rows and small_result.rows[rows - 1].cells[1].integer == 2);
+        const seen = small.workspace.query.stream_stats;
+        if (seen.decor_rescans != 1 or seen.decor_passes == 0 or seen.decor_passes > 8) std.debug.print("class mode: {d} whole reads, {d} passes\n", .{ seen.decor_rescans, seen.decor_passes });
+        try check(seen.decor_builds == 0 and seen.decor_rescans == 1 and seen.decor_passes >= 1 and seen.decor_passes <= 8);
+    }
+    // Over budget, in passes: 600 outer rows whose keys cover the whole
+    // range of the 600 inner keys, met in key order. The block runs once
+    // per class of keys, so the work is passes x the inner table (1200
+    // rows), not outer rows x inner rows (720,000), and the answer is
+    // exact: every key but the last has two rows.
+    try smallRun("CREATE TABLE w (id int PRIMARY KEY, k int)");
+    var first: usize = 1;
+    while (first <= 600) : (first += 100) {
+        try smallRun(try std.fmt.bufPrint(&buffer, "INSERT INTO w SELECT i, i FROM generate_series({d}, {d}) i", .{ first, first + 99 }));
+    }
+    {
+        var control: sql.ExecutionControl = .{};
+        small.session.control = &control;
+        defer small.session.control = null;
+        try smallRun("SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = w.k))::bigint FROM w");
+        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 600);
+        const seen = small.workspace.query.stream_stats;
+        const passes = seen.decor_passes;
+        if (passes < 4 or passes > 96 or control.used > passes * 1200 * 6) std.debug.print("in passes: {d} passes, work {d}, {d} whole reads\n", .{ passes, control.used, seen.decor_rescans });
+        try check(seen.decor_builds == 0 and passes >= 4 and passes <= 96 and seen.decor_rescans == 1);
+        try check(control.used <= passes * 1200 * 6 and control.used < 720000 / 3);
+    }
+    try check(small_result.rows[0].cells[1].integer == 1198);
+    // Two blocks of one statement in class mode, each in its own room.
+    try smallRun("SELECT w.id, (SELECT count(*) FROM t WHERE t.k = w.k), EXISTS (SELECT 1 FROM t WHERE t.k = w.k AND t.v > 600) FROM w WHERE w.id % 15 = 0");
+    try check(small_result.row_count == 40);
+    for (small_result.rows[0..40], 1..) |row, nth| {
+        // Keys 15 .. 585 have two rows, one of them with v > 600; 600 has none.
+        try check(row.cells[1].integer == @as(i64, if (nth == 40) 0 else 2) and row.cells[2].boolean == (nth != 40));
+    }
+    try check(small.workspace.query.stream_stats.decor_passes >= 2);
+    // A correlated block that is not decorrelated (a second condition on
+    // the outer row) and whose table memo does not fit: the memo holds the
+    // table's rows of one class of keys and is rebuilt, by one scan, when
+    // the class changes. Every outer row is served here too (the 17th
+    // used to fail with 54000), in passes x the table.
+    {
+        var control: sql.ExecutionControl = .{};
+        small.session.control = &control;
+        defer small.session.control = null;
+        try smallRun("SELECT count(*), sum((SELECT count(*) FROM t WHERE t.k = w.k AND t.v > w.id))::bigint FROM w");
+        // Rows i and i + 600 hold key i; v is the row's id, so the second
+        // has v > w.id for every key below 600, and key 600 has no row.
+        try check(small_result.row_count == 1 and small_result.rows[0].cells[0].integer == 600 and small_result.rows[0].cells[1].integer == 599);
+        const seen = small.workspace.query.stream_stats;
+        if (seen.memo_passes < 2 or seen.memo_passes > 96 or control.used > seen.memo_passes * 1200 * 6) std.debug.print("memo in passes: {d} passes, work {d}, {d} whole reads\n", .{ seen.memo_passes, control.used, seen.decor_rescans });
+        try check(seen.memo_builds == 0 and seen.memo_passes >= 2 and seen.memo_passes <= 96);
+        try check(control.used <= seen.memo_passes * 1200 * 6 and control.used < 720000 / 3);
+    }
     // One rung up: 350 keys of two rows. Their keyed rows do not fit, the
     // table's rows hashed by key do (the table memo): every outer row
     // probes them and none reads the table whole, so all 40 are served.

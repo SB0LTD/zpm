@@ -140,20 +140,23 @@ A correlated subquery is planned so that its cost does not grow with outer
 rows times inner rows (docs/SQL_PLANNER_FORMS.md): it runs once per
 statement keyed by its correlation columns, or once per distinct key, or
 through an index on the correlation key. The keyed rows and memos live in
-the statement's query workspace (`work_rows`). When none of them fits and
-no index serves the key, the subquery would have to read its tables whole
-for every outer row. The executor allows that for 16 outer rows per
-subquery and statement (`Exec.decor_rescans`), then fails the statement
-with 54000 (WorkspaceCapacity) and a message naming the workspace, instead
-of slowing down without saying so. Raise `work_rows` or index the
-correlation key. An equi-join stage never fails for want of room for its
-hash table: when its inner rows fit the workspace neither hashed nor
-sorted by key it runs in passes over a part of them at a time (passes x
-(outer + inner) rows of work); 54000 is left for a join's output that
-does not fit, or the inner rows of one key. The other planner limits (four key pairs per decorrelated
-block, eight enclosing columns and a bounded share of the workspace per
-key memo, four statement constants) fall back to the written form and
-never fail a statement.
+the statement's query workspace (`work_rows`). When they do not all fit,
+the block holds the rows of one class of its keys at a time and is run
+again when an outer row brings a key of another class (class mode): the
+work is classes x the block's cost when outer rows arrive in key order,
+and nothing fails. 54000 (WorkspaceCapacity, with a message naming the
+workspace) is left for a class of one key that does not fit, a block
+whose own scratch does not fit, and the few shapes class mode cannot run;
+those may read their tables whole for 16 outer rows per subquery and
+statement (`Exec.decor_rescans`) before failing. An equi-join stage never
+fails for want of room for its hash table: when its inner rows fit the
+workspace neither hashed nor sorted by key it runs in passes over a part
+of them at a time (passes x (outer + inner) rows of work); 54000 is left
+for a join's output that does not fit, or the inner rows of one key. The
+other planner limits (four key pairs per decorrelated block, eight
+enclosing columns and a bounded share of the workspace per key memo, four
+statement constants, four blocks in class mode) fall back to the written
+form and never fail a statement.
 
 ## Session state size
 
