@@ -812,6 +812,12 @@ pub fn Store(comptime Raw: type) type {
         /// keep or ACCESS SHARE locks to hold). A writer entering the
         /// exclusive lane materializes them first (materializeLazy).
         lazy_pending: std.atomic.Value(u32) = .init(0),
+        /// Opt-in for lazy transaction blocks. Only an embedder that gives
+        /// every lazy block with a pending read its slot (materializeLazy on
+        /// each, see lazyPending) before another connection's serialized
+        /// statement runs may set it, as RAMSQL's server does when a writer
+        /// enters its exclusive lane. Otherwise BEGIN takes a slot at once.
+        lazy_blocks_enabled: bool = false,
 
         interrupt_context: ?*anyopaque = null,
         /// May service cancellation I/O, but must not execute SQL/reenter a
@@ -1630,6 +1636,7 @@ pub fn Store(comptime Raw: type) type {
             /// takes its slot at BEGIN (its reads are tracked for SSI).
             fn lazyBeginAllowed(self: *const Connection, modes: LazyModes) bool {
                 if (comptime !lazy_blocks) return false;
+                if (!self.store.lazy_blocks_enabled) return false;
                 if (self.id == 0 or self.in_transaction or self.tx != null or self.failed or self.dialect != .postgres or
                     !self.autocommit or self.postgres_extended_implicit or self.simple_query_batch != null or
                     self.settings.transaction_timeout_ms != 0 or self.pending.active or
