@@ -902,6 +902,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
         fn function(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
+            // A chain cut into runs (ast.Func.chain) keeps its source text.
+            if (n.func == .chain or n.func == .chain_carry) return error.UnsupportedStatement;
             if (self.valueFunction(n)) |oid| {
                 // `column` keeps the written precision (plus one).
                 n.column = if (n.typmod >= 0) @intCast(n.typmod + 1) else 0;

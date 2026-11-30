@@ -1752,6 +1752,44 @@ pub fn Database(comptime config: Config) type {
             /// Largest computed value a detached read may build out of line
             /// (bindValueMemory); 0 keeps every value within a text cell.
             max_value_bytes: usize = 0,
+            /// The description of this context's failed statement, as
+            /// the database path gives it: a detached read cannot write the
+            /// database's report, so the binder and the evaluator describe
+            /// their errors here (message, detail, hint, position, the
+            /// names an error carries), capacity refusals are worded here
+            /// (Database.describeLimit), and `errorReport` hands the
+            /// protocol this one. The storage is the database report's
+            /// (Config.message_bytes and the value formatter's scratch), so
+            /// a long message is cut at the same byte on both paths.
+            /// Forgotten when the context's next statement starts.
+            messages: messages.Report = .{},
+            message_storage: [config.message_bytes]u8 = undefined,
+            message_scratch: [Io.format_bytes]u8 = undefined,
+
+            fn messageStorage(self: *Context) void {
+                self.messages.bytes = &self.message_storage;
+                self.messages.scratch = &self.message_scratch;
+                self.messages.positions = true;
+                self.session.report = &self.messages;
+            }
+
+            /// The description of `err` when this context's statement
+            /// recorded one.
+            pub fn errorReport(self: *const Context, err: anyerror) ?*const messages.Report {
+                return if (self.messages.describes(err)) &self.messages else null;
+            }
+
+            /// The statement's error, after what Database.statement does
+            /// for one that failed: the parser's syntax message, the
+            /// condition's own text and schema name, and the wording of a
+            /// capacity refusal.
+            fn failed(self: *Context, err: Error, result_rows: usize) Error {
+                self.messageStorage();
+                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
+                if (self.database) |db| Self.describeCondition(&self.messages, db, err);
+                Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+                return err;
+            }
 
             /// Value memory of a detached read (value-heap lane, B12 wave 7):
             /// `scratch` is this context's statement value region, where
@@ -1883,6 +1921,10 @@ pub fn Database(comptime config: Config) type {
             }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
+                self.messages.active = false;
+                self.messageStorage();
+                self.workspace.query.limit = .none;
+                self.workspace.query.holding = .none;
                 if (!describe_only and params == null) {
                     if (try self.reuseRetained(db, source, snapshot)) return;
                 }
@@ -1905,7 +1947,7 @@ pub fn Database(comptime config: Config) type {
                 defer if (spills) {
                     self.session.value_bytes = null;
                 };
-                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return err;};
+                self.prepareBody(db,source,snapshot,describe_only,params) catch |err| {self.preparation_error=err;return self.failed(err, 0);};
                 if (spills) work.floor_values = work.values.used;
                 if (!describe_only and params == null) self.retain(db, source, snapshot, profile_before);
             }
@@ -1982,7 +2024,7 @@ pub fn Database(comptime config: Config) type {
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
-                const context:B.Context=.{.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
+                const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=&db.tables,.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
                 var bound: B.Bound = undefined;
@@ -2270,6 +2312,7 @@ pub fn Database(comptime config: Config) type {
 
             pub fn cachedPrimaryKeyView(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
                 const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                self.messages.active = false;
                 if (plan.select.has_nominal_types) return null;
                 const span = try StorageSpan.of(output);
                 if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(self))) return error.InvalidParameterValue;
@@ -2287,6 +2330,9 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn probePrimaryKey(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, plan: *const PrimaryKeyPlan, key: *const Cell, result: *Result) Error!void {
+                // A retained plan runs without prepare: nothing an earlier
+                // statement recorded describes this one.
+                self.messages.active = false;
                 try self.validate(db, source, result);
                 if (config.external_results and result.rows.len == 0) return error.InvalidParameterValue;
                 const table = &db.tables[plan.select.table.?];
@@ -2300,17 +2346,19 @@ pub fn Database(comptime config: Config) type {
             }
 
             pub fn run(self:*Context,result:*Result) Error!void {
-                return self.runWithCache(result, null);
+                return self.runWithCache(result, null) catch |err| self.failed(err, result.rows.len);
             }
 
             /// Reuse a previously completed result when the caller already
             /// holds the same database read ownership required by run().
             pub fn runCached(self: *Context, result: *Result, cache: *ReadResultCache) Error!void {
-                return self.runWithCache(result, cache);
+                return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
             }
 
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
+                // The caller may have refilled the session since prepare.
+                self.messageStorage();
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
@@ -4343,6 +4391,10 @@ pub fn Database(comptime config: Config) type {
         /// (atomicity) and leaves `result` untouched; WouldBlock keeps it
         /// open with its versions and locks (re-deliver with .resume).
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            // A refusal an earlier or nested statement recorded words no
+            // later one (limitFailure).
+            self.workspace.query.limit = .none;
+            self.workspace.query.holding = .none;
             // Value-heap lane: a top-level statement opens a heap epoch, and
             // its result keeps no out-of-line handle afterwards.
             if (self.value_heap.enabled()) {
@@ -4358,10 +4410,10 @@ pub fn Database(comptime config: Config) type {
                 defer if (top) {
                     self.session.value_bytes = null;
                 };
-                try self.statementBody(slot, source, result, options);
+                self.statementBody(slot, source, result, options) catch |err| return self.limited(err, result.rows.len);
                 return VS.ownResult(result);
             }
-            return self.statementBody(slot, source, result, options);
+            return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.rows.len);
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -4388,7 +4440,6 @@ pub fn Database(comptime config: Config) type {
             } else P.parseTopInto(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
                 if (err == error.Syntax) self.syntaxFailure(source);
-                if (err == error.StatementTooComplex) self.blocksFailure();
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -5579,7 +5630,7 @@ pub fn Database(comptime config: Config) type {
             };
             const work = &self.workspace.query;
             const width = list.count;
-            if ((work.cell_high - work.cell_low) / @max(width, 1) < count or work.ref_high - work.ref_low < count) return error.WorkspaceCapacity;
+            if ((work.cell_high - work.cell_low) / @max(width, 1) < count or work.ref_high - work.ref_low < count) return work.short(if (work.ref_high - work.ref_low < count) .work_refs else .work_cells);
             work.cell_high -= count * width;
             work.ref_high -= count;
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
@@ -5618,7 +5669,7 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             };
             if (list.output and count != self.outcome.affected) return error.UnsupportedStatement;
-            if (count > result_capacity) return error.RowCapacity;
+            if (count > result_capacity) return self.resultFull();
             const work = &self.workspace.query;
             var ctx = self.evalContext(source);
             // Subqueries in RETURNING (B11 wave 5) read the statement
@@ -5866,7 +5917,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const schema = &self.schemas[index];
             schema.* = .{ .live = true, .pending_create = true, .creator = slot, .oid = change_log.first_oid + self.oid_counter, .owner = owner, .private_usage = self.dialect == .postgres, .name = name };
             self.oid_counter += 1;
@@ -6398,7 +6449,7 @@ pub fn Database(comptime config: Config) type {
         fn objectInsert(self: *Self, slot: u16, value: *O.Object, fresh_oid: bool, snap: Snapshot) Error!usize {
             const index = try self.allocateObject();
             if (fresh_oid) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 value.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             }
@@ -7964,7 +8015,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
-            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return self.oidsSpent();
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, &object, false, snap);
             self.oid_counter += width;
@@ -8155,7 +8206,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
-            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return error.TableCapacity;
+            if (self.oid_counter > row_types.table_type_base - change_log.first_oid - width) return self.oidsSpent();
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
@@ -14952,7 +15003,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
             Q.init(seq, change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
             seq.namespace = namespace;
@@ -18810,7 +18861,7 @@ pub fn Database(comptime config: Config) type {
                 self.reclaimTables(self.horizon());
             }
             const index = destination orelse return error.TableCapacity;
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const table = &self.tables[index];
             if (!S.indexFits(table, create.extras.index_count, 0)) return error.IndexCapacity;
             S.reset(table, change_log.first_oid + self.oid_counter, create.name, columns);
@@ -18859,7 +18910,7 @@ pub fn Database(comptime config: Config) type {
             }
             // Indexes copied by LIKE ... INCLUDING INDEXES take their OIDs.
             for (table.indexes[0..table.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -19260,7 +19311,7 @@ pub fn Database(comptime config: Config) type {
             // CREATE INDEX: OIDs are taken last, so a failed statement
             // leaves the counter as it was (abort restores a tail OID).
             for (copy.indexes[0..copy.index_count]) |*created| if (created.oid == 0) {
-                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
                 created.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
             };
@@ -23021,7 +23072,7 @@ pub fn Database(comptime config: Config) type {
             const space = &self.temp_spaces[index];
             self.temp_space_end = @max(self.temp_space_end, index + 1);
             if (space.oid == 0) {
-                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return error.TableCapacity;
+                if (self.oid_counter >= 0xffffffff - change_log.first_oid) return self.oidsSpent();
                 space.oid = change_log.first_oid + self.oid_counter;
                 self.oid_counter += 1;
                 var number: [20]u8 = undefined;
@@ -24168,7 +24219,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
-            if (step.rows > result.rows.len) return error.RowCapacity;
+            if (step.rows > result.rows.len) return self.resultFull();
             const columns = cursor.column_count;
             result.clear(0);
             result.command = .fetch;
@@ -25284,7 +25335,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn takeOid(self: *Self) Error!u32 {
-            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return error.TableCapacity;
+            if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const oid = change_log.first_oid + self.oid_counter;
             self.oid_counter += 1;
             return oid;
@@ -28668,23 +28719,117 @@ pub fn Database(comptime config: Config) type {
             return if (self.messages.describes(err)) &self.messages else null;
         }
 
-        /// scan.l / gram.y's message for the syntax error the parser
-        /// recorded in the statement's node pool.
-        /// 54001 from the parser's block counters names the limit and
-        /// what counts against it (planner lane, docs/SQL_CAPACITY.md).
-        fn blocksFailure(self: *Self) void {
-            _ = switch (self.workspace.nodes.block_limit) {
-                .queries => self.raiseWith(error.StatementTooComplex).message("the statement is written in more than {d} query blocks (twice the subqueries limit): the statement, each WITH query, derived table, set-operation branch and subquery is one", .{types.queryBlocks(config)}),
-                .ctes => self.raiseWith(error.StatementTooComplex).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
-                .none => return,
+        /// The statement's error, after wording it when it is a capacity
+        /// refusal no deeper layer described (limitFailure).
+        fn limited(self: *Self, err: Error, result_rows: usize) Error {
+            self.limitFailure(err, result_rows);
+            return err;
+        }
+
+        /// Every object identifier below the row types' range is taken
+        /// (each object ever created took one): 54000, and not the tables
+        /// limit its error would otherwise be worded as.
+        fn oidsSpent(self: *Self) Error {
+            return self.raiseWith(error.TableCapacity).message("the database has no object identifier left for a new object: every object ever created took one (a limit of the engine with no option of its own)", .{}).raise();
+        }
+
+        /// The executor's result does not hold the statement's rows.
+        fn resultFull(self: *Self) Error {
+            self.workspace.query.limit = .result_rows;
+            return error.RowCapacity;
+        }
+
+        /// A statement refused for a capacity (SQLSTATE 54000 or 54001)
+        /// says which limit it met and which option raises it. The place
+        /// that refuses records the limit with one call (types.Limit: the
+        /// parser's and the binder's `over` and `overList` in the parsed
+        /// statement, the executor's Work.short in its workspace, with
+        /// what the stage held); a refusal that recorded none is worded
+        /// from its error. A message a deeper layer already wrote stands.
+        /// Limits are named as the Config fields are: a build option
+        /// unless the server binds it at start (work_rows, result_rows,
+        /// rows_per_table). docs/SQL_CAPACITY.md lists them.
+        fn limitFailure(self: *Self, err: Error, result_rows: usize) void {
+            self.messageStorage();
+            describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+        }
+
+        /// limitFailure for any statement workspace: `pool` and `work` are
+        /// the ones the statement was parsed, bound and run in (a detached
+        /// ReadContext has its own, and records its refusals there), `out`
+        /// a report with storage. Nothing is written when `out` already
+        /// describes `err` or the error is no capacity refusal.
+        pub fn describeLimit(out: *messages.Report, pool: *const A.Pool, work: *const X.Work, err: Error, result_rows: usize, max_work: u64) void {
+            switch (err) {
+                error.StatementTooComplex, error.WorkspaceCapacity, error.ColumnCapacity, error.TableCapacity, error.RowCapacity, error.TextCapacity, error.NameCapacity, error.NumericCapacity, error.IndexCapacity, error.SessionCapacity, error.ProgramLimitExceeded, error.PredicateCapacity, error.QueryWorkLimit => {},
+                else => return,
+            }
+            if (out.describes(err)) return;
+            // A limit recorded with another error (a refusal the statement
+            // recovered from) words no later one.
+            var limit: types.Limit = if (pool.limit_error == err) pool.limit else .none;
+            if (limit == .none and (err == error.WorkspaceCapacity or (err == error.RowCapacity and work.limit == .result_rows))) limit = work.limit;
+            const held = if (err == error.WorkspaceCapacity) work.holding.text() else "";
+            switch (limit) {
+                .none => switch (err) {
+                    // Session slots and PostgreSQL's own program limits
+                    // are of many kinds: a site that knows which says so.
+                    error.SessionCapacity, error.ProgramLimitExceeded, error.IndexCapacity => return,
+                    else => {},
+                },
+                else => {},
+            }
+            const report = out.begin(err);
+            _ = switch (limit) {
+                .expr_nodes => report.message("the statement needs more than {d} expression nodes (the expr_nodes limit, a build option): every operand, operator, list member and VALUES cell is one", .{config.expr_nodes}),
+                .expr_depth => report.message("the statement nests expressions or query blocks deeper than {d} (the expr_depth limit, a build option)", .{config.expr_depth}),
+                .query_blocks => report.message("the statement is written in more than {d} query blocks (twice the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{types.queryBlocks(config)}),
+                .plans => report.message("the statement has more than {d} query blocks (the subqueries limit): the statement, each WITH query, derived table, subquery, set operation and set-operation branch is one", .{config.subqueries}),
+                .ctes => report.message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}),
+                .relations => report.message("a query block has more than {d} FROM items (the relations limit, a build option)", .{config.relations}),
+                .columns => report.message("a list in the statement has more than {d} entries (the columns limit, a build option): a table's columns, each column list, GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY and USING list, and the aggregates and windows of one query block hold that many", .{config.columns}),
+                .projection_columns => report.message("a query block needs more than {d} output columns (the projection_columns limit, a build option): its select list and set-returning calls, and up to as many hidden columns for ORDER BY and GROUP BY", .{types.projectionColumns(config)}),
+                .tables => report.message("the statement names more than {d} tables (the tables limit, a build option)", .{config.tables}),
+                .table_constraints => report.message("a table has more than {d} constraints (the table_constraints limit, a build option)", .{config.table_constraints}),
+                .statement_parameters => report.message("PREPARE declares more than {d} parameters (the statement_parameters limit, a build option)", .{config.statement_parameters}),
+                .predicates => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
+                .windows => report.message("the statement has more than {d} window definitions (the columns limit times the subqueries limit, build options)", .{config.columns * config.subqueries}),
+                .group_keys => report.message("GROUP BY has more than 64 keys (a limit of the engine with no option of its own)", .{}),
+                .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
+                .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
+                .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),
+                .work_refs => report.message("the statement needs more than the {d} row references of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.refs.len, held }),
+                .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
+                .work_rescans => report.message("a correlated subquery did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option): it read its tables whole for {d} outer rows", .{ work.cells.len, work.refs.len, work.limit_count }),
+                .matched_rows => report.message("a single-table query matched more than {d} rows, which it holds until they are ordered and returned (the work_rows limit, the --work-rows server option)", .{work.limit_count}),
+                .result_rows => report.message("the statement returns more than {d} rows at once (the result_rows limit, the --result-rows server option)", .{result_rows}),
+                .none => switch (err) {
+                    error.WorkspaceCapacity => report.message("the statement needs more than the query workspace of {d} value cells and {d} row references{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, work.refs.len, held }),
+                    error.RowCapacity => report.message("a table has no free row slot, or a result no room for another row (rows_per_table, the --rows and --table-rows server options; result_rows, --result-rows, is {d})", .{result_rows}),
+                    error.ColumnCapacity => report.message("a list in the statement is longer than the engine holds there (most lists follow the columns limit, {d}, or the projection_columns limit, {d}; build options)", .{ config.columns, types.projectionColumns(config) }),
+                    error.TableCapacity => report.message("the database has no free table slot that fits, or a list of tables in the statement is full (the tables limit, a build option: {d}); creating a table, and rebuilding one for a new index or column, each take a free slot", .{config.tables}),
+                    error.TextCapacity => report.message("a value or a stored text is too long: a value holds {d} bytes inline (the text_bytes limit, a build option), and the text of a definition has a limit of its own", .{config.text_bytes}),
+                    error.PredicateCapacity => report.message("a WHERE clause has more than {d} leaf predicates (the predicates limit, a build option)", .{config.predicates}),
+                    error.QueryWorkLimit => report.message("the statement reached the query work limit of {d} units (the --max-query-work server option)", .{max_work}),
+                    error.NameCapacity => report.message("a name is longer than {d} bytes (the name_bytes limit, a build option)", .{config.name_bytes}),
+                    error.NumericCapacity => report.message("a numeric value has more than {d} digits (the numeric_digits limit, a build option)", .{config.numeric_digits}),
+                    else => report.message("the statement is too complex for a list of the engine that has no option of its own (docs/SQL_CAPACITY.md lists them)", .{}),
+                },
             };
         }
 
+        /// scan.l / gram.y's message for the syntax error the parser
+        /// recorded in the statement's node pool.
         fn syntaxFailure(self: *Self, source: []const u8) void {
-            const pool = &self.workspace.nodes;
+            self.messageStorage();
+            describeSyntax(&self.messages, &self.workspace.nodes, source);
+        }
+
+        /// syntaxFailure for any report with storage (a read context's).
+        pub fn describeSyntax(out: *messages.Report, pool: *const A.Pool, source: []const u8) void {
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
             const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
-            const builder = self.raiseWith(error.Syntax).position(pool.syntax_start);
+            const builder = out.begin(error.Syntax).position(pool.syntax_start);
             _ = switch (pool.syntax_kind) {
                 .end_of_input => builder.message("syntax error at end of input", .{}),
                 .unterminated_string => builder.message("unterminated quoted string at or near \"{s}\"", .{near}),
@@ -28729,19 +28874,27 @@ pub fn Database(comptime config: Config) type {
         /// The routine context (CONTEXT, W) an error had where it was
         /// raised, for the client (PostgreSQL's error context callbacks).
         fn failureContext(self: *Self, err: Error) void {
-            // check_stack_depth's message and HINT (B12 wave 7, RB-01).
-            if (err == error.StackDepthExceeded and !(self.messages.active and self.messages.err == err)) {
-                const depth = stack_guard.depthKib();
-                const builder = self.raiseWith(err).message("stack depth limit exceeded", .{});
-                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
-            }
-            if (self.messages.active and self.messages.err == err and self.messages.namespace != 0 and self.messages.text(.schema).len == 0)
-                self.messages.put(.schema, self.namespaceName(self.messages.namespace));
+            self.messageStorage();
+            describeCondition(&self.messages, self, err);
             if (!self.context_captured or self.context_error != err or self.context_overflow) return;
             const length = @min(self.context_bytes_len, self.context_bytes.len);
             if (length == 0) return;
             const builder = if (self.messages.active and self.messages.err == err) self.messages.amend(err) else self.raiseWith(err);
             _ = builder.field(.context, self.context_bytes[0..length]);
+        }
+
+        /// What a failed statement's description takes from the condition
+        /// itself, for any report with storage (a read context's):
+        /// check_stack_depth's message and HINT (B12 wave 7, RB-01), and
+        /// the name of the schema an error recorded by OID.
+        pub fn describeCondition(out: *messages.Report, db: *const Self, err: Error) void {
+            if (err == error.StackDepthExceeded and !(out.active and out.err == err)) {
+                const depth = stack_guard.depthKib();
+                const builder = out.begin(err).message("stack depth limit exceeded", .{});
+                _ = if (depth != 0) builder.hint("Increase the configuration parameter \"max_stack_depth\" (currently {d}kB), after ensuring the platform's stack depth limit is adequate.", .{depth}) else builder;
+            }
+            if (out.active and out.err == err and out.namespace != 0 and out.text(.schema).len == 0)
+                out.put(.schema, db.namespaceName(out.namespace));
         }
 
         /// Forget the recorded description (a new statement or protocol
@@ -29246,7 +29399,7 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const limit = @min(config.expansion_bytes, (work.cells.len - work.top_cells - work.pinned_cells - work.floor_cells) * @sizeOf(Cell) / 2);
             const need = nested_module.cellsFor(Cell, limit);
-            if (limit < original.len or work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return error.WorkspaceCapacity;
+            if (limit < original.len or work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return work.short(.work_cells);
             const at = work.cells.len - work.top_cells - work.pinned_cells - need;
             work.top_cells = work.cells.len - at - work.pinned_cells;
             if (work.cell_high > at) work.cell_high = at;
@@ -29417,7 +29570,7 @@ pub fn Database(comptime config: Config) type {
             if (width > config.columns) return error.ColumnCapacity;
             const total = count * width;
             const top = work.cells.len - work.top_cells - work.pinned_cells;
-            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < total or top < work.cell_low + total) return error.WorkspaceCapacity;
+            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < total or top < work.cell_low + total) return work.short(.work_cells);
             const low = work.cell_low;
             for (0..count) |index| {
                 try self.session.checkpoint();
@@ -29501,7 +29654,7 @@ pub fn Database(comptime config: Config) type {
             const width = staged.width;
             const total = staged.rows * width;
             if (staged.rows == 0) return 0;
-            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return error.WorkspaceCapacity;
+            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return work.short(.work_cells);
             const start = work.cell_high - total;
             var at = total;
             while (at > 0) {
@@ -29529,7 +29682,7 @@ pub fn Database(comptime config: Config) type {
             const width = staged.width;
             const total = staged.rows * width;
             if (staged.rows == 0) return 0;
-            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return error.WorkspaceCapacity;
+            if (work.cell_high < staged.start + total or work.cell_high - total < work.cell_low) return work.short(.work_cells);
             const start = work.cell_high - total;
             var at = total;
             while (at > 0) {
@@ -30379,7 +30532,7 @@ pub fn Database(comptime config: Config) type {
             self.nestedTransfer(&measure, slot);
             const work = &self.workspace.query;
             const need = nested_module.cellsFor(Cell, measure.at);
-            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < need) return error.WorkspaceCapacity;
+            if (work.cell_high < work.cell_low or work.cell_high - work.cell_low < need) return work.short(.work_cells);
             const at = work.cell_high - need;
             var save: nested_module.Stream = .{ .mode = .save, .bytes = @ptrCast(&work.cells[at]) };
             self.nestedTransfer(&save, slot);
@@ -31127,6 +31280,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn describeIn(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
+            return self.describeBody(slot, source, result) catch |err| self.limited(err, result.rows.len);
+        }
+
+        fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };

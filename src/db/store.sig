@@ -2105,6 +2105,12 @@ pub fn Store(comptime Raw: type) type {
             }
             pub fn errorReport(self: *Connection, err: anyerror) ?*const ErrorReport {
                 if (comptime ErrorReport == void) return null;
+                // A detached statement runs in its read context, which
+                // cannot write the database's report: its capacity
+                // refusals are described there.
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| {
+                    if (context.errorReport(err)) |report| return report;
+                };
                 return self.store.database.errorReport(err);
             }
 
