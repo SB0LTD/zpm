@@ -16,6 +16,8 @@
 //!   when libc is linked) minus RLIMIT_STACK.
 //! - Linux, other threads: the /proc/self/maps mapping that holds the stack
 //!   pointer (it starts above the thread's guard page).
+//! - macOS with libc: pthread_get_stackaddr_np/pthread_get_stacksize_np on
+//!   the calling pthread, including the main thread and caller-mapped stacks.
 //! - Elsewhere, or when the bounds cannot be read: no floor (the Config
 //!   depth limits still apply). An embedder that runs statements on a stack
 //!   of its own sets the bounds with `setThreadStack`.
@@ -36,6 +38,7 @@ pub const margin: usize = if (builtin.mode == .debug) 96 * 1024 else 256 * 1024;
 const unknown: usize = std.math.maxInt(usize);
 const thread_local = switch (builtin.os.tag) {
     .windows, .linux => true,
+    .macos => builtin.link_libc,
     else => false,
 };
 
@@ -73,8 +76,15 @@ pub fn depthKib() usize {
 /// Sets the calling thread's stack bounds (`low` its lowest usable
 /// address, `high` its top); low 0 turns the check off for the thread.
 pub fn setThreadStack(low: usize, high: usize) void {
-    if (low == 0 or high <= low + margin) {
+    if (low == 0 or high <= low) {
         State.floor = 0;
+        State.depth_kib = 0;
+        return;
+    }
+    // A known stack with no safe headroom must reject entry, not disable the
+    // guard. Subtraction also avoids overflow for caller-provided bounds.
+    if (high - low <= margin) {
+        State.floor = high;
         State.depth_kib = 0;
         return;
     }
@@ -93,6 +103,11 @@ const Windows = struct {
     extern "kernel32" fn GetCurrentThreadStackLimits(low: *usize, high: *usize) callconv(.winapi) void;
 };
 
+const Darwin = struct {
+    extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) callconv(.c) ?*anyopaque;
+    extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) callconv(.c) usize;
+};
+
 fn threadStack(frame: usize) ?[2]usize {
     switch (builtin.os.tag) {
         .windows => {
@@ -106,6 +121,16 @@ fn threadStack(frame: usize) ?[2]usize {
             const linux = std.os.linux;
             if (linux.gettid() == linux.getpid()) return mainStack(frame);
             return mappingAt(frame);
+        },
+        .macos => {
+            if (!builtin.link_libc) return null;
+            const thread = std.c.pthread_self();
+            const high = @intFromPtr(Darwin.pthread_get_stackaddr_np(thread) orelse return null);
+            const size = Darwin.pthread_get_stacksize_np(thread);
+            // Darwin returns the high address; the stack grows downward.
+            // See Apple's libpthread src/pthread.c stack introspection APIs.
+            if (size == 0 or size >= high) return null;
+            return .{ high - size, high };
         },
         else => return null,
     }

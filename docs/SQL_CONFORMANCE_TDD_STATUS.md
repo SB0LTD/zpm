@@ -42,8 +42,41 @@ gate requires all 15 receipts, exact source/run/toolchain and step identities,
 successful invocations and the complete matrix/oracles. Missing, duplicate,
 failed or changed-safety evidence fails. Eight local negative-control tests pass.
 The team's recorded compile times guide scheduling only, not correctness or
-runtime benchmark claims. Runtime .sig sources and RamSQL's validated e9cd2290
-pin remain unchanged; fresh sharded CI still must pass before merging.
+runtime benchmark claims. At revision 59c009da, runtime .sig sources and RamSQL's
+validated e9cd2290 pin were unchanged; fresh sharded CI was still required.
+
+## 1 December 2026: macOS stack guard qualification
+
+The complete sharded run
+[46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351) passed 14 of
+15 platform shards. macOS sql-3 exposed a real RB-01 recursion crash: the guard
+reported zero stack depth because automatic bounds discovery and thread-local
+state covered Windows/Linux only. This is not a passing matrix or a waived test.
+
+The allocator-free guard now discovers the calling Darwin pthread's stack using
+`pthread_get_stackaddr_np` and `pthread_get_stacksize_np`, with thread-local state
+for macOS libc workers. Apple's
+[libpthread implementation](https://github.com/apple-oss-distributions/libpthread/blob/main/src/pthread.c)
+defines the returned address as the high end of the downward-growing stack.
+Known stacks smaller than the safety margin reject entry instead of disabling
+the guard. The contract tests shallow execution, deep-recursion SQLSTATE 54001,
+post-error recovery, independent worker floors, thread reuse and explicit tiny
+stack bounds. Large test fixtures initialize in place.
+
+Windows and actual Linux 4 MiB Debug/ReleaseSafe executables each pass 358
+assertions and replay 63 records. Linux reports 3,996/3,836 KiB usable main
+depth and 16,288/3,840 KiB usable worker depth respectively. Focused macOS
+Debug/ReleaseSafe execution remains required, alongside all 15 platform shards
+and the full native/product matrices. The new
+macOS job is mandatory for final coverage. Native CI retains the complete graph
+with bounded -j2 compiler concurrency and a 105-minute budget. RamSQL must pin
+this runtime fix and repeat stock PG16/PG18 round trips before merge.
+
+RamSQL's preceding full source and release matrices passed in
+[46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) and
+[46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075).
+The latter published the 29-asset prerelease; its notes record this newly found
+macOS gap. Those results do not qualify a subsequent dependency change.
 
 [dbMeter 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
 passes every original correctness/capacity suite, including complete fetch-all

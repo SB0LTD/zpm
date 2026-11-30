@@ -150,8 +150,8 @@ fn sameState(probes: []const []const u8) !void {
 }
 
 fn reset() void {
-    db = .{};
-    replica = .{};
+    db.initInPlace();
+    replica.initInPlace();
 }
 
 // ---- RB-01: stack depth ------------------------------------------------------
@@ -191,12 +191,19 @@ fn stackDepth() !void {
     try check(std.mem.endsWith(u8, hint, "kB), after ensuring the platform's stack depth limit is adequate."));
     // The session and the database carry on.
     try rows("SELECT walk(2), 1 + 1", "X|2");
-    try check(sql.stack_guard.depthKib() != 0);
+    const main_depth = sql.stack_guard.depthKib();
+    try check(main_depth != 0);
     // A worker thread with RAMSQL's reactor stack (4 MiB in release).
     if (workers.available) {
         var thread: workers.Thread = .{};
         try thread.start(deepOnWorker, null);
         try thread.join();
+        std.debug.print("RB-01: worker usable depth {d} KiB, requested stack {d} KiB\n", .{ worker_depth_kib, workers.stack_bytes / 1024 });
+        try check(worker_shallow_ok);
+        try check(worker_depth_kib > 0 and worker_depth_kib <= workers.stack_bytes / 1024);
+        try check(worker_small_stack_rejected);
+        try check(worker_guard_disabled);
+        try check(sql.stack_guard.depthKib() == main_depth);
         try same(worker_outcome[0..worker_outcome_len], "StackDepthExceeded");
         try rows("SELECT walk(5)", "X");
         // RB-27: one statement at the deepest nesting the Config allows (62
@@ -205,6 +212,8 @@ fn stackDepth() !void {
         var deep: workers.Thread = .{};
         try deep.start(deepStatementOnWorker, null);
         try deep.join();
+        try check(worker_second_depth_kib > 0 and worker_second_depth_kib <= workers.stack_bytes / 1024);
+        try check(sql.stack_guard.depthKib() == main_depth);
         const outcome = worker_outcome[0..worker_outcome_len];
         std.debug.print("RB-27: 62 nested calls on a {d} KiB worker stack: {s}\n", .{ workers.stack_bytes / 1024, outcome });
         try check(std.mem.eql(u8, outcome, "1") or std.mem.eql(u8, outcome, "StackDepthExceeded"));
@@ -214,19 +223,33 @@ fn stackDepth() !void {
 
 var worker_outcome: [64]u8 = undefined;
 var worker_outcome_len: usize = 0;
+var worker_depth_kib: usize = 0;
+var worker_second_depth_kib: usize = 0;
+var worker_shallow_ok: bool = false;
+var worker_small_stack_rejected: bool = false;
+var worker_guard_disabled: bool = false;
 
 var worker_result: DB.Result = .{};
 
 fn deepStatementOnWorker(_: ?*anyopaque) void {
+    worker_second_depth_kib = sql.stack_guard.depthKib();
     const name: []const u8 = if (db.execute("SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))", &worker_result)) |_| "1" else |err| @errorName(err);
     @memcpy(worker_outcome[0..name.len], name);
     worker_outcome_len = name.len;
 }
 
 fn deepOnWorker(_: ?*anyopaque) void {
+    worker_depth_kib = sql.stack_guard.depthKib();
+    const shallow = query(&db, "SELECT walk(2)") catch return;
+    worker_shallow_ok = std.mem.eql(u8, shallow, "X");
     const name: []const u8 = if (db.execute("SELECT nest(63)", &worker_result)) |_| "accepted" else |err| @errorName(err);
     @memcpy(worker_outcome[0..name.len], name);
     worker_outcome_len = name.len;
+    const frame = @frameAddress();
+    sql.stack_guard.setThreadStack(frame - 64, frame + 64);
+    worker_small_stack_rejected = if (sql.stack_guard.check()) |_| false else |err| err == error.StackDepthExceeded;
+    sql.stack_guard.setThreadStack(0, 0);
+    worker_guard_disabled = sql.stack_guard.depthKib() == 0;
 }
 
 // ---- RB-02: committed values replay ------------------------------------------

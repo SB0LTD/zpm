@@ -12,10 +12,9 @@ permissions:
 jobs:
   native-sig:
     runs-on: ubuntu-latest
-    # Run 46029049805 completed 497 library build/test steps and the CLI tests,
-    # then reached the 50-minute deadline before argv forwarding completed.
-    # Keep every check; leave room for cold compilation and final CLI probes.
-    timeout-minutes: 75
+    # 46500726492 hit 75 minutes after the library units completed while other
+    # graph work was still running. Keep every check and bound compiler memory.
+    timeout-minutes: 105
     steps:
       - name: Free disk space
         run: |
@@ -85,10 +84,10 @@ jobs:
       # The database wire and store contracts keep their sessions, stores and
       # read contexts in static storage: they need no large stack, as
       # RAMSQL's reactors and workers have 4 MiB ones (16 MiB in Debug).
-      - name: Test the database wire and store contracts on a 4 MiB stack
+      - name: Test database wire, store and recursion safety on a 4 MiB stack
         run: |
           set -euo pipefail
-          contracts="postgres mysql tds db_store pg_copy pg_explain pg_stream"
+          contracts="postgres mysql tds db_store pg_copy pg_explain pg_stream sql-safety"
           for optimize in Debug ReleaseSafe; do
             output="$RUNNER_TEMP/db-stack-$optimize"
             steps=""
@@ -106,11 +105,13 @@ jobs:
       - name: Test ZPM library and transport graph with Sig
         run: |
           "$SIG" build test \
+            -j2 \
             --Sig-lib-dir "$SIG_LIB_DIR" \
             --cache-dir /tmp/zpm-root-cache \
             --global-cache-dir /tmp/zpm-global-cache \
             --keep-going
           "$SIG" build test-integration test-server-initial \
+            -j2 \
             --Sig-lib-dir "$SIG_LIB_DIR" \
             --cache-dir /tmp/zpm-network-cache \
             --global-cache-dir /tmp/zpm-global-cache \

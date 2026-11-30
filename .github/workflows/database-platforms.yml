@@ -266,9 +266,56 @@ jobs:
           python tests/test_cli_forwarding.py --sig $env:SIG --zpm $binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  stack-safety:
+    name: macOS 4 MiB stack safety (Debug and ReleaseSafe)
+    if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
+    needs: plan
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checksum-verified Sig 0.6.6 with its matched library
+        env:
+          TAG: sig-0.6.6-zig0.17.0.a31d24c
+          ASSET: sig-0.6.6-zig0.17.0.a31d24c-aarch64-macos.tar.xz
+          SHA256: 7a170b4d6823ba9560a2438f5da6b51a751ede228f1bab1478d8db374f626b66
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/$ASSET"
+          destination="$RUNNER_TEMP/sig-stack-safety"
+          curl --fail --location --retry 3 "https://github.com/SB0LTD/sig/releases/download/$TAG/$ASSET" -o "$archive"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          mkdir -p "$destination"
+          tar -xf "$archive" -C "$destination"
+          compiler="$destination/${ASSET%.tar.xz}/bin/sig"
+          library="$destination/${ASSET%.tar.xz}/lib"
+          test -x "$compiler"
+          test -f "$library/std/std.sig"
+          "$compiler" version
+          echo "SIG=$compiler" >> "$GITHUB_ENV"
+          echo "SIG_LIB_DIR=$library" >> "$GITHUB_ENV"
+      - name: Execute recursion, guard isolation and recovery on actual 4 MiB stacks
+        run: |
+          set -euo pipefail
+          for mode in Debug ReleaseSafe; do
+            prefix="$RUNNER_TEMP/stack-safety-$mode"
+            "$SIG" build contract-sql-safety -Doptimize="$mode" -Dstrip=true -Dlink-libc=true -j2 \
+              --Sig-lib-dir "$SIG_LIB_DIR" --prefix "$prefix" 2>&1 | tee "stack-build-$mode.log"
+            (ulimit -s 4096; ulimit -c 0; "$prefix/bin/contract-sql-safety") 2>&1 | tee "stack-run-$mode.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-stack-safety
+          path: stack-*.log
+          if-no-files-found: error
+
   coverage:
     name: Require complete database platform coverage
-    needs: [plan, native, parameter-oracle]
+    needs: [plan, native, parameter-oracle, stack-safety]
     if: always() && (github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -285,7 +332,7 @@ jobs:
       - name: Reject missing, failed, duplicated or mismatched invocations
         if: always()
         env:
-          NATIVE_RESULT: ${{ needs.native.result == 'success' && needs.parameter-oracle.result == 'success' && needs.plan.result == 'success' && 'success' || 'failure' }}
+          NATIVE_RESULT: ${{ needs.native.result == 'success' && needs.parameter-oracle.result == 'success' && needs.plan.result == 'success' && needs.stack-safety.result == 'success' && 'success' || 'failure' }}
         run: >-
           python tools/database_shards.py verify --reports database-shards
           --matrix-result "$NATIVE_RESULT" --report database-coverage.json
