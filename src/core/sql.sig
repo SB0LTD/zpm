@@ -101,6 +101,8 @@ const base_snapshot = @import("sql/base_snapshot.sig");
 const two_phase = @import("sql/two_phase.sig");
 const expr_module = @import("sql/expr.sig");
 const exec_module = @import("sql/exec.sig");
+/// Vector pipeline switch (contracts compare it against the row path).
+pub const vector_pipeline = @import("sql/vector.sig");
 const dml_module = @import("sql/dml.sig");
 const mvcc_module = @import("sql/mvcc.sig");
 const locks_module = @import("sql/locks.sig");

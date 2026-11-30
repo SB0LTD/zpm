@@ -1,0 +1,1520 @@
+//! Vector pipeline (docs/SQL_VECTOR_PIPELINE.md): a bound expression tree is
+//! compiled once per statement into a flat program of operations over typed
+//! blocks of the committed narrow projection, then interpreted block by block.
+//! A statement whose every node compiles runs here; any other statement is
+//! not admitted and keeps the existing path unchanged.
+//!
+//! Stage 1: one table, integral and DATE columns, WHERE and aggregates.
+//!
+//! Values are virtual until an operation needs their lanes: a plain column
+//! compared with a constant (or an IN list) never leaves its stored width
+//! (offset-space masks, the presence filter), a constant operand is an
+//! immediate, and a column is decoded at most once per block.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("types.sig");
+const ast = @import("ast.sig");
+const storage = @import("storage.sig");
+const expr = @import("expr.sig");
+const binder = @import("binder.sig");
+const value_module = @import("value.sig");
+
+const Error = types.Error;
+const none = ast.none;
+const Session = value_module.Session;
+
+/// Off: every statement keeps the existing path (differential contracts).
+pub var enabled: bool = true;
+
+/// `Leaf` is the scan kernels' narrow predicate (column op constant, IN,
+/// NOT IN); `leafCompile` compiles one conjunct into it and `leafMask`
+/// evaluates it for up to 64 slots in offset space with the presence filter.
+pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafCompile: anytype, comptime leafMask: anytype) type {
+    const S = storage.Storage(config);
+    const V = types.Values(config);
+    const E = expr.Eval(config);
+    const B = binder.Binder(config);
+    const Ast = ast.Ast(config);
+    const Io = value_module.Io(config);
+    return struct {
+        pub const block_rows: usize = 256;
+        pub const words = block_rows / 64;
+        pub const Mask = [words]u64;
+        pub const max_ops = 96;
+        pub const max_values = 16;
+        pub const max_bools = 16;
+        pub const max_narrow = 32;
+        const no_reg: u8 = 0xff;
+        /// Bool register 0 is the block's active selection.
+        const base_reg: u8 = 0;
+
+        /// Value kinds: the declared result type decides the range check.
+        pub const Kind = enum(u8) { int2, int4, int8, date };
+
+        pub const Code = enum(u8) {
+            load, constant, null_constant,
+            arith, neg, cast,
+            compare, narrow, is_null, is_not_null, test_bool, bool_constant,
+            in_list, and_op, or_op, not_op,
+            mask_true, mask_not_false, mask_not_true, mask_null, mask_copy,
+            copy, set_null, nullif,
+            accumulate,
+        };
+
+        pub const Op = struct {
+            code: Code,
+            dst: u8 = 0,
+            a: u8 = 0,
+            /// no_reg: the right operand is the immediate `value`.
+            b: u8 = no_reg,
+            act: u8 = base_reg,
+            kind: Kind = .int8,
+            /// The operation may raise (overflow, range, division): the
+            /// interval analysis could not prove it cannot.
+            check: bool = false,
+            op: ast.Op = .eq,
+            column: u16 = 0,
+            value: i64 = 0,
+            list_head: u16 = 0,
+            list_count: u8 = 0,
+        };
+
+        pub const Interval = struct { lo: i128, hi: i128 };
+
+        pub const AggSpec = struct {
+            kind: ast.Agg,
+            /// int2/int4 SUM: an int8 result the row path adds with an
+            /// overflow check; admitted only when no prefix can overflow.
+            int8_result: bool,
+            date: bool,
+            /// A block's sum of this argument fits i64.
+            block_i64: bool,
+        };
+
+        pub const AggResult = struct {
+            count: i64 = 0,
+            integer: i64 = 0,
+            wide: i128 = 0,
+            has_value: bool = false,
+            value: i64 = 0,
+        };
+
+        pub const Program = struct {
+            ops: [max_ops]Op = undefined,
+            len: usize = 0,
+            /// Conjuncts applied before the program, in offset space.
+            leaves: [config.predicates]Leaf = undefined,
+            leaf_count: usize = 0,
+            /// Narrow comparisons inside the program (op `narrow`, by index).
+            narrow: [max_narrow]Leaf = undefined,
+            narrow_count: usize = 0,
+            values_used: u8 = 0,
+            bools_used: u8 = 1,
+            aggs: [config.columns]AggSpec = undefined,
+            agg_count: usize = 0,
+            agg_index: [config.columns]u8 = undefined,
+        };
+
+        pub const Stats = struct {
+            blocks: usize = 0,
+            gathered_batches: usize = 0,
+            skipped_blocks: usize = 0,
+            ops: usize = 0,
+            column_bytes: usize = 0,
+            leaf_rejected: usize = 0,
+        };
+
+        const kind_ranges = [_]Interval{
+            .{ .lo = -32768, .hi = 32767 },
+            .{ .lo = -2147483648, .hi = 2147483647 },
+            .{ .lo = -9223372036854775808, .hi = 9223372036854775807 },
+            .{ .lo = -2147483648, .hi = 2147483647 },
+        };
+
+        fn kindOf(ty: types.Type) ?Kind {
+            return switch (ty) {
+                .int2 => .int2,
+                .int4 => .int4,
+                .int8 => .int8,
+                .date => .date,
+                else => null,
+            };
+        }
+
+        fn typeOf(kind: Kind) types.Type {
+            return switch (kind) { .int2 => .int2, .int4 => .int4, .int8 => .int8, .date => .date };
+        }
+
+        fn integralKind(kind: Kind) bool {
+            return kind != .date;
+        }
+
+        // ---- compiler -----------------------------------------------------
+
+        /// A compiled value: in a register, or still virtual (a plain column
+        /// not decoded yet, an integer constant, a NULL constant).
+        const Value = struct {
+            reg: u8 = no_reg,
+            column: ?u16 = null,
+            literal: ?i64 = null,
+            is_null: bool = false,
+            kind: Kind,
+            range: Interval,
+            raises: bool = false,
+        };
+        const Truth = struct { reg: u8, raises: bool };
+
+        pub const Compiler = struct {
+            pool: *const Ast.Pool,
+            table: *const S.Table,
+            session: ?*const Session,
+            program: *Program,
+            free_values: u32 = (1 << max_values) - 1,
+            free_bools: u32 = ((1 << max_bools) - 1) & ~@as(u32, 1),
+            /// Column -> its decoded register (pinned for the program).
+            loaded: [config.columns]u8 = @splat(no_reg),
+            pinned: u32 = 0,
+
+            fn node(c: *const Compiler, id: u16) *const ast.Node {
+                return &c.pool.nodes[id];
+            }
+
+            fn emit(c: *Compiler, op: Op) ?void {
+                if (c.program.len == max_ops) return null;
+                c.program.ops[c.program.len] = op;
+                c.program.len += 1;
+            }
+
+            fn valueReg(c: *Compiler) ?u8 {
+                if (c.free_values == 0) return null;
+                const reg: u8 = @intCast(@ctz(c.free_values));
+                c.free_values &= ~(@as(u32, 1) << @intCast(reg));
+                c.program.values_used = @max(c.program.values_used, reg + 1);
+                return reg;
+            }
+
+            fn boolReg(c: *Compiler) ?u8 {
+                if (c.free_bools == 0) return null;
+                const reg: u8 = @intCast(@ctz(c.free_bools));
+                c.free_bools &= ~(@as(u32, 1) << @intCast(reg));
+                c.program.bools_used = @max(c.program.bools_used, reg + 1);
+                return reg;
+            }
+
+            fn release(c: *Compiler, v: Value) void {
+                if (v.reg == no_reg) return;
+                if (c.pinned & (@as(u32, 1) << @intCast(v.reg)) != 0) return;
+                c.free_values |= @as(u32, 1) << @intCast(v.reg);
+            }
+
+            fn freeBool(c: *Compiler, reg: u8) void {
+                if (reg != base_reg) c.free_bools |= @as(u32, 1) << @intCast(reg);
+            }
+
+            /// The value's lanes in a register.
+            fn materialize(c: *Compiler, v: *Value) ?u8 {
+                if (v.reg != no_reg) return v.reg;
+                if (v.column) |column| {
+                    if (c.loaded[column] == no_reg) {
+                        const reg = c.valueReg() orelse return null;
+                        c.emit(.{ .code = .load, .dst = reg, .column = column, .kind = v.kind }) orelse return null;
+                        c.loaded[column] = reg;
+                        c.pinned |= @as(u32, 1) << @intCast(reg);
+                    }
+                    v.reg = c.loaded[column];
+                    return v.reg;
+                }
+                const reg = c.valueReg() orelse return null;
+                if (v.is_null) {
+                    c.emit(.{ .code = .null_constant, .dst = reg, .kind = v.kind }) orelse return null;
+                } else {
+                    c.emit(.{ .code = .constant, .dst = reg, .kind = v.kind, .value = v.literal.? }) orelse return null;
+                }
+                v.reg = reg;
+                return reg;
+            }
+
+            /// A register the next operation may overwrite: the value's own
+            /// temporary, or a fresh one (pinned columns and virtual values).
+            fn target(c: *Compiler, v: *Value) ?u8 {
+                if (v.reg != no_reg and c.pinned & (@as(u32, 1) << @intCast(v.reg)) == 0) return v.reg;
+                return c.valueReg();
+            }
+
+            fn columnKind(c: *const Compiler, n: *const ast.Node) ?Kind {
+                if (n.level != 0 or n.relation != 0 or n.column >= c.table.column_count) return null;
+                return switch (c.table.columns[n.column].data_type) {
+                    .integer, .integer32, .smallint => kindOf(n.ty),
+                    .date => if (n.ty == .date) .date else null,
+                    else => null,
+                };
+            }
+
+            fn literal(kind: Kind, k: i64) Value {
+                return .{ .literal = k, .kind = kind, .range = .{ .lo = k, .hi = k } };
+            }
+
+            fn nullValue(kind: Kind) Value {
+                return .{ .is_null = true, .kind = kind, .range = .{ .lo = 0, .hi = 0 } };
+            }
+
+            /// An integer value for the lanes of `act`.
+            pub fn value(c: *Compiler, id: u16, act: u8) ?Value {
+                if (id == none) return null;
+                const n = c.node(id);
+                if (n.date_bound and n.ty == .date) return literal(.date, n.integer);
+                switch (n.kind) {
+                    .column => {
+                        const kind = c.columnKind(n) orelse return null;
+                        const codec = c.table.scan_codec[n.column];
+                        const range: Interval = if (codec.known) .{ .lo = codec.low, .hi = codec.high } else .{ .lo = 0, .hi = 0 };
+                        return .{ .column = n.column, .kind = kind, .range = range };
+                    },
+                    .int_literal => {
+                        const kind = kindOf(n.ty) orelse .int8;
+                        if (!integralKind(kind)) return null;
+                        return literal(kind, n.integer);
+                    },
+                    .null_literal => return nullValue(kindOf(n.ty) orelse .int8),
+                    .param => {
+                        const kind = kindOf(n.ty) orelse return null;
+                        if (!integralKind(kind)) return null;
+                        const active = c.session orelse return null;
+                        const raw = active.params orelse return null;
+                        if (n.integer < 1 or n.integer > config.statement_parameters) return null;
+                        const cells: *const [config.statement_parameters]V.Cell = @ptrCast(@alignCast(raw));
+                        return switch (cells[@intCast(n.integer - 1)]) {
+                            .integer => |bound| literal(kind, bound),
+                            .null_value => nullValue(kind),
+                            else => null,
+                        };
+                    },
+                    .unary => {
+                        if (n.op == .pos) return c.value(n.a, act);
+                        if (n.op != .neg) return null;
+                        const kind = kindOf(n.ty) orelse return null;
+                        if (!integralKind(kind)) return null;
+                        var inner = c.value(n.a, act) orelse return null;
+                        if (!integralKind(inner.kind)) return null;
+                        const range: Interval = .{ .lo = -inner.range.hi, .hi = -inner.range.lo };
+                        const check = !fits(range, kind_ranges[@intFromEnum(kind)]) or inner.range.lo <= kind_ranges[2].lo;
+                        const source = c.materialize(&inner) orelse return null;
+                        const dst = c.target(&inner) orelse return null;
+                        c.emit(.{ .code = .neg, .dst = dst, .a = source, .act = act, .kind = kind, .check = check }) orelse return null;
+                        return .{ .reg = dst, .kind = kind, .range = clamp(range, kind), .raises = inner.raises or check };
+                    },
+                    .binary => switch (n.op) {
+                        .add, .sub, .mul, .div, .mod => return c.arithmetic(n, act),
+                        else => return null,
+                    },
+                    .cast => {
+                        if (n.domain_cast or n.enum_cast or n.flat_record_cast or n.typmod == ast.mysql_integer_cast_typmod) return null;
+                        const kind = kindOf(n.ty) orelse return null;
+                        if (!integralKind(kind)) return null;
+                        var inner = c.value(n.a, act) orelse return null;
+                        if (!integralKind(inner.kind)) return null;
+                        if (fits(inner.range, kind_ranges[@intFromEnum(kind)])) {
+                            // Widening, or narrowing the hull already fits: the
+                            // same lanes under the new type.
+                            inner.kind = kind;
+                            return inner;
+                        }
+                        const source = c.materialize(&inner) orelse return null;
+                        const dst = c.target(&inner) orelse return null;
+                        c.emit(.{ .code = .cast, .dst = dst, .a = source, .act = act, .kind = kind, .check = true }) orelse return null;
+                        return .{ .reg = dst, .kind = kind, .range = clamp(inner.range, kind), .raises = true };
+                    },
+                    .case_expr => return c.caseValue(n, act),
+                    .coalesce => return c.coalesceValue(n, act),
+                    .nullif => {
+                        const kind = kindOf(n.ty) orelse return null;
+                        // A comparison-only cast on the left keeps the row path.
+                        if (n.ty != c.node(n.a).ty) return null;
+                        var left = c.value(n.a, act) orelse return null;
+                        var right = c.value(n.b, act) orelse return null;
+                        if (integralKind(left.kind) != integralKind(right.kind) or integralKind(left.kind) != integralKind(kind)) return null;
+                        const a = c.materialize(&left) orelse return null;
+                        const b = c.materialize(&right) orelse return null;
+                        const dst = c.target(&left) orelse return null;
+                        c.emit(.{ .code = .nullif, .dst = dst, .a = a, .b = b, .act = act, .kind = kind }) orelse return null;
+                        c.release(right);
+                        return .{ .reg = dst, .kind = kind, .range = left.range, .raises = left.raises or right.raises };
+                    },
+                    else => return null,
+                }
+            }
+
+            fn arithmetic(c: *Compiler, n: *const ast.Node, act: u8) ?Value {
+                const kind = kindOf(n.ty) orelse return null;
+                if (!integralKind(kind)) return null;
+                var left = c.value(n.a, act) orelse return null;
+                var right = c.value(n.b, act) orelse return null;
+                if (!integralKind(left.kind) or !integralKind(right.kind)) return null;
+                // x + 0, x - 0, x * 1, x / 1: the same lanes under the result type.
+                if (right.literal) |k| {
+                    if (((n.op == .add or n.op == .sub) and k == 0) or ((n.op == .mul or n.op == .div) and k == 1)) {
+                        left.kind = kind;
+                        left.raises = left.raises or right.raises;
+                        return left;
+                    }
+                }
+                const l = left.range;
+                const r = right.range;
+                var range: Interval = undefined;
+                var check = false;
+                switch (n.op) {
+                    .add => range = .{ .lo = l.lo + r.lo, .hi = l.hi + r.hi },
+                    .sub => range = .{ .lo = l.lo - r.hi, .hi = l.hi - r.lo },
+                    .mul => {
+                        const products = [_]i128{ l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi };
+                        range = .{ .lo = @min(@min(products[0], products[1]), @min(products[2], products[3])), .hi = @max(@max(products[0], products[1]), @max(products[2], products[3])) };
+                    },
+                    .div => {
+                        if (r.lo <= 0 and r.hi >= 0) check = true;
+                        if (r.lo <= -1 and r.hi >= -1 and l.lo <= kind_ranges[2].lo) check = true;
+                        const bound: i128 = @intCast(@max(@abs(l.lo), @abs(l.hi)));
+                        range = .{ .lo = -bound, .hi = bound };
+                    },
+                    .mod => {
+                        if (r.lo <= 0 and r.hi >= 0) check = true;
+                        const divisor = @max(@abs(r.lo), @abs(r.hi));
+                        const dividend = @max(@abs(l.lo), @abs(l.hi));
+                        const bound: i128 = @intCast(@min(divisor, dividend));
+                        range = .{ .lo = if (l.lo < 0) -bound else 0, .hi = if (l.hi > 0) bound else 0 };
+                    },
+                    else => return null,
+                }
+                if (!fits(range, kind_ranges[@intFromEnum(kind)])) check = true;
+                const a = c.materialize(&left) orelse return null;
+                var op: Op = .{ .code = .arith, .a = a, .act = act, .kind = kind, .check = check, .op = n.op };
+                if (right.literal) |k| {
+                    op.value = k;
+                } else op.b = c.materialize(&right) orelse return null;
+                op.dst = c.target(&left) orelse return null;
+                c.emit(op) orelse return null;
+                c.release(right);
+                return .{ .reg = op.dst, .kind = kind, .range = clamp(range, kind), .raises = left.raises or right.raises or check };
+            }
+
+            fn caseValue(c: *Compiler, n: *const ast.Node, act: u8) ?Value {
+                const kind = kindOf(n.ty) orelse return null;
+                const result = c.valueReg() orelse return null;
+                var range: ?Interval = null;
+                var raises = false;
+                const remaining = c.boolReg() orelse return null;
+                c.emit(.{ .code = .mask_copy, .dst = remaining, .a = act, .act = act }) orelse return null;
+                var operand: ?Value = null;
+                if (n.a != none) {
+                    var subject = c.value(n.a, act) orelse return null;
+                    _ = c.materialize(&subject) orelse return null;
+                    raises = raises or subject.raises;
+                    operand = subject;
+                }
+                var arm = n.b;
+                while (arm != none) : (arm = c.node(arm).next) {
+                    const when = c.node(arm);
+                    if (when.kind != .when_arm) return null;
+                    var condition: Truth = undefined;
+                    if (operand) |subject| {
+                        var candidate = c.value(when.a, remaining) orelse return null;
+                        if (integralKind(candidate.kind) != integralKind(subject.kind)) return null;
+                        const reg = c.boolReg() orelse return null;
+                        var op: Op = .{ .code = .compare, .dst = reg, .a = subject.reg, .act = remaining, .op = .eq };
+                        if (candidate.literal) |k| op.value = k else op.b = c.materialize(&candidate) orelse return null;
+                        c.emit(op) orelse return null;
+                        c.release(candidate);
+                        condition = .{ .reg = reg, .raises = candidate.raises };
+                    } else condition = c.truth(when.a, remaining) orelse return null;
+                    const chosen = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .mask_true, .dst = chosen, .a = condition.reg, .act = remaining }) orelse return null;
+                    c.emit(.{ .code = .mask_not_true, .dst = remaining, .a = condition.reg, .act = remaining }) orelse return null;
+                    c.freeBool(condition.reg);
+                    var arm_value = c.value(when.b, chosen) orelse return null;
+                    if (integralKind(arm_value.kind) != integralKind(kind)) return null;
+                    c.emitCopy(result, &arm_value, chosen) orelse return null;
+                    c.release(arm_value);
+                    c.freeBool(chosen);
+                    range = join(range, arm_value.range);
+                    raises = raises or condition.raises or arm_value.raises;
+                }
+                if (n.c != none) {
+                    var otherwise = c.value(n.c, remaining) orelse return null;
+                    if (integralKind(otherwise.kind) != integralKind(kind)) return null;
+                    c.emitCopy(result, &otherwise, remaining) orelse return null;
+                    c.release(otherwise);
+                    range = join(range, otherwise.range);
+                    raises = raises or otherwise.raises;
+                } else {
+                    c.emit(.{ .code = .set_null, .dst = result, .act = remaining }) orelse return null;
+                }
+                if (operand) |subject| c.release(subject);
+                c.freeBool(remaining);
+                return .{ .reg = result, .kind = kind, .range = range orelse .{ .lo = 0, .hi = 0 }, .raises = raises };
+            }
+
+            /// Lanes of `mask` take `source` (a register, or an immediate).
+            fn emitCopy(c: *Compiler, dst: u8, source: *Value, mask: u8) ?void {
+                if (source.is_null) return c.emit(.{ .code = .set_null, .dst = dst, .act = mask });
+                if (source.literal) |k| return c.emit(.{ .code = .copy, .dst = dst, .act = mask, .value = k });
+                const a = c.materialize(source) orelse return null;
+                return c.emit(.{ .code = .copy, .dst = dst, .a = a, .b = 0, .act = mask });
+            }
+
+            fn coalesceValue(c: *Compiler, n: *const ast.Node, act: u8) ?Value {
+                const kind = kindOf(n.ty) orelse return null;
+                var item = n.b;
+                if (item == none) return null;
+                var first = c.value(item, act) orelse return null;
+                if (integralKind(first.kind) != integralKind(kind)) return null;
+                var range = first.range;
+                var raises = first.raises;
+                const result = c.valueReg() orelse return null;
+                c.emitCopy(result, &first, act) orelse return null;
+                c.release(first);
+                const remaining = c.boolReg() orelse return null;
+                c.emit(.{ .code = .mask_null, .dst = remaining, .a = result, .act = act }) orelse return null;
+                item = c.node(item).next;
+                while (item != none) : (item = c.node(item).next) {
+                    var next_value = c.value(item, remaining) orelse return null;
+                    if (integralKind(next_value.kind) != integralKind(kind)) return null;
+                    c.emitCopy(result, &next_value, remaining) orelse return null;
+                    c.emit(.{ .code = .mask_null, .dst = remaining, .a = result, .act = remaining }) orelse return null;
+                    c.release(next_value);
+                    range = join(range, next_value.range).?;
+                    raises = raises or next_value.raises;
+                }
+                c.freeBool(remaining);
+                return .{ .reg = result, .kind = kind, .range = range, .raises = raises };
+            }
+
+            fn narrowLeaf(c: *Compiler, leaf: Leaf, act: u8) ?Truth {
+                if (c.program.narrow_count == max_narrow) return null;
+                const reg = c.boolReg() orelse return null;
+                c.program.narrow[c.program.narrow_count] = leaf;
+                c.emit(.{ .code = .narrow, .dst = reg, .act = act, .value = @intCast(c.program.narrow_count), .column = leaf.column }) orelse return null;
+                c.program.narrow_count += 1;
+                return .{ .reg = reg, .raises = false };
+            }
+
+            fn nonnullColumn(c: *const Compiler, column: u16) bool {
+                return c.table.summary.columns[column].nonnull == c.table.summary.rows;
+            }
+
+            /// A three-valued truth for the lanes of `act`.
+            pub fn truth(c: *Compiler, id: u16, act: u8) ?Truth {
+                if (id == none) return null;
+                const n = c.node(id);
+                switch (n.kind) {
+                    .bool_literal => {
+                        const reg = c.boolReg() orelse return null;
+                        c.emit(.{ .code = .bool_constant, .dst = reg, .act = act, .value = @intFromBool(n.boolean) }) orelse return null;
+                        return .{ .reg = reg, .raises = false };
+                    },
+                    .null_literal => {
+                        const reg = c.boolReg() orelse return null;
+                        c.emit(.{ .code = .bool_constant, .dst = reg, .act = act, .value = 2 }) orelse return null;
+                        return .{ .reg = reg, .raises = false };
+                    },
+                    .binary => switch (n.op) {
+                        .eq, .ne, .lt, .le, .gt, .ge => {
+                            var left = c.value(n.a, act) orelse return null;
+                            var right = c.value(n.b, act) orelse return null;
+                            if (integralKind(left.kind) != integralKind(right.kind)) return null;
+                            var op = n.op;
+                            if (left.literal != null and right.literal == null) {
+                                const swap = left;
+                                left = right;
+                                right = swap;
+                                op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
+                            }
+                            // A plain column against a constant stays in offset space.
+                            if (left.column != null and left.reg == no_reg and right.literal != null and integralKind(left.kind)) {
+                                const column = left.column.?;
+                                return c.narrowLeaf(.{ .column = column, .op = op, .value = right.literal.?, .nonnull = c.nonnullColumn(column) }, act);
+                            }
+                            const a = c.materialize(&left) orelse return null;
+                            const reg = c.boolReg() orelse return null;
+                            var compare: Op = .{ .code = .compare, .dst = reg, .a = a, .act = act, .op = op };
+                            if (right.literal) |k| compare.value = k else compare.b = c.materialize(&right) orelse return null;
+                            c.emit(compare) orelse return null;
+                            c.release(left);
+                            c.release(right);
+                            return .{ .reg = reg, .raises = left.raises or right.raises };
+                        },
+                        else => return null,
+                    },
+                    .and_op, .or_op => {
+                        const left = c.truth(n.a, act) orelse return null;
+                        const right_act = c.boolReg() orelse return null;
+                        c.emit(.{ .code = if (n.kind == .and_op) .mask_not_false else .mask_not_true, .dst = right_act, .a = left.reg, .act = act }) orelse return null;
+                        const right = c.truth(n.b, right_act) orelse return null;
+                        c.freeBool(right_act);
+                        c.emit(.{ .code = if (n.kind == .and_op) .and_op else .or_op, .dst = left.reg, .a = left.reg, .b = right.reg, .act = act }) orelse return null;
+                        c.freeBool(right.reg);
+                        return .{ .reg = left.reg, .raises = left.raises or right.raises };
+                    },
+                    .not_op => {
+                        const inner = c.truth(n.a, act) orelse return null;
+                        c.emit(.{ .code = .not_op, .dst = inner.reg, .a = inner.reg, .act = act }) orelse return null;
+                        return inner;
+                    },
+                    .test_op => {
+                        switch (n.test_kind) {
+                            .is_null, .is_not_null => {
+                                const arg = c.node(n.a);
+                                if (arg.kind == .row_constructor) return null;
+                                if (kindOf(arg.ty) == null) return null;
+                                var inner = c.value(n.a, act) orelse return null;
+                                const a = c.materialize(&inner) orelse return null;
+                                const reg = c.boolReg() orelse return null;
+                                c.emit(.{ .code = if (n.test_kind == .is_null) .is_null else .is_not_null, .dst = reg, .a = a, .act = act }) orelse return null;
+                                c.release(inner);
+                                return .{ .reg = reg, .raises = inner.raises };
+                            },
+                            else => {
+                                const inner = c.truth(n.a, act) orelse return null;
+                                c.emit(.{ .code = .test_bool, .dst = inner.reg, .a = inner.reg, .act = act, .value = @intFromEnum(n.test_kind) }) orelse return null;
+                                return inner;
+                            },
+                        }
+                    },
+                    .in_list => {
+                        var subject = c.value(n.a, act) orelse return null;
+                        if (!integralKind(subject.kind)) return null;
+                        var count: usize = 0;
+                        var item = n.b;
+                        while (item != none) : (item = c.node(item).next) {
+                            if (c.node(item).kind != .int_literal) return null;
+                            count += 1;
+                            if (count > 64) return null;
+                        }
+                        if (count == 0) return null;
+                        if (subject.column != null and subject.reg == no_reg and count <= 16) {
+                            const column = subject.column.?;
+                            return c.narrowLeaf(.{ .column = column, .op = if (n.negated) .ne else .eq, .value = c.node(n.b).integer,
+                                .nonnull = c.nonnullColumn(column), .list_head = n.b, .list_count = @intCast(count), .pool = c.pool }, act);
+                        }
+                        const a = c.materialize(&subject) orelse return null;
+                        const reg = c.boolReg() orelse return null;
+                        c.emit(.{ .code = .in_list, .dst = reg, .a = a, .act = act, .list_head = n.b, .list_count = @intCast(count), .value = @intFromBool(n.negated) }) orelse return null;
+                        c.release(subject);
+                        return .{ .reg = reg, .raises = subject.raises };
+                    },
+                    .between => {
+                        if (n.symmetric) return null;
+                        var subject = c.value(n.a, act) orelse return null;
+                        var low = c.value(n.b, act) orelse return null;
+                        var high = c.value(n.c, act) orelse return null;
+                        if (integralKind(subject.kind) != integralKind(low.kind) or integralKind(subject.kind) != integralKind(high.kind)) return null;
+                        const a = c.materialize(&subject) orelse return null;
+                        const lower = c.boolReg() orelse return null;
+                        var first: Op = .{ .code = .compare, .dst = lower, .a = a, .act = act, .op = .ge };
+                        if (low.literal) |k| first.value = k else first.b = c.materialize(&low) orelse return null;
+                        c.emit(first) orelse return null;
+                        const upper = c.boolReg() orelse return null;
+                        var second: Op = .{ .code = .compare, .dst = upper, .a = a, .act = act, .op = .le };
+                        if (high.literal) |k| second.value = k else second.b = c.materialize(&high) orelse return null;
+                        c.emit(second) orelse return null;
+                        // Both bounds are compared (no short-circuit): a plain AND.
+                        c.emit(.{ .code = .and_op, .dst = lower, .a = lower, .b = upper, .act = act, .value = 1 }) orelse return null;
+                        c.freeBool(upper);
+                        if (n.negated) c.emit(.{ .code = .not_op, .dst = lower, .a = lower, .act = act }) orelse return null;
+                        c.release(subject);
+                        c.release(low);
+                        c.release(high);
+                        return .{ .reg = lower, .raises = subject.raises or low.raises or high.raises };
+                    },
+                    else => return null,
+                }
+            }
+        };
+
+        fn fits(range: Interval, bound: Interval) bool {
+            return range.lo >= bound.lo and range.hi <= bound.hi;
+        }
+
+        fn clamp(range: Interval, kind: Kind) Interval {
+            const bound = kind_ranges[@intFromEnum(kind)];
+            return .{ .lo = @max(range.lo, bound.lo), .hi = @min(range.hi, bound.hi) };
+        }
+
+        fn join(a: ?Interval, b: Interval) ?Interval {
+            const left = a orelse return b;
+            return .{ .lo = @min(left.lo, b.lo), .hi = @max(left.hi, b.hi) };
+        }
+
+        /// The top-level conjuncts of a WHERE tree, in evaluation order.
+        fn conjuncts(pool: *const Ast.Pool, id: u16, out: []u16, count: *usize) bool {
+            if (id == none) return true;
+            const n = &pool.nodes[id];
+            if (n.kind == .and_op) return conjuncts(pool, n.a, out, count) and conjuncts(pool, n.b, out, count);
+            if (count.* == out.len) return false;
+            out[count.*] = id;
+            count.* += 1;
+            return true;
+        }
+
+        /// Compiles WHERE, then each required aggregate's FILTER and argument,
+        /// in the row path's evaluation order. Null: not admitted.
+        pub fn compileAggregates(program: *Program, pool: *const Ast.Pool, p: *const B.Plan, table: *const S.Table, session: ?*const Session) ?void {
+            var parts: [64]u16 = undefined;
+            var part_count: usize = 0;
+            if (!conjuncts(pool, p.where, &parts, &part_count)) return null;
+            var leaf_part: [64]bool = @splat(false);
+            var leaf_total: usize = 0;
+            for (parts[0..part_count], 0..) |id, index| {
+                var one: [1]Leaf = undefined;
+                var used: usize = 0;
+                if (leaf_total < program.leaves.len and leafCompile(pool, id, table, &one, &used, session) and used == 1) {
+                    leaf_part[index] = true;
+                    leaf_total += 1;
+                }
+            }
+            // Leaves run first when no other conjunct can raise. Otherwise every
+            // conjunct keeps its place, so each runs on exactly the rows the row
+            // path evaluates it for (its NOT FALSE prefix).
+            var any_raise = false;
+            {
+                var probe_program: Program = .{};
+                var probe: Compiler = .{ .pool = pool, .table = table, .session = session, .program = &probe_program };
+                for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
+                    if (leaf) continue;
+                    const t = probe.truth(id, base_reg) orelse return null;
+                    any_raise = any_raise or t.raises;
+                    probe.freeBool(t.reg);
+                }
+            }
+            var c: Compiler = .{ .pool = pool, .table = table, .session = session, .program = program };
+            var selection: u8 = base_reg;
+            if (!any_raise) {
+                for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
+                    if (!leaf) continue;
+                    var one: [1]Leaf = undefined;
+                    var used: usize = 0;
+                    _ = leafCompile(pool, id, table, &one, &used, session);
+                    program.leaves[program.leaf_count] = one[0];
+                    program.leaf_count += 1;
+                }
+                // The rest run on the TRUE lanes so far: exact, as none can raise.
+                for (parts[0..part_count], leaf_part[0..part_count]) |id, leaf| {
+                    if (leaf) continue;
+                    const t = c.truth(id, selection) orelse return null;
+                    const next = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .mask_true, .dst = next, .a = t.reg, .act = selection }) orelse return null;
+                    c.freeBool(t.reg);
+                    c.freeBool(selection);
+                    selection = next;
+                }
+            } else {
+                var chain: u8 = base_reg;
+                var all_true: u8 = no_reg;
+                for (parts[0..part_count]) |id| {
+                    const t = c.truth(id, chain) orelse return null;
+                    if (all_true == no_reg) {
+                        all_true = c.boolReg() orelse return null;
+                        c.emit(.{ .code = .mask_true, .dst = all_true, .a = t.reg, .act = chain }) orelse return null;
+                    } else {
+                        c.emit(.{ .code = .mask_true, .dst = all_true, .a = t.reg, .act = all_true }) orelse return null;
+                    }
+                    const next = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .mask_not_false, .dst = next, .a = t.reg, .act = chain }) orelse return null;
+                    c.freeBool(t.reg);
+                    c.freeBool(chain);
+                    chain = next;
+                }
+                c.freeBool(chain);
+                selection = all_true;
+            }
+            // Aggregates, in order: FILTER, then the argument, then the add.
+            for (p.aggs[0..p.agg_count], 0..) |agg, index| {
+                if (!p.aggregate_required[index]) continue;
+                if (agg.distinct or agg.indeterminate) return null;
+                switch (agg.kind) {
+                    .count, .count_star, .sum, .avg, .min, .max => {},
+                    else => return null,
+                }
+                var act = selection;
+                var filter_reg: u8 = no_reg;
+                if (agg.filter != none) {
+                    const t = c.truth(agg.filter, selection) orelse return null;
+                    filter_reg = c.boolReg() orelse return null;
+                    c.emit(.{ .code = .mask_true, .dst = filter_reg, .a = t.reg, .act = selection }) orelse return null;
+                    c.freeBool(t.reg);
+                    act = filter_reg;
+                }
+                var spec: AggSpec = .{ .kind = agg.kind, .int8_result = false, .date = false, .block_i64 = false };
+                var arg_reg: u8 = no_reg;
+                var arg: ?Value = null;
+                if (agg.kind != .count_star) {
+                    var v = c.value(agg.arg, act) orelse return null;
+                    arg_reg = c.materialize(&v) orelse return null;
+                    arg = v;
+                    spec.date = v.kind == .date;
+                    if ((agg.kind == .sum or agg.kind == .avg) and spec.date) return null;
+                    const magnitude: i128 = @intCast(@max(@abs(v.range.lo), @abs(v.range.hi)));
+                    spec.block_i64 = magnitude * block_rows <= kind_ranges[2].hi;
+                    if (agg.kind == .sum and agg.ty == .int8) {
+                        // The row path adds int8 results with an overflow check
+                        // in scan order: admit only when no prefix can overflow.
+                        const rows: i128 = @intCast(table.scan_high);
+                        if (rows * magnitude > kind_ranges[2].hi) return null;
+                        spec.int8_result = true;
+                    }
+                    if ((agg.kind == .sum or agg.kind == .avg) and !value_module.integral(agg.arg_ty)) return null;
+                }
+                if (program.agg_count == program.aggs.len) return null;
+                program.aggs[program.agg_count] = spec;
+                program.agg_index[program.agg_count] = @intCast(index);
+                c.emit(.{ .code = .accumulate, .a = arg_reg, .act = act, .value = @intCast(program.agg_count) }) orelse return null;
+                program.agg_count += 1;
+                if (arg) |v| c.release(v);
+                if (filter_reg != no_reg) c.freeBool(filter_reg);
+            }
+            c.freeBool(selection);
+        }
+
+        // ---- interpreter --------------------------------------------------
+
+        pub const Registers = struct {
+            /// Gathered batch: the slots of lanes 0..count (ascending).
+            slots: [block_rows]u32 = undefined,
+            values: [max_values][block_rows]i64 align(64) = undefined,
+            nulls: [max_values]Mask = undefined,
+            truths: [max_bools]Mask = undefined,
+            unknowns: [max_bools]Mask = undefined,
+        };
+
+        const Failure = struct { lane: usize = block_rows, err: Error = error.InternalError };
+
+        inline fn countMask(count: usize) Mask {
+            var mask: Mask = @splat(0);
+            for (0..words) |w| {
+                const start = w * 64;
+                if (count >= start + 64) mask[w] = ~@as(u64, 0) else if (count > start) mask[w] = (@as(u64, 1) << @intCast(count - start)) - 1;
+            }
+            return mask;
+        }
+
+        fn liveWords(table: *const S.Table, start: usize, count: usize, dense: bool) Mask {
+            var mask = countMask(count);
+            if (dense) return mask;
+            for (0..words) |w| {
+                if (mask[w] == 0) continue;
+                var bits: u64 = 0;
+                const from = start + w * 64;
+                const n: usize = @min(@as(usize, 64), count - w * 64);
+                for (0..n) |i| bits |= @as(u64, @intFromBool(table.scan_live[from + i] != 0)) << @intCast(i);
+                mask[w] &= bits;
+            }
+            return mask;
+        }
+
+        fn empty(mask: Mask) bool {
+            for (mask) |w| if (w != 0) return false;
+            return true;
+        }
+
+        fn popcount(mask: Mask) usize {
+            var total: usize = 0;
+            for (mask) |w| total += @popCount(w);
+            return total;
+        }
+
+        fn firstLane(mask: Mask) usize {
+            for (mask, 0..) |w, i| if (w != 0) return i * 64 + @ctz(w);
+            return block_rows;
+        }
+
+        /// Records a raising lane: the lowest lane of the block wins, and for
+        /// one lane the first operation in program order (the row path's
+        /// evaluation order). The scalar function replays the row path's
+        /// error for that lane exactly.
+        fn fail(failure: *Failure, lane: usize, err_fn: anytype, args: anytype) void {
+            if (lane >= failure.lane) return;
+            failure.lane = lane;
+            failure.err = if (@call(.auto, err_fn, args)) |_| error.InternalError else |err| err;
+        }
+
+        fn nullWords(table: *const S.Table, column: u16, start: usize, count: usize) Mask {
+            var nulls: Mask = @splat(0);
+            if (table.summary.columns[column].nonnull == table.summary.rows) return nulls;
+            const bit = @as(u64, 1) << @intCast(column);
+            for (0..count) |i| {
+                if (table.scan_nonnull[start + i] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            }
+            return nulls;
+        }
+
+        fn loadColumn(table: *const S.Table, column: u16, start: usize, count: usize, out: *[block_rows]i64, nulls: *Mask) usize {
+            const view = S.scanColumn(table, column);
+            switch (view.width) {
+                1 => for (view.bytes[start..][0..count], out[0..count]) |stored, *lane| {
+                    lane.* = view.base +% @as(i64, stored);
+                },
+                2 => for (view.wide16()[start..][0..count], out[0..count]) |stored, *lane| {
+                    lane.* = view.base +% @as(i64, stored);
+                },
+                4 => for (view.wide32()[start..][0..count], out[0..count]) |stored, *lane| {
+                    lane.* = view.base +% @as(i64, stored);
+                },
+                else => @memcpy(out[0..count], view.raw()[start..][0..count]),
+            }
+            nulls.* = nullWords(table, column, start, count);
+            return count * @as(usize, view.width);
+        }
+
+        fn gatherColumn(table: *const S.Table, column: u16, slots: []const u32, out: *[block_rows]i64, nulls: *Mask) usize {
+            const view = S.scanColumn(table, column);
+            switch (view.width) {
+                1 => for (slots, out[0..slots.len]) |slot, *lane| {
+                    lane.* = view.base +% @as(i64, view.bytes[slot]);
+                },
+                2 => for (slots, out[0..slots.len]) |slot, *lane| {
+                    lane.* = view.base +% @as(i64, view.wide16()[slot]);
+                },
+                4 => for (slots, out[0..slots.len]) |slot, *lane| {
+                    lane.* = view.base +% @as(i64, view.wide32()[slot]);
+                },
+                else => for (slots, out[0..slots.len]) |slot, *lane| {
+                    lane.* = view.raw()[slot];
+                },
+            }
+            nulls.* = @splat(0);
+            if (table.summary.columns[column].nonnull != table.summary.rows) {
+                const bit = @as(u64, 1) << @intCast(column);
+                for (slots, 0..) |slot, i| {
+                    if (table.scan_nonnull[slot] & bit == 0) nulls[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                }
+            }
+            return slots.len * @as(usize, view.width);
+        }
+
+        /// A narrow comparison or list for gathered lanes, one slot at a time.
+        fn narrowGathered(leaf: Leaf, pool: *const Ast.Pool, table: *const S.Table, slots: []const u32, act: Mask, truths: *Mask, unknowns: *Mask) void {
+            truths.* = @splat(0);
+            unknowns.* = @splat(0);
+            const bit = @as(u64, 1) << @intCast(leaf.column);
+            for (slots, 0..) |slot, i| {
+                if (!laneBit(act, i)) continue;
+                const mask = @as(u64, 1) << @intCast(i % 64);
+                if (!leaf.nonnull and table.scan_nonnull[slot] & bit == 0) {
+                    unknowns[i / 64] |= mask;
+                    continue;
+                }
+                const x = S.scanValue(table, leaf.column, slot);
+                const hit = if (leaf.list_count != 0) blk: {
+                    var item = leaf.list_head;
+                    var found = false;
+                    for (0..leaf.list_count) |_| {
+                        if (pool.nodes[item].integer == x) found = true;
+                        item = pool.nodes[item].next;
+                    }
+                    break :blk found == (leaf.op == .eq);
+                } else switch (leaf.op) {
+                    .eq => x == leaf.value, .ne => x != leaf.value, .lt => x < leaf.value,
+                    .le => x <= leaf.value, .gt => x > leaf.value, .ge => x >= leaf.value,
+                    else => unreachable,
+                };
+                if (hit) truths[i / 64] |= mask;
+            }
+        }
+
+        fn rangeError(kind: Kind) Error {
+            return if (kind == .int2) error.NumericValueOutOfRange else error.IntegerOverflow;
+        }
+
+        fn scalarArithmetic(op: ast.Op, kind: Kind, left: i64, right: i64) Error!i64 {
+            return expr.arithmetic(op, typeOf(kind), left, right);
+        }
+
+        fn scalarNeg(kind: Kind, value: i64) Error!i64 {
+            const cell: V.Cell = .{ .integer = value };
+            return (try Io.negate(&cell, typeOf(kind))).integer;
+        }
+
+        fn scalarCast(session: *const Session, value: i64, to: Kind) Error!i64 {
+            const cell = try E.cast(.{ .integer = value }, .int8, typeOf(to), -1, session);
+            return cell.integer;
+        }
+
+        /// Runs `program` over every slot of `table`; aggregates add into
+        /// `results` (one per compiled aggregate).
+        pub fn runAggregates(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
+            registers: *Registers, results: []AggResult, stats: *Stats) Error!void {
+            const high = table.scan_high;
+            const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
+            var gathered: usize = 0;
+            var start: usize = 0;
+            while (start < high) : (start += block_rows) {
+                const count: usize = @min(block_rows, high - start);
+                try session.checkpoints(count);
+                stats.blocks += 1;
+                var selection = liveWords(table, start, count, dense);
+                // Narrow leaves: offset-space masks with the presence filter.
+                for (program.leaves[0..program.leaf_count]) |leaf| {
+                    for (0..words) |w| {
+                        if (selection[w] == 0) continue;
+                        const from = start + w * 64;
+                        const n: usize = @min(@as(usize, 64), count - w * 64);
+                        var rejected: usize = 0;
+                        selection[w] &= leafMask(table, from, n, leaf, &rejected);
+                        stats.leaf_rejected += rejected;
+                        stats.column_bytes += n * @as(usize, S.scanColumn(table, leaf.column).width);
+                    }
+                }
+                if (empty(selection)) {
+                    stats.skipped_blocks += 1;
+                    continue;
+                }
+                const selected = popcount(selection);
+                if (selected * 8 <= count) {
+                    // Sparse: gather the slots; a full batch runs densely over
+                    // the selected rows only, still in slot order.
+                    if (gathered + selected > block_rows) try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+                    for (selection, 0..) |w, i| {
+                        var bits = w;
+                        while (bits != 0) {
+                            registers.slots[gathered] = @intCast(start + i * 64 + @ctz(bits));
+                            gathered += 1;
+                            bits &= bits - 1;
+                        }
+                    }
+                    continue;
+                }
+                // Earlier (gathered) slots first: errors keep slot order.
+                try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+                registers.truths[base_reg] = selection;
+                registers.unknowns[base_reg] = @splat(0);
+                var failure: Failure = .{};
+                execute(program, pool, table, session, registers, start, count, false, results, &failure, stats);
+                if (failure.lane < block_rows) return failure.err;
+            }
+            try flushGathered(program, pool, table, session, registers, &gathered, results, stats);
+        }
+
+        fn flushGathered(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
+            registers: *Registers, gathered: *usize, results: []AggResult, stats: *Stats) Error!void {
+            if (gathered.* == 0) return;
+            const count = gathered.*;
+            gathered.* = 0;
+            stats.gathered_batches += 1;
+            registers.truths[base_reg] = countMask(count);
+            registers.unknowns[base_reg] = @splat(0);
+            var failure: Failure = .{};
+            execute(program, pool, table, session, registers, 0, count, true, results, &failure, stats);
+            if (failure.lane < block_rows) return failure.err;
+        }
+
+        inline fn laneBit(mask: Mask, i: usize) bool {
+            return (mask[i / 64] >> @intCast(i % 64)) & 1 != 0;
+        }
+
+        fn execute(program: *const Program, pool: *const Ast.Pool, table: *const S.Table, session: *const Session,
+            r: *Registers, start: usize, count: usize, gather: bool, results: []AggResult, failure: *Failure, stats: *Stats) void {
+            const full = countMask(count);
+            stats.ops += program.len;
+            for (program.ops[0..program.len]) |op| {
+                const act = r.truths[op.act];
+                switch (op.code) {
+                    .load => stats.column_bytes += if (gather) gatherColumn(table, op.column, r.slots[0..count], &r.values[op.dst], &r.nulls[op.dst])
+                        else loadColumn(table, op.column, start, count, &r.values[op.dst], &r.nulls[op.dst]),
+                    .constant => {
+                        @memset(r.values[op.dst][0..count], op.value);
+                        r.nulls[op.dst] = @splat(0);
+                    },
+                    .null_constant => {
+                        @memset(r.values[op.dst][0..count], 0);
+                        r.nulls[op.dst] = full;
+                    },
+                    .arith => arithmetic(op, r, count, act, failure),
+                    .neg => {
+                        const a = &r.values[op.a];
+                        if (op.check) {
+                            const bound = kind_ranges[@intFromEnum(op.kind)];
+                            for (0..count) |i| {
+                                const x = a[i];
+                                const bad = x == std.math.minInt(i64) or -x < bound.lo or -x > bound.hi;
+                                if (bad and laneBit(act, i) and !laneBit(r.nulls[op.a], i)) {
+                                    fail(failure, i, scalarNeg, .{ op.kind, x });
+                                    break;
+                                }
+                            }
+                        }
+                        const nulls = r.nulls[op.a];
+                        for (a[0..count], r.values[op.dst][0..count]) |x, *z| z.* = 0 -% x;
+                        r.nulls[op.dst] = nulls;
+                    },
+                    .cast => {
+                        const a = &r.values[op.a];
+                        const bound = kind_ranges[@intFromEnum(op.kind)];
+                        for (0..count) |i| {
+                            if ((a[i] < bound.lo or a[i] > bound.hi) and laneBit(act, i) and !laneBit(r.nulls[op.a], i)) {
+                                fail(failure, i, scalarCast, .{ session, a[i], op.kind });
+                                break;
+                            }
+                        }
+                        if (op.dst != op.a) {
+                            @memcpy(r.values[op.dst][0..count], a[0..count]);
+                            r.nulls[op.dst] = r.nulls[op.a];
+                        }
+                    },
+                    .compare => {
+                        var hits: Mask = @splat(0);
+                        const b_nulls: Mask = if (op.b == no_reg) @splat(0) else r.nulls[op.b];
+                        if (op.b == no_reg) compareImmediate(op.op, &r.values[op.a], op.value, count, &hits) else compareLanes(op.op, &r.values[op.a], &r.values[op.b], count, &hits);
+                        for (0..words) |w| {
+                            const unknown = (r.nulls[op.a][w] | b_nulls[w]) & act[w];
+                            r.truths[op.dst][w] = hits[w] & act[w] & ~unknown;
+                            r.unknowns[op.dst][w] = unknown;
+                        }
+                    },
+                    .narrow => if (gather) {
+                        narrowGathered(program.narrow[@intCast(op.value)], pool, table, r.slots[0..count], act, &r.truths[op.dst], &r.unknowns[op.dst]);
+                        stats.column_bytes += count * @as(usize, S.scanColumn(table, program.narrow[@intCast(op.value)].column).width);
+                    } else {
+                        const leaf = program.narrow[@intCast(op.value)];
+                        const nulls = if (leaf.nonnull) @as(Mask, @splat(0)) else nullWords(table, leaf.column, start, count);
+                        const width: usize = S.scanColumn(table, leaf.column).width;
+                        for (0..words) |w| {
+                            r.unknowns[op.dst][w] = act[w] & nulls[w];
+                            if (act[w] == 0) {
+                                r.truths[op.dst][w] = 0;
+                                continue;
+                            }
+                            const n: usize = @min(@as(usize, 64), count - w * 64);
+                            var rejected: usize = 0;
+                            r.truths[op.dst][w] = act[w] & leafMask(table, start + w * 64, n, leaf, &rejected);
+                            stats.leaf_rejected += rejected;
+                            stats.column_bytes += n * width;
+                        }
+                    },
+                    .is_null, .is_not_null => {
+                        for (0..words) |w| {
+                            const n = r.nulls[op.a][w];
+                            r.truths[op.dst][w] = act[w] & (if (op.code == .is_null) n else ~n);
+                            r.unknowns[op.dst][w] = 0;
+                        }
+                    },
+                    .test_bool => {
+                        const kind: ast.Test = @enumFromInt(op.value);
+                        for (0..words) |w| {
+                            const t = r.truths[op.a][w];
+                            const u = r.unknowns[op.a][w];
+                            const f = act[w] & ~t & ~u;
+                            r.truths[op.dst][w] = act[w] & switch (kind) {
+                                .is_true => t, .is_not_true => ~t,
+                                .is_false => f, .is_not_false => ~f,
+                                .is_unknown => u, .is_not_unknown => ~u,
+                                else => unreachable,
+                            };
+                            r.unknowns[op.dst][w] = 0;
+                        }
+                    },
+                    .bool_constant => {
+                        for (0..words) |w| {
+                            r.truths[op.dst][w] = if (op.value == 1) act[w] else 0;
+                            r.unknowns[op.dst][w] = if (op.value == 2) act[w] else 0;
+                        }
+                    },
+                    .in_list => {
+                        var hits: Mask = @splat(0);
+                        var item = op.list_head;
+                        for (0..op.list_count) |_| {
+                            var one: Mask = @splat(0);
+                            compareImmediate(.eq, &r.values[op.a], pool.nodes[item].integer, count, &one);
+                            for (0..words) |w| hits[w] |= one[w];
+                            item = pool.nodes[item].next;
+                        }
+                        for (0..words) |w| {
+                            const unknown = r.nulls[op.a][w] & act[w];
+                            const matched = hits[w] & act[w] & ~unknown;
+                            r.truths[op.dst][w] = if (op.value == 0) matched else act[w] & ~unknown & ~matched;
+                            r.unknowns[op.dst][w] = unknown;
+                        }
+                    },
+                    .and_op, .or_op => {
+                        for (0..words) |w| {
+                            const lt = r.truths[op.a][w];
+                            const lu = r.unknowns[op.a][w];
+                            const rt = r.truths[op.b][w];
+                            const ru = r.unknowns[op.b][w];
+                            const lf = act[w] & ~lt & ~lu;
+                            if (op.code == .and_op) {
+                                // The right side ran where the left is not FALSE
+                                // (value 1: both sides ran everywhere).
+                                const right_act = if (op.value == 1) act[w] else act[w] & (lt | lu);
+                                const rf = right_act & ~rt & ~ru;
+                                const t = lt & rt & right_act;
+                                const f = lf | rf;
+                                r.truths[op.dst][w] = t;
+                                r.unknowns[op.dst][w] = act[w] & ~t & ~f;
+                            } else {
+                                const right_act = act[w] & ~lt;
+                                const rf = right_act & ~rt & ~ru;
+                                const t = (lt & act[w]) | (rt & right_act);
+                                const f = lf & rf;
+                                r.truths[op.dst][w] = t;
+                                r.unknowns[op.dst][w] = act[w] & ~t & ~f;
+                            }
+                        }
+                    },
+                    .not_op => {
+                        for (0..words) |w| {
+                            const t = r.truths[op.a][w];
+                            const u = r.unknowns[op.a][w];
+                            r.truths[op.dst][w] = act[w] & ~t & ~u;
+                            r.unknowns[op.dst][w] = act[w] & u;
+                        }
+                    },
+                    .mask_true => for (0..words) |w| {
+                        r.truths[op.dst][w] = act[w] & r.truths[op.a][w];
+                        r.unknowns[op.dst][w] = 0;
+                    },
+                    .mask_not_false => for (0..words) |w| {
+                        r.truths[op.dst][w] = act[w] & (r.truths[op.a][w] | r.unknowns[op.a][w]);
+                        r.unknowns[op.dst][w] = 0;
+                    },
+                    .mask_not_true => for (0..words) |w| {
+                        r.truths[op.dst][w] = act[w] & ~r.truths[op.a][w];
+                        r.unknowns[op.dst][w] = 0;
+                    },
+                    .mask_null => for (0..words) |w| {
+                        r.truths[op.dst][w] = act[w] & r.nulls[op.a][w];
+                        r.unknowns[op.dst][w] = 0;
+                    },
+                    .mask_copy => for (0..words) |w| {
+                        r.truths[op.dst][w] = r.truths[op.a][w];
+                        r.unknowns[op.dst][w] = 0;
+                    },
+                    .copy => {
+                        // b == no_reg: the immediate `value`.
+                        const out = &r.values[op.dst];
+                        if (op.b == no_reg) {
+                            blendImmediate(out, op.value, act, count);
+                            for (0..words) |w| r.nulls[op.dst][w] &= ~act[w];
+                        } else {
+                            blendLanes(out, &r.values[op.a], act, count);
+                            for (0..words) |w| r.nulls[op.dst][w] = (r.nulls[op.dst][w] & ~act[w]) | (r.nulls[op.a][w] & act[w]);
+                        }
+                    },
+                    .set_null => for (0..words) |w| {
+                        r.nulls[op.dst][w] |= act[w];
+                    },
+                    .nullif => {
+                        var equal: Mask = @splat(0);
+                        compareLanes(.eq, &r.values[op.a], &r.values[op.b], count, &equal);
+                        const a_nulls = r.nulls[op.a];
+                        const b_nulls = r.nulls[op.b];
+                        if (op.dst != op.a) @memcpy(r.values[op.dst][0..count], r.values[op.a][0..count]);
+                        for (0..words) |w| r.nulls[op.dst][w] = a_nulls[w] | (equal[w] & ~a_nulls[w] & ~b_nulls[w]);
+                    },
+                    .accumulate => {
+                        // A block that already raised fails the statement;
+                        // its raising lanes hold no value to add.
+                        if (failure.lane < block_rows) continue;
+                        accumulate(program, op, r, count, act, results);
+                    },
+                }
+            }
+        }
+
+        fn arithmetic(op: Op, r: *Registers, count: usize, act: Mask, failure: *Failure) void {
+            const a = &r.values[op.a];
+            const immediate = op.b == no_reg;
+            var nulls: Mask = r.nulls[op.a];
+            if (!immediate) {
+                for (0..words) |w| nulls[w] |= r.nulls[op.b][w];
+            }
+            const out = &r.values[op.dst];
+            if (!op.check) {
+                // Proven: no lane can overflow, leave its range or divide by zero.
+                if (immediate) {
+                    const k = op.value;
+                    switch (op.op) {
+                        .add => for (a[0..count], out[0..count]) |x, *z| {
+                            z.* = x +% k;
+                        },
+                        .sub => for (a[0..count], out[0..count]) |x, *z| {
+                            z.* = x -% k;
+                        },
+                        .mul => for (a[0..count], out[0..count]) |x, *z| {
+                            z.* = x *% k;
+                        },
+                        // k is a non-zero literal; lanes outside the hull (NULL
+                        // slots) may hold the minimum, so -1 never divides.
+                        .div => if (k == -1) {
+                            for (a[0..count], out[0..count]) |x, *z| z.* = 0 -% x;
+                        } else for (a[0..count], out[0..count]) |x, *z| {
+                            z.* = @divTrunc(x, k);
+                        },
+                        .mod => if (k == -1) {
+                            @memset(out[0..count], 0);
+                        } else for (a[0..count], out[0..count]) |x, *z| {
+                            z.* = @rem(x, k);
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    const b = &r.values[op.b];
+                    switch (op.op) {
+                        .add => for (a[0..count], b[0..count], out[0..count]) |x, y, *z| {
+                            z.* = x +% y;
+                        },
+                        .sub => for (a[0..count], b[0..count], out[0..count]) |x, y, *z| {
+                            z.* = x -% y;
+                        },
+                        .mul => for (a[0..count], b[0..count], out[0..count]) |x, y, *z| {
+                            z.* = x *% y;
+                        },
+                        // Proven divisors for valid lanes; NULL lanes may hold 0 or -1.
+                        .div => for (a[0..count], b[0..count], out[0..count]) |x, y, *z| {
+                            z.* = if (y == 0) 0 else if (y == -1) 0 -% x else @divTrunc(x, y);
+                        },
+                        .mod => for (a[0..count], b[0..count], out[0..count]) |x, y, *z| {
+                            z.* = if (y == 0 or y == -1) 0 else @rem(x, y);
+                        },
+                        else => unreachable,
+                    }
+                }
+                r.nulls[op.dst] = nulls;
+                return;
+            }
+            // `out` may alias `a`: the first raising lane keeps its operands
+            // for the scalar replay.
+            var first_lane: usize = block_rows;
+            var first_x: i64 = 0;
+            var first_y: i64 = 0;
+            const bound = kind_ranges[@intFromEnum(op.kind)];
+            for (0..count) |i| {
+                const x = a[i];
+                const y = if (immediate) op.value else r.values[op.b][i];
+                var ok = true;
+                const z: i64 = switch (op.op) {
+                    .add => blk: {
+                        const s = @addWithOverflow(x, y);
+                        ok = s[1] == 0;
+                        break :blk s[0];
+                    },
+                    .sub => blk: {
+                        const s = @subWithOverflow(x, y);
+                        ok = s[1] == 0;
+                        break :blk s[0];
+                    },
+                    .mul => blk: {
+                        const s = @mulWithOverflow(x, y);
+                        ok = s[1] == 0;
+                        break :blk s[0];
+                    },
+                    .div => blk: {
+                        if (y == 0) {
+                            ok = false;
+                            break :blk 0;
+                        }
+                        if (y == -1) {
+                            if (x == std.math.minInt(i64)) {
+                                ok = false;
+                                break :blk 0;
+                            }
+                            break :blk -x;
+                        }
+                        break :blk @divTrunc(x, y);
+                    },
+                    .mod => blk: {
+                        if (y == 0) {
+                            ok = false;
+                            break :blk 0;
+                        }
+                        if (y == -1) break :blk 0;
+                        break :blk @rem(x, y);
+                    },
+                    else => unreachable,
+                };
+                if (ok and (z < bound.lo or z > bound.hi)) ok = false;
+                if (!ok and first_lane == block_rows and laneBit(act, i) and !laneBit(nulls, i)) {
+                    first_lane = i;
+                    first_x = x;
+                    first_y = y;
+                }
+                out[i] = z;
+            }
+            if (first_lane < block_rows) fail(failure, first_lane, scalarArithmetic, .{ op.op, op.kind, first_x, first_y });
+            r.nulls[op.dst] = nulls;
+        }
+
+        fn accumulate(program: *const Program, op: Op, r: *const Registers, count: usize, act: Mask, results: []AggResult) void {
+            const index: usize = @intCast(op.value);
+            const spec = program.aggs[index];
+            const out = &results[index];
+            if (op.a == no_reg) {
+                out.count += @intCast(popcount(act));
+                return;
+            }
+            var present: Mask = undefined;
+            for (0..words) |w| present[w] = act[w] & ~r.nulls[op.a][w];
+            const n = popcount(present);
+            if (n == 0) return;
+            out.count += @intCast(n);
+            const a = &r.values[op.a];
+            switch (spec.kind) {
+                .count => {},
+                .sum, .avg => {
+                    const all = n == count;
+                    var total: i128 = 0;
+                    if (spec.block_i64) {
+                        var partial: i64 = 0;
+                        if (all) {
+                            for (a[0..count]) |x| partial +%= x;
+                        } else {
+                            for (0..words) |w| {
+                                var bits = present[w];
+                                while (bits != 0) {
+                                    partial +%= a[w * 64 + @ctz(bits)];
+                                    bits &= bits - 1;
+                                }
+                            }
+                        }
+                        total = partial;
+                    } else if (all) {
+                        for (a[0..count]) |x| total += x;
+                    } else {
+                        for (0..words) |w| {
+                            var bits = present[w];
+                            while (bits != 0) {
+                                total += a[w * 64 + @ctz(bits)];
+                                bits &= bits - 1;
+                            }
+                        }
+                    }
+                    if (spec.int8_result) out.integer += @intCast(total) else out.wide += total;
+                },
+                .min, .max => {
+                    var best: i64 = if (out.has_value) out.value else (if (spec.kind == .min) std.math.maxInt(i64) else std.math.minInt(i64));
+                    if (n == count) {
+                        if (spec.kind == .min) {
+                            for (a[0..count]) |x| best = @min(best, x);
+                        } else {
+                            for (a[0..count]) |x| best = @max(best, x);
+                        }
+                    } else {
+                        for (0..words) |w| {
+                            var bits = present[w];
+                            while (bits != 0) {
+                                const x = a[w * 64 + @ctz(bits)];
+                                best = if (spec.kind == .min) @min(best, x) else @max(best, x);
+                                bits &= bits - 1;
+                            }
+                        }
+                    }
+                    out.value = best;
+                    out.has_value = true;
+                },
+                else => unreachable,
+            }
+        }
+
+        fn blendLanes(out: *[block_rows]i64, source: *const [block_rows]i64, mask: Mask, count: usize) void {
+            var i: usize = 0;
+            while (i < count) : (i += 64) {
+                const bits = mask[i / 64];
+                if (bits == 0) continue;
+                if (comptime builtin.zig_backend == .stage2_llvm) if (i + 64 <= count) {
+                    const pick: @Vector(64, bool) = @bitCast(if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(bits) else bits);
+                    const from: @Vector(64, i64) = source[i..][0..64].*;
+                    const into: @Vector(64, i64) = out[i..][0..64].*;
+                    out[i..][0..64].* = @select(i64, pick, from, into);
+                    continue;
+                };
+                var rest = bits;
+                while (rest != 0) {
+                    const j = i + @ctz(rest);
+                    out[j] = source[j];
+                    rest &= rest - 1;
+                }
+            }
+        }
+
+        fn blendImmediate(out: *[block_rows]i64, k: i64, mask: Mask, count: usize) void {
+            var i: usize = 0;
+            while (i < count) : (i += 64) {
+                const bits = mask[i / 64];
+                if (bits == 0) continue;
+                if (comptime builtin.zig_backend == .stage2_llvm) if (i + 64 <= count) {
+                    const pick: @Vector(64, bool) = @bitCast(if (comptime builtin.cpu.arch.endian() == .big) @bitReverse(bits) else bits);
+                    const from: @Vector(64, i64) = @splat(k);
+                    const into: @Vector(64, i64) = out[i..][0..64].*;
+                    out[i..][0..64].* = @select(i64, pick, from, into);
+                    continue;
+                };
+                var rest = bits;
+                while (rest != 0) {
+                    out[i + @ctz(rest)] = k;
+                    rest &= rest - 1;
+                }
+            }
+        }
+
+        fn compareLanes(op: ast.Op, a: *const [block_rows]i64, b: *const [block_rows]i64, count: usize, out: *Mask) void {
+            var i: usize = 0;
+            while (i < count) : (i += 64) {
+                const n: usize = @min(@as(usize, 64), count - i);
+                var bits: u64 = 0;
+                if (comptime builtin.zig_backend == .stage2_llvm) {
+                    if (n == 64) {
+                        const x: @Vector(64, i64) = a[i..][0..64].*;
+                        const y: @Vector(64, i64) = b[i..][0..64].*;
+                        const hit: @Vector(64, bool) = switch (op) {
+                            .eq => x == y, .ne => x != y, .lt => x < y, .le => x <= y, .gt => x > y, .ge => x >= y,
+                            else => unreachable,
+                        };
+                        bits = @bitCast(hit);
+                        if (comptime builtin.cpu.arch.endian() == .big) bits = @bitReverse(bits);
+                        out[i / 64] = bits;
+                        continue;
+                    }
+                }
+                for (0..n) |j| {
+                    const x = a[i + j];
+                    const y = b[i + j];
+                    const hit = switch (op) {
+                        .eq => x == y, .ne => x != y, .lt => x < y, .le => x <= y, .gt => x > y, .ge => x >= y,
+                        else => unreachable,
+                    };
+                    bits |= @as(u64, @intFromBool(hit)) << @intCast(j);
+                }
+                out[i / 64] = bits;
+            }
+        }
+
+        fn compareImmediate(op: ast.Op, a: *const [block_rows]i64, k: i64, count: usize, out: *Mask) void {
+            var i: usize = 0;
+            while (i < count) : (i += 64) {
+                const n: usize = @min(@as(usize, 64), count - i);
+                var bits: u64 = 0;
+                if (comptime builtin.zig_backend == .stage2_llvm) {
+                    if (n == 64) {
+                        const x: @Vector(64, i64) = a[i..][0..64].*;
+                        const y: @Vector(64, i64) = @splat(k);
+                        const hit: @Vector(64, bool) = switch (op) {
+                            .eq => x == y, .ne => x != y, .lt => x < y, .le => x <= y, .gt => x > y, .ge => x >= y,
+                            else => unreachable,
+                        };
+                        bits = @bitCast(hit);
+                        if (comptime builtin.cpu.arch.endian() == .big) bits = @bitReverse(bits);
+                        out[i / 64] = bits;
+                        continue;
+                    }
+                }
+                for (0..n) |j| {
+                    const x = a[i + j];
+                    const hit = switch (op) {
+                        .eq => x == k, .ne => x != k, .lt => x < k, .le => x <= k, .gt => x > k, .ge => x >= k,
+                        else => unreachable,
+                    };
+                    bits |= @as(u64, @intFromBool(hit)) << @intCast(j);
+                }
+                out[i / 64] = bits;
+            }
+        }
+    };
+}

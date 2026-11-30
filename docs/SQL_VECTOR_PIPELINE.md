@@ -1,7 +1,14 @@
 # Vector pipeline for single-table reads (design)
 
-Status: stage 0 (design). Stage 1 implements sections 1-9 for one table with
-integer and DATE columns; stage 2 (section 11) is a proposal.
+Status: stage 1 in progress on ZPM `perf/vector` (based on `bench/integration`).
+
+| milestone | state | what runs vectorized |
+|---|---|---|
+| 1 | in progress | WHERE and ungrouped aggregates |
+| 2 | next | GROUP BY |
+| 3 | after | projection and top-K |
+
+Stage 2 (section 11) is a proposal.
 
 The typed kernels run at 0.1-1.5 ns per fact row, and the row-at-a-time path
 at 43-210 ns. Which one a statement gets depends on its syntax:
@@ -19,15 +26,24 @@ existing path, unchanged.
 - **Plans.** `streamGroup` (aggregates and GROUP BY over one table) and
   `selectMode` (filter, projection, ORDER BY ... LIMIT over one table). The
   existing kernels keep their place in front of it (section 10). New code lives
-  in new files: `src/core/sql/vector.sig` (batches, operations, interpreter),
-  `vector_compile.sig` (expression tree to program) and `vector_group.sig`
-  (group ids, aggregate states). `exec.sig` gains one call per hook.
+  in a new file, `src/core/sql/vector.sig` (compiler, batches, operations,
+  interpreter; group ids and aggregate states join it in milestone 2).
+  `exec.sig` gains one call per hook.
 - **Snapshot guard.** The same guard as the kernels: committed-only read, current
   summary (`summary.csn <= snap.csn`), `scan_high == row_high` and no own
   writes. A live slot is then exactly a visible row. Otherwise the statement is
   not admitted.
 - **Columns.** Level-0 columns of the scanned table whose projection is stored
-  narrow: int2, int4, int8, oid and DATE (and dictionary codes in stage 2).
+  narrow: int2, int4, int8 and DATE.
+  - BOOLEAN, TIMESTAMP and TIMESTAMPTZ have no narrow projection today:
+    `scanPublish` stores them as NULL, and kernels such as the projected
+    dimension map would read a projected boolean as an integer cell. They stay
+    on the row path until stage 2 projects them and teaches `slotCell` their
+    tags.
+  - oid stays on the row path (its int4 cast wraps).
+- **Small tables.** A table under 64 slots is not admitted. That keeps the
+  10-row case's statement exactly as before (measured: 5.0 us with and without
+  the pipeline).
 - **Admission rule.** The compiler returns null on the first node it does not
   support, and the statement continues on the existing path with nothing
   executed. There is no partial vectorization of one expression. The answer,
@@ -37,26 +53,54 @@ existing path, unchanged.
 ## 2. Batch
 
 - **Block.** 256 rows (four 64-bit mask words), aligned to the 64-slot blocks
-  the projection, the live map and the presence filters already use.
+  the projection, the live map and the presence filters already use. The block
+  size is a single constant, measured at 128 and 256 on Intel and on AMD Zen 3
+  (section 9). On the i9-14900HX, 256 is up to 32% faster than 128 (median of
+  three alternating runs); only `AVG(val % 7)` is equal.
 - **Registers.** A value register is 256 i64 lanes plus a NULL mask. A boolean
-  register is a TRUE mask plus a NULL mask (FALSE = neither). Registers are
-  fixed-size and per lane (16 value and 16 boolean registers, about 34 KB), taken
-  from the statement workspace and reused across blocks.
+  register is a TRUE mask plus a NULL mask (FALSE = neither).
+  - The compiler allocates registers by liveness: an operand's register is freed
+    when its consumer is emitted, and decoded columns stay pinned for the whole
+    program.
+  - The working set is therefore the live registers (2 KB each), not the
+    16-register file. The benchmark shapes use 2-4 value registers and 2-3
+    boolean ones.
+  - Registers come from the statement workspace and are reused across blocks.
+- **Virtual values.** A column, constant or bound parameter is not
+  materialized until an operation needs its lanes.
+  - **Simple leaves stay narrow.** A plain column compared with a constant or
+    parameter, or tested with IN / NOT IN, becomes a `narrow` operation (an
+    offset-space compare at the stored width, with the presence filter), at any
+    depth (inside OR, NOT, CASE and FILTER), not only as a top-level conjunct.
+  - **Immediates.** Constants are immediate operands of arithmetic, comparison
+    and blend operations.
+  - **Algebraic identities.** `x + 0`, `x - 0`, `x * 1` and `x / 1` fold away,
+    so `val + 0 > c` is a narrow leaf. Integer casts the column hull already
+    fits are free.
 - **Loading a column.** The stored offsets (u8/u16/u32/raw i64) are widened to
   i64 with the column base added, which is one loop per width. The NULL mask
-  comes from `scan_nonnull`. A column is loaded once per block, and only for
-  lanes still selected when the column is read late (filter columns before
-  projection columns).
+  comes from `scan_nonnull`. A column is decoded at most once per block (pinned
+  register).
 - **Selection.** Each block starts from the live mask (`scan_live`; all ones
   for dense tables). WHERE narrows it; aggregates and projections read only
   selected lanes. A block whose selection becomes empty stops at once.
-- **Presence filters.** A top-level conjunct `column = k` or `column IN (..)`
-  consults the block presence filter before the block is decoded, as the
-  kernels do, with the same 1-in-8 adaptivity.
+- **Conjunct order.** Top-level conjuncts that are simple leaves run first, as
+  offset-space masks (`leafMask`, presence filter included), when no other
+  conjunct can raise. A block they empty is skipped before anything is decoded.
+  - "Can raise" comes from interval analysis over the column hulls: an
+    arithmetic, cast or negation whose result interval leaves its type, or a
+    division whose divisor interval contains 0 (or -1 with the minimum).
+  - When some conjunct can raise, every conjunct keeps its place and runs on its
+    NOT FALSE prefix, which is exactly the rows the row path evaluates it for.
+- **Gathered batches.** After the leaves, a block with at most 1/8 of its rows
+  selected adds their slots to a batch. A full batch (256 selected rows) runs
+  the program densely, its loads gathering by slot. Slot order is kept, and
+  pending slots are flushed before a dense block, so first-error order holds.
+  Selective filters then cost per selected row, not per scanned row.
 
 ## 3. Operations (interpreted per block, not specialized per query)
 
-A program is a flat list of at most 64 operations over register numbers. The
+A program is a flat list of at most 96 operations over register numbers. The
 interpreter switches once per operation per block, and each operation runs one
 tight loop over 256 lanes. Operations are implemented once over i64 lanes, with
 no comptime products of widths, operators and types. Width and type variety are
@@ -145,9 +189,17 @@ program order is that row's evaluation order.
   merged after the scan.
 - **When the table does not fit.** The scan runs in P passes, each owning the
   groups whose hash mod P equals the pass. P is the smallest that fits, at most
-  16. If 16 passes would not fit, the statement is not admitted and takes the
-  existing path, which reports capacity as it does today. There is never a silent
-  quadratic fallback.
+  16. If 16 passes would not fit, the statement is not admitted (decided before
+  any pass runs) and takes the existing path. There is never a silent quadratic
+  fallback. What that existing path does today, per shape:
+  - GROUP BY over one table (`streamGroup`): hash groups in the workspace.
+    `WorkspaceCapacity` retries once with sorted runs when the statement is
+    repeatable (`coreBlock`), else it reports 54000.
+  - `COUNT(DISTINCT)` and `SELECT DISTINCT`: bitmaps or the sorted
+    grouping-set path, else 54000.
+  - Joins and nested loops over budget: the planner lane is replacing those
+    with multi-pass hashing on its side (PR #394). The pipeline does not
+    duplicate it, and a join shape reaches the pipeline only in stage 2.
 - **Output order.** Groups are emitted key-sorted with `GroupSorter`, the order
   the row path produces.
 
@@ -158,13 +210,51 @@ group over `x`'s interval when groups x span fits the workspace (the compact
 DISTINCT fold's layout), else a bounded hash set per group with the same pass
 rule as section 5.
 
+## 6a. Fixed cost and plan reuse
+
+- Compiling walks each bound node once into at most 96 operations, with no
+  allocation, no hashing and no catalog access, and reserves the registers with
+  one workspace bump (nothing is cleared).
+- Measured on the i9-14900HX, statement end to end including parse and bind,
+  best of three batches of 2,000. Each path's intercept at 0 rows comes from
+  its 64-row and 448-row timings:
+
+| statement | rows | pipeline | row path |
+|---|---:|---:|---:|
+| `SUM(val * 2 + grp)` | 448 | 4.8-5.3 us | 26.6-27.3 us |
+| | 64 | 4.7 us | 7.9-8.1 us |
+| | intercept | 4.6-4.7 us | 4.7-5.0 us |
+| `COUNT(*) .. WHERE grp = 3 OR val > c` | 448 | 5.0-5.2 us | 26.5-27.1 us |
+| | 64 | 4.7-5.0 us | 7.8-8.2 us |
+| | intercept | 4.6-5.0 us | 4.7-5.1 us |
+| `SUM(val * 2 + grp)`, not admitted | 10 | 5.1-5.2 us | 5.1-5.3 us |
+
+  - The pipeline's fixed cost (compile plus register reservation) is within
+    +-0.5 us of the row path's own setup, which is below the run-to-run noise.
+  - The smallest admitted table (64 rows) is 1.7x faster than the row path.
+  - The 10-row table is unchanged (section 1).
+- The program depends on the bound tree, the session's parameter values (as
+  immediates) and the column hulls (for which checks it skips). It is therefore
+  rebuilt per execution today.
+- If a retained plan is to carry it, the plan stores the program with the hull
+  versions it assumed and recompiles when a hull or a parameter changes. That is
+  cheap, but not needed at the measured cost.
+
 ## 7. Lanes, work and cancellation
 
 - **Lanes.** The program is read-only and shared. Each lane owns its registers,
   error record and group state. Chunks are 16K slots, as the existing lanes use.
-- **Work.** Lane 0 charges `checkpoints(rows)` per block as the kernels do, plus
-  one checkpoint per group at finalization. Cancellation and work limits stop
-  lane 0 at the next block and helpers at their next chunk.
+- **Work.** Lane 0 charges `checkpoints(rows)` per block, as the kernels do (one
+  unit per scanned slot), plus one checkpoint per group at finalization.
+  - The row path charges per evaluated node, so a vectorized statement charges
+    less work than the same statement on the row path. Equivalent forms that
+    both vectorize charge equal work.
+  - The planner lane's `contract-sql-decorrelate` and
+    `contract-sql-equivalent-forms` assert work within factors. They are run on
+    each milestone, and any assertion that needs widening is reported with its
+    reason.
+- **Cancellation and work limits** stop lane 0 at the next block and helpers at
+  their next chunk.
 - **Memory.** Everything comes from the statement workspace and is
   fixed-capacity: program, registers, group tables, DISTINCT state and top-K
   heap. Admission checks the sizes before anything runs.
@@ -189,9 +279,26 @@ rule as section 5.
   - Shapes: WHERE, select lists, aggregates, FILTER, GROUP BY keys, HAVING,
     ORDER BY ... LIMIT.
   - Each statement runs once on the vector path and once with the pipeline
-    disabled. Both must give the same rows (same order, where the statement or
-    the row path's group order defines it), or the same error with the same
-    SQLSTATE.
+    disabled (`vector.enabled = false`). Both must give the same rows (same
+    order, where the statement or the row path's group order defines it), or
+    the same error.
+  - Errors are replayed through the row path's own scalar function
+    (`expr.arithmetic`, `Io.negate`, `Eval.cast`) for the first raising lane,
+    so the error and any session report text are the row path's.
+  - CI runs 3,000 random statements plus 1/4 more after deletes; local runs use
+    24,000. Any failure prints the seed and statement index.
+  - Hand-written cases cover, explicitly:
+    - integer division and modulo signs;
+    - the minimum divided by -1, and modulo -1;
+    - int2/int4 results that overflow their type while fitting i64;
+    - errors in CASE arms and AND/OR operands that are never reached, and the
+      same errors when they are;
+    - NULL in every operand position of AND/OR/NOT/IN/CASE/COALESCE/NULLIF;
+    - FILTER with NULL;
+    - aggregates over no rows;
+    - a statement under a parameter (including 0 and NULL) and under a literal;
+    - sparse selections (gathered batches) with an error.
+  - A mutation of OR's NULL handling is caught by the explicit cases.
 - **Equivalent forms** (planner style): `IN` and `OR` of equalities,
   `BETWEEN` and `>= AND <=`, and `NOT (a op b)` and the negated op must give
   equal rows, equal work and equal operation counts.

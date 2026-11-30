@@ -24,6 +24,7 @@ const regex_eval = @import("regex_eval.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
+const vector_module = @import("vector.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -206,6 +207,15 @@ pub fn Exec(comptime config: types.Config) type {
             scan_bytes: usize = 0,
             /// ORDER BY ... LIMIT k finished through a k-row heap.
             top_rows: usize = 0,
+            /// Vector pipeline (vector.sig): statements, blocks run, blocks
+            /// skipped by narrow leaves, operations executed and column bytes read.
+            vector_plans: usize = 0,
+            vector_blocks: usize = 0,
+            vector_skipped_blocks: usize = 0,
+            vector_ops: usize = 0,
+            vector_column_bytes: usize = 0,
+            /// Batches of gathered (sparsely selected) slots.
+            vector_gathered: usize = 0,
             /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
             compact_folds: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
@@ -4553,6 +4563,53 @@ pub fn Exec(comptime config: types.Config) type {
             /// op .eq, `column NOT IN (items)` with op .ne; the items are int
             /// literals linked by `next` from `list_head` in `pool`, and a NULL
             /// column value keeps no row either way. `value` is the first item.
+            /// The vector pipeline over this executor's narrow leaves.
+            const VX = vector_module.Vector(config, CompactPredicate, compactPredicates, predicateMask);
+            /// Smallest table the pipeline takes: below it the fixed cost of a
+            /// program and its registers is not worth a block.
+            const vector_min_rows: usize = 64;
+
+            /// Ungrouped aggregates over one table through the vector pipeline.
+            /// Null when the statement does not compile: nothing ran.
+            noinline fn vectorAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                if (comptime !S.compact_enabled) return null;
+                if (!vector_module.enabled) return null;
+                if (outer != null or p.correlated or p.key_count != 0 or p.source_count != 1 or p.agg_count == 0) return null;
+                if (!self.currentProjection(table) or table.scan_high < vector_min_rows) return null;
+                var program: VX.Program = .{};
+                VX.compileAggregates(&program, self.pool, p, table, self.session) orelse return null;
+                const register_cells = (@sizeOf(VX.Registers) + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+                if (self.work.cell_high - self.work.cell_low < register_cells + p.agg_count + 1) return null;
+                const saved = self.mark();
+                const registers: *VX.Registers = @ptrCast(@alignCast(&self.work.cells[try self.cells(register_cells)]));
+                var results: [config.columns]VX.AggResult = @splat(.{});
+                var stats: VX.Stats = .{};
+                // Counted before the scan: a statement that raises ran here too.
+                self.work.stream_stats.vector_plans += 1;
+                try VX.runAggregates(&program, self.pool, table, self.session, registers, results[0..program.agg_count], &stats);
+                self.release(saved);
+                self.work.stream_stats.vector_blocks += stats.blocks;
+                self.work.stream_stats.vector_skipped_blocks += stats.skipped_blocks;
+                self.work.stream_stats.vector_ops += stats.ops;
+                self.work.stream_stats.vector_column_bytes += stats.column_bytes;
+                self.work.stream_stats.vector_gathered += stats.gathered_batches;
+                self.work.stream_stats.rows += table.scan_high;
+                var states: [config.columns]Accumulator = undefined;
+                for (states[0..p.agg_count]) |*state| state.* = .{};
+                for (program.agg_index[0..program.agg_count], results[0..program.agg_count], program.aggs[0..program.agg_count]) |index, result, spec| {
+                    const state = &states[index];
+                    state.count = result.count;
+                    state.integer = result.integer;
+                    state.wide = result.wide;
+                    if (result.has_value) state.value = if (spec.date) .{ .date = @intCast(result.value) } else .{ .integer = result.value };
+                }
+                var out: List = .{};
+                const at = try self.cells(p.agg_count);
+                try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
+                self.work.stream_stats.groups += 1;
+                return try self.finish(p, out);
+            }
+
             const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true,
                 list_head: u16 = 0, list_count: u8 = 0, pool: ?*const Ast.Pool = null };
             /// Longer IN lists keep expression evaluation (the binder's index list capacity).
@@ -8565,6 +8622,9 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.compactGroup(p, outer, table)) |rows| return rows;
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
+                }
+                if (compact_scan and p.key_count == 0 and p.source_count == 1 and !distinct.active and !self.summaryEligible(p, table)) {
+                    if (try self.vectorAggregates(p, outer, table)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
