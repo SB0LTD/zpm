@@ -2252,6 +2252,26 @@ pub fn Vector(comptime config: types.Config, comptime Leaf: type, comptime leafC
                 }
                 return;
             }
+            if (op.check and spec.kind != .count and op.b == no_reg and empty(nulls)) {
+                // A selection without NULL inputs: rows and the value in one
+                // pass over the selected lanes.
+                const rows = groups.rows;
+                for (0..words) |w| {
+                    var bits = present[w];
+                    while (bits != 0) {
+                        const i = w * 64 + @ctz(bits);
+                        bits &= bits - 1;
+                        const id = ids[i];
+                        rows[id] += 1;
+                        totals[id] = switch (spec.kind) {
+                            .sum, .avg => totals[id] +% a[i],
+                            .min => @min(totals[id], a[i]),
+                            else => @max(totals[id], a[i]),
+                        };
+                    }
+                }
+                return;
+            }
             if (op.check) countLanes(groups.rows, ids, act, count);
             if (spec.full) {
                 countMasked(counts, ids, nulls);
