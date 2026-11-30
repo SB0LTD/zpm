@@ -2,7 +2,7 @@ name: Database platforms
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'bench/integration-ci']
   pull_request:
     branches: [main, master]
   workflow_dispatch:
