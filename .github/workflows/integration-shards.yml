@@ -159,7 +159,8 @@ jobs:
       - name: The shard's steps
         if: matrix.shard != 'gates'
         run: |
-          python3 .github/shards/plan.py build.sig .github/shards/times.tsv ${{ matrix.shard }} > "$RUNNER_TEMP/steps.txt"
+          shard='${{ matrix.shard }}'
+          python3 .github/shards/plan.py build.sig .github/shards/times.tsv "${shard%@*}" > "$RUNNER_TEMP/steps.txt"
           wc -w < "$RUNNER_TEMP/steps.txt"
           python3 .github/shards/plan.py build.sig .github/shards/times.tsv all | wc -w
 
@@ -167,14 +168,26 @@ jobs:
         if: matrix.shard != 'gates'
         run: |
           # One invocation per line of the plan (at most 32 step names each).
+          # A shard named NAME@N builds with -jN (default 3): three ReleaseSafe
+          # compiles at once can starve a 16 GB runner (run 46387857196 lost
+          # the runner of sql-1 after 64 minutes).
+          shard='${{ matrix.shard }}'
+          jobs=3
+          case "$shard" in *@*) jobs="${shard#*@}" ;; esac
+          lscpu | grep -E 'Model name|^CPU\(s\)'; free -m | sed -n 2p
+          ( while sleep 20; do free -m | awk '/Mem:/ {print $3, $7}'; done ) > "$RUNNER_TEMP/memory.txt" &
+          sampler=$!
           failed=0
           while read -r names; do
-            "$SIG" build $names -Doptimize=ReleaseSafe -j3 \
+            "$SIG" build $names -Doptimize=ReleaseSafe -j$jobs \
               --Sig-lib-dir "$SIG_LIB_DIR" \
               --cache-dir /tmp/zpm-root-cache \
               --global-cache-dir /tmp/zpm-global-cache \
               --keep-going || failed=1
           done < "$RUNNER_TEMP/steps.txt"
+          kill $sampler
+          sort -n "$RUNNER_TEMP/memory.txt" | tail -1 | awk '{print "most memory used: " $1 " MiB"}'
+          sort -k2 -n "$RUNNER_TEMP/memory.txt" | head -1 | awk '{print "least memory available: " $2 " MiB"}'
           exit $failed
 
       - name: Integration and server graphs in ReleaseSafe
