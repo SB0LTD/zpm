@@ -23,6 +23,13 @@ const linger_spins: usize = 2000;
 /// Lane requests refused after one saw concurrent statements.
 pub const contention_window: u32 = 32;
 
+/// Cold-path observation of executing statements. It need not be a
+/// linearizable snapshot: arrivals after sampling are always possible.
+pub const ActivitySource = struct {
+    ptr: *const anyopaque,
+    count: *const fn (*const anyopaque) u32,
+};
+
 pub fn LanePool(comptime capacity: usize) type {
     if (capacity > 64) @compileError("lane pools track idle helpers in one 64-bit word");
     return struct {
@@ -49,6 +56,7 @@ pub fn LanePool(comptime capacity: usize) type {
         count: usize = 0,
         cpu_budget: usize = 1,
         running: ?*const std.atomic.Value(u32) = null,
+        activity: ?ActivitySource = null,
         idle: std.atomic.Value(u64) = .init(0),
         busy: std.atomic.Value(u32) = .init(0),
         /// Requests still refused since the last one that saw concurrency.
@@ -62,8 +70,21 @@ pub fn LanePool(comptime capacity: usize) type {
         /// at this address until `stop` returns. On a platform without native
         /// workers nothing starts and every run stays on the caller's thread.
         pub fn start(self: *Pool, helpers: usize, cpu_budget: usize, running: ?*const std.atomic.Value(u32)) threads.Error!void {
-            self.cpu_budget = @max(cpu_budget, 1);
             self.running = running;
+            self.activity = null;
+            try self.startWorkers(helpers, cpu_budget);
+        }
+
+        /// Use caller-owned per-worker activity slots without changing a
+        /// global counter on every request. Source must outlive stop().
+        pub fn startObserved(self: *Pool, helpers: usize, cpu_budget: usize, activity: ActivitySource) threads.Error!void {
+            self.running = null;
+            self.activity = activity;
+            try self.startWorkers(helpers, cpu_budget);
+        }
+
+        fn startWorkers(self: *Pool, helpers: usize, cpu_budget: usize) threads.Error!void {
+            self.cpu_budget = @max(cpu_budget, 1);
             self.stopping.store(0, .release);
             if (!threads.available) return;
             const wanted = @min(helpers, capacity);
@@ -121,7 +142,8 @@ pub fn LanePool(comptime capacity: usize) type {
 
         fn claim(self: *Pool, wanted: usize) u64 {
             if (wanted == 0 or self.count == 0) return 0;
-            const running: u32 = if (self.running) |counter| @max(counter.load(.monotonic), 1) else 1;
+            const running: u32 = @max(if (self.activity) |source| source.count(source.ptr) else
+                if (self.running) |counter| counter.load(.monotonic) else 1, 1);
             if (running > 1) {
                 self.contention.store(contention_window, .monotonic);
                 return 0;

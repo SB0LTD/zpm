@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SIG_RELEASE_TAG: sig-0.6.5-zig0.17.0.3c72687
+  SIG_RELEASE_TAG: sig-0.6.7-zig0.17.0.659265f
 
 jobs:
   parameter-oracle:
@@ -120,16 +120,16 @@ jobs:
         include:
           - os: ubuntu-latest
             timeout_minutes: 120
-            asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-linux.tar.xz
-            sha256: 179094228e2e6b0db3a5a1e01a8a57e8e91db6aa3b5ca80094ca22d870cc373a
+            asset: sig-0.6.7-zig0.17.0.659265f-x86_64-linux.tar.xz
+            sha256: c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214
           - os: macos-latest
             timeout_minutes: 120
-            asset: sig-0.6.5-zig0.17.0.3c72687-aarch64-macos.tar.xz
-            sha256: a936b163c87b471b603caa78aa84d4542c28b9ce3885f502d6901d68a3d716ae
+            asset: sig-0.6.7-zig0.17.0.659265f-aarch64-macos.tar.xz
+            sha256: 71697c64d80b141cb612adea41b5bfa5a95aed0372b29f89c37e436ec6ab0d84
           - os: windows-latest
             timeout_minutes: 120
-            asset: sig-0.6.5-zig0.17.0.3c72687-x86_64-windows.zip
-            sha256: 291a3225ff33c32e8c479471c44be6db0d811d6023d759c64e0a7d5bf810576c
+            asset: sig-0.6.7-zig0.17.0.659265f-x86_64-windows.zip
+            sha256: 83c73c62defcc71724e1987f5aeb119a5c6905e5e55f497238b3afe7d059b079
     defaults:
       run:
         shell: pwsh
@@ -280,11 +280,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Install checksum-verified Sig 0.6.6 with its matched library
+      - name: Install checksum-verified Sig 0.6.7 with its matched library
         env:
-          TAG: sig-0.6.6-zig0.17.0.a31d24c
-          ASSET: sig-0.6.6-zig0.17.0.a31d24c-aarch64-macos.tar.xz
-          SHA256: 7a170b4d6823ba9560a2438f5da6b51a751ede228f1bab1478d8db374f626b66
+          TAG: sig-0.6.7-zig0.17.0.659265f
+          ASSET: sig-0.6.7-zig0.17.0.659265f-aarch64-macos.tar.xz
+          SHA256: 71697c64d80b141cb612adea41b5bfa5a95aed0372b29f89c37e436ec6ab0d84
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/$ASSET"
@@ -307,6 +307,8 @@ jobs:
             prefix="$RUNNER_TEMP/stack-safety-$mode"
             "$SIG" build contract-sql-safety contract-sql-json-canonical -Doptimize="$mode" -Dstrip=true -Dlink-libc=true -j2 \
               --Sig-lib-dir "$SIG_LIB_DIR" --prefix "$prefix" 2>&1 | tee "stack-build-$mode.log"
+            "$SIG" build test-workers -Doptimize="$mode" -Dstrip=true -Dlink-libc=true -j2 \
+              --Sig-lib-dir "$SIG_LIB_DIR" --prefix "$prefix" 2>&1 | tee "stack-workers-$mode.log"
             # Darwin honors the executable's main-stack reservation (16 MiB)
             # over this shell limit. ReleaseSafe workers map actual 4 MiB
             # stacks; Debug workers map 16 MiB, matching product defaults.

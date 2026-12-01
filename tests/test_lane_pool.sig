@@ -102,5 +102,31 @@ pub fn main(init: std.process.Init) !void {
     try check(pool.count == 0);
     var after: Sum = .{};
     try check(pool.run(4, &Sum.task, &after) == 1 and after.total.load(.acquire) == after.expected());
+    // Distributed activity uses the same admission/contention policy. Deliberately
+    // leave the legacy counter at 8: observed mode must use only its own source.
+    running.store(8, .release);
+    var activity: workers.WorkerActivity(8) = .init(8);
+    activity.enter(0);
+    pool = .{};
+    try pool.startObserved(7, 8, .{ .ptr = &activity, .count = &@TypeOf(activity).countOpaque });
+    defer pool.stop();
+    var observed_lone: Sum = .{};
+    try check(pool.run(7, &Sum.task, &observed_lone) == (if (workers.available) @as(usize, 8) else 1));
+    try check(observed_lone.total.load(.acquire) == observed_lone.expected());
+    activity.enter(7);
+    var observed_pair: Sum = .{};
+    try check(pool.run(7, &Sum.task, &observed_pair) == 1);
+    try check(observed_pair.total.load(.acquire) == observed_pair.expected());
+    activity.leave(7);
+    for (0..lanes_module.contention_window) |_| {
+        var waiting: Sum = .{};
+        try check(pool.run(7, &Sum.task, &waiting) == 1);
+        try check(waiting.total.load(.acquire) == waiting.expected());
+    }
+    var observed_recovered: Sum = .{};
+    try check(pool.run(7, &Sum.task, &observed_recovered) == (if (workers.available) @as(usize, 8) else 1));
+    try check(observed_recovered.total.load(.acquire) == observed_recovered.expected());
+    activity.leave(0);
+    try check(activity.count() == 0);
     std.debug.print("lane pool contract: {d} assertions\n", .{assertions});
 }
