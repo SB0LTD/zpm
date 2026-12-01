@@ -15,7 +15,8 @@
 //!   AT_EXECFN string the kernel copies there, read from libc's getauxval
 //!   when libc is linked) minus RLIMIT_STACK.
 //! - Linux, other threads: the /proc/self/maps mapping that holds the stack
-//!   pointer (it starts above the thread's guard page).
+//!   pointer (it starts above the thread's guard page). Its upper end may
+//!   include adjacent mappings, so report only depth below the initial frame.
 //! - macOS with libc: pthread_get_stackaddr_np/pthread_get_stacksize_np on
 //!   the calling pthread, including the main thread and caller-mapped stacks.
 //! - Elsewhere, or when the bounds cannot be read: no floor (the Config
@@ -95,7 +96,7 @@ pub fn setThreadStack(low: usize, high: usize) void {
 fn discover(frame: usize) void {
     const bounds = threadStack(frame) orelse return setThreadStack(0, 0);
     // The frame must lie inside the bounds read; otherwise they are wrong.
-    if (frame < bounds[0] or frame > bounds[1]) return setThreadStack(0, 0);
+    if (frame < bounds[0] or frame >= bounds[1]) return setThreadStack(0, 0);
     setThreadStack(bounds[0], bounds[1]);
 }
 
@@ -120,7 +121,14 @@ fn threadStack(frame: usize) ?[2]usize {
         .linux => {
             const linux = std.os.linux;
             if (linux.gettid() == linux.getpid()) return mainStack(frame);
-            return mappingAt(frame);
+            const bounds = mappingAt(frame) orelse return null;
+            // Linux can merge the readable stack with adjacent mappings.
+            // The guard page fixes its low end, but the mapping's high end
+            // need not be the thread's stack top. Only the initial frame and
+            // the pages below it are known usable stack. This keeps the same
+            // safety floor without overstating max_stack_depth in the HINT.
+            // high is exclusive; keep the discovery frame inside the bounds.
+            return .{ bounds[0], frame +| 1 };
         },
         .macos => {
             if (!builtin.link_libc) return null;

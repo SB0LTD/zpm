@@ -67,10 +67,30 @@ Windows and actual Linux 4 MiB Debug/ReleaseSafe executables each pass 358
 assertions and replay 63 records. Linux reports 3,996/3,836 KiB usable main
 depth and 16,288/3,840 KiB usable worker depth respectively. Focused macOS
 Debug/ReleaseSafe execution remains required, alongside all 15 platform shards
-and the full native/product matrices. The new
+and the full native/product matrices. macOS subsequently passed both modes in
+[46539299411](https://github.com/SB0LTD/zpm/actions/runs/46539299411), with 358
+assertions/63 records each. Its executable retains a 16 MiB main-stack reservation
+despite the shell limit; ReleaseSafe workers use actual 4 MiB mappings, Debug
+workers 16 MiB. Do not treat that as a 4 MiB macOS main-stack result. The new
 macOS job is mandatory for final coverage. Native CI retains the complete graph
 with bounded -j2 compiler concurrency and a 105-minute budget. RamSQL must pin
 this runtime fix and repeat stock PG16/PG18 round trips before merge.
+
+Fresh native [46539311270](https://github.com/SB0LTD/zpm/actions/runs/46539311270)
+then caught a Linux bounds-reporting error: a worker requested 16,384 KiB but
+reported 16,556 KiB because `/proc/self/maps` coalesced its stack with adjacent
+readable mappings. Its low guard boundary remained correct. Linux worker bounds
+now conservatively cap the reported high end at the initial discovery frame;
+the safety floor is unchanged. The upper-bound assertion is retained, and fresh
+Linux 4 MiB Debug/ReleaseSafe reruns each pass 358 assertions/63 replayed records
+with conservative worker depths 16,027/3,579 KiB. Fresh native/platform/product
+qualification remains required. No wait or assertion is
+weakened. A separate RamSQL PG16 source lane records an invalid native-reference
+isolation observation (LK7 COMMIT exceeded its unchanged 300 ms completion
+window); its failed evidence remains retained and the full lane must rerun.
+Platform concurrency now includes the immutable source SHA: a fixed revision
+can qualify without waiting for an older failing revision to drain, without
+launching a duplicate matrix on a temporary ref or cancelling running work.
 
 RamSQL's preceding full source and release matrices passed in
 [46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) and

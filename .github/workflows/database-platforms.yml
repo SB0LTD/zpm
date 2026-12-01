@@ -20,7 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: database-platforms-${{ github.ref }}
+  # An older revision can still be draining after a real failure. Qualify the
+  # fixed immutable revision without duplicating the whole matrix on a second
+  # temporary ref or cancelling any running work.
+  group: database-platforms-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -267,7 +270,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   stack-safety:
-    name: macOS 4 MiB stack safety (Debug and ReleaseSafe)
+    name: macOS recursion safety (Debug and ReleaseSafe)
     if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
     needs: plan
     runs-on: macos-latest
@@ -297,13 +300,16 @@ jobs:
           "$compiler" version
           echo "SIG=$compiler" >> "$GITHUB_ENV"
           echo "SIG_LIB_DIR=$library" >> "$GITHUB_ENV"
-      - name: Execute recursion, guard isolation and recovery on actual 4 MiB stacks
+      - name: Execute recursion, guard isolation and recovery with 4 MiB ReleaseSafe workers
         run: |
           set -euo pipefail
           for mode in Debug ReleaseSafe; do
             prefix="$RUNNER_TEMP/stack-safety-$mode"
             "$SIG" build contract-sql-safety -Doptimize="$mode" -Dstrip=true -Dlink-libc=true -j2 \
               --Sig-lib-dir "$SIG_LIB_DIR" --prefix "$prefix" 2>&1 | tee "stack-build-$mode.log"
+            # Darwin honors the executable's main-stack reservation (16 MiB)
+            # over this shell limit. ReleaseSafe workers map actual 4 MiB
+            # stacks; Debug workers map 16 MiB, matching product defaults.
             (ulimit -s 4096; ulimit -c 0; "$prefix/bin/contract-sql-safety") 2>&1 | tee "stack-run-$mode.log"
           done
       - uses: actions/upload-artifact@v4
