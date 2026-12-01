@@ -314,3 +314,157 @@ pub const RwLock=struct {
         self.signal.notify();
     }
 };
+
+/// One writer per slot, with room for a 128-byte coherency line (including
+/// Apple Silicon). Distinct workers never modify the same cache line.
+const WorkerFlag = struct {
+    value: std.atomic.Value(u32) align(128) = .init(0),
+};
+
+/// Distributed reader indicators for a fixed set of caller-owned workers.
+/// Each live reader has a unique slot; only its owner may acquire/release it.
+/// No recursion, upgrades, moving live state or heap allocation. Writers are
+/// serialized internally and announce intent before draining the reader slots.
+///
+/// Ordinary reads modify only their own slot, never a shared reader counter.
+/// The entry store and writer-intent/slot checks are sequentially consistent:
+/// a reader that sees no writer after publishing its slot cannot be missed by
+/// that writer's drain. An acquire/release-only store-buffering handshake would
+/// allow both sides to miss each other on weakly ordered machines.
+pub fn ReaderSlotGate(comptime capacity: usize) type {
+    if (capacity == 0) @compileError("reader slot gate needs at least one slot");
+    return struct {
+        const Self = @This();
+        slots: [capacity]WorkerFlag = @splat(.{}),
+        reader_count: usize = capacity,
+        writers: std.atomic.Value(u32) align(128) = .init(0),
+        writer_mutex: Mutex = .{},
+        readers_waiting: std.atomic.Value(u32) = .init(0),
+        signal: Signal = .{},
+
+        /// Initialize before any owner starts. Unused slots need not be scanned.
+        pub fn init(reader_count: usize) Self {
+            std.debug.assert(reader_count != 0 and reader_count <= capacity);
+            return .{ .reader_count = reader_count };
+        }
+
+        pub fn tryLockRead(self: *Self, slot: usize) bool {
+            std.debug.assert(slot < self.reader_count);
+            const indicator = &self.slots[slot].value;
+            std.debug.assert(indicator.load(.monotonic) == 0);
+            if (self.writers.load(.seq_cst) != 0) return false;
+            indicator.store(1, .seq_cst);
+            if (self.writers.load(.seq_cst) == 0) return true;
+            self.unlockRead(slot);
+            return false;
+        }
+
+        pub fn lockRead(self: *Self, slot: usize) void {
+            if (self.tryLockRead(slot)) return;
+            _ = self.readers_waiting.fetchAdd(1, .seq_cst);
+            defer _ = self.readers_waiting.fetchSub(1, .seq_cst);
+            while (true) {
+                const epoch = self.signal.epoch.load(.acquire);
+                if (self.tryLockRead(slot)) return;
+                self.signal.wait(epoch, 100);
+            }
+        }
+
+        pub fn unlockRead(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.reader_count);
+            const indicator = &self.slots[slot].value;
+            std.debug.assert(indicator.load(.monotonic) == 1);
+            indicator.store(0, .seq_cst);
+            // SC pairs the clear/check with the writer's intent/scan. Either
+            // the writer observes this release, or this owner wakes its drain.
+            // In the usual reader-only case there is no epoch RMW or OS wake.
+            if (self.writers.load(.seq_cst) != 0) self.signal.notify();
+        }
+
+        fn drained(self: *Self) bool {
+            for (self.slots[0..self.reader_count]) |*slot| {
+                if (slot.value.load(.seq_cst) != 0) return false;
+            }
+            return true;
+        }
+
+        pub fn tryLockWrite(self: *Self) bool {
+            if (!self.writer_mutex.tryLock()) return false;
+            if (self.writers.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) {
+                self.writer_mutex.unlock();
+                return false;
+            }
+            if (self.drained()) return true;
+            self.unlockWrite();
+            return false;
+        }
+
+        pub fn lockWrite(self: *Self) void {
+            if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
+            self.writer_mutex.lock();
+            while (true) {
+                const epoch = self.signal.epoch.load(.acquire);
+                if (self.drained()) return;
+                self.signal.wait(epoch, 100);
+            }
+        }
+
+        pub fn unlockWrite(self: *Self) void {
+            if (self.writers.fetchSub(1, .seq_cst) == 0) @panic("invalid exclusive slot gate ownership");
+            self.writer_mutex.unlock();
+            self.signal.notify();
+        }
+
+        /// Same cooperative contract as RwLock.yieldWrite: the caller keeps
+        /// other writers out using a separate mutex and publishes consistent
+        /// data before yielding. Slow/unrunnable readers cannot stall it.
+        pub fn yieldWrite(self: *Self) bool {
+            if (self.readers_waiting.load(.seq_cst) == 0) return false;
+            self.unlockWrite();
+            var spins: usize = 0;
+            while (self.readers_waiting.load(.seq_cst) != 0 and spins < 4096) : (spins += 1) {
+                if (spins % 64 == 63) yieldProcessor() else std.atomic.spinLoopHint();
+            }
+            self.lockWrite();
+            return true;
+        }
+    };
+}
+
+/// Per-worker execution indicators for cold-path scheduling observations.
+/// Only the owning worker enters/leaves its unique slot (no nesting). Counting
+/// scans the slots, so the hot path has no shared RMW. The count is a scheduling
+/// hint, not a linearizable snapshot or an exclusion/reclamation primitive;
+/// workers can arrive/leave during the scan, just as after a shared count load.
+pub fn WorkerActivity(comptime capacity: usize) type {
+    if (capacity == 0) @compileError("worker activity needs at least one slot");
+    return struct {
+        const Self = @This();
+        slots: [capacity]WorkerFlag = @splat(.{}),
+        worker_count: usize = capacity,
+
+        pub fn init(worker_count: usize) Self {
+            std.debug.assert(worker_count != 0 and worker_count <= capacity);
+            return .{ .worker_count = worker_count };
+        }
+        pub fn enter(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.worker_count);
+            std.debug.assert(self.slots[slot].value.load(.monotonic) == 0);
+            self.slots[slot].value.store(1, .release);
+        }
+        pub fn leave(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.worker_count);
+            std.debug.assert(self.slots[slot].value.load(.monotonic) == 1);
+            self.slots[slot].value.store(0, .release);
+        }
+        pub fn count(self: *const Self) u32 {
+            var running: u32 = 0;
+            for (self.slots[0..self.worker_count]) |*slot| running += slot.value.load(.acquire);
+            return running;
+        }
+        pub fn countOpaque(raw: *const anyopaque) u32 {
+            const self: *const Self = @ptrCast(@alignCast(raw));
+            return self.count();
+        }
+    };
+}

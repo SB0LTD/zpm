@@ -1,0 +1,133 @@
+//! Distributed reader exclusion, queued-writer admission, cooperative yields
+//! and per-worker activity. Native workers exercise real publication/reuse.
+const std = @import("std");
+const threads = @import("worker_thread");
+const Gate = threads.ReaderSlotGate(8);
+var gate: Gate = .init(6);
+var go: std.atomic.Value(bool) = .init(false);
+var failed: std.atomic.Value(bool) = .init(false);
+var active_readers: std.atomic.Value(u32) = .init(0);
+var active_writer: std.atomic.Value(bool) = .init(false);
+var reads: std.atomic.Value(u32) = .init(0);
+var value: u64 = 0;
+var inverse: u64 = ~@as(u64, 0);
+var yielded_reader: std.atomic.Value(bool) = .init(false);
+const Owner = struct { slot: usize };
+
+fn reader(raw: ?*anyopaque) void {
+    const owner: *const Owner = @ptrCast(@alignCast(raw.?));
+    while (!go.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..2000) |_| {
+        gate.lockRead(owner.slot);
+        _ = active_readers.fetchAdd(1, .acq_rel);
+        if (active_writer.load(.acquire) or inverse != ~value) failed.store(true, .release);
+        _ = reads.fetchAdd(1, .monotonic);
+        _ = active_readers.fetchSub(1, .release);
+        gate.unlockRead(owner.slot);
+    }
+}
+fn writer(_: ?*anyopaque) void {
+    while (!go.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..2000) |_| {
+        gate.lockWrite();
+        if (active_writer.swap(true, .acq_rel) or active_readers.load(.acquire) != 0) failed.store(true, .release);
+        value += 1;
+        inverse = ~value;
+        active_writer.store(false, .release);
+        gate.unlockWrite();
+    }
+}
+fn oneWriter(_: ?*anyopaque) void {
+    gate.lockWrite();
+    value += 1;
+    inverse = ~value;
+    gate.unlockWrite();
+}
+fn oneReader(_: ?*anyopaque) void {
+    gate.lockRead(1);
+    if (inverse != ~value) failed.store(true, .release);
+    yielded_reader.store(true, .release);
+    gate.unlockRead(1);
+}
+fn waitNonzero(word: *const std.atomic.Value(u32)) bool {
+    for (0..100000) |_| {
+        if (word.load(.acquire) != 0) return true;
+        threads.yieldProcessor();
+    }
+    return false;
+}
+
+pub fn main(init: std.process.Init) !void {
+    var activity: threads.WorkerActivity(8) = .init(6);
+    if (activity.count() != 0) return error.NonemptyActivity;
+    for (0..6) |slot| {
+        // No false sharing even on platforms with 128-byte coherency lines.
+        if (@intFromPtr(&activity.slots[slot]) % 128 != 0 or @intFromPtr(&gate.slots[slot]) % 128 != 0) return error.SharedReaderCacheLine;
+        activity.enter(slot);
+        if (activity.count() != slot + 1) return error.ActivityPublication;
+    }
+    for (0..6) |slot| activity.leave(slot);
+    if (activity.count() != 0 or @TypeOf(activity).countOpaque(&activity) != 0) return error.LeakedActivity;
+
+    if (!gate.tryLockRead(0) or !gate.tryLockRead(1)) return error.IndependentReadersRejected;
+    if (gate.tryLockWrite()) return error.WriterBypassedReaders;
+    const epoch = gate.signal.epoch.load(.acquire);
+    gate.unlockRead(0);
+    gate.unlockRead(1);
+    if (gate.signal.epoch.load(.acquire) != epoch) return error.UncontendedReaderNotification;
+    if (!gate.tryLockWrite()) return error.WriterRejected;
+    for (0..6) |slot| if (gate.tryLockRead(slot)) return error.ReaderBypassedWriter;
+    gate.unlockWrite();
+    if (!threads.available) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, "PASS reader-slot/activity sequential contracts; SKIP unsupported native workers\n");
+        return;
+    }
+
+    // A queued writer closes admission before the last existing reader leaves.
+    gate.lockRead(0);
+    var queued: threads.Thread = .{};
+    queued.start(&oneWriter, null) catch |err| { gate.unlockRead(0); return err; };
+    const intent = waitNonzero(&gate.writers);
+    const bypassed = gate.tryLockRead(1);
+    if (bypassed) gate.unlockRead(1);
+    gate.unlockRead(0);
+    try queued.join();
+    if (!intent or bypassed or value != 1 or inverse != ~value) return error.QueuedWriterAdmission;
+
+    // The exclusive caller can hand a consistent version to queued readers,
+    // then reacquire before changing it. It retains its external writer mutex
+    // (there are no other writers in this phase).
+    gate.lockWrite();
+    var yielding: threads.Thread = .{};
+    yielding.start(&oneReader, null) catch |err| { gate.unlockWrite(); return err; };
+    const waiting = waitNonzero(&gate.readers_waiting);
+    var handed_off = false;
+    for (0..64) |_| {
+        handed_off = gate.yieldWrite() or handed_off;
+        if (yielded_reader.load(.acquire)) break;
+    }
+    const progressed = yielded_reader.load(.acquire);
+    gate.unlockWrite();
+    try yielding.join();
+    if (!waiting or !handed_off or !progressed) return error.CooperativeReaderHandoff;
+
+    var owners: [6]Owner = undefined;
+    var workers: [8]threads.Thread = @splat(.{});
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (workers[0..started]) |*worker| worker.join() catch @panic("live reader-slot worker");
+    }
+    for (&workers, 0..) |*worker, index| {
+        if (index < owners.len) owners[index] = .{ .slot = index };
+        try worker.start(if (index < owners.len) &reader else &writer, if (index < owners.len) &owners[index] else null);
+        started += 1;
+    }
+    go.store(true, .release);
+    for (&workers) |*worker| try worker.join();
+    started = 0;
+    if (failed.load(.acquire) or reads.load(.acquire) != 12000 or value != 4001 or inverse != ~value) return error.ReaderSlotPublication;
+    if (gate.writers.load(.acquire) != 0 or gate.readers_waiting.load(.acquire) != 0 or !gate.tryLockWrite()) return error.LeakedSlotOwnership;
+    gate.unlockWrite();
+    try std.Io.File.stdout().writeStreamingAll(init.io, "PASS reader slots: 12000 checked reads, 4001 exclusive publications, writer intent, cooperative yield and activity; native workers=8\n");
+}

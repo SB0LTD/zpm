@@ -1,5 +1,62 @@
 # SQL conformance TDD checkpoint
 
+## Pending: distributed readers and released Sig 0.6.7
+
+The next runtime candidate adds `worker_thread.ReaderSlotGate`: cache-line
+isolated, caller-indexed reader indicators replace the shared reader-count RMW
+on every request. Writer intent closes admission, then writers drain all active
+slots before touching data. SC entry/intent checks prevent the store-buffering
+race on ARM; the SC release/check handshake prevents a lost writer wake. The
+existing RwLock stays available. Cooperative writer yield retains its external
+writer-mutex contract. `WorkerActivity` publishes each worker's execution state
+with private stores; LanePool counts it only when considering scan helpers.
+This observation is a scheduling hint, never a snapshot or exclusion primitive.
+
+New native contracts exercise independent reader slots, queued-writer admission,
+12,000 reads and 4,001 consistent exclusive publications, cooperative handoff,
+ownership cleanup and 128-byte separation. LanePool's same CPU/contention policy
+passes using both counter and observed APIs (1,314 assertions). Windows and
+Linux Debug/ReleaseSafe pass with Sig 0.6.6, including both Linux worker backends.
+The mandatory ARM macOS job now runs worker contracts in both modes too.
+
+Sig [0.6.7](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f)
+has shipped from `659265f1`, after both consolidation merges, with all release
+jobs green. This candidate pins the official SDK hashes on every host. Fresh
+actual-SDK CI, stock PG16/18 round trips and dbMeter qualification remain pending.
+The two eight-client PK misses remain open; no performance claim is inferred
+from removing shared RMWs. Existing CI spin profiles (46399170121) show server
+kernel CPU dominates user CPU, so changes need end-to-end measurement.
+
+## Shipped to main, 1 December 2026
+
+Consolidation [#391](https://github.com/SB0LTD/zpm/pull/391) merged as `30b9db2d`,
+including #372 and #392–#395. The qualified source is `8df98c76`; the merged
+tree is identical. [Platform CI 46643149461](https://github.com/SB0LTD/zpm/actions/runs/46643149461)
+passes all 20 jobs: all 126 SQL contracts on each of Linux/macOS/Windows, the six
+original platform aggregates, native/libc workers, CLI checks, both PG16/18
+oracles and focused macOS Debug/ReleaseSafe safety/JSON. The final collector
+verifies all 15 source/run/toolchain-matched receipts. The complete native graph,
+Linux 4 MiB contracts and real CLI forwarding also pass in
+[46643149951](https://github.com/SB0LTD/zpm/actions/runs/46643149951).
+
+RamSQL [#137](https://github.com/SB0LTD/ramsql/pull/137) merged as `d7e92940`.
+Its [complete source CI](https://github.com/SB0LTD/ramsql/actions/runs/46644271103)
+and [full release matrix](https://github.com/SB0LTD/ramsql/actions/runs/46644271110)
+pass, including stock PG16/PG18 memory/durable round trips both directions,
+all six hosted artifacts with 19 programs each, native SB0X/SB0K and attestation.
+An ARM macOS runner-acquisition cancellation executed no tests; the same-image
+retry passed. The [29-asset prerelease](https://github.com/SB0LTD/ramsql/releases/tag/ci-v0.3.0-beta.3-run.46644271110.1)
+is published. Its immutable source `ce915aaf` has the same tree as the qualified
+`f0265637` product head and merged main.
+
+This closes the missing stack guards, Linux depth overreport, relative-sleep
+clock correction and production-worker JSON fixture findings below. Full SQL
+parity and the two dbMeter eight-client PK advantage misses remain open. After
+these merges, Sig 0.6.7 release
+[46663841586](https://github.com/SB0LTD/sig/actions/runs/46663841586) was dispatched
+from fully merged master `659265f1` and has published successfully. Actual downstream SDK qualification is pending;
+earlier runtime-source checks do not replace it.
+
 ## 1 December 2026: relative sleep and JSON worker follow-up
 
 The stack fixes pass native [46542459140](https://github.com/SB0LTD/zpm/actions/runs/46542459140),
