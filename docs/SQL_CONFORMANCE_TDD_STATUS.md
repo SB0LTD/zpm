@@ -1,5 +1,41 @@
 # SQL conformance TDD checkpoint
 
+## 1 December 2026: relative sleep and JSON worker follow-up
+
+The stack fixes pass native [46542459140](https://github.com/SB0LTD/zpm/actions/runs/46542459140),
+14/15 full platform shards and focused macOS Debug/ReleaseSafe safety. RamSQL
+[46542578545](https://github.com/SB0LTD/ramsql/actions/runs/46542578545) passes all
+four native OS suites and all four actual PG16/PG18 memory/durable lanes. Exact
+release [46542578486](https://github.com/SB0LTD/ramsql/actions/runs/46542578486)
+passes native SB0, COPY, native suites, five hosted artifact executions, all four
+stock tooling lanes and the durable benchmark. It correctly refuses publication:
+the Windows x64 artifact returned from pg_sleep(0.2) after 188 ms; the original
+190 ms lower-bound assertion failed. No timing tolerance is relaxed.
+
+Relative pg_sleep/pg_sleep_for now consume the Store's existing monotonic clock,
+forwarded into serialized and detached session values. Wall-clock corrections
+cannot shorten or extend their elapsed delay. Absolute pg_sleep_until keeps its
+wall-time deadline. Positive fractional microseconds round up; huge durations
+avoid nanosecond multiplication overflow, and every bounded sleep step retains
+work/cancellation polling. Embedders with only a wall clock keep the documented
+fallback. This follows PostgreSQL's
+[minimum-delay contract](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-DELAY).
+Deterministic tests cover forward/backward wall jumps, early wakeups, tiny and
+huge delays, cancellation/recovery and the Store callback boundary. The unchanged
+old sleep implementation fails 13 new SQL assertions and the Store regression;
+the candidate is restored byte-for-byte after that negative control.
+
+The remaining macOS platform failure is the original JSON fixture's physical
+256 KiB worker, which correctly lacks headroom beyond the ReleaseSafe guard
+margin. The full 8,051 assertions now execute on the actual production worker
+backend on every hosted OS (4 MiB ReleaseSafe, 16 MiB Debug), including TLS and
+the guard page. No engine guard or JSON assertion is bypassed. Linux 4 MiB main
+stack runs pass JSON 8,051 and SQL functions 1,011 assertions in both modes; the
+expanded Store test passes 3,285 assertions in both Debug and ReleaseSafe.
+Focused macOS CI now includes the complete JSON workload in both modes. Fresh
+complete native/platform/product/release CI remains required before merge and
+the subsequent Sig 0.6.7 release.
+
 ## 30 November 2026 consolidation candidate
 
 The candidate combines pending SQL/runtime PRs #372 and #391–#395, including

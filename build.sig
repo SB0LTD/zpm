@@ -101,6 +101,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("db_store", "src/db/store.sig");
     // Contracts may import this public module; register it before those steps.
     _ = try ctx.addModule("math", "src/core/math.sig");
+    _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
     const test_sql = try ctx.addStep("test-sql", "Execute bounded in-memory SQL contracts", &noopStep);
     try ctx.addDependency(test_all, test_sql);
     _ = try addContract(ctx, test_sql, "contract-sql", "tests/test_sql.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -130,7 +131,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-types-ext", "tests/test_sql_types_ext.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-xml", "tests/test_sql_xml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-operators", "tests/test_sql_json_operators.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-query", "tests/test_sql_query.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml", "tests/test_sql_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-catalog", "tests/test_sql_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -229,7 +230,6 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // twice. Do not silently add its resource cost to the ordinary test graph.
     const test_packed_large = try ctx.addStep("test-packed-integer-100m", "Qualify 100M real packed values, with and without NULLs", &noopStep);
     _ = try addContract(ctx, test_packed_large, "contract-packed-integer-100m", "tests/test_packed_integer_100m.sig", &.{importEntry("packed_integer", "src/core/packed_integer.sig"), importEntry("page_region", "src/platform/page_region.sig")});
-    _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
     // B12 wave 7 (safety lane): stack depth, replayable values, single
     // evaluation, sequence CACHE and the audit's wrong-result findings.
     _ = try addContract(ctx, test_sql, "contract-sql-safety", "tests/test_sql_safety.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"), importEntry("pg_types", "src/db/pg_types.sig") });

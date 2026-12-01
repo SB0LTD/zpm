@@ -239,6 +239,70 @@ fn randoms() void {
     report("random",before);
 }
 
+// Relative delays use elapsed time even when wall time is corrected. These
+// hooks deliberately jump wall time and return early from a sleep operation;
+// no host timing tolerance can hide an early SQL completion.
+var sleep_wall_us:i64=0;
+var sleep_elapsed_ns:i64=0;
+var sleep_jump_us:i64=0;
+var sleep_calls:usize=0;
+var sleep_short_first:bool=false;
+var sleep_max_request:u64=0;
+fn sleepWall() ?i64 { return sleep_wall_us; }
+fn sleepMonotonic() i64 { return sleep_elapsed_ns; }
+fn sleepPause(us:u64) void {
+    sleep_calls+=1;
+    sleep_max_request=@max(sleep_max_request,us);
+    const advanced:i64=@intCast(if(sleep_short_first and sleep_calls==1) us/2 else us);
+    sleep_elapsed_ns+=advanced*1000;
+    sleep_wall_us+=advanced;
+    if(sleep_calls==1) sleep_wall_us+=sleep_jump_us;
+}
+fn sleepCancel(_: ?*anyopaque) sql.Error!void {
+    if(sleep_calls!=0) return error.QueryCanceled;
+}
+fn resetSleep(jump:i64,short:bool) void {
+    sleep_wall_us=0;sleep_elapsed_ns=0;sleep_calls=0;
+    sleep_jump_us=jump;sleep_short_first=short;sleep_max_request=0;
+    db.session.clock=&sleepWall;
+    db.session.monotonic_clock=&sleepMonotonic;
+    db.session.sleep=&sleepPause;
+}
+fn relativeSleeps() void {
+    const before=begin("relative-sleeps");
+    for([_]i64{-100000,100000}) |jump| {
+        for([_]bool{false,true}) |short| {
+            for([_][]const u8{"SELECT pg_sleep(0.02)","SELECT pg_sleep_for('20 ms')"}) |source| {
+                resetSleep(jump,short);
+                value(source,2278,"");
+                check(source,sleep_elapsed_ns==20000000);
+                check(source,sleep_max_request<=10000);
+                check(source,sleep_calls>=2);
+            }
+        }
+    }
+    resetSleep(100000,false);
+    value("SELECT pg_sleep(0.0000001)",2278,"");
+    check("positive sub-microsecond delay rounds up",sleep_elapsed_ns==1000);
+    resetSleep(0,false);
+    row("SELECT pg_sleep(0),pg_sleep(-1),pg_sleep(NULL)",&.{"","",null});
+    check("nonpositive/null delays do not sleep",sleep_calls==0);
+    for([_]i64{-100000,100000}) |jump| {
+        resetSleep(jump,false);
+        value("SELECT pg_sleep_until('2000-01-01 00:00:00.020+00')",2278,"");
+        check("absolute deadline is reached",sleep_wall_us>=20000);
+        check("absolute delay follows wall time",sleep_elapsed_ns==if(jump<0) @as(i64,120000000) else @as(i64,10000000));
+    }
+    resetSleep(100000,false);
+    var control:sql.ExecutionControl=.{.poll=&sleepCancel,.poll_interval=1};
+    db.session.control=&control;
+    rejects("SELECT pg_sleep(1000000000000)",error.QueryCanceled,null);
+    db.session.control=null;
+    check("huge relative delay remains cancellable",sleep_calls==1 and sleep_elapsed_ns==10000000);
+    value("SELECT 1",23,"1");
+    report("relative-sleeps",before);
+}
+
 // ---- U-08: the built-ins in DDL (defaults, generated columns, indexes, views) --
 
 fn builtinDdl() void {
@@ -677,6 +741,7 @@ pub fn main(init:std.process.Init) !void {
     formats();
     intervalsJson();
     randoms();
+    relativeSleeps();
     builtinDdl();
     jsonSets();
     uniquePartial();

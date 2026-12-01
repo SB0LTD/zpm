@@ -69,3 +69,13 @@ while Windows/macOS passed. The identical canonical workload now executes on the
 main stack on Linux libc, with all 8,051 assertions retained. The worker remains
 on Windows/macOS and no-libc Linux. This is a harness portability workaround,
 not a measured stack claim or a change to engine execution.
+
+### Production-worker qualification, 1 December 2026
+
+After macOS gained real stack discovery, the original 256 KiB pthread in this
+fixture correctly returned StackDepthExceeded: it has no headroom beyond the
+ReleaseSafe guard margin. The full 8,051-assertion workload now uses ZPM's
+production worker backend on every hosted OS (4 MiB in ReleaseSafe, 16 MiB in
+Debug), with its real guard page and TLS. This also removes the Linux libc
+main-thread workaround. The engine guard and all original JSON assertions stay
+intact. Linux Debug and ReleaseSafe execute the full workload successfully.

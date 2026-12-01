@@ -1575,6 +1575,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime @hasField(Raw.SessionValues, "postgres_version_num")) session.postgres_version_num = self.postgres_version.number();
                 if (comptime @hasField(Raw.SessionValues, "entropy")) session.entropy = self.store.entropy;
                 if (comptime @hasField(Raw.SessionValues, "sleep")) session.sleep = self.store.sleep;
+                if (comptime @hasField(Raw.SessionValues, "monotonic_clock")) session.monotonic_clock = self.store.monotonic_clock;
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime @hasField(Raw.SessionValues, "interval_style")) session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
@@ -1651,6 +1652,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;
                 if (comptime has_control) raw.session.control = if (self.running_statement) &self.execution else null;
                 if (comptime has_engine_session) {
                     raw.session_state = &self.engine_session;

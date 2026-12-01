@@ -1243,6 +1243,36 @@ fn extendedSync() !void {
     try quiescent(store);
 }
 
+var sleep_wall_us:i64=0;
+var sleep_elapsed_ns:i64=0;
+var sleep_calls:usize=0;
+fn sleepWall() ?i64 { return sleep_wall_us; }
+fn sleepMonotonic() i64 { return sleep_elapsed_ns; }
+fn sleepPause(us:u64) void {
+    sleep_calls+=1;
+    sleep_elapsed_ns+=@as(i64,@intCast(us))*1000;
+    sleep_wall_us+=@as(i64,@intCast(us))+100000;
+}
+fn relativeSleepClock() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    store.wall_clock=&sleepWall;store.monotonic_clock=&sleepMonotonic;store.sleep=&sleepPause;
+    sleep_wall_us=0;sleep_elapsed_ns=0;sleep_calls=0;
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{.store=store,.id=1};
+    var out:DB.Result=.{};
+    try connection.execute("SELECT pg_sleep(0.02)",&out);
+    try check(out.row_count==1 and sleep_elapsed_ns==20000000 and sleep_calls==2);
+    var control:sql.ExecutionControl=.{};
+    const detached=connection.detachedReadSession(&control,null);
+    try check(detached.monotonic_clock!=null);
+    try check(detached.monotonic_clock.?()==sleep_elapsed_ns);
+    store.monotonic_clock=null;
+    try connection.execute("SELECT 1",&out);
+    try check(store.database.session.monotonic_clock==null);
+    try quiescent(store);
+}
+
 pub fn main() !void {
     try transactions();
     try durability();
@@ -1254,6 +1284,7 @@ pub fn main() !void {
     try timers();
     try savepoints();
     try runningControl();
+    try relativeSleepClock();
     try runningTransactionTimeout();
     try interleavedCommitOwner();
     try xmlInputSetting();
