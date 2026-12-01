@@ -71,6 +71,8 @@ pub const Session = struct {
     regproc_numeric_output: bool = false,
     /// current_database(): the session's startup database.
     database: []const u8 = "postgres",
+    /// The frontend's explicit PostgreSQL tooling compatibility profile.
+    postgres_version_num: u32 = 180007,
     /// The implicit catalog remains visible when a PostgreSQL session
     /// installs an empty explicit schema path.
     public_schema_on_path: bool = true,
@@ -132,6 +134,10 @@ pub const Session = struct {
     /// Suspends the calling thread for about `microseconds` (pg_sleep);
     /// null makes pg_sleep wait on `clock` instead.
     sleep: ?*const fn (microseconds: u64) void = null,
+    /// Elapsed-time clock in nanoseconds for relative sleeps. Supplied by the
+    /// Store alongside its existing monotonic deadline clock; null preserves
+    /// the wall-clock fallback for embedders that provide only `clock`.
+    monotonic_clock: ?*const fn () i64 = null,
     /// The session's pg_prng state (random, setseed; set by the Database
     /// for each statement); null rejects them (0A000).
     prng: ?*@import("pg_prng.sig").State = null,

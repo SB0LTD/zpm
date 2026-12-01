@@ -1192,23 +1192,30 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     const secs = argument.float8;
                     if (!(secs > 0)) return voidCell();
                     const span = secs * 1000000.0;
-                    break :blk if (span >= 9.0e18) std.math.maxInt(i64) else start +| @as(i64, @intFromFloat(span));
+                    break :blk if (span >= 9.0e18) std.math.maxInt(i64) else start +| @as(i64, @intFromFloat(@ceil(span)));
                 },
                 .pg_sleep_for => try temporal.timestamptzPlus(start, argument.interval, &ctx.session.zone),
                 else => argument.timestamptz,
             };
+            // Relative sleeps measure elapsed time, so wall-clock corrections
+            // cannot shorten or extend them. Absolute sleep_until retains its
+            // wall-time deadline. Avoid duration*1000 overflow for huge delays.
+            const monotonic = if (f == .pg_sleep_until) null else ctx.session.monotonic_clock;
+            const origin = if (monotonic) |read| read() else start;
+            const duration = deadline -| start;
             // Sleep in steps of at most 10 ms, polling for cancellation
             // (statement_timeout, cancel requests) between them; without a
             // sleep hook, wait on the clock and poll once a millisecond.
-            var polled = start;
+            var polled: i64 = 0;
             while (true) {
-                const now = clock() orelse return error.ClockUnavailable;
-                if (now >= deadline) break;
-                if (ctx.session.sleep != null or now - polled >= 1000) {
+                const elapsed = if (monotonic) |read| @divFloor(read() -| origin, 1000) else
+                    (clock() orelse return error.ClockUnavailable) -| origin;
+                if (elapsed >= duration) break;
+                if (ctx.session.sleep != null or elapsed -| polled >= 1000) {
                     if (ctx.session.control) |active| try active.checkpoint();
-                    polled = now;
+                    polled = elapsed;
                 }
-                const remaining: u64 = @intCast(deadline - now);
+                const remaining: u64 = @intCast(duration -| elapsed);
                 if (ctx.session.sleep) |pause| pause(@min(remaining, 10000));
             }
             return voidCell();

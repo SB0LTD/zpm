@@ -56,5 +56,9 @@ state. The gate contract checks 12,000 shared reads and 4,000 exclusive writes.
 Use `-Dlink-libc=false` on Linux for actual native worker execution. Unsupported
 worker platforms run SQL serially and report that distinction explicitly.
 
+A context's owner may also install `workspace.query.lanes`, letting one read
+split its large scans across helper threads (see SQL_SCAN_LANES.md). Helpers
+run only inside the owner's call, under the same shared-ownership contract.
+
 These engine contracts alone do not claim network-server integration, parallel
 writers, 100M-row table storage, comprehensive dialect support or benchmark wins.

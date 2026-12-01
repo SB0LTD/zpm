@@ -91,7 +91,11 @@ const pal_boot_vtable = bootstrap.BootstrapVtable{
 
 // Minimal startup exposes native argv without initializing an allocator.
 const std = @import("std");
-var arg_store: [process.MAX_CMD_ARGS][process.MAX_ARG_LEN]u8 = undefined;
+// The arguments are kept in a Sig Command_Buffer, which refuses what does not
+// fit: up to Sig 0.6.6 that is 256 arguments of at most 4096 bytes, from 0.6.7
+// 16,384 arguments sharing 128 KiB. arg_ptrs views them, one slot for each
+// argument the buffer can hold (process.MAX_CMD_ARGS in either version).
+var arguments: process.Command_Buffer = .{};
 var arg_ptrs: [process.MAX_CMD_ARGS][]const u8 = undefined;
 var decoded_arg: [98_304]u8 = undefined;
 var build_command: process.Command_Buffer = .{};
@@ -99,19 +103,17 @@ var build_command: process.Command_Buffer = .{};
 fn getArgs(init: std.process.Init.Minimal) []const []const u8 {
     var iterator = process.Argv_Iterator.init(init.args.vector, &decoded_arg);
     _ = iterator.next() catch process.exit(2);
-    var n: usize = 0;
     while (iterator.next() catch process.exit(2)) |arg| {
-        if (n == arg_ptrs.len or arg.len > arg_store[n].len) {
-            pal.writeStderr("zpm: argument capacity exceeded\n");
-            process.exit(2);
-        }
         // Windows reuses its decoding buffer. Copy before advancing,
         // retaining empty arguments and failing on overflow, never truncating.
-        @memcpy(arg_store[n][0..arg.len], arg);
-        arg_ptrs[n] = arg_store[n][0..arg.len];
-        n += 1;
+        arguments.appendArg(arg) catch {
+            pal.writeStderr("zpm: argument capacity exceeded\n");
+            process.exit(2);
+        };
+        const index = arguments.arg_count - 1;
+        arg_ptrs[index] = arguments.getArg(index);
     }
-    return arg_ptrs[0..n];
+    return arg_ptrs[0..arguments.arg_count];
 }
 
 pub fn main(init: std.process.Init.Minimal) void {

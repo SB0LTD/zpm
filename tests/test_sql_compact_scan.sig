@@ -51,7 +51,11 @@ fn model() !void {
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g<>7",true);
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g<=7",true);
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g>7",true);
-    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g=7 OR g=8",false);
+    // Integration: the planner lane binds an OR of equalities to an IN list
+    // and the scan lane's typed scans read IN lists, so this is compact now
+    // (it is not on either lane alone).
+    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g=7 OR g=8",true);
+    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g IN (7,8)",true);
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0>=0",false);
 }
 fn insert(id:usize,item:Item) !void {
@@ -65,7 +69,7 @@ fn cacheHash() u64 {
     const t=&db.tables[0];var h:u64=1;
     for(0..t.scan_high) |slot| {
         h=h*%1099511628211 ^ t.scan_live[slot];h=h*%1099511628211 ^ t.scan_nonnull[slot];
-        for(0..4) |column| h=h*%1099511628211 ^ @as(u64,@bitCast(t.scan_values[column*t.rows.len+slot]));
+        for(0..4) |column| h=h*%1099511628211 ^ @as(u64,@bitCast(DB.scanValue(t,column,slot)));
     }
     return h;
 }

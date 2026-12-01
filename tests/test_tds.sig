@@ -1,4 +1,8 @@
 //! Executable TDS contracts with fragmented packets, typed rows and malformed input.
+//! Sessions, databases, stores, read contexts and packets (up to 2 MiB
+//! each) live in per-declaration static storage
+//! (`&struct { var static_fixture: T = undefined; }.static_fixture`), so
+//! the contract runs on a 4 MiB stack like RAMSQL's threads (CI gate).
 const std = @import("std");
 const sql = @import("sql");
 const tds = @import("tds");
@@ -142,38 +146,42 @@ fn readColumn(reader: *Reader, flags: u16, kind: u8, size: ?u8, name: []const u8
 
 fn loginAndFragmentation() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
     const pre = packet(0x12, 1, 1, &prelogin);
     for (0..pre.len) |cut| {
-        const reply = try session.handle(&db, pre[0..cut], &output);
+        const reply = try session.handle(db, pre[0..cut], &output);
         try check(reply.consumed == 0 and reply.written == 0);
     }
-    session = .{};
-    try connect(&session, &db);
+    session.* = .{};
+    try connect(session, db);
     var buffer: [2048]u8 = undefined;
     const source = try batch(&buffer, "CREATE TABLE fragmented (id INTEGER)");
     const split = 31; // deliberately split a UTF-16 code unit across packets
-    const first = try session.handle(&db, packet(1, 0, 40, source[0..split]), &output);
+    const first = try session.handle(db, packet(1, 0, 40, source[0..split]), &output);
     try check(first.consumed == split + 8 and first.written == 0 and store.database.tableCount() == 0);
-    const last = try session.handle(&db, packet(1, 1, 41, source[split..]), &output);
+    const last = try session.handle(db, packet(1, 1, 41, source[split..]), &output);
     const body = try flatten(last);
     try check(body[0] == 0xfd and store.database.tableCount() == 1);
-    const attention = try session.handle(&db, packet(6, 1, 42, &.{}), &output);
+    const attention = try session.handle(db, packet(6, 1, 42, &.{}), &output);
     const cancelled = try flatten(attention);
     try check(cancelled[0] == 0xfd and cancelled[1] == 0x20);
 }
 
 fn typedRowsAndErrors() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    const created = try execute(&session, &db, "CREATE TABLE data (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    const created = try execute(session, db, "CREATE TABLE data (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
     try check(created[0] == 0xfd and created[1] == 0);
-    const inserted = try execute(&session, &db, "INSERT INTO data VALUES (-9223372036854775808, 'עברית😀', TRUE, NULL)");
+    const inserted = try execute(session, db, "INSERT INTO data VALUES (-9223372036854775808, 'עברית😀', TRUE, NULL)");
     try check(inserted[0] == 0xfd and inserted[5] == 1);
-    const selected = try execute(&session, &db, "SELECT * FROM data");
+    const selected = try execute(session, db, "SELECT * FROM data");
     var reader: Reader = .{ .source = selected };
     try check(try reader.numeric(1) == 0x81 and try reader.numeric(2) == 4);
     for ([_]u8{ 0x26, 0xe7, 0x68, 0xe7 }) |kind| {
@@ -194,27 +202,29 @@ fn typedRowsAndErrors() !void {
     try check(try reader.numeric(1) == 0xfd and try reader.numeric(2) == 0x10);
     _ = try reader.take(2);
     try check(try reader.numeric(8) == 1 and reader.pos == selected.len);
-    const duplicate = try execute(&session, &db, "INSERT INTO data VALUES (-9223372036854775808, 'dup', false, NULL)");
+    const duplicate = try execute(session, db, "INSERT INTO data VALUES (-9223372036854775808, 'dup', false, NULL)");
     try check(duplicate[0] == 0xaa and duplicate[3] == 0x43 and duplicate[4] == 0x0a); // 2627
-    const absent = try execute(&session, &db, "SELECT * FROM absent");
+    const absent = try execute(session, db, "SELECT * FROM absent");
     try check(absent[0] == 0xaa and absent[3] == 208);
-    const rpc = try session.handle(&db, packet(3, 1, 3, &.{}), &output);
+    const rpc = try session.handle(db, packet(3, 1, 3, &.{}), &output);
     try check((try flatten(rpc))[0] == 0xaa);
-    const empty = try execute(&session, &db, "SELECT * FROM data WHERE id = 7");
+    const empty = try execute(session, db, "SELECT * FROM data WHERE id = 7");
     try check(empty[0] == 0x81 and session.result.row_count == 0 and session.result.column_types[0] == .integer);
 }
 
 fn outputFragmentation() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try execute(&session, &db, "CREATE TABLE many (a TEXT, b TEXT, c TEXT, d TEXT)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try execute(session, db, "CREATE TABLE many (a TEXT, b TEXT, c TEXT, d TEXT)");
     const value = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZab";
     var source: [1024]u8 = undefined;
     const statement = try std.fmt.bufPrint(&source, "INSERT INTO many VALUES ('{s}', '{s}', '{s}', '{s}')", .{ value, value, value, value });
-    for (0..4) |_| _ = try execute(&session, &db, statement);
-    const selected = try execute(&session, &db, "SELECT * FROM many");
+    for (0..4) |_| _ = try execute(session, db, statement);
+    const selected = try execute(session, db, "SELECT * FROM many");
     try check(selected.len > 2048 and output[1] == 0); // multiple 512-byte packets
     var position: usize = 0;
     var packets: usize = 0;
@@ -230,10 +240,12 @@ fn outputFragmentation() !void {
 
 fn dateResults() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    const payload = try execute(&session, &db,
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    const payload = try execute(session, db,
         "SELECT DATE '0001-01-01' AS lo, DATE '2000-01-01' AS epoch, DATE '9999-12-31' AS hi, CAST(NULL AS DATE) AS empty");
     var reader: Reader = .{ .source = payload };
     try check(try reader.numeric(1) == 0x81 and try reader.numeric(2) == 4);
@@ -249,18 +261,20 @@ fn dateResults() !void {
         try check(try reader.numeric(3) == date);
     }
     try check(try reader.numeric(1) == 0 and try reader.numeric(1) == 0xfd);
-    try check((try execute(&session, &db, "SELECT DATE 'infinity'"))[0] == 0xaa);
-    try check((try execute(&session, &db, "SELECT DATE '10000-01-01'"))[0] == 0xaa);
-    try check((try execute(&session, &db, "SELECT DATE '2024-02-29'"))[0] == 0x81);
+    try check((try execute(session, db, "SELECT DATE 'infinity'"))[0] == 0xaa);
+    try check((try execute(session, db, "SELECT DATE '10000-01-01'"))[0] == 0xaa);
+    try check((try execute(session, db, "SELECT DATE '2024-02-29'"))[0] == 0x81);
 
-    var old: Session = .{};
-    var old_db: DB = .{ .store = &store, .id = 2 };
-    _ = try old.handle(&old_db, packet(0x12, 1, 0, &prelogin), &output);
+    const old = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    old.* = .{};
+    const old_db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    old_db.* = .{ .store = &store, .id = 2 };
+    _ = try old.handle(old_db, packet(0x12, 1, 0, &prelogin), &output);
     var buffer: [256]u8 = undefined;
     const login_packet = login(&buffer, 0, "ramsql");
     number(buffer[4..8], 0x72090002);
-    try check(!(try old.handle(&old_db, packet(0x10, 1, 1, login_packet), &output)).close);
-    const legacy = try execute(&old, &old_db, "SELECT DATE '2000-01-01' AS epoch");
+    try check(!(try old.handle(old_db, packet(0x10, 1, 1, login_packet), &output)).close);
+    const legacy = try execute(old, old_db, "SELECT DATE '2000-01-01' AS epoch");
     try check(legacy[0] == 0x81 and legacy[9] == 0xe7);
     try check(old.result.column_types[0] == .text);
     try same(old.result.rows[0].cells[0].text.slice(), "2000-01-01");
@@ -268,37 +282,39 @@ fn dateResults() !void {
 
 fn nativeIdentifiersAndTop() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    var literal: Reader = .{ .source = try execute(&session, &db, "SELECT 1 AS [value]") };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    var literal: Reader = .{ .source = try execute(session, db, "SELECT 1 AS [value]") };
     try check(try literal.numeric(1) == 0x81 and try literal.numeric(2) == 1);
     try readColumn(&literal, 0, 0x38, null, "value");
     try check(try literal.numeric(1) == 0xd1 and try literal.numeric(4) == 1 and try literal.numeric(1) == 0xfd);
     try same(session.result.column_names[0].slice(), "value");
     try check(session.result.rows[0].cells[0].integer == 1);
-    try check((try execute(&session, &db, "CREATE TABLE [a]]b] ([x]]y] INT PRIMARY KEY, priority INT)"))[0] == 0xfd);
-    try check((try execute(&session, &db, "INSERT INTO [a]]b] VALUES (3,7),(1,7),(4,NULL),(2,7)"))[0] == 0xfd);
-    var top: Reader = .{ .source = try execute(&session, &db, "SELECT TOP(2) [a]]b].[x]]y] AS [x]]z] FROM [a]]b] ORDER BY [x]]y]") };
+    try check((try execute(session, db, "CREATE TABLE [a]]b] ([x]]y] INT PRIMARY KEY, priority INT)"))[0] == 0xfd);
+    try check((try execute(session, db, "INSERT INTO [a]]b] VALUES (3,7),(1,7),(4,NULL),(2,7)"))[0] == 0xfd);
+    var top: Reader = .{ .source = try execute(session, db, "SELECT TOP(2) [a]]b].[x]]y] AS [x]]z] FROM [a]]b] ORDER BY [x]]y]") };
     try check(try top.numeric(1) == 0x81 and try top.numeric(2) == 1);
     try readColumn(&top, 0, 0x38, null, "x]z");
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 1);
     try check(try top.numeric(1) == 0xd1 and try top.numeric(4) == 2 and try top.numeric(1) == 0xfd);
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
     try same(session.result.column_names[0].slice(), "x]z");
-    var empty: Reader = .{ .source = try execute(&session, &db, "SELECT TOP 0 [x]]y] FROM [a]]b]") };
+    var empty: Reader = .{ .source = try execute(session, db, "SELECT TOP 0 [x]]y] FROM [a]]b]") };
     try check(try empty.numeric(1) == 0x81 and try empty.numeric(2) == 1);
     try readColumn(&empty, 0, 0x38, null, "x]y");
     try check(try empty.numeric(1) == 0xfd);
     try check(session.result.row_count == 0);
-    try check((try execute(&session, &db, "SELECT TOP 1 [x]]y] FROM [a]]b] ORDER BY priority ASC"))[0] == 0x81);
+    try check((try execute(session, db, "SELECT TOP 1 [x]]y] FROM [a]]b] ORDER BY priority ASC"))[0] == 0x81);
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 4);
-    try check((try execute(&session, &db, "SELECT TOP (2) WITH TIES priority FROM [a]]b] ORDER BY priority DESC"))[0] == 0x81);
+    try check((try execute(session, db, "SELECT TOP (2) WITH TIES priority FROM [a]]b] ORDER BY priority DESC"))[0] == 0x81);
     try check(session.result.row_count == 3);
     for (session.result.rows[0..3]) |*row| try check(row.cells[0].integer == 7);
-    try check((try execute(&session, &db, "SELECT TOP 1 2 UNION ALL SELECT TOP 1 1 ORDER BY 1"))[0] == 0x81);
+    try check((try execute(session, db, "SELECT TOP 1 2 UNION ALL SELECT TOP 1 1 ORDER BY 1"))[0] == 0x81);
     try check(session.result.row_count == 2 and session.result.rows[0].cells[0].integer == 1 and session.result.rows[1].cells[0].integer == 2);
-    const negative = try execute(&session, &db, "SELECT TOP (-1) 1");
+    const negative = try execute(session, db, "SELECT TOP (-1) 1");
     try check(negative[0] == 0xaa);
     var reader: Reader = .{ .source = negative, .pos = 3 };
     try check(try reader.numeric(4) == 1014);
@@ -307,9 +323,10 @@ fn nativeIdentifiersAndTop() !void {
         "SELECT TOP (1) 1 ORDER BY 1 OFFSET 1 ROWS", "SELECT 1 AS [unterminated",
         "CREATE VIEW scoped_view AS SELECT TOP (1) 1 AS x",
         "CREATE VIEW scoped_view AS SELECT 1 AS [x]",
-    }) |statement| try check((try execute(&session, &db, statement))[0] == 0xaa);
+    }) |statement| try check((try execute(session, db, statement))[0] == 0xaa);
     try check(store.database.tableCount() == 1);
-    var other: DB = .{ .store = &store, .id = 2 };
+    const other = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    other.* = .{ .store = &store, .id = 2 };
     var result: Raw.Result = .{};
     if (other.execute("SELECT 1 AS [value]", &result)) |_| return error.TdsContractFailed else |err| try check(err == error.Syntax);
     try other.execute("SELECT (ARRAY[1,2])[1]", &result);
@@ -318,10 +335,12 @@ fn nativeIdentifiersAndTop() !void {
 
 fn nativeDateAddAndIsNull() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    var metadata: Reader = .{ .source = try execute(&session, &db, "SELECT ISNULL(NULL,2), DATEADD(day,1,CAST('2025-01-01' AS date))") };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    var metadata: Reader = .{ .source = try execute(session, db, "SELECT ISNULL(NULL,2), DATEADD(day,1,CAST('2025-01-01' AS date))") };
     try check(try metadata.numeric(1) == 0x81 and try metadata.numeric(2) == 2);
     try readColumn(&metadata, 0, 0x38, null, "");
     try readColumn(&metadata, 1, 0x28, null, "");
@@ -329,7 +348,7 @@ fn nativeDateAddAndIsNull() !void {
     try check(try metadata.numeric(1) == 3 and try metadata.numeric(3) == 739252 and try metadata.numeric(1) == 0xfd);
     try check(session.result.column_types[0] == .integer32 and session.result.column_types[1] == .date);
     try check(session.result.rows[0].cells[0].integer == 2 and session.result.rows[0].cells[1].date == 9133);
-    var aliases: Reader = .{ .source = try execute(&session, &db, "SELECT ISNULL(NULL,NULL) AS [value],DATEADD(day,0,CAST(NULL AS DATE)) AS [day]") };
+    var aliases: Reader = .{ .source = try execute(session, db, "SELECT ISNULL(NULL,NULL) AS [value],DATEADD(day,0,CAST(NULL AS DATE)) AS [day]") };
     try check(try aliases.numeric(1) == 0x81 and try aliases.numeric(2) == 2);
     try readColumn(&aliases, 1, 0x26, 4, "value");
     try readColumn(&aliases, 1, 0x28, null, "day");
@@ -347,14 +366,14 @@ fn nativeDateAddAndIsNull() !void {
     }) |expression| {
         var statement: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&statement, "SELECT {s}", .{expression});
-        try check((try execute(&session, &db, query))[0] == 0x81);
+        try check((try execute(session, db, query))[0] == 0x81);
         try check(session.result.rows[0].cells[0].boolean);
     }
-    const date_overflow = try execute(&session, &db, "SELECT DATEADD(day,-1,DATE '0001-01-01')");
+    const date_overflow = try execute(session, db, "SELECT DATEADD(day,-1,DATE '0001-01-01')");
     try check(date_overflow[0] == 0xaa);
     var date_error: Reader = .{ .source = date_overflow, .pos = 3 };
     try check(try date_error.numeric(4) == 517);
-    const integer_overflow = try execute(&session, &db, "SELECT DATEADD(day,2147483648,DATE '2025-01-01')");
+    const integer_overflow = try execute(session, db, "SELECT DATEADD(day,2147483648,DATE '2025-01-01')");
     try check(integer_overflow[0] == 0xaa);
     var integer_error: Reader = .{ .source = integer_overflow, .pos = 3 };
     try check(try integer_error.numeric(4) == 8115);
@@ -363,25 +382,27 @@ fn nativeDateAddAndIsNull() !void {
         "SELECT DATEADD(day,1,'2025-01-01')",
         "CREATE VIEW scoped_view AS SELECT DATEADD(day,1,DATE '2025-01-01') AS d",
         "CREATE VIEW scoped_view AS SELECT ISNULL(NULL,1) AS n",
-    }) |statement| try check((try execute(&session, &db, statement))[0] == 0xaa);
+    }) |statement| try check((try execute(session, db, statement))[0] == 0xaa);
     try check(store.database.tableCount() == 0);
 }
 
 fn nativeIntNullability() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    var signed: Reader = .{ .source = try execute(&session, &db, "SELECT -9 AS lo,+7 AS hi") };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    var signed: Reader = .{ .source = try execute(session, db, "SELECT -9 AS lo,+7 AS hi") };
     try check(try signed.numeric(1) == 0x81 and try signed.numeric(2) == 2);
     try readColumn(&signed, 0, 0x38, null, "lo");
     try readColumn(&signed, 0, 0x38, null, "hi");
     try check(try signed.numeric(1) == 0xd1 and try signed.numeric(4) == 0xfffffff7 and try signed.numeric(4) == 7);
-    const created = try execute(&session, &db, "CREATE TABLE int_meta(id INT PRIMARY KEY,optional INT,must INT NOT NULL)");
+    const created = try execute(session, db, "CREATE TABLE int_meta(id INT PRIMARY KEY,optional INT,must INT NOT NULL)");
     try check(created[0] == 0xfd and created[1] == 0);
-    const inserted = try execute(&session, &db, "INSERT INTO int_meta VALUES(-1,NULL,8),(2,6,9)");
+    const inserted = try execute(session, db, "INSERT INTO int_meta VALUES(-1,NULL,8),(2,6,9)");
     try check(inserted[0] == 0xfd and inserted[1] == 0x10 and inserted[5] == 2);
-    var mixed: Reader = .{ .source = try execute(&session, &db, "SELECT TOP (2) id,optional,must FROM int_meta ORDER BY id") };
+    var mixed: Reader = .{ .source = try execute(session, db, "SELECT TOP (2) id,optional,must FROM int_meta ORDER BY id") };
     try check(try mixed.numeric(1) == 0x81 and try mixed.numeric(2) == 3);
     try readColumn(&mixed, 0, 0x38, null, "id");
     try readColumn(&mixed, 1, 0x26, 4, "optional");
@@ -390,7 +411,7 @@ fn nativeIntNullability() !void {
     try check(try mixed.numeric(1) == 0 and try mixed.numeric(4) == 8);
     try check(try mixed.numeric(1) == 0xd1 and try mixed.numeric(4) == 2);
     try check(try mixed.numeric(1) == 4 and try mixed.numeric(4) == 6 and try mixed.numeric(4) == 9);
-    var outer_join: Reader = .{ .source = try execute(&session, &db,
+    var outer_join: Reader = .{ .source = try execute(session, db,
         "SELECT TOP (1) a.id,b.id AS absent FROM int_meta a LEFT JOIN int_meta b ON a.id=b.id+100 ORDER BY a.id") };
     try check(try outer_join.numeric(1) == 0x81 and try outer_join.numeric(2) == 2);
     try readColumn(&outer_join, 0, 0x38, null, "id");
@@ -401,16 +422,18 @@ fn nativeIntNullability() !void {
 
 fn nativeApply() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try execute(&session, &db, "CREATE TABLE apply_left(id INT PRIMARY KEY)");
-    _ = try execute(&session, &db, "INSERT INTO apply_left VALUES(1),(3)");
-    _ = try execute(&session, &db, "CREATE TABLE apply_right(id INT PRIMARY KEY)");
-    _ = try execute(&session, &db, "INSERT INTO apply_right VALUES(1),(2)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try execute(session, db, "CREATE TABLE apply_left(id INT PRIMARY KEY)");
+    _ = try execute(session, db, "INSERT INTO apply_left VALUES(1),(3)");
+    _ = try execute(session, db, "CREATE TABLE apply_right(id INT PRIMARY KEY)");
+    _ = try execute(session, db, "INSERT INTO apply_right VALUES(1),(2)");
 
     const statement = "SELECT a.id,x.v FROM apply_left a CROSS APPLY(SELECT a.id+1 AS v)x";
-    var cross: Reader = .{ .source = try execute(&session, &db, statement) };
+    var cross: Reader = .{ .source = try execute(session, db, statement) };
     try check(try cross.numeric(1) == 0x81 and try cross.numeric(2) == 2);
     try readColumn(&cross, 0, 0x38, null, "id");
     try readColumn(&cross, 1, 0x26, 4, "v");
@@ -420,13 +443,13 @@ fn nativeApply() !void {
     try check(try cross.numeric(1) == 4 and try cross.numeric(4) == 4 and try cross.numeric(1) == 0xfd);
 
     const outer = "SELECT a.id,x.v FROM apply_left a OUTER APPLY(SELECT a.id+1 AS v WHERE a.id=1)x ORDER BY a.id";
-    _ = try execute(&session, &db, outer);
+    _ = try execute(session, db, outer);
     try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 2);
     try check(session.result.rows[1].cells[0].integer == 3 and session.result.rows[1].cells[1] == .null_value);
-    _ = try execute(&session, &db, "SELECT a.id,x.v FROM apply_left a CROSS APPLY(SELECT a.id+1 AS v WHERE a.id=1)x");
+    _ = try execute(session, db, "SELECT a.id,x.v FROM apply_left a CROSS APPLY(SELECT a.id+1 AS v WHERE a.id=1)x");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 1);
 
-    _ = try execute(&session, &db,
+    _ = try execute(session, db,
         "SELECT a.id,x.k FROM apply_left a CROSS APPLY(SELECT b.id AS k FROM apply_right b WHERE b.id<=a.id) AS x ORDER BY a.id,x.k");
     try check(session.result.row_count == 3);
     try check(session.result.non_null_columns.isSet(0) and session.result.non_null_columns.isSet(1));
@@ -437,7 +460,7 @@ fn nativeApply() !void {
         "SELECT a.id FROM apply_left a CROSS APPLY(SELECT a.id AS v)",
         "SELECT a.id FROM apply_left a OUTER APPLY apply_right b",
         "CREATE VIEW saved_apply AS SELECT a.id FROM apply_left a CROSS APPLY(SELECT a.id AS v)x",
-    }) |invalid| try check((try execute(&session, &db, invalid))[0] == 0xaa);
+    }) |invalid| try check((try execute(session, db, invalid))[0] == 0xaa);
 
     store.database.dialect = .postgres;
     var result: Raw.Result = .{};
@@ -448,10 +471,12 @@ fn nativeApply() !void {
 
 fn nativeIntegerDeclarations() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    var result: Reader = .{ .source = try execute(&session, &db, "DECLARE @x INT=1; SELECT @x") };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    var result: Reader = .{ .source = try execute(session, db, "DECLARE @x INT=1; SELECT @x") };
     try check(try result.numeric(1) == 0xfd and try result.numeric(2) == 0x11);
     try check(try result.numeric(2) == 0 and try result.numeric(8) == 1);
     try check(try result.numeric(1) == 0x81 and try result.numeric(2) == 1);
@@ -459,20 +484,20 @@ fn nativeIntegerDeclarations() !void {
     try check(try result.numeric(1) == 0xd1 and try result.numeric(1) == 4 and try result.numeric(4) == 1);
     try check(try result.numeric(1) == 0xfd and try result.numeric(2) == 0x10);
 
-    var uninitialized: Reader = .{ .source = try execute(&session, &db, "DECLARE @unset INT; SELECT @unset") };
+    var uninitialized: Reader = .{ .source = try execute(session, db, "DECLARE @unset INT; SELECT @unset") };
     try check(try uninitialized.numeric(1) == 0xfd and try uninitialized.numeric(2) == 1);
     try check(try uninitialized.numeric(2) == 0 and try uninitialized.numeric(8) == 0);
     try check(try uninitialized.numeric(1) == 0x81 and try uninitialized.numeric(2) == 1);
     try readColumn(&uninitialized, 1, 0x26, 4, "");
     try check(try uninitialized.numeric(1) == 0xd1 and try uninitialized.numeric(1) == 0);
 
-    _ = try execute(&session, &db,
+    _ = try execute(session, db,
         "declare @lo INT=-2147483648; DECLARE @hi INTEGER=2147483647; DECLARE @_maybe INT=NULL; SELECT @LO lo,@hi hi,@_maybe n,'@lo; @hi' s /* @unused */");
     try check(session.result.column_count == 4 and session.result.row_count == 1);
     try check(session.result.rows[0].cells[0].integer == -2147483648 and session.result.rows[0].cells[1].integer == 2147483647);
     try check(session.result.rows[0].cells[2] == .null_value);
     try same(session.result.rows[0].cells[3].text.slice(), "@lo; @hi");
-    try check((try execute(&session, &db, "SELECT @lo"))[0] == 0xaa);
+    try check((try execute(session, db, "SELECT @lo"))[0] == 0xaa);
     for ([_]struct { source: []const u8, code: u32 }{
         .{ .source = "DECLARE @x INT=2147483648; SELECT @x", .code = 8115 },
         .{ .source = "DECLARE @x INT=-2147483649; SELECT @x", .code = 8115 },
@@ -480,23 +505,25 @@ fn nativeIntegerDeclarations() !void {
         .{ .source = "DECLARE @x INT=1; SELECT @not_declared", .code = 137 },
         .{ .source = "DECLARE @x INT=1; CREATE TABLE x(id INT)", .code = 102 },
     }) |failure| {
-        var rejected: Reader = .{ .source = try execute(&session, &db, failure.source) };
+        var rejected: Reader = .{ .source = try execute(session, db, failure.source) };
         try check(try rejected.numeric(1) == 0xaa);
         _ = try rejected.numeric(2);
         try check(try rejected.numeric(4) == failure.code);
     }
     try check(store.database.tableCount() == 0);
-    _ = try execute(&session, &db, "DECLARE @x INT=2; SELECT @x+3 AS total");
+    _ = try execute(session, db, "DECLARE @x INT=2; SELECT @x+3 AS total");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == 5);
 }
 
 fn nativeOutput() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    try check((try execute(&session, &db, "CREATE TABLE image_data(id INT PRIMARY KEY,v INT)"))[0] == 0xfd);
-    var inserted: Reader = .{ .source = try execute(&session, &db,
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    try check((try execute(session, db, "CREATE TABLE image_data(id INT PRIMARY KEY,v INT)"))[0] == 0xfd);
+    var inserted: Reader = .{ .source = try execute(session, db,
         "INSERT INTO image_data OUTPUT INSERTED.* VALUES(1,10),(2,NULL)") };
     try check(try inserted.numeric(1) == 0x81 and try inserted.numeric(2) == 2);
     try readColumn(&inserted, 0, 0x38, null, "id");
@@ -506,14 +533,14 @@ fn nativeOutput() !void {
     try check(try inserted.numeric(1) == 0xd1 and try inserted.numeric(4) == 2 and try inserted.numeric(1) == 0);
     try check(try inserted.numeric(1) == 0xfd and session.result.affected_rows == 2);
 
-    var native: Reader = .{ .source = try execute(&session, &db,
+    var native: Reader = .{ .source = try execute(session, db,
         "UPDATE image_data SET v=2 OUTPUT inserted.id WHERE id=1") };
     try check(try native.numeric(1) == 0x81 and try native.numeric(2) == 1);
     try readColumn(&native, 0, 0x38, null, "id");
     try check(try native.numeric(1) == 0xd1 and try native.numeric(4) == 1 and try native.numeric(1) == 0xfd);
     try check(session.result.affected_rows == 1);
 
-    var updated: Reader = .{ .source = try execute(&session, &db,
+    var updated: Reader = .{ .source = try execute(session, db,
         "UPDATE image_data SET v=20 OUTPUT [DELETED].v AS old_v, inserted.v AS new_v WHERE id=1") };
     try check(try updated.numeric(1) == 0x81 and try updated.numeric(2) == 2);
     try readColumn(&updated, 1, 0x26, 4, "old_v");
@@ -521,7 +548,7 @@ fn nativeOutput() !void {
     try check(try updated.numeric(1) == 0xd1 and try updated.numeric(1) == 4 and try updated.numeric(4) == 2);
     try check(try updated.numeric(1) == 4 and try updated.numeric(4) == 20 and try updated.numeric(1) == 0xfd);
 
-    var empty: Reader = .{ .source = try execute(&session, &db,
+    var empty: Reader = .{ .source = try execute(session, db,
         "UPDATE image_data SET v=99 OUTPUT deleted.id WHERE id=0") };
     try check(try empty.numeric(1) == 0x81 and try empty.numeric(2) == 1);
     try readColumn(&empty, 0, 0x38, null, "id");
@@ -534,12 +561,12 @@ fn nativeOutput() !void {
         "INSERT INTO image_data OUTPUT deleted.id VALUES(3,30)",
         "DELETE FROM image_data OUTPUT inserted.id WHERE id=2",
         "UPDATE image_data SET id=1 OUTPUT deleted.id WHERE id=2",
-    }) |statement| try check((try execute(&session, &db, statement))[0] == 0xaa);
-    try check((try execute(&session, &db, "SELECT id,v FROM image_data ORDER BY id"))[0] == 0x81);
+    }) |statement| try check((try execute(session, db, statement))[0] == 0xaa);
+    try check((try execute(session, db, "SELECT id,v FROM image_data ORDER BY id"))[0] == 0x81);
     try check(session.result.row_count == 2 and session.result.rows[0].cells[1].integer == 20 and
         session.result.rows[1].cells[0].integer == 2 and session.result.rows[1].cells[1] == .null_value);
 
-    var deleted: Reader = .{ .source = try execute(&session, &db,
+    var deleted: Reader = .{ .source = try execute(session, db,
         "DELETE FROM image_data OUTPUT DELETED.* WHERE id=2") };
     try check(try deleted.numeric(1) == 0x81 and try deleted.numeric(2) == 2);
     try readColumn(&deleted, 0, 0x38, null, "id");
@@ -547,7 +574,8 @@ fn nativeOutput() !void {
     try check(try deleted.numeric(1) == 0xd1 and try deleted.numeric(4) == 2 and try deleted.numeric(1) == 0);
     try check(try deleted.numeric(1) == 0xfd and session.result.affected_rows == 1);
 
-    var postgres: DB = .{ .store = &store, .id = 2 };
+    const postgres = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    postgres.* = .{ .store = &store, .id = 2 };
     var result: Raw.Result = .{};
     if (postgres.execute("UPDATE image_data SET v=3 OUTPUT inserted.id", &result)) |_| {
         return error.TdsContractFailed;
@@ -556,10 +584,10 @@ fn nativeOutput() !void {
     try check(result.row_count == 1 and result.rows[0].cells[0].integer == 1 and result.rows[0].cells[1].integer == 21);
     try postgres.execute("CREATE FUNCTION image_passthrough() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$", &result);
     try postgres.execute("CREATE TRIGGER image_update BEFORE UPDATE ON image_data FOR EACH ROW EXECUTE FUNCTION image_passthrough()", &result);
-    try check((try execute(&session, &db, "UPDATE image_data SET v=222 OUTPUT inserted.id WHERE id=1"))[0] == 0xaa);
+    try check((try execute(session, db, "UPDATE image_data SET v=222 OUTPUT inserted.id WHERE id=1"))[0] == 0xaa);
     try postgres.execute("CREATE TABLE image_child(id INT PRIMARY KEY, parent INT REFERENCES image_data(id) ON DELETE CASCADE)", &result);
     try postgres.execute("INSERT INTO image_child VALUES(10,1)", &result);
-    try check((try execute(&session, &db, "DELETE FROM image_data OUTPUT deleted.id WHERE id=1"))[0] == 0xaa);
+    try check((try execute(session, db, "DELETE FROM image_data OUTPUT deleted.id WHERE id=1"))[0] == 0xaa);
     try postgres.execute("SELECT v FROM image_data WHERE id=1", &result);
     try check(result.row_count == 1 and result.rows[0].cells[0].integer == 21);
     try postgres.execute("SELECT parent FROM image_child WHERE id=10", &result);
@@ -568,75 +596,81 @@ fn nativeOutput() !void {
 
 fn transactionManagerAndPreflight() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
     var buffer: [256]u8 = undefined;
     headers(&buffer);
     number(buffer[22..24], 5);
     buffer[24] = 2;
     buffer[25] = 0;
-    const begin = try session.handle(&db, packet(0x0e, 1, 2, buffer[0..26]), &output);
+    const begin = try session.handle(db, packet(0x0e, 1, 2, buffer[0..26]), &output);
     const begin_body = try flatten(begin);
     try check(begin_body[0] == 0xe3 and begin_body[3] == 8 and db.transactionStatus() == 'T');
-    _ = try execute(&session, &db, "CREATE TABLE rolled (id INTEGER)");
+    _ = try execute(session, db, "CREATE TABLE rolled (id INTEGER)");
     headers(&buffer);
     number(buffer[22..24], 8);
     buffer[24] = 0;
     buffer[25] = 0;
-    const rollback = try session.handle(&db, packet(0x0e, 1, 3, buffer[0..26]), &output);
+    const rollback = try session.handle(db, packet(0x0e, 1, 3, buffer[0..26]), &output);
     const rollback_body = try flatten(rollback);
     try check(rollback_body[3] == 10 and db.transactionStatus() == 'I' and store.database.tableCount() == 0);
-    _ = try execute(&session, &db, "BEGIN");
+    _ = try execute(session, db, "BEGIN");
     try check(db.transactionStatus() == 'T');
-    _ = try execute(&session, &db, "CREATE TABLE committed (id INTEGER)");
-    const committed = try execute(&session, &db, "COMMIT");
+    _ = try execute(session, db, "CREATE TABLE committed (id INTEGER)");
+    const committed = try execute(session, db, "COMMIT");
     try check(committed[0] == 0xe3 and committed[3] == 9 and store.database.tableCount() == 1);
     var querybuf: [2048]u8 = undefined;
     const message = packet(1, 1, 4, try batch(&querybuf, "CREATE TABLE untouched (id INTEGER)"));
-    if (session.handle(&db, message, output[0 .. output.len - 1])) |_| return error.ShortOutputAccepted else |err| try check(err == error.BufferTooSmall);
+    if (session.handle(db, message, output[0 .. output.len - 1])) |_| return error.ShortOutputAccepted else |err| try check(err == error.BufferTooSmall);
     try check(store.database.tableCount() == 1);
-    _ = try session.handle(&db, message, &output);
+    _ = try session.handle(db, message, &output);
     try check(store.database.tableCount() == 2);
 }
 
 fn concurrentCommittedVisibility() !void {
     store = .{};
-    var first: DB = .{ .store = &store, .id = 1 };
-    var second: DB = .{ .store = &store, .id = 2 };
-    var a: Session = .{};
-    var b: Session = .{};
-    try connect(&a, &first);
-    try connect(&b, &second);
-    _ = try execute(&a, &first, "CREATE TABLE views (id INTEGER PRIMARY KEY)");
-    _ = try execute(&a, &first, "INSERT INTO views VALUES (1)");
-    _ = try execute(&a, &first, "BEGIN");
+    const first = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    first.* = .{ .store = &store, .id = 1 };
+    const second = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    second.* = .{ .store = &store, .id = 2 };
+    const a = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    a.* = .{};
+    const b = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    b.* = .{};
+    try connect(a, first);
+    try connect(b, second);
+    _ = try execute(a, first, "CREATE TABLE views (id INTEGER PRIMARY KEY)");
+    _ = try execute(a, first, "INSERT INTO views VALUES (1)");
+    _ = try execute(a, first, "BEGIN");
     try check(first.transactionStatus() == 'T');
-    _ = try execute(&a, &first, "UPDATE views SET id = 2 WHERE id = 1");
-    _ = try execute(&b, &second, "SELECT id FROM views");
+    _ = try execute(a, first, "UPDATE views SET id = 2 WHERE id = 1");
+    _ = try execute(b, second, "SELECT id FROM views");
     try check(b.result.row_count == 1 and b.result.rows[0].cells[0].integer == 1);
     // READ COMMITTED: the same-row writer waits (blocked, nothing consumed
     // or written), then re-checks the committed row: id is now 2, 0 rows.
     var parked_buffer: [2048]u8 = undefined;
-    const parked = try session_handle_batch(&b, &second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
+    const parked = try session_handle_batch(b, second, &parked_buffer, "UPDATE views SET id = 3 WHERE id = 1");
     try check(parked.blocked and parked.consumed == 0 and parked.written == 0 and second.blocked());
-    _ = try execute(&a, &first, "SELECT id FROM views");
+    _ = try execute(a, first, "SELECT id FROM views");
     try check(a.result.rows[0].cells[0].integer == 2);
-    const committed = try execute(&a, &first, "COMMIT");
+    const committed = try execute(a, first, "COMMIT");
     try check(committed[0] != 0xaa and first.transactionStatus() == 'I');
-    const resumed = try execute(&b, &second, "UPDATE views SET id = 3 WHERE id = 1");
+    const resumed = try execute(b, second, "UPDATE views SET id = 3 WHERE id = 1");
     try check(!second.blocked() and second.transactionStatus() == 'I' and b.result.affected_rows == 0);
     try check(resumed[0] != 0xaa);
     const usage = store.database.usage();
     try check(usage.transactions == 0 and usage.row_locks == 0 and usage.table_locks == 0);
     try check(usage.pending_versions == 0);
-    _ = try execute(&a, &first, "SELECT id FROM views");
+    _ = try execute(a, first, "SELECT id FROM views");
     try check(first.transactionStatus() == 'I' and a.result.rows[0].cells[0].integer == 2);
-    _ = try execute(&a, &first, "BEGIN");
-    _ = try execute(&a, &first, "UPDATE views SET id = 4 WHERE id = 2");
-    _ = try execute(&a, &first, "COMMIT");
+    _ = try execute(a, first, "BEGIN");
+    _ = try execute(a, first, "UPDATE views SET id = 4 WHERE id = 2");
+    _ = try execute(a, first, "COMMIT");
     try check(first.transactionStatus() == 'I');
-    _ = try execute(&b, &second, "SELECT id FROM views");
+    _ = try execute(b, second, "SELECT id FROM views");
     try check(b.result.rows[0].cells[0].integer == 4);
 }
 
@@ -714,10 +748,12 @@ const RpcBuilder = struct {
 
 fn rpcParameters() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try execute(&session, &db, "CREATE TABLE binds (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try execute(session, db, "CREATE TABLE binds (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN, note TEXT)");
     var buffer: [4096]u8 = undefined;
     var builder: RpcBuilder = .{ .target = &buffer };
     try builder.begin("INSERT INTO binds VALUES (@P1, @P2, @P3, @P4)", "@P1 BIGINT,@P2 NVARCHAR(MAX),@P3 BIT,@P4 NVARCHAR(32)");
@@ -726,11 +762,11 @@ fn rpcParameters() !void {
     try builder.text("@P2", injection, true);
     try builder.boolean("@P3", true);
     try builder.text("@P4", null, false);
-    const inserted = try session.handle(&db, packet(3, 1, 2, buffer[0..builder.pos]), &output);
+    const inserted = try session.handle(db, packet(3, 1, 2, buffer[0..builder.pos]), &output);
     const inserted_body = try flatten(inserted);
     try check(inserted_body[0] == 0xff and inserted_body[1] == 0x11 and inserted_body[5] == 1);
     try check(inserted_body[13] == 0x79 and inserted_body[18] == 0xfe and inserted_body[19] == 0);
-    _ = try execute(&session, &db, "SELECT * FROM binds");
+    _ = try execute(session, db, "SELECT * FROM binds");
     try check(session.result.row_count == 1 and session.result.rows[0].cells[0].integer == -9223372036854775808);
     try same(session.result.rows[0].cells[1].text.slice(), injection);
     try check(session.result.rows[0].cells[2].boolean and session.result.rows[0].cells[3] == .null_value);
@@ -741,14 +777,14 @@ fn rpcParameters() !void {
     try builder.boolean("@P3", false);
     try builder.integer("@P1", 7);
     try builder.text("@P2", "unused", false);
-    const quoted = try session.handle(&db, packet(3, 1, 3, buffer[0..builder.pos]), &output);
+    const quoted = try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output);
     try check((try flatten(quoted))[0] == 0xff);
-    _ = try execute(&session, &db, "SELECT * FROM binds WHERE id = 7");
+    _ = try execute(session, db, "SELECT * FROM binds WHERE id = 7");
     try same(session.result.rows[0].cells[1].text.slice(), "@P2");
     builder = .{ .target = &buffer };
     try builder.begin("SELECT * FROM binds WHERE id = @P1", "@P1 BIGINT");
     try builder.integer("@p1", -9223372036854775808);
-    const selected = try session.handle(&db, packet(3, 1, 4, buffer[0..builder.pos]), &output);
+    const selected = try session.handle(db, packet(3, 1, 4, buffer[0..builder.pos]), &output);
     const selected_body = try flatten(selected);
     try check(selected_body[0] == 0x81 and selected_body[selected_body.len - 13] == 0xfe and session.result.row_count == 1);
     // Duplicate/missing parameters and unsupported types fail before execution.
@@ -756,19 +792,19 @@ fn rpcParameters() !void {
     try builder.begin("DELETE FROM binds WHERE id = @P1", "@P1 INT,@P2 INT");
     try builder.integer("@P1", 7);
     try builder.integer("@P1", 8);
-    const duplicate = try session.handle(&db, packet(3, 1, 5, buffer[0..builder.pos]), &output);
+    const duplicate = try session.handle(db, packet(3, 1, 5, buffer[0..builder.pos]), &output);
     try check((try flatten(duplicate))[0] == 0xaa);
     builder = .{ .target = &buffer };
     try builder.begin("DELETE FROM binds WHERE id = @P1", "@P1 INT");
-    const missing = try session.handle(&db, packet(3, 1, 6, buffer[0..builder.pos]), &output);
+    const missing = try session.handle(db, packet(3, 1, 6, buffer[0..builder.pos]), &output);
     try check((try flatten(missing))[0] == 0xaa);
     builder = .{ .target = &buffer };
     try builder.begin("DELETE FROM binds WHERE id = @P1", "@P1 INT");
     try builder.name("@P1");
     builder.numeric(0x3e, 1); // FLOAT
-    const unsupported = try session.handle(&db, packet(3, 1, 7, buffer[0..builder.pos]), &output);
+    const unsupported = try session.handle(db, packet(3, 1, 7, buffer[0..builder.pos]), &output);
     try check((try flatten(unsupported))[0] == 0xaa);
-    _ = try execute(&session, &db, "SELECT * FROM binds");
+    _ = try execute(session, db, "SELECT * FROM binds");
     try check(session.result.row_count == 2);
     // All truncations of a complete RPC parameter stream reject safely without
     // making the INSERT observable, even if the outer packet claims completion.
@@ -778,12 +814,12 @@ fn rpcParameters() !void {
     try builder.text("@P2", "safe", false);
     try builder.boolean("@P3", true);
     for (0..builder.pos) |cut| {
-        const reply = try session.handle(&db, packet(3, 1, 8, buffer[0..cut]), &output);
+        const reply = try session.handle(db, packet(3, 1, 8, buffer[0..cut]), &output);
         const body = try flatten(reply);
         try check(body[0] == 0xaa);
         fuzz_inputs += 1;
     }
-    _ = try execute(&session, &db, "SELECT * FROM binds");
+    _ = try execute(session, db, "SELECT * FROM binds");
     try check(session.result.row_count == 2);
 }
 
@@ -791,13 +827,15 @@ fn rpcParameters() !void {
 /// `--` comment that drops the WHERE clause, so exactly one row changes.
 fn rpcNegativeIntegers() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
-    try connect(&session, &db);
-    _ = try execute(&session, &db, "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER)");
-    _ = try execute(&session, &db, "INSERT INTO accounts VALUES (1, 100)");
-    _ = try execute(&session, &db, "INSERT INTO accounts VALUES (2, 100)");
-    _ = try execute(&session, &db, "INSERT INTO accounts VALUES (3, 100)");
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
+    try connect(session, db);
+    _ = try execute(session, db, "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER)");
+    _ = try execute(session, db, "INSERT INTO accounts VALUES (1, 100)");
+    _ = try execute(session, db, "INSERT INTO accounts VALUES (2, 100)");
+    _ = try execute(session, db, "INSERT INTO accounts VALUES (3, 100)");
     var buffer: [4096]u8 = undefined;
     const declarations = [_][]const u8{ "@d SMALLINT,@id INT", "@d INT,@id INT", "@d BIGINT,@id INT" };
     const widths = [_]usize{ 2, 4, 8 };
@@ -806,13 +844,13 @@ fn rpcNegativeIntegers() !void {
         try builder.begin("UPDATE accounts SET bal = bal-@d WHERE id = @id", declaration);
         try builder.sized("@d", -5, width);
         try builder.sized("@id", @intCast(index + 1), 4);
-        const updated = try flatten(try session.handle(&db, packet(3, 1, 2, buffer[0..builder.pos]), &output));
+        const updated = try flatten(try session.handle(db, packet(3, 1, 2, buffer[0..builder.pos]), &output));
         try check(updated[0] == 0xff and session.result.affected_rows == 1);
         var text: [64]u8 = undefined;
         const expanded = try std.fmt.bufPrint(&text, "UPDATE accounts SET bal = bal-(-5) WHERE id = {d}", .{index + 1});
         try same(session.rpc_expanded[0..expanded.len], expanded);
     }
-    _ = try execute(&session, &db, "SELECT bal FROM accounts ORDER BY id");
+    _ = try execute(session, db, "SELECT bal FROM accounts ORDER BY id");
     try check(session.result.row_count == 3);
     for (0..3) |row| try check(session.result.rows[row].cells[0].integer == 105);
     // A negative second operand: 10-(-3), not the comment 10--3.
@@ -820,21 +858,21 @@ fn rpcNegativeIntegers() !void {
     try builder.begin("SELECT @a-@b", "@a INT,@b INT");
     try builder.sized("@a", 10, 4);
     try builder.sized("@b", -3, 4);
-    const difference = try flatten(try session.handle(&db, packet(3, 1, 3, buffer[0..builder.pos]), &output));
+    const difference = try flatten(try session.handle(db, packet(3, 1, 3, buffer[0..builder.pos]), &output));
     try check(difference[0] == 0x81 and session.result.rows[0].cells[0].integer == 13);
     // A value is spaced from a neighbor it would otherwise merge with.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 'a'@s,@n.5", "@s NVARCHAR(MAX),@n INT");
     try builder.text("@s", "b", false);
     try builder.sized("@n", 7, 4);
-    _ = try flatten(try session.handle(&db, packet(3, 1, 4, buffer[0..builder.pos]), &output));
+    _ = try flatten(try session.handle(db, packet(3, 1, 4, buffer[0..builder.pos]), &output));
     const spaced = "SELECT 'a' 'b',7 .5";
     try same(session.rpc_expanded[0..spaced.len], spaced);
     // An exponent sign on the left: `1e-@n` is not the decimal token 1e-5.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 1e-@n", "@n INT");
     try builder.sized("@n", 5, 4);
-    _ = try flatten(try session.handle(&db, packet(3, 1, 5, buffer[0..builder.pos]), &output));
+    _ = try flatten(try session.handle(db, packet(3, 1, 5, buffer[0..builder.pos]), &output));
     const exponent = "SELECT 1e- 5";
     try same(session.rpc_expanded[0..exponent.len], exponent);
     // The BIGINT minimum, unary minus, negatives of mixed widths and `*-`.
@@ -843,7 +881,7 @@ fn rpcNegativeIntegers() !void {
     try builder.sized("@a", std.math.minInt(i64), 8);
     try builder.sized("@b", -5, 4);
     try builder.sized("@c", -3, 2);
-    const selected = try flatten(try session.handle(&db, packet(3, 1, 6, buffer[0..builder.pos]), &output));
+    const selected = try flatten(try session.handle(db, packet(3, 1, 6, buffer[0..builder.pos]), &output));
     try check(selected[0] == 0x81);
     const mixed = "SELECT (-9223372036854775808), -(-5), (-5)-(-3), (-3)*-(-5)";
     try same(session.rpc_expanded[0..mixed.len], mixed);
@@ -857,56 +895,58 @@ fn rpcNegativeIntegers() !void {
     builder.numeric(0x26, 1);
     builder.numeric(4, 1);
     builder.numeric(0, 1);
-    const nulled = try flatten(try session.handle(&db, packet(3, 1, 7, buffer[0..builder.pos]), &output));
+    const nulled = try flatten(try session.handle(db, packet(3, 1, 7, buffer[0..builder.pos]), &output));
     try check(nulled[0] == 0x81 and session.result.rows[0].cells[0] == .null_value);
     try same(session.rpc_expanded[0.."SELECT 1-NULL".len], "SELECT 1-NULL");
     // Text carrying comment and quote metacharacters stays one literal.
     builder = .{ .target = &buffer };
     try builder.begin("SELECT 'a'@s", "@s NVARCHAR(MAX)");
     try builder.text("@s", "'--/*", false);
-    _ = try flatten(try session.handle(&db, packet(3, 1, 8, buffer[0..builder.pos]), &output));
+    _ = try flatten(try session.handle(db, packet(3, 1, 8, buffer[0..builder.pos]), &output));
     try same(session.rpc_expanded[0.."SELECT 'a' '''--/*'".len], "SELECT 'a' '''--/*'");
 }
 
 fn malformedAndFuzz() !void {
     store = .{};
-    var db: DB = .{ .store = &store, .id = 1 };
-    var session: Session = .{};
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    db.* = .{ .store = &store, .id = 1 };
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    session.* = .{};
     var pre = prelogin;
     pre[17] = 1;
-    const encrypted = try session.handle(&db, packet(0x12, 1, 0, &pre), &output);
+    const encrypted = try session.handle(db, packet(0x12, 1, 0, &pre), &output);
     try check(encrypted.close and (try flatten(encrypted))[22] == 2);
     var buffer: [256]u8 = undefined;
-    session = .{};
-    _ = try session.handle(&db, packet(0x12, 1, 0, &prelogin), &output);
-    const password = try session.handle(&db, packet(0x10, 1, 1, login(&buffer, 2, "ramsql")), &output);
+    session.* = .{};
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const password = try session.handle(db, packet(0x10, 1, 1, login(&buffer, 2, "ramsql")), &output);
     try check(password.close and (try flatten(password))[0] == 0xaa);
-    session = .{};
-    _ = try session.handle(&db, packet(0x12, 1, 0, &prelogin), &output);
-    const unknown = try session.handle(&db, packet(0x10, 1, 1, login(&buffer, 0, "unknown")), &output);
+    session.* = .{};
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const unknown = try session.handle(db, packet(0x10, 1, 1, login(&buffer, 0, "unknown")), &output);
     try check(unknown.close and (try flatten(unknown))[0] == 0xaa);
-    session = .{};
-    try connect(&session, &db);
+    session.* = .{};
+    try connect(session, db);
     headers(&buffer);
     buffer[22] = 0;
     buffer[23] = 0xd8; // unpaired high surrogate
-    const unicode_error = try session.handle(&db, packet(1, 1, 2, buffer[0..24]), &output);
+    const unicode_error = try session.handle(db, packet(1, 1, 2, buffer[0..24]), &output);
     try check((try flatten(unicode_error))[0] == 0xaa);
     headers(&buffer);
     buffer[4] = 0; // zero header length
-    if (session.handle(&db, packet(1, 1, 2, buffer[0..22]), &output)) |_| return error.HeaderAccepted else |err| try check(err == error.MalformedPacket);
-    _ = try session.handle(&db, packet(1, 0, 90, &.{ 22, 0, 0, 0 }), &output);
-    if (session.handle(&db, packet(1, 1, 92, &.{0}), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
+    if (session.handle(db, packet(1, 1, 2, buffer[0..22]), &output)) |_| return error.HeaderAccepted else |err| try check(err == error.MalformedPacket);
+    _ = try session.handle(db, packet(1, 0, 90, &.{ 22, 0, 0, 0 }), &output);
+    if (session.handle(db, packet(1, 1, 92, &.{0}), &output)) |_| return error.SequenceAccepted else |err| try check(err == error.InvalidSequence);
     var state: u32 = 0x5aabc123;
     for (0..1024) |iteration| {
-        session = .{};
+        session.* = .{};
         var fuzz: [128]u8 = undefined;
         const len = 1 + iteration % fuzz.len;
         for (fuzz[0..len]) |*byte| {
             state = state *% 1664525 +% 1013904223;
             byte.* = @truncate(state >> 24);
         }
-        if (session.handle(&db, packet(0x12, 1, @truncate(iteration), fuzz[0..len]), &output)) |_| {
+        if (session.handle(db, packet(0x12, 1, @truncate(iteration), fuzz[0..len]), &output)) |_| {
             try check(false); // arbitrary payload never meets required option table
         } else |err| try check(err == error.MalformedPacket);
         fuzz_inputs += 1;

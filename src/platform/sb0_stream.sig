@@ -81,6 +81,19 @@ pub const Uart = struct {
     fn reg(offset: usize) *volatile u32 {
         return @ptrFromInt(0x09000000 + offset);
     }
+    /// Initialize QEMU virt's 24 MHz PL011 for 115200 baud, 8N1 and a
+    /// 16-byte FIFO. Call before advertising readiness to the peer. Leaving
+    /// FEN at reset disables receive buffering and loses fragmented packets.
+    pub fn init(_: *Uart) void {
+        reg(0x30).* = 0;
+        while (reg(0x18).* & (1 << 3) != 0) {}
+        reg(0x38).* = 0;
+        reg(0x44).* = 0x7ff;
+        reg(0x24).* = 13;
+        reg(0x28).* = 1;
+        reg(0x2c).* = (3 << 5) | (1 << 4);
+        reg(0x30).* = (1 << 9) | (1 << 8) | 1;
+    }
     pub fn writeAll(_: *Uart, bytes: []const u8) !void {
         for (bytes) |byte| {
             while (reg(0x18).* & (1 << 5) != 0) {}

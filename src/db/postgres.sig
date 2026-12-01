@@ -389,6 +389,7 @@ pub fn Session(comptime DB: type) type {
 /// and caller-owned scratch. The configured scratch is required until the
 /// connection has finished startup.
 pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool) type {
+    const has_result_streams = @hasDecl(DB, "executeStreaming") and @hasDecl(DB, "nextResultBatch") and @hasDecl(DB, "resultStreamActive");
     const T = pg_types.Types(DB.Result);
     const has_copy = @hasDecl(DB, "copyBegin");
     const inline_wide_values = @hasDecl(DB.Result, "inline_value_bytes") and DB.Result.inline_value_bytes != 0;
@@ -517,6 +518,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             format_count: usize = 0,
             row: usize = 0,
             complete: bool = false,
+            streaming: bool = false,
             result_rows: usize = 0,
             affected: usize = 0,
             rolled_back: bool = false,
@@ -730,6 +732,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn dropPortal(self: *Self, p: *Portal) void {
             if (!p.live) return;
+            if (p.streaming) {
+                if (comptime has_result_streams) {
+                    if (self.current_database) |db| db.closeResultStream()
+                    else self.close_scan_pending = true;
+                }
+                p.streaming = false;
+            }
             p.live = false;
             if (p.rows_block) |block| self.heapFree(block);
             p.rows_block = null;
@@ -803,16 +812,40 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Largest accepted frame (LIM-28; configureMaxMessage).
         max_message: usize = max_packet,
         result: DB.Result = .{},
+        /// Valid only during handle(); never retained between codec calls.
+        current_database: ?*DB = null,
+        close_scan_pending: bool = false,
+        row_stream_requested: bool = false,
         /// Inline-result builds: the bounded wide-value memory of `result`
         /// (DB.Result.inline_value_bytes; 54000 beyond it), bound on first
         /// use. External-result builds bind wide values with the rows.
         wide_values: if (inline_wide_values) [DB.Result.inline_value_bytes]u8 else void = if (inline_wide_values) undefined else {},
         active_portal: ?usize = null,
+        /// Every live portal has an index below this bound (Bind raises it;
+        /// closeIdlePortals drops them all and resets it). Starts at the
+        /// maximum, so the first close also scans slots kept from before.
+        portal_high: usize = std.math.maxInt(usize),
+        /// A fused PK read inside a transaction block leaves the unnamed
+        /// portal deferred: its Bind body and row count, bound (and marked
+        /// complete) only when a later message could observe the portal.
+        /// Zero length: no deferred portal.
+        deferred_portal: [deferred_portal_capacity]u8 = undefined,
+        deferred_portal_len: u16 = 0,
+        deferred_portal_rows: u8 = 0,
         commit_rolled_back: bool = false,
         backend_pid: u32 = 1,
         backend_secret: u32 = 0,
         copy: CopyState = .{},
         simple_batch: SimpleBatch = .{},
+        /// One pending frontend frame, drained in caller-sized result batches.
+        /// The frame stays buffered until completion; a limited Execute can
+        /// suspend its portal with the database snapshot still retained.
+        result_response: struct {
+            kind: enum { none, simple, batch, extended } = .none,
+            portal: usize = 0,
+            limit: u32 = 0,
+            emitted: usize = 0,
+        } = .{},
         /// Messages lane (B11 wave 6): the client's query text the running
         /// statement came from, where the statement starts in it, and the
         /// first byte from which engine positions no longer map onto it
@@ -912,6 +945,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return self.simple_batch.source_length != 0;
         }
 
+        pub fn continuingResponse(self: *const Self) bool {
+            return self.continuingSimpleQuery() or self.result_response.kind != .none;
+        }
+
         /// A completed COPY can leave SQL work runnable without socket input.
         pub fn queuedSimpleQuery(self: *const Self) bool {
             return self.simple_batch.owned and self.copy.mode == .none;
@@ -924,7 +961,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Session ownership, database immutability, private Describe support,
         /// idle autocommit state and output capacity remain caller obligations.
         fn detachedReady(self: *const Self) bool {
-            return self.startup and !self.failed and !self.continuingSimpleQuery() and self.copy.mode==.none and self.active_portal==null and
+            return self.startup and !self.failed and !self.continuingResponse() and self.copy.mode==.none and self.active_portal==null and
                 self.oversize_remaining==0 and (self.authentication==null or self.authentication.?.state==.complete);
         }
         pub fn detachedCandidate(self:*Self,input:[]const u8) ?DetachedCandidate {
@@ -932,10 +969,192 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return self.detachedFrame(input) catch null;
         }
 
+        /// A transaction control statement the reactor may answer without the
+        /// exclusive lane (lazy transaction blocks, round 3): one complete
+        /// simple Query holding exactly BEGIN / START TRANSACTION with
+        /// transaction modes, or COMMIT / END / ROLLBACK / ABORT. Anything
+        /// else (comments, AND CHAIN, a second statement) is left to the
+        /// serialized path, which also issues every warning.
+        pub const DetachedControl = struct {
+            kind: enum { begin, commit, rollback },
+            modes: ControlModes = if (ControlModes == void) {} else .{},
+            consumed: usize,
+            /// The statement text (for pg_stat_activity), in the input.
+            source: []const u8 = &.{},
+        };
+        const ControlModes = if (@hasDecl(DB, "LazyBeginModes")) DB.LazyBeginModes else void;
+
+        pub fn detachedControl(self: *Self, input: []const u8) ?DetachedControl {
+            if (comptime ControlModes == void) return null;
+            if (!self.waiting_for_command or !self.detachedReady() or input.len < 6 or input[0] != 'Q') return null;
+            if (comptime has_admission) if (self.admission.rejected) return null;
+            const size = read32(input[1..5]);
+            if (size < 5 or size > self.max_message or @as(usize, size) + 1 > input.len) return null;
+            const body = input[5 .. @as(usize, size) + 1];
+            if (body[body.len - 1] != 0) return null;
+            var control = parseControl(body[0 .. body.len - 1]) orelse return null;
+            control.consumed = @as(usize, size) + 1;
+            control.source = body[0 .. body.len - 1];
+            return control;
+        }
+
+        /// Answer a recognized control statement under the caller's shared
+        /// gate. Null: the connection cannot take it lazily (the caller
+        /// hands the frame to the serialized path, nothing was consumed).
+        pub fn handleDetachedControl(self: *Self, db: *DB, control: DetachedControl, output: []u8) error{BufferTooSmall}!?Reply {
+            if (comptime ControlModes == void) return null;
+            if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            // As every simple Query (exec_simple_query): the unnamed statement
+            // and portal go first. Null leaves the frame to the serialized
+            // path, which drops them the same way.
+            self.beginSimpleFrame(db, control.source) catch return null;
+            const tag: []const u8 = switch (control.kind) {
+                .begin => if (db.lazyBegin(control.modes, control.source)) "BEGIN" else return null,
+                .commit => if (db.lazyEnd(true, control.source)) |committed| (if (committed) "COMMIT" else "ROLLBACK") else return null,
+                .rollback => if (db.lazyEnd(false, control.source)) |_| "ROLLBACK" else return null,
+            };
+            var w: Writer = .{ .bytes = output };
+            const frame = try w.begin('C');
+            try w.string(tag);
+            w.end(frame);
+            // The block's end closes its portals.
+            self.closeIdlePortals(db);
+            try self.readyAfterDetachedRead(db, &w);
+            return .{ .consumed = control.consumed, .written = w.at };
+        }
+
+        fn controlWord(text: []const u8, at: *usize) ?[]const u8 {
+            var i = at.*;
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) i += 1;
+            const start = i;
+            if (i < text.len and (text[i] == ',' or text[i] == ';')) {
+                at.* = i + 1;
+                return text[start .. i + 1];
+            }
+            while (i < text.len and ((text[i] >= 'a' and text[i] <= 'z') or (text[i] >= 'A' and text[i] <= 'Z'))) i += 1;
+            if (i == start) {
+                at.* = i;
+                return null;
+            }
+            at.* = i;
+            return text[start..i];
+        }
+
+        fn controlIs(token: ?[]const u8, expected: []const u8) bool {
+            const actual = token orelse return false;
+            if (actual.len != expected.len) return false;
+            for (actual, expected) |a, e| if ((if (a >= 'a' and a <= 'z') a - 32 else a) != e) return false;
+            return true;
+        }
+
+        /// BEGIN [WORK | TRANSACTION] [modes], START TRANSACTION [modes],
+        /// COMMIT | END [WORK | TRANSACTION] [AND NO CHAIN],
+        /// ROLLBACK | ABORT [WORK | TRANSACTION] [AND NO CHAIN], with an
+        /// optional trailing semicolon. Modes: ISOLATION LEVEL ..., READ
+        /// ONLY, READ WRITE, [NOT] DEFERRABLE, optionally comma separated,
+        /// each at most once.
+        fn parseControl(text: []const u8) ?DetachedControl {
+            if (comptime ControlModes == void) return null;
+            var at: usize = 0;
+            const first = controlWord(text, &at);
+            var control: DetachedControl = .{ .kind = .begin, .consumed = 0 };
+            var modes_allowed = false;
+            if (controlIs(first, "BEGIN")) {
+                modes_allowed = true;
+            } else if (controlIs(first, "START")) {
+                if (!controlIs(controlWord(text, &at), "TRANSACTION")) return null;
+                modes_allowed = true;
+            } else if (controlIs(first, "COMMIT") or controlIs(first, "END")) {
+                control.kind = .commit;
+            } else if (controlIs(first, "ROLLBACK") or controlIs(first, "ABORT")) {
+                control.kind = .rollback;
+            } else return null;
+            var tok = controlWord(text, &at);
+            if (!controlIs(first, "START") and (controlIs(tok, "WORK") or controlIs(tok, "TRANSACTION"))) tok = controlWord(text, &at);
+            var seen_isolation = false;
+            var seen_access = false;
+            var seen_deferrable = false;
+            var after_mode = false;
+            var seen_comma = false;
+            while (tok) |current| {
+                if (controlIs(tok, ";")) {
+                    if (seen_comma and !after_mode) return null;
+                    tok = controlWord(text, &at);
+                    break;
+                }
+                if (!modes_allowed) {
+                    // AND NO CHAIN only (AND CHAIN starts the next block).
+                    if (!controlIs(tok, "AND") or !controlIs(controlWord(text, &at), "NO") or !controlIs(controlWord(text, &at), "CHAIN")) return null;
+                    modes_allowed = false;
+                    tok = controlWord(text, &at);
+                    if (tok != null and !controlIs(tok, ";")) return null;
+                    continue;
+                }
+                if (controlIs(tok, ",")) {
+                    if (!after_mode) return null;
+                    after_mode = false;
+                    seen_comma = true;
+                    tok = controlWord(text, &at);
+                    continue;
+                }
+                _ = current;
+                if (controlIs(tok, "ISOLATION")) {
+                    if (seen_isolation or !controlIs(controlWord(text, &at), "LEVEL")) return null;
+                    seen_isolation = true;
+                    const level = controlWord(text, &at);
+                    if (controlIs(level, "SERIALIZABLE")) {
+                        control.modes.isolation = .serializable;
+                    } else if (controlIs(level, "REPEATABLE")) {
+                        if (!controlIs(controlWord(text, &at), "READ")) return null;
+                        control.modes.isolation = .repeatable_read;
+                    } else if (controlIs(level, "READ")) {
+                        const which = controlWord(text, &at);
+                        if (controlIs(which, "COMMITTED")) {
+                            control.modes.isolation = .read_committed;
+                        } else if (controlIs(which, "UNCOMMITTED")) {
+                            control.modes.isolation = .read_uncommitted;
+                        } else return null;
+                    } else return null;
+                } else if (controlIs(tok, "READ")) {
+                    if (seen_access) return null;
+                    seen_access = true;
+                    const which = controlWord(text, &at);
+                    if (controlIs(which, "ONLY")) {
+                        control.modes.read_only = true;
+                    } else if (controlIs(which, "WRITE")) {
+                        control.modes.read_only = false;
+                    } else return null;
+                } else if (controlIs(tok, "DEFERRABLE")) {
+                    if (seen_deferrable) return null;
+                    seen_deferrable = true;
+                    control.modes.deferrable = true;
+                } else if (controlIs(tok, "NOT")) {
+                    if (seen_deferrable or !controlIs(controlWord(text, &at), "DEFERRABLE")) return null;
+                    seen_deferrable = true;
+                    control.modes.deferrable = false;
+                } else return null;
+                after_mode = true;
+                tok = controlWord(text, &at);
+            }
+            if (tok != null or (modes_allowed and !after_mode and seen_comma)) return null;
+            // Only whitespace may follow.
+            while (at < text.len) : (at += 1) switch (text[at]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return null,
+            };
+            return control;
+        }
+
+        /// Largest Bind body a fused read in a block defers (pgjdbc's is
+        /// about 30 bytes); a longer one is bound at once.
+        const deferred_portal_capacity = 256;
+
         pub const DetachedKeyExchange = struct {
             key: DetachedPrimaryKey,
             formats: []const u8,
             consumed: usize,
+            /// The Bind body (a transaction block binds its unnamed portal).
+            bind: []const u8 = &.{},
         };
 
         /// Recognize a complete unnamed Bind, unlimited Execute, and Sync.
@@ -982,6 +1201,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .key = .{ .source = self.statementSource(stmt), .oid = oid, .key = key },
                 .formats = formats,
                 .consumed = consumed,
+                .bind = body,
             };
         }
 
@@ -1002,7 +1222,27 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 break :failed true;
             });
             if (!found) return null;
-            try w.empty('2');
+            // Inside a (lazy) transaction block the unnamed portal outlives
+            // Sync, run to completion, until the next Bind or the block's
+            // end, as in PostgreSQL. This Bind replaces the old one; the new
+            // portal is bound only if a later message could observe it
+            // (settleDeferredPortal), a long Bind body at once.
+            const in_block = if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() != 'I' else false;
+            const deferring = in_block and exchange.bind.len <= deferred_portal_capacity;
+            if (in_block) {
+                self.deferred_portal_len = 0;
+                const unnamed = &self.portalSlots()[0];
+                if (deferring) {
+                    if (unnamed.live) self.dropPortal(unnamed);
+                    try w.empty('2');
+                } else {
+                    var bind_reader: Reader = .{ .bytes = exchange.bind };
+                    self.bind(db, &bind_reader, &w) catch |err| switch (err) {
+                        error.BufferTooSmall => return error.BufferTooSmall,
+                        else => return null,
+                    };
+                }
+            } else try w.empty('2');
             const bind_end = w.at;
             const columns = if (comptime KeyView == void) self.result.column_count else
                 if (view) |projection| projection.columns.len else self.result.column_count;
@@ -1011,10 +1251,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try writeNotice(db, &w);
             if (execution_error == null) {
                 self.commit_rolled_back = false;
-                self.writeKeyResult(db, &w, exchange.formats, view) catch |err| {
+                if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
+                    if (deferring) {
+                        @memcpy(self.deferred_portal[0..exchange.bind.len], exchange.bind);
+                        self.deferred_portal_len = @intCast(exchange.bind.len);
+                        self.deferred_portal_rows = @intCast(row_count);
+                    } else if (in_block) self.completeUnnamedPortal(row_count);
+                } else |err| {
                     w.at = bind_end;
                     execution_error = err;
-                };
+                }
             }
             if (execution_error) |err| {
                 try self.writeError(db, &w, err);
@@ -1022,11 +1268,60 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             // A detached read cannot open an implicit extended transaction.
             self.closeIdlePortals(db);
-            try self.ready(db, &w);
+            try self.readyAfterDetachedRead(db, &w);
             return .{ .consumed = exchange.consumed, .written = w.at };
         }
 
-        fn writeKeyResult(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: ?KeyView) !void {
+        /// The unnamed portal after a fused PK read: run to completion.
+        fn completeUnnamedPortal(self: *Self, row_count: usize) void {
+            const unnamed = &self.portalSlots()[0];
+            unnamed.complete = true;
+            unnamed.row = 0;
+            unnamed.result_rows = row_count;
+            unnamed.affected = 0;
+            unnamed.rolled_back = false;
+            unnamed.command = "select";
+        }
+
+        /// Before a message that could observe the deferred unnamed portal,
+        /// bind it as the fused read's Bind would have. Sync and Flush leave
+        /// it alone; a simple Query, a Bind or a Close of the unnamed portal
+        /// replace or close it, so it is dropped unbound. Every other message
+        /// (Parse, Describe, Execute, Close of a statement, ...) binds it
+        /// first, while the statement and savepoint level are unchanged.
+        fn settleDeferredPortal(self: *Self, db: *DB, tag: u8, body: []const u8) !void {
+            switch (tag) {
+                'S', 'H' => return,
+                'Q' => {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                'B' => if (body.len != 0 and body[0] == 0) {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                'C' => if (body.len >= 2 and body[0] == 'P' and body[1] == 0) {
+                    self.deferred_portal_len = 0;
+                    return;
+                },
+                else => {},
+            }
+            try self.bindDeferredPortal(db);
+        }
+
+        fn bindDeferredPortal(self: *Self, db: *DB) !void {
+            const len = self.deferred_portal_len;
+            if (len == 0) return;
+            self.deferred_portal_len = 0;
+            var r: Reader = .{ .bytes = self.deferred_portal[0..len] };
+            // Its BindComplete went out with the fused read.
+            var discarded: [8]u8 = undefined;
+            var sink: Writer = .{ .bytes = &discarded };
+            try self.bind(db, &r, &sink);
+            self.completeUnnamedPortal(self.deferred_portal_rows);
+        }
+
+        fn writeKeyResult(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: ?KeyView) !usize {
             const present = if (comptime KeyView == void) self.result.row_count != 0 else
                 if (view) |projection| projection.version != null else self.result.row_count != 0;
             if (comptime KeyView != void) {
@@ -1037,6 +1332,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const tag = try w.begin('C');
             try w.append(if (present) "SELECT 1\x00" else "SELECT 0\x00");
             w.end(tag);
+            return @intFromBool(present);
         }
 
         fn projectedKeyRow(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: KeyView) !void {
@@ -1149,6 +1445,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         pub fn handle(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
+            self.current_database = db;
+            defer self.current_database = null;
+            if (self.close_scan_pending) {
+                if (comptime has_result_streams) db.closeResultStream();
+                self.close_scan_pending = false;
+            }
             if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
             if (comptime inline_wide_values) {
                 if (self.result.values.bytes.len == 0) self.result.bindValueMemory(&self.wide_values);
@@ -1210,6 +1512,36 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
         }
 
+        /// A detached Describe of a portal followed, in the same input, by
+        /// an unlimited Execute of that portal and Sync (psycopg's shape
+        /// for its first executions): all three run under the caller's one
+        /// read ownership on the plan it bound for the Describe, so Describe
+        /// costs a copy of the row description, not another parse and bind.
+        pub fn handleDetachedDescribeExecuteSync(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
+            const described = try self.handle(db, input, output);
+            if (input.len < 7 or input[0] != 'D' or input[5] != 'P' or described.consumed == 0 or
+                described.close or described.blocked or described.cancel != null or !self.detachedReady()) return described;
+            const size = read32(input[1..5]);
+            if (size < 6 or @as(usize, size) + 1 != described.consumed) return described;
+            const name = input[6..described.consumed - 1];
+            const next = input[described.consumed..];
+            if (next.len < 5 or next[0] != 'E') return described;
+            const execute_size = read32(next[1..5]);
+            if (@as(usize, execute_size) + 1 > next.len or execute_size != 4 + name.len + 1 + 4) return described;
+            const body = next[5 .. @as(usize, execute_size) + 1];
+            if (!equal(body[0..name.len], name) or body[name.len] != 0 or read32(body[name.len + 1 ..][0..4]) != 0) return described;
+            const remaining = output[described.written..];
+            if (remaining.len < try self.requiredCapacity()) return described;
+            const rest = try self.handleDetachedExecuteSync(db, next, remaining);
+            return .{
+                .consumed = described.consumed + rest.consumed,
+                .written = described.written + rest.written,
+                .close = rest.close,
+                .blocked = rest.blocked,
+                .cancel = rest.cancel,
+            };
+        }
+
         fn dispatchFrame(self: *Self, db: *DB, tag: u8, body: []const u8, output: []u8, total: usize) error{BufferTooSmall}!Reply {
             self.waiting_for_command = false;
             self.bad_text_len = 0;
@@ -1237,6 +1569,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         return .{ .consumed = total, .written = w.at, .close = true };
                     }
                     w.at = 0;
+                    self.abortResultResponse(db);
                     try writeNotice(db, &w);
                     try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
@@ -1250,7 +1583,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     break :blk false;
                 };
             }
-            return .{ .consumed = if (self.continuingSimpleQuery() and !self.simple_batch.owned) 0 else total, .written = w.at, .close = close };
+            return .{ .consumed = if (self.result_response.kind != .none or (self.continuingSimpleQuery() and !self.simple_batch.owned)) 0 else total, .written = w.at, .close = close };
         }
 
         fn handleStartup(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
@@ -1515,6 +1848,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try w.byte('I');
             w.end(ready_at);
             self.startup = true;
+            // The session now waits for its first command, as after any
+            // ReadyForQuery: its first request may take a detached path.
+            self.waiting_for_command = true;
         }
         fn reportParameters(db: *DB, w: *Writer, mask: u16) !void {
             if (!@hasDecl(DB, "takeParameterChanges")) return;
@@ -1530,7 +1866,25 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // as PostgreSQL's ProcessCompletedNotifies), then changed reported
             // settings, before ReadyForQuery.
             try writeNotifications(db, w);
-            if (@hasDecl(DB, "takeParameterChanges")) try reportParameters(db, w, db.takeParameterChanges());
+            // A read on a detached context runs no SET or role change, so no
+            // reported setting can have changed: skip formatting and
+            // comparing all of them (round 3, cheap statements).
+            const detached = comptime @hasField(DB, "read_context");
+            if (@hasDecl(DB, "takeParameterChanges")) {
+                if (!detached or db.read_context == null) try reportParameters(db, w, db.takeParameterChanges());
+            }
+            const p = try w.begin('Z');
+            try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
+            w.end(p);
+            self.waiting_for_command = true;
+        }
+        /// ReadyForQuery after a fused detached key read. The exchange
+        /// started idle, right after a ReadyForQuery that reported every
+        /// changed setting, and a detached read runs no SET or role change:
+        /// the reported parameters cannot have changed, so they are not
+        /// formatted and compared again.
+        fn readyAfterDetachedRead(self: *Self, db: *DB, w: *Writer) !void {
+            try writeNotifications(db, w);
             const p = try w.begin('Z');
             try w.byte(if (@hasDecl(DB, "transactionStatus")) db.transactionStatus() else 'I');
             w.end(p);
@@ -1705,12 +2059,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// A simple Query drops the unnamed statement and portal; a
         /// suspended portal keeps its rows in the heap (RB-18).
         fn beginSimpleFrame(self: *Self, db: *DB, source: []const u8) !void {
-            _ = source;
+            const portals = self.portalSlots();
+            // Query destroys the unnamed portal. Do so before trying to spill
+            // rows: an unfinished database scan is intentionally not spilled.
+            if (portals.len != 0 and portals[0].streaming) self.dropPortal(&portals[0]);
+            if (comptime has_result_streams and @hasDecl(DB, "resultStreamEndsTransaction")) {
+                if (db.resultStreamEndsTransaction(source)) if (self.active_portal) |index|
+                    self.dropPortal(&portals[index]);
+            }
             try self.releaseResult(db);
             const statements = self.statementSlots();
             if (statements.len != 0) self.dropStatement(&statements[0]);
-            const portals = self.portalSlots();
             if (portals.len != 0) self.dropPortal(&portals[0]);
+            self.deferred_portal_len = 0;
         }
 
         fn abortSimpleBatch(self: *Self, db: *DB) error{BufferTooSmall}!void {
@@ -1857,6 +2218,50 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
+        fn resultStreamActive(db: *const DB) bool {
+            if (comptime has_result_streams) return db.resultStreamActive();
+            return false;
+        }
+
+        fn abortResultResponse(self: *Self, db: *DB) void {
+            if (comptime has_result_streams) {
+                if (db.resultStreamActive()) db.abortResultStream();
+            }
+            if (self.active_portal) |index| if (self.portalSlots()[index].streaming) {
+                self.dropPortal(&self.portalSlots()[index]);
+            };
+            self.result_response = .{};
+        }
+
+        fn resultBatch(self: *Self, db: *DB, w: *Writer, formats: []const u16) !bool {
+            if (comptime !has_result_streams) return error.UnsupportedStatement;
+            const response = &self.result_response;
+            const maximum = if (response.limit == 0) self.result.rows.len else
+                @min(self.result.rows.len, response.limit - response.emitted);
+            const finished = try db.nextResultBatch(&self.result, maximum);
+            try self.rows(db, w, formats, 0, self.result.row_count);
+            response.emitted += self.result.row_count;
+            if (response.kind == .extended) self.portalSlots()[response.portal].result_rows += self.result.row_count;
+            if (finished) try db.finishResultStream(&self.result);
+            return finished;
+        }
+
+        fn extendedResultBatch(self: *Self, db: *DB, p: *Portal, w: *Writer) !void {
+            const finished = try self.resultBatch(db, w, p.formats[0..p.format_count]);
+            if (finished) {
+                p.result_rows = self.result_response.emitted;
+                try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
+                p.complete = true;
+                p.streaming = false;
+                self.active_portal = null;
+                self.result_response = .{};
+            } else if (self.result_response.limit != 0 and self.result_response.emitted == self.result_response.limit) {
+                if (comptime has_result_streams) db.pauseResultStream();
+                try w.empty('s');
+                self.result_response = .{};
+            }
+        }
+
         /// Produce one complete command's responses using the same result and
         /// output capacities as a single query. Advance only after execution;
         /// parked statements are redelivered without rerunning prior commands.
@@ -1866,23 +2271,36 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
-            try db.beginSimpleQueryStep();
-            try DB.checkSimpleQueryUtility(command_source);
+            const resuming = self.result_response.kind == .batch;
+            if (!resuming) {
+                try db.beginSimpleQueryStep();
+                try DB.checkSimpleQueryUtility(command_source);
+            }
             const copying = has_copy and word(command_source, "copy");
-            const large = if (!copying) try simpleLargeObject(db, command_source, w) else false;
+            const large = if (!copying and !resuming) try simpleLargeObject(db, command_source, w) else false;
+            var streamed: ?usize = null;
             if (copying) {
                 try self.startCopy(db, command_source, w, null, .{ .source = source, .command_start = span.start });
             } else if (!large) {
-                try self.execute(db, command_source);
-                self.discardProtocolState(null);
-                try self.simpleResult(db, w);
+                if (!resuming) {
+                    try self.executeRows(db, command_source);
+                    self.discardProtocolState(null);
+                    try self.simpleResult(db, w);
+                    if (resultStreamActive(db)) self.result_response = .{ .kind = .batch };
+                }
+                if (self.result_response.kind == .batch) {
+                    if (!try self.resultBatch(db, w, &.{})) return;
+                    streamed = self.result_response.emitted;
+                    self.result_response = .{};
+                }
             }
             self.simple_batch.position = boundaries.position;
             self.simple_batch.remaining -= 1;
             if (self.copy.mode == .in) return;
             const final = self.simple_batch.remaining == 0;
             if (final) try db.finishSimpleQueryBatch(true);
-            if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
+            if (streamed) |count| try commandFor(w, command_source, "select", count, 0, false)
+            else if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
             if (final) {
                 self.simple_batch = .{};
                 self.closeIdlePortals(db);
@@ -1891,12 +2309,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn dispatch(self: *Self, db: *DB, tag: u8, body: []const u8, w: *Writer) !bool {
+            if (self.deferred_portal_len != 0) try self.settleDeferredPortal(db, tag, body);
             var r: Reader = .{ .bytes = body };
             switch (tag) {
                 'Q' => {
                     var source = try r.string();
                     try self.validText(source);
                     try r.done();
+                    if (self.result_response.kind == .simple) {
+                        if (try self.resultBatch(db, w, &.{})) {
+                            const count = self.result_response.emitted;
+                            self.result_response = .{};
+                            try commandFor(w, source, "select", count, 0, false);
+                            try self.ready(db, w);
+                        }
+                        return false;
+                    }
                     if (comptime has_simple_batch) if (self.continuingSimpleQuery()) {
                         try self.simpleBatchStep(db, source, w);
                         return false;
@@ -1934,10 +2362,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     } else if (try simpleLargeObject(db, source, w)) {
                         try largeCompletion(w);
                     } else {
-                        try self.execute(db, source);
+                        try self.executeRows(db, source);
                         self.discardProtocolState(null);
                         try self.simpleResult(db, w);
-                        try self.command(w, source);
+                        if (resultStreamActive(db)) {
+                            self.result_response = .{ .kind = .simple };
+                            if (!try self.resultBatch(db, w, &.{})) return false;
+                            const count = self.result_response.emitted;
+                            self.result_response = .{};
+                            try commandFor(w, source, "select", count, 0, false);
+                        } else try self.command(w, source);
                     }
                     try self.ready(db, w);
                 },
@@ -2023,6 +2457,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         } else try commandFor(w, self.portalSource(p), p.command, p.result_rows, p.affected, p.rolled_back);
                         return false;
                     }
+                    if (p.streaming) {
+                        if (self.result_response.kind == .none) {
+                            if (comptime has_result_streams) try db.resumeResultStream();
+                            self.result_response = .{ .kind = .extended, .portal = index, .limit = limit };
+                        }
+                        else if (self.result_response.kind != .extended or self.result_response.portal != index or self.result_response.limit != limit)
+                            return error.ProtocolViolation;
+                        try self.extendedResultBatch(db, p, w);
+                        return false;
+                    }
                     if (p.rows_block != null) {
                         try self.executeReleased(p, limit, w);
                         return false;
@@ -2059,6 +2503,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         p.command = self.completed();
                     }
                     if (p.format_count > 1 and p.format_count != self.result.column_count) return error.ProtocolViolation;
+                    if (resultStreamActive(db)) {
+                        p.streaming = true;
+                        self.result_response = .{ .kind = .extended, .portal = index, .limit = limit };
+                        try self.extendedResultBatch(db, p, w);
+                        return false;
+                    }
                     const first = p.row;
                     const end = if (limit == 0) self.result.row_count else @min(self.result.row_count, p.row + limit);
                     try self.rows(db, w, @as([]const u16, p.formats[0..p.format_count]), p.row, end);
@@ -2111,7 +2561,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
         fn closeIdlePortals(self: *Self, db: *DB) void {
             if (!@hasDecl(DB, "transactionStatus") or db.transactionStatus() == 'I') {
-                for (self.portalSlots()) |*p| self.dropPortal(p);
+                const slots = self.portalSlots();
+                // Only slots below portal_high can be live: an idle
+                // exchange (no Bind since the last close) touches none.
+                for (slots[0..@min(self.portal_high, slots.len)]) |*p| self.dropPortal(p);
+                self.portal_high = 0;
+                self.deferred_portal_len = 0;
                 self.active_portal = null;
             }
         }
@@ -2125,11 +2580,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                 }
             };
+            self.row_stream_requested = true;
+            defer self.row_stream_requested = false;
             try self.executeMode(db, self.portalSource(portal_value), true);
             self.discardProtocolState(portal_value);
         }
 
         fn execute(self: *Self, db: *DB, source: []const u8) !void {
+            return self.executeMode(db, source, false);
+        }
+
+        fn executeRows(self: *Self, db: *DB, source: []const u8) !void {
+            self.row_stream_requested = true;
+            defer self.row_stream_requested = false;
             return self.executeMode(db, source, false);
         }
 
@@ -2165,7 +2628,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
                 if (forward and @hasDecl(DB, "takeNotification")) try db.execute(source, &self.result);
             } else {
-                if (extended and @hasDecl(DB, "executeExtended")) {
+                if (comptime has_result_streams) {
+                    if (self.row_stream_requested) {
+                        if (extended) try db.executeExtendedStreaming(source, &self.result)
+                        else try db.executeStreaming(source, &self.result);
+                    } else if (extended and @hasDecl(DB, "executeExtended")) {
+                        try db.executeExtended(source, &self.result);
+                    } else try db.execute(source, &self.result);
+                } else if (extended and @hasDecl(DB, "executeExtended")) {
                     try db.executeExtended(source, &self.result);
                 } else try db.execute(source, &self.result);
                 // ROLLBACK TO closes portals created after the savepoint.
@@ -2885,6 +3355,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             next.block = self.heapCommit(rendered, .portal_sql, self.portalIndex(slot));
             next.live = true;
             slot.* = next;
+            self.portal_high = @max(self.portal_high, self.portalIndex(slot) + 1);
             try w.empty('2');
         }
 
@@ -2950,6 +3421,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn releaseResult(self: *Self, db: *DB) !void {
             const active = self.active_portal orelse return;
             const p = &self.portalSlots()[active];
+            // A live database scan cannot be materialized into the protocol
+            // heap. Keep the ordinary multi-portal spill path unchanged.
+            if (p.streaming) return error.PortalBusy;
             var compacted = false;
             while (true) {
                 var out: Writer = .{ .bytes = self.heapTail() };

@@ -1,5 +1,200 @@
 # SQL conformance TDD checkpoint
 
+## 1 December 2026: relative sleep and JSON worker follow-up
+
+The stack fixes pass native [46542459140](https://github.com/SB0LTD/zpm/actions/runs/46542459140),
+14/15 full platform shards and focused macOS Debug/ReleaseSafe safety. RamSQL
+[46542578545](https://github.com/SB0LTD/ramsql/actions/runs/46542578545) passes all
+four native OS suites and all four actual PG16/PG18 memory/durable lanes. Exact
+release [46542578486](https://github.com/SB0LTD/ramsql/actions/runs/46542578486)
+passes native SB0, COPY, native suites, five hosted artifact executions, all four
+stock tooling lanes and the durable benchmark. It correctly refuses publication:
+the Windows x64 artifact returned from pg_sleep(0.2) after 188 ms; the original
+190 ms lower-bound assertion failed. No timing tolerance is relaxed.
+
+Relative pg_sleep/pg_sleep_for now consume the Store's existing monotonic clock,
+forwarded into serialized and detached session values. Wall-clock corrections
+cannot shorten or extend their elapsed delay. Absolute pg_sleep_until keeps its
+wall-time deadline. Positive fractional microseconds round up; huge durations
+avoid nanosecond multiplication overflow, and every bounded sleep step retains
+work/cancellation polling. Embedders with only a wall clock keep the documented
+fallback. This follows PostgreSQL's
+[minimum-delay contract](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-DELAY).
+Deterministic tests cover forward/backward wall jumps, early wakeups, tiny and
+huge delays, cancellation/recovery and the Store callback boundary. The unchanged
+old sleep implementation fails 13 new SQL assertions and the Store regression;
+the candidate is restored byte-for-byte after that negative control.
+
+The remaining macOS platform failure is the original JSON fixture's physical
+256 KiB worker, which correctly lacks headroom beyond the ReleaseSafe guard
+margin. The full 8,051 assertions now execute on the actual production worker
+backend on every hosted OS (4 MiB ReleaseSafe, 16 MiB Debug), including TLS and
+the guard page. No engine guard or JSON assertion is bypassed. Linux 4 MiB main
+stack runs pass JSON 8,051 and SQL functions 1,011 assertions in both modes; the
+expanded Store test passes 3,285 assertions in both Debug and ReleaseSafe.
+Focused macOS CI now includes the complete JSON workload in both modes. Fresh
+complete native/platform/product/release CI remains required before merge and
+the subsequent Sig 0.6.7 release.
+
+## 30 November 2026 consolidation candidate
+
+The candidate combines pending SQL/runtime PRs #372 and #391–#395, including
+the validated integration follow-ups through `1dafda72`. It preserves bounded
+result scans, fail-closed complete-frame WAL recovery and explicit PG16/PG18
+tooling profiles while adding narrow analytical scans, lane helpers, retained
+PK plans, lazy read-only transaction blocks, planner rewrites, capacity reports,
+typed statement-ending diagnostics and the CLI command-buffer fix.
+Temporary toast namespaces retain the merged snapshot visibility rules.
+
+Debug integration contracts pass: PostgreSQL 17,128 assertions, PK path 4,022,
+narrow scans 521,370, read diagnostics 159, temporary namespaces 721, equivalent
+forms 551 and decorrelation 475. Streaming runs 7,198 wire assertions plus
+854 core and 924 existing stream assertions, including both eager and lazy
+transaction blocks. Large fixtures use static caller-owned storage for the
+4 MiB stack gate. ReleaseSafe also passes these contracts, plus store 3,280 and
+WAL 11,019 assertions. PostgreSQL/stream/temp executables run successfully on an
+actual Linux 4 MiB stack in both modes. Full combined product CI remains required.
+
+[Native CI 46461424486](https://github.com/SB0LTD/zpm/actions/runs/46461424486)
+passes the full library/transport graph, 4 MiB contracts and real CLI forwarding
+on the combined engine. RAMSQL source
+[46465790931](https://github.com/SB0LTD/ramsql/actions/runs/46465790931) passes all
+four PG16/PG18 memory/durable lanes: each durable lane completes 50 stock tooling,
+10 large-object archive and 13 file/permission checks, with real plain/custom
+archives both directions and no version-refusal success. The product's Windows
+job subsequently hits its 75-minute deadline compiling remaining tools; that is
+not a passing full native matrix. The follow-up retains all assertions, gives
+the native product jobs sufficient time, and strips only debug information from
+this repository's large ReleaseSafe contract graph to reduce compiler memory.
+Fresh complete native/platform/release results remain merge requirements.
+
+The old three-hour platform run exhausted its deadline before the whole compile
+graph could execute (Linux/Windows built about 145 contracts; macOS about 95).
+The follow-up partitions all 126 literal test-sql contracts into four balanced
+jobs per OS, keeping the six original remaining aggregates, native concurrency,
+libc and CLI checks intact in a fifth job. Every invocation retains ReleaseSafe,
+debug stripping and -j2; batches respect older Sig's 32-request bound. A final
+gate requires all 15 receipts, exact source/run/toolchain and step identities,
+successful invocations and the complete matrix/oracles. Missing, duplicate,
+failed or changed-safety evidence fails. Eight local negative-control tests pass.
+The team's recorded compile times guide scheduling only, not correctness or
+runtime benchmark claims. At revision 59c009da, runtime .sig sources and RamSQL's
+validated e9cd2290 pin were unchanged; fresh sharded CI was still required.
+
+## 1 December 2026: macOS stack guard qualification
+
+The complete sharded run
+[46500784351](https://github.com/SB0LTD/zpm/actions/runs/46500784351) passed 14 of
+15 platform shards. macOS sql-3 exposed a real RB-01 recursion crash: the guard
+reported zero stack depth because automatic bounds discovery and thread-local
+state covered Windows/Linux only. This is not a passing matrix or a waived test.
+
+The allocator-free guard now discovers the calling Darwin pthread's stack using
+`pthread_get_stackaddr_np` and `pthread_get_stacksize_np`, with thread-local state
+for macOS libc workers. Apple's
+[libpthread implementation](https://github.com/apple-oss-distributions/libpthread/blob/main/src/pthread.c)
+defines the returned address as the high end of the downward-growing stack.
+Known stacks smaller than the safety margin reject entry instead of disabling
+the guard. The contract tests shallow execution, deep-recursion SQLSTATE 54001,
+post-error recovery, independent worker floors, thread reuse and explicit tiny
+stack bounds. Large test fixtures initialize in place.
+
+Windows and actual Linux 4 MiB Debug/ReleaseSafe executables each pass 358
+assertions and replay 63 records. Linux reports 3,996/3,836 KiB usable main
+depth and 16,288/3,840 KiB usable worker depth respectively. Focused macOS
+Debug/ReleaseSafe execution remains required, alongside all 15 platform shards
+and the full native/product matrices. macOS subsequently passed both modes in
+[46539299411](https://github.com/SB0LTD/zpm/actions/runs/46539299411), with 358
+assertions/63 records each. Its executable retains a 16 MiB main-stack reservation
+despite the shell limit; ReleaseSafe workers use actual 4 MiB mappings, Debug
+workers 16 MiB. Do not treat that as a 4 MiB macOS main-stack result. The new
+macOS job is mandatory for final coverage. Native CI retains the complete graph
+with bounded -j2 compiler concurrency and a 105-minute budget. RamSQL must pin
+this runtime fix and repeat stock PG16/PG18 round trips before merge.
+
+Fresh native [46539311270](https://github.com/SB0LTD/zpm/actions/runs/46539311270)
+then caught a Linux bounds-reporting error: a worker requested 16,384 KiB but
+reported 16,556 KiB because `/proc/self/maps` coalesced its stack with adjacent
+readable mappings. Its low guard boundary remained correct. Linux worker bounds
+now conservatively cap the reported high end at the initial discovery frame;
+the safety floor is unchanged. The upper-bound assertion is retained, and fresh
+Linux 4 MiB Debug/ReleaseSafe reruns each pass 358 assertions/63 replayed records
+with conservative worker depths 16,027/3,579 KiB. Fresh native/platform/product
+qualification remains required. No wait or assertion is
+weakened. A separate RamSQL PG16 source lane records an invalid native-reference
+isolation observation (LK7 COMMIT exceeded its unchanged 300 ms completion
+window); its failed evidence remains retained and the full lane must rerun.
+Platform concurrency now includes the immutable source SHA: a fixed revision
+can qualify without waiting for an older failing revision to drain, without
+launching a duplicate matrix on a temporary ref or cancelling running work.
+
+RamSQL's preceding full source and release matrices passed in
+[46498718147](https://github.com/SB0LTD/ramsql/actions/runs/46498718147) and
+[46498718075](https://github.com/SB0LTD/ramsql/actions/runs/46498718075).
+The latter published the 29-asset prerelease; its notes record this newly found
+macOS gap. Those results do not qualify a subsequent dependency change.
+
+[dbMeter 46464531096](https://github.com/benor1470/dbMeter/actions/runs/46464531096)
+passes every original correctness/capacity suite, including complete fetch-all
+through 1M on all three engines and actual 1M/5M sales data. The unchanged full
+advantage decision is **14/16**: eight-client PK lookups remain below 2x (100K
+1.83x; 1M 1.50x). Single-client PK, both filters/top-N and all four sales cases
+pass their full gates. Keep dbMeter PR2 unmerged; no overall performance claim.
+
+Merge gates: stock PG16 and PG18 must complete unmodified plain/custom archive
+round trips in both directions, including large objects, privileges and recovery.
+A newer-server refusal is not a successful round trip under the selected
+matching tooling profile. Keep all 119 frozen dbMeter inputs, complete fetch-all
+through 1M, both actual sales datasets and the unchanged 16-case CI performance
+gate. Selected-query diagnostics and predecessor successes do not qualify the
+combined candidate. Full PostgreSQL conformance and general resumable filtered,
+sorted, joined or expression results remain open.
+
+Tooling version follow-up: PostgreSQL 16's unmodified pg_dump refuses servers
+advertising major 18. The candidate adds per-connection PG16/PG18 presentation profiles
+in the shared store, retaining PG18 as default. Startup ParameterStatus,
+SHOW/current_setting and version() must agree on both serialized and detached
+paths; version() must not fold across sessions with different profiles. This is
+a tooling compatibility profile over the documented SQL subset, not a claim of
+complete release parity. Require stock PG16/18 archives using the same binary
+with the selected explicit server option, including ACL preservation.
+The Debug PostgreSQL contract passes 17,128 assertions, including matching
+version parameters/settings/banner on ordinary and detached execution paths.
+Full product PG16/18 archive CI remains a merge requirement.
+
+Candidate follow-up, 29 November 2026: hosted dbMeter run 46257946653 passes
+all original correctness, including six complete fetch-all results through 1M
+on three engines, but only 7/16 full advantage cases. Product CI exposes
+detached Describe's obsolete autocommit-only guard and missing detached protocol
+idle bookkeeping. The candidate aligns Describe with the admitted read-only
+READ COMMITTED block state; own writes and older snapshots remain excluded.
+New contracts cover those boundaries. ZPM also exposes explicit fail-closed
+WAL corruption policies: RamSQL must refuse checksum-damaged complete frames
+while repairing physically incomplete final appends. Existing corrupt-tail
+repair remains separate. Follow-up tests and stock PG16/18 CI remain required;
+these changes are not shipped qualifications.
+
+Native follow-up: Sig 0.6.6 resolves the pinned compiler crash. QEMU then
+exposes uninitialized PL011 receive FIFO state; an 8-byte startup header loses
+bytes with FEN at reset. A native classifier/UART probe verifies that explicit
+8N1/FIFO initialization preserves the exact header. Shared QEMU virt UART
+initialization lives in ZPM; RAMSQL's privileged boot and public ABI fixture
+must call it before readiness. Full SB0X/SB0K protocol/loader gates are required.
+
+## Bounded fetch-all result candidate — 29 November 2026
+
+This candidate integrates merged main `fc47291b` with direct-projection result
+scans, transaction-held MVCC snapshot points, owned value batches and PostgreSQL
+DataRow continuations through backpressure. The original dbMeter fetch-all
+SQL/data and 4096/2048 work/result budgets remain unchanged. See
+[ownership, finite scope and gates](SQL_RESULT_STREAMING.md). Contracts run inside
+`run-contract-pg_stream` with tiny budgets, concurrent commits/reclamation,
+out-of-line values, text/binary limited portals, cancellation, timeout and
+cleanup. Fresh Debug/ReleaseSafe, JDBC, PG16/18 and hosted CI must qualify this
+combined runtime. The team's 434/434 scoreboard remains scoped to its recorded
+fixtures; it does not establish full-result streaming, universal speed or
+production readiness.
+
 ## Merged-wave integration regressions — 28 November 2026
 
 RamSQL's first wave-5/6 qualification of ZPM `4a78bff9` found two real

@@ -100,7 +100,8 @@ parser and the PL/pgSQL interpreter); the Database executes them in
   exceeded` and PostgreSQL's HINT (`max_stack_depth` reports the thread's
   usable depth). Each thread finds its bounds on its first check
   (Windows: GetCurrentThreadStackLimits; Linux main thread: the stack top
-  and RLIMIT_STACK; other Linux threads: /proc/self/maps), so RAMSQL's
+  and RLIMIT_STACK; other Linux threads: /proc/self/maps; macOS libc:
+  pthread_get_stackaddr_np and pthread_get_stacksize_np), so RAMSQL's
   main thread, reactors and workers need no hook; `stack_guard.
   setThreadStack` sets them for a stack of the embedder's own. The floor
   keeps a margin of 256 KiB (96 KiB in Debug, inside the 4 MiB gate's

@@ -1,3 +1,7 @@
+//! Sessions, databases, stores, read contexts and packets (up to 2 MiB
+//! each) live in per-declaration static storage
+//! (`&struct { var static_fixture: T = undefined; }.static_fixture`), so
+//! the contract runs on a 4 MiB stack like RAMSQL's threads (CI gate).
 const std = @import("std");
 const sql = @import("sql");
 const store_module = @import("db_store");
@@ -44,33 +48,37 @@ fn blocks(connection: *Store.Connection, source: []const u8, result: *DB.Result)
 }
 
 fn transactions() !void {
-    var store: Store = .{};
-    var a: Store.Connection = .{ .store = &store, .id = 1 };
-    var b: Store.Connection = .{ .store = &store, .id = 2 };
-    var reader: Store.Connection = .{ .store = &store, .id = 3 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = .{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = .{ .store = store, .id = 2 };
+    const reader = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    reader.* = .{ .store = store, .id = 3 };
     var out: DB.Result = .{};
     try a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &out);
     const created_csn = store.database.csn;
     try a.beginTransaction();
     try a.execute("INSERT INTO t VALUES (1, 'rollback')", &out);
-    try count(&a, 1);
-    try count(&b, 0);
-    try count(&reader, 0);
+    try count(a, 1);
+    try count(b, 0);
+    try count(reader, 0);
     try check(a.transactionStatus() == 'T' and b.transactionStatus() == 'I');
     try a.rollbackTransaction();
     try check(store.database.csn == created_csn);
-    try count(&b, 0);
+    try count(b, 0);
     try a.execute("BEGIN", &out);
     try a.execute("INSERT INTO t VALUES (1, 'commit')", &out);
     try a.execute("COMMIT", &out);
-    try count(&b, 1);
+    try count(b, 1);
     try check(store.database.csn == created_csn + 1);
     try a.beginTransaction();
     try a.execute("UPDATE t SET value = 'gone'", &out);
     a.failTransaction();
     try check(a.transactionStatus() == 'E');
     // failTransaction already released the block's work and locks.
-    try label(&b, "SELECT * FROM t WHERE id = 1", "commit");
+    try label(b, "SELECT * FROM t WHERE id = 1", "commit");
     if (a.execute("SELECT * FROM t", &out)) |_| return error.AbortIgnored else |err| try check(err == error.TransactionFailed);
     try a.commitTransaction();
     try b.execute("SELECT * FROM t", &out);
@@ -78,20 +86,21 @@ fn transactions() !void {
     try a.setAutocommit(false);
     try a.execute("DELETE FROM t", &out);
     try check(a.transactionStatus() == 'T');
-    try count(&b, 1);
+    try count(b, 1);
     a.disconnect();
-    try count(&b, 1);
+    try count(b, 1);
     try check(a.transactionStatus() == 'I' and a.tx == null);
-    try quiescent(&store);
+    try quiescent(store);
     try b.execute("SELECT 1", &out);
     try check(out.rows[0].cells[0].integer == 1);
     if (b.execute("SET unknown = 1", &out)) |_| return error.UnknownSettingAccepted else |err| try check(err == error.UndefinedSetting);
-    var invalid: Store.Connection = .{ .store = &store, .id = 0, .failed = true };
+    const invalid = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    invalid.* = .{ .store = store, .id = 0, .failed = true };
     invalid.disconnect();
     try check(invalid.transactionStatus() == 'I');
     if (invalid.commitTransaction()) |_| return error.InvalidConnectionAccepted else |err| try check(err == error.InvalidConnection);
     if (invalid.execute("SELECT 1", &out)) |_| return error.InvalidConnectionAccepted else |err| try check(err == error.InvalidConnection);
-    try count(&b, 1);
+    try count(b, 1);
     if (b.execute("B E G I N", &out)) |_| return error.InvalidCommandAccepted else |_| {}
     if (b.execute("BEGIN; DELETE FROM t", &out)) |_| return error.BatchCommandAccepted else |_| {}
     try b.execute("CREATE TABLE bools (id INTEGER PRIMARY KEY, flag BOOLEAN)", &out);
@@ -116,42 +125,42 @@ fn transactions() !void {
     try b.beginTransaction();
     try a.execute("INSERT INTO t VALUES (2, 'a')", &out);
     try b.execute("INSERT INTO t VALUES (3, 'b')", &out);
-    try count(&reader, 1);
-    try count(&a, 2);
-    try count(&b, 2);
+    try count(reader, 1);
+    try count(a, 2);
+    try count(b, 2);
     try a.commitTransaction();
-    try count(&reader, 2);
+    try count(reader, 2);
     // The next statement in b sees a's commit (a new snapshot per statement).
-    try count(&b, 3);
+    try count(b, 3);
     try b.execute("SELECT * FROM t WHERE id = 2", &out);
     try check(out.row_count == 1);
     try b.commitTransaction();
     try check(b.transactionStatus() == 'I');
-    try count(&reader, 3);
+    try count(reader, 3);
     try b.execute("DELETE FROM t WHERE id = 3", &out);
-    try count(&reader, 2);
+    try count(reader, 2);
 
     // Read-only transactions commit without advancing the commit sequence.
     try a.beginTransaction();
-    try count(&a, 2);
+    try count(a, 2);
     try b.execute("INSERT INTO t VALUES (3, 'published')", &out);
-    try count(&a, 3);
+    try count(a, 3);
     const read_csn = store.database.csn;
     try a.commitTransaction();
     try check(store.database.csn == read_csn);
-    try count(&a, 3);
+    try count(a, 3);
     try a.beginTransaction();
     try a.beginTransaction();
     if (a.execute("INSERT INTO missing VALUES (1)", &out)) |_| return error.InvalidTableAccepted else |err| try check(err == error.TableNotFound);
     try check(a.transactionStatus() == 'E');
     try a.execute("ROLLBACK", &out);
-    try count(&a, 3);
+    try count(a, 3);
 
     // A same-row writer waits for the deleter; after the delete commits the
     // re-delivered UPDATE re-checks the row (EvalPlanQual) and finds nothing.
     try a.beginTransaction();
     try a.execute("DELETE FROM t WHERE id = 1", &out);
-    try blocks(&b, "UPDATE t SET value = 'outside' WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET value = 'outside' WHERE id = 1", &out);
     try check(b.wakeReady() == false);
     try a.commitTransaction();
     try check(b.wakeReady());
@@ -159,7 +168,7 @@ fn transactions() !void {
     try check(out.affected_rows == 0 and !b.blocked());
     try b.execute("SELECT * FROM t WHERE id = 1", &out);
     try check(out.row_count == 0);
-    try quiescent(&store);
+    try quiescent(store);
 
     // Nested control syntax, readonly-looking batches and malformed SQL never write.
     const csn = store.database.csn;
@@ -175,13 +184,13 @@ fn transactions() !void {
     // Transaction slots are bounded (Config.transactions = 8 here).
     var many: [8]Store.Connection = undefined;
     for (&many, 0..) |*connection, index| {
-        connection.* = .{ .store = &store, .id = 100 + index };
+        connection.* = .{ .store = store, .id = 100 + index };
         try connection.beginTransaction();
     }
     if (reader.beginTransaction()) |_| return error.TransactionCapacityIgnored else |err| try check(err == error.TransactionCapacity);
     for (&many) |*connection| connection.disconnect();
-    try quiescent(&store);
-    try count(&reader, 2);
+    try quiescent(store);
+    try count(reader, 2);
 }
 
 const Probe = struct {
@@ -222,33 +231,37 @@ const Probe = struct {
 
 fn durability() !void {
     var encode: [1024]u8 = undefined;
-    var store: Store = .{ .durability_required = true, .encode_buffer = &encode };
-    var connection: Store.Connection = .{ .store = &store, .id = 1 };
-    var observer: Store.Connection = .{ .store = &store, .id = 2 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{ .durability_required = true, .encode_buffer = &encode };
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
+    const observer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    observer.* = .{ .store = store, .id = 2 };
     var out: DB.Result = .{};
     out.affected_rows = 73;
     if (connection.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &out)) |_| return error.UnloggedWrite else |err| try check(err == error.StorageUnavailable);
     try check(store.database.csn == 0 and out.affected_rows == 73);
-    try quiescent(&store);
-    var probe: Probe = .{ .store = &store };
-    store.commit_ctx = &probe;
+    try quiescent(store);
+    const probe = &struct { var static_fixture: Probe = undefined; }.static_fixture;
+    probe.* = .{ .store = store };
+    store.commit_ctx = probe;
     store.commit_fn = Probe.commit;
     try connection.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &out);
     try check(probe.calls == 1 and probe.records == 1 and store.database.csn == 1);
-    try count(&observer, 0);
+    try count(observer, 0);
     probe.observed = 0;
     try connection.execute("INSERT INTO t VALUES (1, 'one')", &out);
     try check(probe.calls == 2 and probe.records == 2 and store.database.csn == 2);
     try connection.beginTransaction();
     try connection.execute("INSERT INTO t VALUES (2, 'a;\nb')", &out);
     try connection.execute("UPDATE t SET value = 'changed' WHERE id = 1", &out);
-    try count(&connection, 2);
-    try count(&observer, 1);
+    try count(connection, 2);
+    try count(observer, 1);
     try check(probe.calls == 2);
     probe.observed = 1;
     try connection.commitTransaction();
     try check(probe.calls == 3 and probe.records == 4 and store.database.csn == 3);
-    try count(&observer, 2);
+    try count(observer, 2);
     try probe.durable.execute("SELECT * FROM t WHERE id = 2", &out);
     try check(equal(out.rows[0].cells[1].text.slice(), "a;\nb"));
     // The COMMIT record carries both completed statements' row ops.
@@ -265,7 +278,7 @@ fn durability() !void {
     try observer.execute("-- leading comment\n SELECT * FROM t", &out);
     try check(out.row_count == 2 and probe.calls == calls);
     try observer.beginTransaction();
-    try count(&observer, 2);
+    try count(observer, 2);
     try observer.commitTransaction();
     try check(probe.calls == calls and store.database.csn == csn);
     if (connection.execute("INSERT INTO t VALUES (1, 'duplicate')", &out)) |_| return error.DuplicateAccepted else |err| try check(err == error.PrimaryKeyViolation);
@@ -274,9 +287,9 @@ fn durability() !void {
     try connection.beginTransaction();
     try connection.execute("DELETE FROM t", &out);
     connection.disconnect();
-    try count(&observer, 2);
+    try count(observer, 2);
     try check(probe.calls == calls);
-    try quiescent(&store);
+    try quiescent(store);
     // A mutation that matched no row has an empty write set: read-only too.
     try connection.execute("UPDATE t SET value = 'none' WHERE id = 99", &out);
     try check(probe.calls == calls and out.affected_rows == 0);
@@ -288,14 +301,14 @@ fn durability() !void {
     probe.observed = 2;
     if (connection.execute("DELETE FROM t", &out)) |_| return error.FailedWriteAcknowledged else |err| try check(err == error.InjectedStorageFailure);
     try check(store.storage_failed and store.database.csn == csn and out.affected_rows == 91);
-    try count(&observer, 2);
-    try quiescent(&store);
+    try count(observer, 2);
+    try quiescent(store);
     const failed_calls = probe.calls;
     if (connection.execute("DELETE FROM t", &out)) |_| return error.PoisonedWriteAcknowledged else |err| try check(err == error.StorageUnavailable);
     try check(probe.calls == failed_calls);
-    try count(&observer, 2);
+    try count(observer, 2);
     // Reads still work while storage is unavailable.
-    try label(&observer, "SELECT * FROM t WHERE id = 1", "changed");
+    try label(observer, "SELECT * FROM t WHERE id = 1", "changed");
     // Recovery is the owner's responsibility; this test restores its fake sink.
     store.storage_failed = false;
     probe.fail_after = 1;
@@ -305,10 +318,10 @@ fn durability() !void {
     if (connection.commitTransaction()) |_| return error.FailedTransactionAcknowledged else |err| try check(err == error.InjectedStorageFailure);
     // A failed COMMIT ends the transaction (rolled back), as in PostgreSQL.
     try check(connection.transactionStatus() == 'I' and store.storage_failed and store.database.csn == csn);
-    try count(&observer, 2);
+    try count(observer, 2);
     try probe.durable.execute("SELECT * FROM t", &out);
     try check(out.row_count == 2);
-    try quiescent(&store);
+    try quiescent(store);
 
     // The encode buffer (transaction-bytes) bounds a record: overflow is
     // TransactionLogCapacity (53200) and nothing changes.
@@ -317,22 +330,26 @@ fn durability() !void {
     store.encode_buffer = encode[0..16];
     if (connection.execute("UPDATE t SET value = 'too long for sixteen bytes'", &out)) |_| return error.LogCapacityIgnored else |err| try check(err == error.TransactionLogCapacity);
     try check(probe.calls == failed_calls + 1 and !store.storage_failed);
-    try label(&observer, "SELECT * FROM t WHERE id = 1", "changed");
+    try label(observer, "SELECT * FROM t WHERE id = 1", "changed");
     store.encode_buffer = &encode;
     try connection.beginTransaction();
-    try count(&connection, 2);
+    try count(connection, 2);
     try connection.commitTransaction();
     try check(store.database.csn == csn);
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 // Two transactions update the same row: the second waits, then applies its
 // change to the first one's committed version (no lost update).
 fn interleavings() !void {
-    var store: Store = .{};
-    var a = Store.Connection{ .store = &store, .id = 1 };
-    var b = Store.Connection{ .store = &store, .id = 2 };
-    var observer = Store.Connection{ .store = &store, .id = 3 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = Store.Connection{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = Store.Connection{ .store = store, .id = 2 };
+    const observer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    observer.* = Store.Connection{ .store = store, .id = 3 };
     var out: DB.Result = .{};
     try observer.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT, n BIGINT)", &out);
     try observer.execute("INSERT INTO t VALUES (1, 'b', 0)", &out);
@@ -341,8 +358,8 @@ fn interleavings() !void {
         const winner: []const u8 = if (iteration % 2 == 0) "b" else "a";
         const previous: []const u8 = if (iteration == 0 or iteration % 2 == 1) "b" else "a";
         const first_value: []const u8 = if (iteration % 2 == 0) "a" else "b";
-        const first = if (iteration % 2 == 0) &a else &b;
-        const second = if (iteration % 2 == 0) &b else &a;
+        const first = if (iteration % 2 == 0) a else b;
+        const second = if (iteration % 2 == 0) b else a;
         const first_sql = if (iteration % 2 == 0) "UPDATE t SET value = 'a', n = n + 1 WHERE id = 1" else "UPDATE t SET value = 'b', n = n + 1 WHERE id = 1";
         const second_sql = if (iteration % 2 == 0) "UPDATE t SET value = 'b', n = n + 1 WHERE id = 1" else "UPDATE t SET value = 'a', n = n + 1 WHERE id = 1";
         try first.beginTransaction();
@@ -367,7 +384,7 @@ fn interleavings() !void {
         try check(out.rows[0].cells[2].integer == @as(i64, @intCast(2 * (iteration + 1))));
         try check(store.database.csn == csn + 2);
     }
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 fn framing() !void {
@@ -412,8 +429,10 @@ const CountingSink = struct {
 fn mutationBoundaryStore() !void {
     var encode: [1024]u8 = undefined;
     var sink: CountingSink = .{};
-    var store: Store = .{ .durability_required = true, .commit_ctx = &sink, .commit_fn = CountingSink.commit, .encode_buffer = &encode };
-    var connection = Store.Connection{ .store = &store, .id = 1 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{ .durability_required = true, .commit_ctx = &sink, .commit_fn = CountingSink.commit, .encode_buffer = &encode };
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = Store.Connection{ .store = store, .id = 1 };
     var result: DB.Result = .{};
     try check(@sizeOf(Store.Connection) < DB.storageBytes() / 4);
     try connection.execute("CREATE TABLE t (id INT PRIMARY KEY, value TEXT)", &result);
@@ -438,7 +457,7 @@ fn mutationBoundaryStore() !void {
     try connection.execute("INSERT INTO t VALUES (2, 'private')", &result);
     try connection.commitTransaction();
     try check(store.database.csn == 4 and sink.calls == 5);
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 fn setup(store: *Store, connection: *Store.Connection) !void {
@@ -452,12 +471,16 @@ fn setup(store: *Store, connection: *Store.Connection) !void {
 
 // §4.4/§4.5 contracts: park-then-cancel and park-and-re-deliver.
 fn parking() !void {
-    var store: Store = .{};
-    var a = Store.Connection{ .store = &store, .id = 1 };
-    var b = Store.Connection{ .store = &store, .id = 2 };
-    var observer = Store.Connection{ .store = &store, .id = 3 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = Store.Connection{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = Store.Connection{ .store = store, .id = 2 };
+    const observer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    observer.* = Store.Connection{ .store = store, .id = 3 };
     var out: DB.Result = .{};
-    try setup(&store, &observer);
+    try setup(store, observer);
     const base = store.database.usage();
     try check(base.pending_versions == 0);
 
@@ -465,7 +488,7 @@ fn parking() !void {
     // commits, the same bytes resume: three rows, UPDATE 3, row 2 re-read.
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 9 WHERE id = 2", &out);
-    try blocks(&b, "UPDATE t SET n = n + 1", &out);
+    try blocks(b, "UPDATE t SET n = n + 1", &out);
     // A's new version and mark, plus B's applied row 1 (version and mark).
     try check(store.database.usage().pending_versions == 4);
     try check(store.database.usage().transactions == 2);
@@ -474,7 +497,7 @@ fn parking() !void {
     try check(out.affected_rows == 3 and out.command == .update);
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
     try check(out.row_count == 3 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 10 and out.rows[2].cells[0].integer == 1);
-    try quiescent(&store);
+    try quiescent(store);
 
     // Park-then-cancel inside a block: the statement had applied row 1. The
     // engine aborts exactly the statement subtransaction (test_sql_mvcc
@@ -486,7 +509,7 @@ fn parking() !void {
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 50 WHERE id = 2", &out);
     const before = store.database.usage();
-    try blocks(&b, "UPDATE t SET n = n + 1 WHERE id < 4", &out);
+    try blocks(b, "UPDATE t SET n = n + 1 WHERE id < 4", &out);
     try check(store.database.usage().pending_versions == before.pending_versions + 2);
     b.requestCancel();
     try check(b.wakeReady());
@@ -498,12 +521,12 @@ fn parking() !void {
     try b.rollbackTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
     try check(out.row_count == 3 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 50);
-    try quiescent(&store);
+    try quiescent(store);
 
     // Park-then-cancel in autocommit: status I, nothing left behind.
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 60 WHERE id = 3", &out);
-    try blocks(&b, "UPDATE t SET n = 0", &out);
+    try blocks(b, "UPDATE t SET n = 0", &out);
     try check(b.transactionStatus() == 'I');
     b.requestCancel();
     if (b.execute("UPDATE t SET n = 0", &out)) |_| return error.CancelIgnored else |err| try check(err == error.QueryCanceled);
@@ -511,40 +534,40 @@ fn parking() !void {
     try a.commitTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
     try check(out.rows[0].cells[0].integer == 1 and out.rows[2].cells[0].integer == 60);
-    try quiescent(&store);
+    try quiescent(store);
 
     // Disconnect while parked aborts the statement and releases its locks.
     try a.beginTransaction();
     try a.execute("DELETE FROM t WHERE id = 1", &out);
-    try blocks(&b, "UPDATE t SET n = 7 WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET n = 7 WHERE id = 1", &out);
     b.disconnect();
     try check(!b.blocked());
     try a.rollbackTransaction();
-    try quiescent(&store);
+    try quiescent(store);
 
     // Unique-key race: an INSERT of a key held by a live inserter waits;
     // commit -> 23505, rollback -> INSERT succeeds.
     try a.beginTransaction();
     try a.execute("INSERT INTO t VALUES (5, 'a', 0)", &out);
-    try blocks(&b, "INSERT INTO t VALUES (5, 'b', 0)", &out);
+    try blocks(b, "INSERT INTO t VALUES (5, 'b', 0)", &out);
     try a.commitTransaction();
     if (b.execute("INSERT INTO t VALUES (5, 'b', 0)", &out)) |_| return error.DuplicateAccepted else |err| try check(err == error.PrimaryKeyViolation);
     try a.beginTransaction();
     try a.execute("INSERT INTO t VALUES (6, 'a', 0)", &out);
-    try blocks(&b, "INSERT INTO t VALUES (6, 'b', 0)", &out);
+    try blocks(b, "INSERT INTO t VALUES (6, 'b', 0)", &out);
     try a.rollbackTransaction();
     try b.execute("INSERT INTO t VALUES (6, 'b', 0)", &out);
     try check(out.affected_rows == 1);
-    try label(&observer, "SELECT * FROM t WHERE id = 6", "b");
-    try quiescent(&store);
+    try label(observer, "SELECT * FROM t WHERE id = 6", "b");
+    try quiescent(store);
 
     // A re-delivered statement must be the parked one.
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 1 WHERE id = 1", &out);
-    try blocks(&b, "UPDATE t SET n = 2 WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET n = 2 WHERE id = 1", &out);
     if (b.execute("UPDATE t SET n = 3 WHERE id = 1", &out)) |_| return error.FingerprintIgnored else |err| try check(err == error.QueryCanceled);
     try a.rollbackTransaction();
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 // A statement parked on a row keeps its place for it (RAMSQL isolation LK9):
@@ -554,19 +577,24 @@ fn parking() !void {
 // Waiters for one row run in wait order; a holder re-locks or updates in
 // place.
 fn rowWaitQueue() !void {
-    var store: Store = .{};
-    var a = Store.Connection{ .store = &store, .id = 1 };
-    var b = Store.Connection{ .store = &store, .id = 2 };
-    var c = Store.Connection{ .store = &store, .id = 3 };
-    var d = Store.Connection{ .store = &store, .id = 4 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = Store.Connection{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = Store.Connection{ .store = store, .id = 2 };
+    const c = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    c.* = Store.Connection{ .store = store, .id = 3 };
+    const d = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    d.* = Store.Connection{ .store = store, .id = 4 };
     var out: DB.Result = .{};
-    try setup(&store, &c);
+    try setup(store, c);
 
     // LK9: B locks row 1, parks on row 2 (A's); A commits; B not re-run yet.
     try a.beginTransaction();
     try a.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
     try b.beginTransaction();
-    try blocks(&b, "SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
+    try blocks(b, "SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
     try a.commitTransaction();
     try check(b.wakeReady() and b.blocked());
     try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT", &out);
@@ -577,52 +605,52 @@ fn rowWaitQueue() !void {
     // A plain reader is not queued; a writer waits behind B.
     try c.execute("SELECT id FROM t WHERE id = 2", &out);
     try check(out.row_count == 1);
-    try blocks(&d, "UPDATE t SET n = 5 WHERE id = 2", &out);
+    try blocks(d, "UPDATE t SET n = 5 WHERE id = 2", &out);
     // B runs again and keeps both rows; D now waits for B's transaction.
     try b.execute("SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE", &out);
     try check(out.row_count == 2 and out.rows[0].cells[0].integer == 1 and out.rows[1].cells[0].integer == 2);
     if (c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out)) |_| return error.RowLockLost else |err| try check(err == error.LockNotAvailable);
     try check(d.wakeReady());
-    try blocks(&d, "UPDATE t SET n = 5 WHERE id = 2", &out);
+    try blocks(d, "UPDATE t SET n = 5 WHERE id = 2", &out);
     try b.commitTransaction();
     try check(d.wakeReady());
     try d.execute("UPDATE t SET n = 5 WHERE id = 2", &out);
     try check(out.affected_rows == 1);
-    try quiescent(&store);
+    try quiescent(store);
 
     // Two waiters for one row: the later one, re-delivered first, waits
     // behind the earlier one, which then gets the row.
     try a.beginTransaction();
     try a.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try b.beginTransaction();
-    try blocks(&b, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
-    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try blocks(b, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try blocks(c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try a.commitTransaction();
     try check(b.wakeReady() and c.wakeReady());
-    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try blocks(c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try b.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try check(out.row_count == 1);
-    try blocks(&c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
+    try blocks(c, "SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try b.commitTransaction();
     try c.execute("SELECT id FROM t WHERE id = 1 FOR UPDATE", &out);
     try check(out.row_count == 1);
-    try quiescent(&store);
+    try quiescent(store);
 
     // A holder upgrades in place although a waiter queued for the row.
     try b.beginTransaction();
     try b.execute("SELECT id FROM t WHERE id = 3 FOR SHARE", &out);
-    try blocks(&c, "SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
+    try blocks(c, "SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
     try b.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
     try check(out.row_count == 1);
     try b.commitTransaction();
     try c.execute("SELECT id FROM t WHERE id = 3 FOR UPDATE", &out);
     try check(out.row_count == 1);
-    try quiescent(&store);
+    try quiescent(store);
 
     // The writer a statement waits for updates its row again in place.
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 1 WHERE id = 3", &out);
-    try blocks(&b, "UPDATE t SET n = n + 10 WHERE id = 3", &out);
+    try blocks(b, "UPDATE t SET n = n + 10 WHERE id = 3", &out);
     try a.execute("UPDATE t SET n = 2 WHERE id = 3", &out);
     try check(out.affected_rows == 1);
     try a.commitTransaction();
@@ -630,29 +658,33 @@ fn rowWaitQueue() !void {
     try check(out.affected_rows == 1);
     try c.execute("SELECT n FROM t WHERE id = 3", &out);
     try check(out.rows[0].cells[0].integer == 12);
-    try quiescent(&store);
+    try quiescent(store);
 
     // A canceled waiter leaves the queue: the row is free again.
     try a.beginTransaction();
     try a.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
     try b.beginTransaction();
-    try blocks(&b, "SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
+    try blocks(b, "SELECT id FROM t WHERE id = 2 FOR UPDATE", &out);
     try a.commitTransaction();
     b.requestCancel();
     if (b.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE", &out)) |_| return error.CancelIgnored else |err| try check(err == error.QueryCanceled);
     try b.rollbackTransaction();
     try c.execute("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT", &out);
     try check(out.row_count == 1);
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 fn timers() !void {
-    var store: Store = .{};
-    var a = Store.Connection{ .store = &store, .id = 1 };
-    var b = Store.Connection{ .store = &store, .id = 2 };
-    var observer = Store.Connection{ .store = &store, .id = 3 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = Store.Connection{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = Store.Connection{ .store = store, .id = 2 };
+    const observer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    observer.* = Store.Connection{ .store = store, .id = 3 };
     var out: DB.Result = .{};
-    try setup(&store, &observer);
+    try setup(store, observer);
     const ms: i64 = 1000000;
 
     // lock_timeout -> 55P03 once its deadline passes while still blocked.
@@ -663,7 +695,7 @@ fn timers() !void {
     try a.beginTransaction();
     try a.execute("UPDATE t SET n = 1 WHERE id = 1", &out);
     store.now_ns = 1000 * ms;
-    try blocks(&b, "UPDATE t SET n = 2 WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET n = 2 WHERE id = 1", &out);
     try check(b.nextDeadline().? == 1200 * ms and !b.wakeReady());
     store.now_ns = 1199 * ms;
     try check(!b.wakeReady());
@@ -678,7 +710,7 @@ fn timers() !void {
     try b.execute("SET statement_timeout TO 1000", &out);
     try b.execute("SHOW statement_timeout", &out);
     try check(equal(out.rows[0].cells[0].text.slice(), "1s"));
-    try blocks(&b, "UPDATE t SET n = 3 WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET n = 3 WHERE id = 1", &out);
     store.now_ns += 1000 * ms;
     if (b.execute("UPDATE t SET n = 3 WHERE id = 1", &out)) |_| return error.TimeoutIgnored else |err| try check(err == error.QueryCanceled);
     try b.execute("SET statement_timeout = 0", &out);
@@ -688,7 +720,7 @@ fn timers() !void {
     try b.execute("SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED", &out);
     try check(out.row_count == 2 and out.rows[0].cells[0].integer == 2);
     try a.commitTransaction();
-    try quiescent(&store);
+    try quiescent(store);
 
     // Deadlock: A waits for B, then B waits for A; A's one-time check after
     // deadlock_timeout finds the cycle and A is the victim (40P01).
@@ -697,9 +729,9 @@ fn timers() !void {
     try a.execute("UPDATE t SET n = 10 WHERE id = 1", &out);
     try b.execute("UPDATE t SET n = 20 WHERE id = 2", &out);
     store.now_ns = 5000 * ms;
-    try blocks(&a, "UPDATE t SET n = 11 WHERE id = 2", &out);
+    try blocks(a, "UPDATE t SET n = 11 WHERE id = 2", &out);
     store.now_ns = 5300 * ms;
-    try blocks(&b, "UPDATE t SET n = 21 WHERE id = 1", &out);
+    try blocks(b, "UPDATE t SET n = 21 WHERE id = 1", &out);
     try check(a.nextDeadline().? == 6000 * ms);
     store.now_ns = 6000 * ms;
     try check(a.wakeReady() and !b.wakeReady());
@@ -713,7 +745,7 @@ fn timers() !void {
     try a.rollbackTransaction();
     try observer.execute("SELECT n FROM t ORDER BY id", &out);
     try check(out.rows[0].cells[0].integer == 21 and out.rows[1].cells[0].integer == 20);
-    try quiescent(&store);
+    try quiescent(store);
 
     // FOR SHARE is shared; FOR UPDATE and writers wait for it.
     try a.beginTransaction();
@@ -721,13 +753,13 @@ fn timers() !void {
     try a.execute("SELECT id FROM t WHERE id = 1 FOR SHARE", &out);
     try b.execute("SELECT id FROM t WHERE id = 1 FOR SHARE", &out);
     try check(out.row_count == 1 and store.database.usage().row_locks == 1);
-    try blocks(&observer, "UPDATE t SET n = 0 WHERE id = 1", &out);
+    try blocks(observer, "UPDATE t SET n = 0 WHERE id = 1", &out);
     try a.commitTransaction();
-    try blocks(&observer, "UPDATE t SET n = 0 WHERE id = 1", &out);
+    try blocks(observer, "UPDATE t SET n = 0 WHERE id = 1", &out);
     try b.commitTransaction();
     try observer.execute("UPDATE t SET n = 0 WHERE id = 1", &out);
     try check(out.affected_rows == 1);
-    try quiescent(&store);
+    try quiescent(store);
 
     // SET LOCAL ends with the transaction; ROLLBACK reverts SET.
     try b.beginTransaction();
@@ -754,7 +786,8 @@ fn timers() !void {
     try b.execute("SHOW transaction_isolation", &out);
     try check(equal(out.rows[0].cells[0].text.slice(), "read committed"));
     try check(b.transactionStatus() == 'I');
-    var startup: Store.Connection = .{ .store = &store, .id = 9 };
+    const startup = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    startup.* = .{ .store = store, .id = 9 };
     try startup.startupParameter("options", "-c statement_timeout=1000 -c lock_timeout=2s -c check_function_bodies=off");
     try startup.execute("SHOW statement_timeout", &out);
     try check(equal(out.rows[0].cells[0].text.slice(), "1s"));
@@ -779,11 +812,14 @@ fn timers() !void {
 }
 
 fn savepoints() !void {
-    var store: Store = .{};
-    var a = Store.Connection{ .store = &store, .id = 1 };
-    var b = Store.Connection{ .store = &store, .id = 2 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    a.* = Store.Connection{ .store = store, .id = 1 };
+    const b = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    b.* = Store.Connection{ .store = store, .id = 2 };
     var out: DB.Result = .{};
-    try setup(&store, &a);
+    try setup(store, a);
     if (a.execute("SAVEPOINT s", &out)) |_| return error.SavepointOutsideBlock else |err| try check(err == error.NoActiveTransaction);
     try a.beginTransaction();
     try a.execute("SAVEPOINT s1", &out);
@@ -793,7 +829,7 @@ fn savepoints() !void {
     try a.execute("UPDATE t SET value = 'y' WHERE id = 2", &out);
     try a.execute("ROLLBACK TO SAVEPOINT s1", &out);
     try check(out.command == .rollback);
-    try label(&a, "SELECT * FROM t WHERE id = 1", "one");
+    try label(a, "SELECT * FROM t WHERE id = 1", "one");
     // The row lock taken after s1 is gone: another writer proceeds.
     try b.execute("UPDATE t SET value = 'b' WHERE id = 1", &out);
     try check(out.affected_rows == 1);
@@ -803,7 +839,7 @@ fn savepoints() !void {
     try a.execute("SAVEPOINT r", &out);
     try a.execute("UPDATE t SET value = 'r2' WHERE id = 3", &out);
     try a.execute("ROLLBACK TO r", &out);
-    try label(&a, "SELECT * FROM t WHERE id = 3", "r1");
+    try label(a, "SELECT * FROM t WHERE id = 3", "r1");
     try a.execute("RELEASE SAVEPOINT r", &out);
     try check(out.command == .release);
     try a.execute("RELEASE r", &out);
@@ -820,7 +856,7 @@ fn savepoints() !void {
     if (a.execute("SELECT * FROM t", &out)) |_| return error.FailedBlockRead else |err| try check(err == error.TransactionFailed);
     try a.execute("ROLLBACK TO SAVEPOINT e", &out);
     try check(a.transactionStatus() == 'T');
-    try label(&a, "SELECT * FROM t WHERE id = 2", "kept");
+    try label(a, "SELECT * FROM t WHERE id = 2", "kept");
     // DDL inside a rolled-back savepoint disappears; settings revert too.
     try a.execute("SAVEPOINT ddl", &out);
     try a.execute("SET lock_timeout = 900", &out);
@@ -833,9 +869,9 @@ fn savepoints() !void {
     try check(a.transactionStatus() == 'E');
     try a.execute("ROLLBACK TO ddl", &out);
     try a.commitTransaction();
-    try label(&b, "SELECT * FROM t WHERE id = 2", "kept");
-    try label(&b, "SELECT * FROM t WHERE id = 1", "b");
-    try quiescent(&store);
+    try label(b, "SELECT * FROM t WHERE id = 2", "kept");
+    try label(b, "SELECT * FROM t WHERE id = 1", "b");
+    try quiescent(store);
 
     // Transactional DDL across sessions: an uncommitted CREATE is invisible,
     // ROLLBACK removes it, ROLLBACK of DROP restores the table and rows.
@@ -849,11 +885,11 @@ fn savepoints() !void {
     try a.execute("DROP TABLE t", &out);
     // The dropper no longer resolves the name (describe never fails the block).
     if (a.describe("SELECT * FROM t", &out)) |_| return error.DroppedTableVisible else |err| try check(err == error.TableNotFound);
-    try blocks(&b, "SELECT * FROM t", &out);
+    try blocks(b, "SELECT * FROM t", &out);
     try a.rollbackTransaction();
     try b.execute("SELECT * FROM t", &out);
     try check(out.row_count == 3);
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 var query_clock_ns: i64 = 0;
@@ -879,8 +915,10 @@ const RunningCancel = struct {
 };
 
 fn runningControl() !void {
-    var store: Store = .{};
-    var connection = Store.Connection{ .store = &store, .id = 1 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = Store.Connection{ .store = store, .id = 1 };
     var result: DB.Result = .{};
     try connection.execute("CREATE TABLE t (id INT PRIMARY KEY, value INT)", &result);
     try connection.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80)", &result);
@@ -896,7 +934,7 @@ fn runningControl() !void {
         if (connection.execute(source, &result)) |_| return error.WorkLimitIgnored else |err| try check(err == error.QueryWorkLimit);
         try check(result.row_count == 8 and result.affected_rows == 97 and result.rows[0].cells[1].integer == 10);
         try check(!connection.running_statement and store.database.session.control == null);
-        try quiescent(&store);
+        try quiescent(store);
         store.max_query_work = 0;
         try connection.execute("SELECT * FROM t ORDER BY id", &result);
         try check(result.row_count == 8);
@@ -908,18 +946,37 @@ fn runningControl() !void {
     connection.execution.poll_interval = 1;
     store.monotonic_clock = queryClock;
     query_clock_ns = 0;
-    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningDeadlineIgnored else |err| try check(err == error.QueryCanceled);
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningDeadlineIgnored else |err| {
+        try check(err == error.QueryCanceled);
+        try told(connection, err, "canceling statement due to statement timeout");
+    }
     try check(connection.execution.used > 1);
-    try quiescent(&store);
+    try quiescent(store);
     store.monotonic_clock = null;
     try connection.execute("SET statement_timeout = 0", &result);
 
-    var cancel = RunningCancel{ .connection = &connection };
+    var cancel = RunningCancel{ .connection = connection };
     store.interrupt_context = &cancel;
     store.interrupt_poll = RunningCancel.poll;
-    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| try check(err == error.QueryCanceled);
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| {
+        try check(err == error.QueryCanceled);
+        try told(connection, err, "canceling statement due to user request");
+    }
     try check(cancel.calls == 16 and cancel.saw_private_changes and !connection.running_statement);
-    try quiescent(&store);
+    try quiescent(store);
+    // A cancel request and a passed statement deadline at the same poll:
+    // the timeout is what the client is told (ProcessInterrupts reports a
+    // timeout before a user's request).
+    try connection.execute("SET statement_timeout = 1", &result);
+    var both = RunningBoth{ .connection = connection };
+    store.interrupt_context = &both;
+    store.interrupt_poll = RunningBoth.poll;
+    if (connection.execute("UPDATE t SET value = value + 1", &result)) |_| return error.RunningCancelIgnored else |err| {
+        try check(err == error.QueryCanceled and both.calls == 16);
+        try told(connection, err, "canceling statement due to statement timeout");
+    }
+    try quiescent(store);
+    try connection.execute("SET statement_timeout = 0", &result);
     store.interrupt_poll = null;
     try connection.execute("SELECT * FROM t ORDER BY id", &result);
     for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
@@ -931,8 +988,31 @@ fn runningControl() !void {
     try check(connection.transactionStatus() == 'E');
     try connection.rollbackTransaction();
     store.max_query_work = 0;
-    try count(&connection, 8);
-    try quiescent(&store);
+    try count(connection, 8);
+    try quiescent(store);
+}
+
+/// At one poll both a cancel request and a passed statement deadline.
+const RunningBoth = struct {
+    connection: *Store.Connection,
+    calls: usize = 0,
+
+    fn poll(context: ?*anyopaque, id: u64) void {
+        const self: *RunningBoth = @ptrCast(@alignCast(context.?));
+        if (id != self.connection.id) return;
+        self.calls += 1;
+        if (self.calls == 16) {
+            self.connection.requestCancel();
+            self.connection.store.now_ns += 10000000;
+        }
+    }
+};
+
+/// What the client is told about the statement that just failed with `err`.
+fn told(connection: *Store.Connection, err: anyerror, text: []const u8) !void {
+    const report = connection.errorReport(err) orelse return error.EndingNotDescribed;
+    if (!std.mem.eql(u8, report.text(.message), text)) std.debug.print("told: {s}\n", .{report.text(.message)});
+    try check(std.mem.eql(u8, report.text(.message), text));
 }
 
 const RunningTransactionDeadline = struct {
@@ -951,38 +1031,44 @@ const RunningTransactionDeadline = struct {
 };
 
 fn runningTransactionTimeout() !void {
-    var store: Store = .{};
-    var connection: Store.Connection = .{ .store = &store, .id = 1 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
     var result: DB.Result = .{};
     try connection.execute("CREATE TABLE t (id INT PRIMARY KEY, value INT)", &result);
     try connection.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80)", &result);
     try connection.execute("SET statement_timeout = 1", &result);
     try connection.execute("SET transaction_timeout = 2", &result);
     connection.execution.poll_interval = 1;
-    var advance: RunningTransactionDeadline = .{ .store = &store };
+    var advance: RunningTransactionDeadline = .{ .store = store };
     store.interrupt_context = &advance;
     store.interrupt_poll = RunningTransactionDeadline.poll;
     if (connection.execute("UPDATE t SET value = value + 100", &result)) |_| return error.RunningDeadlineIgnored else |err| try check(err == error.QueryCanceled);
     try check(advance.calls == 16 and advance.saw_private_changes and connection.transactionDeadline() == null);
-    try quiescent(&store);
+    try quiescent(store);
     try connection.execute("SET transaction_timeout = 1", &result);
     try connection.beginTransaction();
     try check(connection.transactionDeadline() == store.now_ns + 1000000);
     advance.calls = 0;
     if (connection.execute("UPDATE t SET value = value + 100", &result)) |_| return error.RunningTransactionDeadlineIgnored else |err| try check(err == error.TransactionTimeout);
     connection.terminateTimedOut();
-    try quiescent(&store);
+    try quiescent(store);
     try check(connection.id == 0);
     store.interrupt_poll = null;
-    var witness: Store.Connection = .{ .store = &store, .id = 2 };
+    const witness = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    witness.* = .{ .store = store, .id = 2 };
     try witness.execute("SELECT * FROM t ORDER BY id", &result);
     for (0..8) |row| try check(result.rows[row].cells[1].integer == @as(i64, @intCast((row + 1) * 10)));
 }
 
 fn interleavedCommitOwner() !void {
-    var store: Store = .{};
-    var owner: Store.Connection = .{ .store = &store, .id = 1 };
-    var peer: Store.Connection = .{ .store = &store, .id = 2 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const owner = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    owner.* = .{ .store = store, .id = 1 };
+    const peer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    peer.* = .{ .store = store, .id = 2 };
     var result: DB.Result = .{};
     try owner.beginTransaction();
     try owner.execute("SET LOCAL search_path TO public", &result);
@@ -1001,9 +1087,12 @@ fn interleavedCommitOwner() !void {
 }
 
 fn xmlInputSetting() !void {
-    var store: Store = .{};
-    var document: Store.Connection = .{ .store = &store, .id = 1 };
-    var content: Store.Connection = .{ .store = &store, .id = 2 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const document = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    document.* = .{ .store = store, .id = 1 };
+    const content = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    content.* = .{ .store = store, .id = 2 };
     var out: DB.Result = .{};
     const fragment = "SELECT 'before<r/>after'::xml";
     try document.execute("SHOW xmloption", &out);
@@ -1029,7 +1118,7 @@ fn xmlInputSetting() !void {
     _ = try document.copyBegin("COPY markup FROM STDIN");
     const fields = [_]?[]const u8{"<a/><b/>"};
     if (document.copyRow("COPY markup FROM STDIN", &fields)) |_| return error.InvalidCopyDocumentAccepted else |err| try check(err == error.InvalidXmlDocument);
-    try quiescent(&store);
+    try quiescent(store);
 }
 
 fn clientNotices() !void {
@@ -1038,8 +1127,10 @@ fn clientNotices() !void {
     try check(Level.@"error".visibleAt(.@"error") and Level.fatal.visibleAt(.@"error"));
     try check(!Level.warning.visibleAt(.@"error") and Level.warning.visibleAt(.warning));
     try check(Level.log.visibleAt(.debug1) and !Level.log.visibleAt(.notice));
-    var store: Store = .{};
-    var connection: Store.Connection = .{ .store = &store, .id = 1 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
     var out: DB.Result = .{};
     try connection.execute("COMMIT", &out);
     const warning = connection.takeNotice() orelse return error.MissingCommitWarning;
@@ -1062,9 +1153,12 @@ fn clientNotices() !void {
 }
 
 fn relationRestrictions() !void {
-    var store: Store = .{};
-    var limited: Store.Connection = .{ .store = &store, .id = 1 };
-    var other: Store.Connection = .{ .store = &store, .id = 2 };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const limited = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    limited.* = .{ .store = store, .id = 1 };
+    const other = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    other.* = .{ .store = store, .id = 2 };
     var out: DB.Result = .{};
     const scan = "SELECT id FROM public.restricted_v";
     try limited.execute("CREATE TABLE restriction_base (id INT PRIMARY KEY)", &out);
@@ -1099,41 +1193,45 @@ fn relationRestrictions() !void {
 
 fn extendedSync() !void {
     var encoding: [4096]u8 = undefined;
-    var store: Store = .{ .durability_required = true, .encode_buffer = &encoding };
-    var probe: Probe = .{ .store = &store };
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{ .durability_required = true, .encode_buffer = &encoding };
+    const probe = &struct { var static_fixture: Probe = undefined; }.static_fixture;
+    probe.* = .{ .store = store };
     store.commit_fn = Probe.commit;
-    store.commit_ctx = &probe;
-    var writer: Store.Connection = .{ .store = &store, .id = 1 };
-    var observer: Store.Connection = .{ .store = &store, .id = 2 };
+    store.commit_ctx = probe;
+    const writer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    writer.* = .{ .store = store, .id = 1 };
+    const observer = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    observer.* = .{ .store = store, .id = 2 };
     var out: DB.Result = .{};
     try writer.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &out);
     try writer.executeExtended("INSERT INTO t VALUES (1,'first')", &out);
     try writer.executeExtended("INSERT INTO t VALUES (2,'second')", &out);
-    try count(&observer, 0);
+    try count(observer, 0);
     try check(probe.calls == 1);
     try writer.finishExtended();
     try check(probe.calls == 2 and try DB.changeRecordOps(probe.last_batch[0..probe.last_length]) == 2);
-    try count(&observer, 2);
+    try count(observer, 2);
 
     try writer.executeExtended("INSERT INTO t VALUES (3,'failed group')", &out);
     if (writer.executeExtended("INSERT INTO t VALUES (1,'duplicate')", &out)) |_| return error.DuplicateAccepted else |err| try check(err == error.PrimaryKeyViolation);
     try writer.finishExtended();
-    try count(&observer, 2);
+    try count(observer, 2);
     try check(probe.calls == 2);
 
     try writer.executeExtended("INSERT INTO t VALUES (3,'disconnected')", &out);
     writer.disconnect();
-    try count(&observer, 2);
+    try count(observer, 2);
     try check(probe.calls == 2);
-    try quiescent(&store);
+    try quiescent(store);
 
     try writer.execute("BEGIN", &out);
     try writer.executeExtended("INSERT INTO t VALUES (3,'explicit')", &out);
     try writer.finishExtended();
     try check(writer.transactionStatus() == 'T');
-    try count(&observer, 2);
+    try count(observer, 2);
     try writer.execute("COMMIT", &out);
-    try count(&observer, 3);
+    try count(observer, 3);
     try check(probe.calls == 3);
 
     probe.fail_after = 0;
@@ -1141,8 +1239,38 @@ fn extendedSync() !void {
     try check(probe.calls == 3);
     if (writer.finishExtended()) |_| return error.FailedWriteAcknowledged else |err| try check(err == error.InjectedStorageFailure);
     try check(probe.calls == 4 and store.storage_failed and writer.transactionStatus() == 'I');
-    try count(&observer, 3);
-    try quiescent(&store);
+    try count(observer, 3);
+    try quiescent(store);
+}
+
+var sleep_wall_us:i64=0;
+var sleep_elapsed_ns:i64=0;
+var sleep_calls:usize=0;
+fn sleepWall() ?i64 { return sleep_wall_us; }
+fn sleepMonotonic() i64 { return sleep_elapsed_ns; }
+fn sleepPause(us:u64) void {
+    sleep_calls+=1;
+    sleep_elapsed_ns+=@as(i64,@intCast(us))*1000;
+    sleep_wall_us+=@as(i64,@intCast(us))+100000;
+}
+fn relativeSleepClock() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    store.wall_clock=&sleepWall;store.monotonic_clock=&sleepMonotonic;store.sleep=&sleepPause;
+    sleep_wall_us=0;sleep_elapsed_ns=0;sleep_calls=0;
+    const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+    connection.* = .{.store=store,.id=1};
+    var out:DB.Result=.{};
+    try connection.execute("SELECT pg_sleep(0.02)",&out);
+    try check(out.row_count==1 and sleep_elapsed_ns==20000000 and sleep_calls==2);
+    var control:sql.ExecutionControl=.{};
+    const detached=connection.detachedReadSession(&control,null);
+    try check(detached.monotonic_clock!=null);
+    try check(detached.monotonic_clock.?()==sleep_elapsed_ns);
+    store.monotonic_clock=null;
+    try connection.execute("SELECT 1",&out);
+    try check(store.database.session.monotonic_clock==null);
+    try quiescent(store);
 }
 
 pub fn main() !void {
@@ -1156,6 +1284,7 @@ pub fn main() !void {
     try timers();
     try savepoints();
     try runningControl();
+    try relativeSleepClock();
     try runningTransactionTimeout();
     try interleavedCommitOwner();
     try xmlInputSetting();

@@ -83,6 +83,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
 pub const server_version = "18.7";
 pub const version_text = "PostgreSQL " ++ server_version ++ " on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
     @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
+pub const pg16_version_text = "PostgreSQL 16.0 on " ++ @tagName(@import("builtin").cpu.arch) ++ "-" ++
+    @tagName(@import("builtin").os.tag) ++ ", compiled by Sig, " ++ (if (@sizeOf(usize) == 8) "64-bit" else "32-bit");
 
 pub const sql_language_oid: u32 = 14;
 pub const plpgsql_language_oid: u32 = 13002;

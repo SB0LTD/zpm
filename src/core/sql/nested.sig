@@ -74,16 +74,26 @@ fn listed(comptime skip: []const []const u8, comptime name: []const u8) bool {
 /// statement scalars (its cells, refs and value bytes stay in place).
 pub fn workspace(stream: *Stream, ws: anytype) void {
     const pool = &ws.nodes;
-    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries" });
+    stream.fieldsExcept(pool, &.{ "windows", "nodes", "queries", "ctes", "cte_at" });
     stream.prefix(&pool.windows, pool.window_len);
     stream.prefix(&pool.nodes, pool.len);
     stream.prefix(&pool.queries, pool.query_len);
+    // The statement's WITH list and the list lengths its blocks were
+    // created at (planner lane): what is used of them, like the rest.
+    stream.prefix(&pool.ctes, pool.cte_len);
+    stream.prefix(&pool.cte_at, @max(pool.query_len, pool.query_seen));
     const plans = &ws.plans;
-    stream.fieldsExcept(plans, &.{ "items", "ctes", "dml" });
+    stream.fieldsExcept(plans, &.{ "items", "ctes", "dml", "constant_cells", "constant_deps" });
     stream.prefix(&plans.items, plans.len);
     stream.prefix(&plans.ctes, plans.cte_len);
     stream.prefix(&plans.dml, plans.dml_len);
-    stream.fieldsExcept(&ws.query, &.{ "cells", "refs", "value_backing" });
+    stream.prefix(&plans.constant_cells, plans.constant_len);
+    stream.prefix(&plans.constant_deps, plans.constant_len);
+    // The per-plan caches of the plans the statement has, not of every
+    // plan a statement may have: the cost of suspending a statement does
+    // not grow with Config.subqueries.
+    stream.fieldsExcept(&ws.query, &.{ "cells", "refs", "value_backing", "cache" });
+    stream.prefix(&ws.query.cache, plans.len);
     stream.fieldsExcept(ws, &.{ "nodes", "plans", "query", "expansion", "expanded" });
     stream.prefix(&ws.expanded, @min(ws.expanded_count, ws.expanded.len));
     stream.prefix(&ws.expansion, @min(ws.expansion_used, ws.expansion.len));

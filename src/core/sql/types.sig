@@ -17,6 +17,10 @@ const jsonpath_module = @import("jsonpath.sig");
 const text_search = @import("text_search.sig");
 
 pub const Config = struct {
+    /// Count the steps of point reads (primary-key lookups, version visits,
+    /// hash probes) in Storage.path_stats, for contracts that keep the
+    /// point-read path proven. Off in production builds: no code at all.
+    path_stats: bool = false,
     /// Caller supplies row/version/index buffers and query reference workspace.
     /// Stored-row capacity then comes from those buffers, not rows_per_table.
     /// Cells/results/schema/transaction capacities remain separately budgeted.
@@ -2183,3 +2187,107 @@ pub fn Values(comptime config: Config) type {
         }
     };
 }
+
+/// Query blocks a statement may be written in: twice Config.subqueries.
+/// Config.subqueries bounds the plans a statement binds to; identical
+/// uncorrelated subqueries share one plan, so more blocks can be written
+/// than plans exist, and a parsed block is a fraction of a plan's size.
+pub fn queryBlocks(comptime config: Config) usize {
+    return 2 * config.subqueries;
+}
+
+/// A capacity a statement can meet (SQLSTATE 54000 / 54001). The place
+/// that refuses records which one (the parser and the binder in the
+/// parsed statement, Ast.Pool.limit; the executor in its workspace,
+/// Work.limit) and the database words the refusal from it: what was
+/// exceeded, by how much room, and which option raises it
+/// (Database.limitFailure, docs/SQL_CAPACITY.md). `none`: not recorded;
+/// the refusal is then worded from its error alone.
+pub const Limit = enum(u8) {
+    none,
+    /// Config.expr_nodes: expression nodes of one statement (every
+    /// operand, operator, list member and VALUES cell is one).
+    expr_nodes,
+    /// Config.expr_depth: nesting of expressions and of the parser.
+    expr_depth,
+    /// Twice Config.subqueries: query blocks as written.
+    query_blocks,
+    /// Config.subqueries: bound query blocks (plans).
+    plans,
+    /// Config.ctes: WITH queries of one statement.
+    ctes,
+    /// Config.relations: FROM items of one query block.
+    relations,
+    /// Config.columns: columns of a table, and every list sized like
+    /// one (GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY, USING,
+    /// column lists, aggregates and windows of one block).
+    columns,
+    /// Config.projection_columns: output columns of one query block.
+    projection_columns,
+    /// Config.tables: tables, and lists of table names.
+    tables,
+    /// Config.table_constraints: constraints of one table.
+    table_constraints,
+    /// Config.statement_parameters: declared parameters of PREPARE.
+    statement_parameters,
+    /// Config.predicates: leaf predicates of one WHERE.
+    predicates,
+    /// Config.columns x Config.subqueries: window definitions.
+    windows,
+    /// 64 GROUP BY keys (fixed).
+    group_keys,
+    /// Grouping sets of one GROUP BY (fixed).
+    grouping_sets,
+    /// work_rows: cells of the query workspace (row values, group
+    /// states, sort keys).
+    work_cells,
+    /// work_rows: references of the query workspace (row handles, join
+    /// tuples, hash tables, sort orders).
+    work_refs,
+    /// result_rows: rows of one result.
+    result_rows,
+    /// work_rows: the rows a single-table query matched, all held until
+    /// they are ordered and returned (Work.limit_count of them fit).
+    matched_rows,
+    /// work_rows: something an operator names (Work.fit) fits the
+    /// workspace in no form it can take.
+    work_fit,
+    /// work_rows: a correlated subquery that fits no memo read its tables
+    /// whole for Work.limit_count outer rows.
+    work_rescans,
+    /// A list with no option of its own (Ast.Pool.limit_what names it,
+    /// limit_max is its size).
+    fixed,
+};
+
+/// What a stage of the executor was holding when the query workspace
+/// refused it room (Work.holding): the innermost stage's answer stands.
+pub const Held = enum(u8) {
+    none,
+    /// The rows of one FROM item.
+    rows,
+    join,
+    groups,
+    order,
+    /// The rows a query block returns.
+    output,
+    windows,
+    set_operation,
+    with_query,
+    subquery,
+
+    pub fn text(self: Held) []const u8 {
+        return switch (self) {
+            .none => "",
+            .rows => " to hold the rows of a FROM item",
+            .join => " to hold the rows of a join",
+            .groups => " to hold the groups of a GROUP BY or DISTINCT",
+            .order => " to sort its rows",
+            .output => " to hold a query block's rows",
+            .windows => " to hold the rows of a window",
+            .set_operation => " to hold the rows of a set operation",
+            .with_query => " to hold the rows of a WITH query",
+            .subquery => " to hold the rows of a subquery",
+        };
+    }
+};

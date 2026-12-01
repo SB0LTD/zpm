@@ -770,6 +770,7 @@ fn otherSessions() !void {
 fn claimRollback() !void {
     try reset();
     const listed = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp_%'";
+    const toast = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_toast_temp_%'";
     try steps(&.{
         .{ 0, "BEGIN", "C:BEGIN" },
         .{ 0, "CREATE TEMP TABLE x (a int)", "C:CREATE TABLE" },
@@ -777,6 +778,7 @@ fn claimRollback() !void {
         .{ 1, listed, "T:count;0 C:SELECT 1" },
         .{ 0, "ROLLBACK", "C:ROLLBACK" },
         .{ 0, listed, "T:count;0 C:SELECT 1" },
+        .{ 0, toast, "T:count;0 C:SELECT 1" },
         .{ 0, "BEGIN", "C:BEGIN" },
         .{ 0, "SAVEPOINT s", "C:SAVEPOINT" },
         .{ 0, "CREATE TEMP TABLE x (a int)", "C:CREATE TABLE" },
@@ -787,6 +789,14 @@ fn claimRollback() !void {
         .{ 0, "COMMIT", "C:COMMIT" },
         .{ 0, listed, "T:count;1 C:SELECT 1" },
         .{ 1, listed, "T:count;1 C:SELECT 1" },
+        // pg_toast_temp_N comes with it at the next OID, owned by the
+        // bootstrap superuser; it is another session's for session 1 only.
+        .{ 0, toast, "T:count;1 C:SELECT 1" },
+        .{ 0, "SELECT n.oid::bigint - pg_my_temp_schema()::bigint, n.nspowner = 10, n.nspacl IS NULL FROM pg_namespace n WHERE n.nspname LIKE 'pg_toast_temp_%'", "T:?column?,?column?,?column?;1|t|t C:SELECT 1" },
+        .{ 0, "SELECT pg_is_other_temp_schema(oid) FROM pg_namespace WHERE nspname LIKE 'pg_toast_temp_%'", "T:pg_is_other_temp_schema;f C:SELECT 1" },
+        .{ 1, "SELECT pg_is_other_temp_schema(oid) FROM pg_namespace WHERE nspname LIKE 'pg_toast_temp_%'", "T:pg_is_other_temp_schema;t C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'pg_toast_temp_%'", "T:count;1 C:SELECT 1" },
+        .{ 0, "SELECT count(*) FROM pg_namespace WHERE oid = (SELECT nspname FROM pg_namespace WHERE nspname LIKE 'pg_toast_temp_%')::regnamespace", "T:count;1 C:SELECT 1" },
     });
 }
 

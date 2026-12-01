@@ -265,7 +265,17 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     builtin_immutable, builtin_stable, builtin_volatile,
     // JSON set-returning functions and string_to_table (B11 wave 7,
     // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
-    json_set_call };
+    json_set_call,
+    // A long chain of binary operators of one precedence (planner lane,
+    // Ast.chain_run): `a + b - c ...` past chain_run operands is cut into
+    // runs of chain_step terms. Each run is an ordinary left-deep tree of
+    // binary nodes; the
+    // second and later ones start from a chain_carry leaf, the value of
+    // the run before. `chain` holds the runs as its arguments (`b`, then
+    // `next`) and is the value of the last: evaluated in a loop, with the
+    // operands in written order and every operator applied as written, so
+    // an expression's depth counts nesting and not the length of a chain.
+    chain, chain_carry };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -350,6 +360,8 @@ pub fn jsonFunction(func: Func) bool {
 pub fn canRepeatFunction(func: Func) bool {
     return switch (func) {
         .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // A chain repeats when its operands do (they are its arguments).
+        .chain, .chain_carry => true,
         // STABLE wave-7 built-ins repeat within a statement.
         .builtin_stable => true,
         else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
@@ -372,6 +384,9 @@ pub fn immutableFunction(func: Func) bool {
 pub fn immutableBuiltin(func: Func) bool {
     return switch (func) {
         .quote_ident, .quote_literal => true,
+        // A chain is as immutable as its operators and operands, which
+        // are its arguments and are judged one by one.
+        .chain, .chain_carry => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -790,6 +805,16 @@ pub fn Ast(comptime config: types.Config) type {
         /// What a syntax error was found at (scan.l / gram.y messages).
         pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
 
+        /// Operands a chain of AND, of OR, or of binary operators of one
+        /// precedence may have and still parse as the left-deep tree it
+        /// always was (parser.sig Balance and Runs). A longer chain is
+        /// regrouped (AND, OR) or cut into runs of chain_step terms (the
+        /// others), and then nests a few levels deep however long it is:
+        /// every walker's recursion stays within expr_depth, and depth
+        /// counts nesting, not the length of a chain.
+        pub const chain_run: usize = @max(3, @min(32, config.expr_depth / 2));
+        pub const chain_step: usize = @min(8, chain_run);
+
         pub const Pool = struct {
             windows:[config.columns*config.subqueries]Window=undefined,
             window_len:usize=0,
@@ -797,8 +822,33 @@ pub fn Ast(comptime config: types.Config) type {
             len: usize = 0,
             /// Query blocks of the statement (top query, subqueries, CTE
             /// bodies, set-operation branches).
-            queries: [config.subqueries]Select = undefined,
+            /// A statement may be written in twice as many blocks as it
+            /// may hold plans (types.queryBlocks): identical subqueries
+            /// share a plan, and a parsed block is the smaller of the two.
+            queries: [types.queryBlocks(config)]Select = undefined,
             query_len: usize = 0,
+            /// The WITH queries of every block of the statement. Twice
+            /// Config.ctes: a block whose entries were not read one after
+            /// the other (a WITH list inside one of their bodies) has them
+            /// copied to the end as one run. `cte_at[i]` is the length
+            /// this list had when block i was created, and `query_seen`
+            /// the blocks created since the list was last cut back: when
+            /// a caller drops the blocks of a nested parse (query_len set
+            /// back), their entries go with them at the next use.
+            ctes: [2 * config.ctes]Cte = undefined,
+            cte_len: usize = 0,
+            cte_at: [2 * config.subqueries]u16 = undefined,
+            query_seen: usize = 0,
+            /// Which capacity refused the statement, for the message that
+            /// names it (types.Limit; set by the parser and the binder).
+            limit: types.Limit = .none,
+            /// The error that limit was refused with: a later refusal of
+            /// another kind is not worded from it.
+            limit_error: Error = error.InternalError,
+            /// For Limit.fixed: what the list holds (a literal) and how
+            /// many.
+            limit_what: []const u8 = "",
+            limit_max: usize = 0,
             /// The statement needs the general query engine (joins,
             /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
             complex: bool = false,
@@ -829,6 +879,9 @@ pub fn Ast(comptime config: types.Config) type {
                 self.truncated = null;
                 self.len = 0;
                 self.query_len = 0;
+                self.cte_len = 0;
+                self.query_seen = 0;
+                self.limit = .none;
                 self.complex = false;
                 self.discarded_row_constants = false;
                 self.planned_nulls = false;
@@ -838,7 +891,7 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Records a collation name; its slot (54001 past the capacity).
             pub fn addCollationName(self: *Pool, name: CollationName) Error!u32 {
-                if (self.collation_name_len == collation_name_capacity) return error.StatementTooComplex;
+                if (self.collation_name_len == collation_name_capacity) return self.overList("collation names", collation_name_capacity);
                 self.collation_names[self.collation_name_len] = name;
                 self.collation_name_len += 1;
                 return @intCast(self.collation_name_len - 1);
@@ -846,34 +899,116 @@ pub fn Ast(comptime config: types.Config) type {
 
             /// Records a catalog qualifier (54001 past the capacity).
             pub fn addCatalog(self: *Pool, ident: Ident) Error!void {
-                if (self.catalog_ref_len == catalog_ref_capacity) return error.StatementTooComplex;
+                if (self.catalog_ref_len == catalog_ref_capacity) return self.overList("names qualified by a database", catalog_ref_capacity);
                 self.catalog_refs[self.catalog_ref_len] = ident;
                 self.catalog_ref_len += 1;
             }
 
             /// A new default query block, initialized in place (blocks are
             /// large; they are never copied while parsing).
+            fn syncCtes(self: *Pool) void {
+                if (self.query_len < self.query_seen) {
+                    self.cte_len = self.cte_at[self.query_len];
+                    self.query_seen = self.query_len;
+                }
+            }
+
+            /// Appends one WITH query to the statement's list.
+            pub fn newCte(self: *Pool, cte: *const Cte) Error!u16 {
+                self.syncCtes();
+                if (self.cte_len == self.ctes.len) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                self.ctes[self.cte_len] = cte.*;
+                self.cte_len += 1;
+                return @intCast(self.cte_len - 1);
+            }
+
+            /// The entries `slots`, in that order, as one run of the list:
+            /// where they are when they follow each other, else copied to
+            /// its end.
+            pub fn cteRun(self: *Pool, slots: []const u16) Error![]Cte {
+                if (slots.len == 0) return &.{};
+                var adjacent = true;
+                for (slots[1..], slots[0 .. slots.len - 1]) |slot, previous| adjacent = adjacent and slot == previous + 1;
+                if (adjacent) return self.ctes[slots[0]..][0..slots.len];
+                if (self.ctes.len - self.cte_len < slots.len) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (slots) |slot| {
+                    self.ctes[self.cte_len] = self.ctes[slot];
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..slots.len];
+            }
+
+            /// `first` then `second` as one run at the end of the list.
+            pub fn cteJoin(self: *Pool, first: []const Cte, second: []const Cte) Error![]Cte {
+                const total = first.len + second.len;
+                if (self.ctes.len - self.cte_len < total) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (first) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                for (second) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..total];
+            }
+
             pub fn newQuery(self: *Pool) Error!u16 {
-                if (self.query_len == config.subqueries) return error.StatementTooComplex;
+                if (self.query_len == self.queries.len) {
+                    self.limit = .query_blocks;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
                 // `.{}` copied the block's whole default image (tens of KiB
                 // with the production relations, columns and CTEs) per
                 // block; its arrays default to undefined and are written
                 // before they are read, so only the defined defaults go in.
                 initDefined(Select, &self.queries[self.query_len]);
+                self.syncCtes();
+                self.cte_at[self.query_len] = @intCast(self.cte_len);
                 self.query_len += 1;
+                self.query_seen = self.query_len;
                 return @intCast(self.query_len - 1);
+            }
+
+            /// 54001, with the limit that was met recorded for its message.
+            fn over(self: *Pool, limit: types.Limit) Error {
+                self.limit = limit;
+                self.limit_error = error.StatementTooComplex;
+                return error.StatementTooComplex;
+            }
+
+            /// 54001 from a list with no option of its own.
+            fn overList(self: *Pool, comptime what: []const u8, max: usize) Error {
+                self.limit_what = what;
+                self.limit_max = max;
+                return self.over(.fixed);
             }
 
             /// Adds a node whose depth is one more than its deepest child.
             pub fn add(self: *Pool, node: Node) Error!u16 {
-                if (self.len == config.expr_nodes or self.len >= none) return error.StatementTooComplex;
+                if (self.len == config.expr_nodes or self.len >= none) return self.over(.expr_nodes);
                 var copy = node;
                 var depth: u16 = 0;
                 for ([_]u16{ node.a, node.b, node.c }) |child| {
                     if (child != none) depth = @max(depth, self.nodes[child].depth);
                 }
                 copy.depth = depth + 1;
-                if (copy.depth > config.expr_depth) return error.StatementTooComplex;
+                if (copy.depth > config.expr_depth) return self.over(.expr_depth);
                 self.nodes[self.len] = copy;
                 self.len += 1;
                 return @intCast(self.len - 1);
@@ -882,7 +1017,7 @@ pub fn Ast(comptime config: types.Config) type {
             /// Links list members; the list's depth covers every member.
             pub fn raise(self: *Pool, owner: u16, member: u16) Error!void {
                 const depth = self.nodes[member].depth + 1;
-                if (depth > config.expr_depth) return error.StatementTooComplex;
+                if (depth > config.expr_depth) return self.over(.expr_depth);
                 if (depth > self.nodes[owner].depth) self.nodes[owner].depth = depth;
             }
         };
@@ -1338,7 +1473,10 @@ pub fn Ast(comptime config: types.Config) type {
             set_all: bool = false,
             left: u16 = none,
             right: u16 = none,
-            ctes: [config.ctes]Cte = undefined,
+            /// The block's WITH queries: a run of the statement's list
+            /// (Pool.ctes), in the order written. A block holds no slots
+            /// of its own (they were Config.ctes entries in every block).
+            ctes: []Cte = &.{},
             cte_count: usize = 0,
             recursive: bool = false,
             // Query composition (B11).

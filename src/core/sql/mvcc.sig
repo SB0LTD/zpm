@@ -141,6 +141,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             /// Statement body currently executing, including a resumed body.
             /// Reclamation must retain its snapshot until the call returns.
             running_snap: ?storage.Snapshot = null,
+            /// An opt-in result scan spans codec calls. Its row positions and
+            /// visible versions stay pinned until the caller closes it.
+            result_scan: ?struct { table: usize, snapshot: storage.Snapshot } = null,
             /// The parked statement touched no data yet: resume re-snapshots.
             fresh: bool = false,
             waiting_for: L.Set = .{},

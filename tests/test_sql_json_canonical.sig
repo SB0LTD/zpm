@@ -1,6 +1,6 @@
 //! Large JSONB canonicalization is bounded by document capacity, not depth times capacity.
 const std = @import("std");
-const builtin = @import("builtin");
+const workers = @import("worker_thread");
 const jsonb = @import("jsonb");
 const J = jsonb.Jsonb(65535, 64, 38);
 var source: [131072]u8 = undefined;
@@ -59,16 +59,14 @@ fn run() !void {
         }
     }
 }
-fn worker() void { run() catch |err| {failure=err;}; }
+fn worker(_: ?*anyopaque) void { run() catch |err| {failure=err;}; }
 pub fn main() !void {
-    // Sig0.6.4's Linux libc Thread.join panics in this wrapper in hosted CI.
-    // Execute the identical workload on the main stack there; no assertions
-    // are skipped. Native no-libc Linux and the other hosts retain the worker.
-    if (comptime builtin.os.tag == .linux and builtin.link_libc) {
-        try run();
-    } else {
-        const thread=try std.Thread.spawn(.{.stack_size=256*1024},worker,.{});thread.join();
-        if(failure) |err| return err;
-    }
+    // Match the production worker, including its guard page and libc TLS.
+    // A 256 KiB stack has no headroom beyond the ReleaseSafe safety margin;
+    // accepting this workload there would require bypassing the stack guard.
+    var thread: workers.Thread = .{};
+    try thread.start(worker, null);
+    try thread.join();
+    if(failure) |err| return err;
     std.debug.print("{{\"suite\":\"json-canonical\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});
 }

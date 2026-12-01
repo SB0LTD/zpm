@@ -26,7 +26,9 @@ pub const Region=struct {
         const charged_extra=@addWithOverflow(@min(charge,bytes),page-1);if(charged_extra[1]!=0) return error.ArithmeticOverflow;
         const token=try ledger.acquire(charged_extra[0]/page*page);
         errdefer ledger.release(token) catch @panic("lost failed OS reservation grant");
-        const memory=try pages.reserve(rounded);
+        // A fully charged region may use huge pages (page_region.Hint):
+        // its resident memory cannot exceed the charge either way.
+        const memory=try pages.reserveFor(rounded,if(charge>=bytes) .committed else .default);
         self.memory=memory;self.ledger=ledger;self.grant=token;self.owner=@intFromPtr(self);
     }
     pub fn close(self:*Region) Error!void {

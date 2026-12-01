@@ -18,6 +18,10 @@ const commit_magic = "CMIT";
 /// `corrupt_tail`: the discarded tail held a complete-length record (or bytes)
 /// whose checksum failed, not just a short write. Owners should report it.
 pub const Recovery = struct { sequence: u64 = 0, valid_bytes: u64 = 0, truncated_tail: bool = false, corrupt_tail: bool = false };
+/// A complete checksum-damaged frame may have been acknowledged before later
+/// corruption. Persistent owners that promise not to discard such commits use
+/// fail_closed. Both policies can repair a physically incomplete final append.
+pub const CorruptionPolicy = enum { fail_closed, discard_corrupt_tail };
 pub const Frame = struct {
     offset: u64,
     sequence: u64,
@@ -260,7 +264,7 @@ pub fn cloneFrames(
     };
     var copy: Copy = .{ .file = destination, .owner = context };
     errdefer destination.poison();
-    const checked = try recoverImpl(source, scratch, &copy, Copy.write, null, accepted_mask, .strict_frame, .{});
+    const checked = try recoverImpl(source, scratch, &copy, Copy.write, null, accepted_mask, .strict_frame, .{}, .fail_closed);
     if (checked.sequence != expected_sequence) return error.InvalidSequence;
     try destination.sync();
 }
@@ -274,7 +278,11 @@ pub fn recover(file: anytype, scratch: []u8, context: anytype, comptime replay: 
 
 /// Refuses incompatible payload semantics without modifying the original WAL.
 pub fn recoverKind(file: anytype, scratch: []u8, context: anytype, comptime replay: anytype, kind: u16) !Recovery {
-    return recoverImpl(file, scratch, context, replay, null, try kindMask(kind), .sequence, .{});
+    return recoverKindPolicy(file, scratch, context, replay, kind, .discard_corrupt_tail);
+}
+
+pub fn recoverKindPolicy(file: anytype, scratch: []u8, context: anytype, comptime replay: anytype, kind: u16, comptime policy: CorruptionPolicy) !Recovery {
+    return recoverImpl(file, scratch, context, replay, null, try kindMask(kind), .sequence, .{}, policy);
 }
 
 /// Like recoverKind, but accepts every kind whose bit is set in accepted_mask
@@ -283,7 +291,7 @@ pub fn recoverKind(file: anytype, scratch: []u8, context: anytype, comptime repl
 /// UnsupportedLogVersion before its payload is replayed.
 pub fn recoverKinds(file: anytype, scratch: []u8, context: anytype, comptime replay: anytype, accepted_mask: u32) !Recovery {
     if (accepted_mask & ~@as(u32, 1) == 0) return error.UnsupportedLogVersion;
-    return recoverImpl(file, scratch, context, replay, null, accepted_mask, .kind, .{});
+    return recoverImpl(file, scratch, context, replay, null, accepted_mask, .kind, .{}, .discard_corrupt_tail);
 }
 
 /// Like recoverKinds, but calls replay(context, frame, payload). A caller
@@ -296,8 +304,14 @@ pub fn recoverFrames(file: anytype, scratch: []u8, context: anytype, comptime re
 /// Runs the recovery finalizer after the verified frame scan and before any
 /// torn-tail repair. A finalizer error leaves the source bytes untouched.
 pub fn recoverFramesWithFinish(file: anytype, scratch: []u8, context: anytype, comptime replay: anytype, comptime finish: anytype, accepted_mask: u32) !Recovery {
+    return recoverFramesWithFinishPolicy(file, scratch, context, replay, finish, accepted_mask, .discard_corrupt_tail);
+}
+
+/// Select corruption handling before replay/truncation; finalizer failures and
+/// fail_closed checksum errors leave every source byte unchanged.
+pub fn recoverFramesWithFinishPolicy(file: anytype, scratch: []u8, context: anytype, comptime replay: anytype, comptime finish: anytype, accepted_mask: u32, comptime policy: CorruptionPolicy) !Recovery {
     if (accepted_mask & ~@as(u32, 1) == 0) return error.UnsupportedLogVersion;
-    return recoverImpl(file, scratch, context, replay, finish, accepted_mask, .frame, .{});
+    return recoverImpl(file, scratch, context, replay, finish, accepted_mask, .frame, .{}, policy);
 }
 
 /// Recover a WAL suffix after a durable checkpoint marker. The caller holds
@@ -316,12 +330,26 @@ pub fn recoverAfterFrame(
     comptime finish: anytype,
     accepted_mask: u32,
 ) !Recovery {
+    return recoverAfterFramePolicy(file, scratch, marker, context, verify, replay, finish, accepted_mask, .discard_corrupt_tail);
+}
+
+pub fn recoverAfterFramePolicy(
+    file: anytype,
+    scratch: []u8,
+    marker: Frame,
+    context: anytype,
+    comptime verify: anytype,
+    comptime replay: anytype,
+    comptime finish: anytype,
+    accepted_mask: u32,
+    comptime policy: CorruptionPolicy,
+) !Recovery {
     if (accepted_mask & ~@as(u32, 1) == 0) return error.UnsupportedLogVersion;
     const payload = try readFrame(file, scratch, marker);
     try verify(context, marker, payload);
     // readFrame checked that the complete marker fits in the file length.
     const start: Recovery = .{ .sequence = marker.sequence, .valid_bytes = marker.offset + marker.byteCount() };
-    return recoverImpl(file, scratch, context, replay, finish, accepted_mask, .frame, start);
+    return recoverImpl(file, scratch, context, replay, finish, accepted_mask, .frame, start, policy);
 }
 
 const ReplayMode = enum { sequence, kind, frame, strict_frame };
@@ -335,6 +363,7 @@ fn recoverImpl(
     accepted_mask: u32,
     comptime mode: ReplayMode,
     start: Recovery,
+    comptime policy: CorruptionPolicy,
 ) !Recovery {
     const length: u64 = try file.length();
     if (start.valid_bytes > length) return error.UnexpectedEndOfLog;
@@ -346,7 +375,7 @@ fn recoverImpl(
             // A garbled or zero-filled final header is a torn tail; any later
             // complete frame makes it mid-log corruption, which fails closed.
             error.CorruptLogHeader => {
-                if (comptime mode == .strict_frame) return err;
+                if (comptime mode == .strict_frame or policy == .fail_closed) return err;
                 if (try laterFrame(file, result.valid_bytes + 1, length, result.sequence, accepted_mask, scratch)) return err;
                 result.corrupt_tail = true;
                 break;
@@ -357,10 +386,10 @@ fn recoverImpl(
         if (result.sequence == 0xffffffffffffffff or frame.sequence != result.sequence + 1) return error.InvalidSequence;
         if (frame.byteCount() > remaining) break;
         const payload = readPayload(file, frame, scratch) catch |err| switch (err) {
-            // A full-length final record whose payload or trailer is garbled
-            // was never acknowledged durably intact: discard it as torn.
+            // A damaged full frame may have been acknowledged before corruption.
+            // Only the explicit discard policy treats this as an incomplete tail.
             error.CorruptLogRecord => {
-                if (comptime mode == .strict_frame) return err;
+                if (comptime mode == .strict_frame or policy == .fail_closed) return err;
                 if (try laterFrame(file, frame.offset + header_size, length, result.sequence, accepted_mask, scratch)) return err;
                 result.corrupt_tail = true;
                 break;

@@ -1,4 +1,8 @@
 //! Execute PostgreSQL/SQL/store over fragmented caller-owned streams.
+//! Sessions, databases, stores, read contexts and packets (up to 2 MiB
+//! each) live in per-declaration static storage
+//! (`&struct { var static_fixture: T = undefined; }.static_fixture`), so
+//! the contract runs on a 4 MiB stack like RAMSQL's threads (CI gate).
 const std = @import("std");
 const sql = @import("sql");
 const stores = @import("db_store");
@@ -56,6 +60,7 @@ const Io = struct {
     }
 };
 pub fn main() !void {
+    try @import("test_sql_result_stream.sig").runTests();
     const startup = "\x00\x03\x00\x00user\x00ramsql\x00database\x00ramsql\x00\x00";
     integer(startup.len + 4);
     append(startup);
@@ -72,9 +77,10 @@ pub fn main() !void {
     for ([_]usize{ 1, 2, 3, 7, 31, 128, 2048 }) |chunk| {
         store = .{};
         session = .{};
-        var connection: Store.Connection = .{ .store = &store, .id = 1 };
+        const connection = &struct { var static_fixture: Store.Connection = undefined; }.static_fixture;
+        connection.* = .{ .store = &store, .id = 1 };
         var io: Io = .{ .chunk = chunk };
-        try stream.run(&io, &connection, &session);
+        try stream.run(&io, connection, &session);
         try check(io.at == used);
         try check(connection.transactionStatus() == 'I');
         var offset: usize = 0;

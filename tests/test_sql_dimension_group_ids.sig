@@ -82,7 +82,7 @@ pub fn main() !void {
     try check(fast.workspace.query.stream_stats.dimension_group_channels == 5);
     try check(fast.workspace.query.stream_stats.narrow_dimension_group_plans == 0);
     try check(fast.workspace.query.stream_stats.rollup_folded_leaves==30 and fast.workspace.query.stream_stats.gathered_rows==0);
-    try check(fast.workspace.query.stream_stats.dimension_probes==37 and fast.workspace.query.stream_stats.dimension_group_rows>0);
+    try check(fast.workspace.query.stream_stats.dimension_probes==0 and fast.workspace.query.stream_stats.projected_maps==1 and fast.workspace.query.stream_stats.dimension_group_rows>0);
     try execute(narrow_rollup_query);
     try check(fr.row_count == 36 and fast.workspace.query.stream_stats.dimension_rollup_plans == 1);
     try check(fast.workspace.query.stream_stats.narrow_dimension_group_plans == 1);
@@ -102,7 +102,7 @@ pub fn main() !void {
     try check(fast.workspace.query.stream_stats.dimension_rollup_plans==0);
     try execute(query);try model();
     try check(fast.workspace.query.stream_stats.dimension_group_plans==1 and fast.workspace.query.stream_stats.dimension_group_ids==5);
-    try check(fast.workspace.query.stream_stats.dimension_probes==37 and fast.workspace.query.stream_stats.gathered_rows==0);
+    try check(fast.workspace.query.stream_stats.dimension_probes==0 and fast.workspace.query.stream_stats.projected_maps==1 and fast.workspace.query.stream_stats.gathered_rows==0);
     try execute("SELECT f.discount,cu.segment,SUM(f.amount),AVG(f.quantity) FROM fact f JOIN customers cu ON cu.id=f.customer GROUP BY f.discount,cu.segment HAVING COUNT(*)>1 ORDER BY f.discount DESC NULLS LAST,cu.segment LIMIT 12 OFFSET 1");
     try check(fast.workspace.query.stream_stats.dimension_group_plans==1);
     try execute("SELECT cu.segment,f.discount,SUM(f.amount),SUM(f.quantity) FROM fact f JOIN customers cu ON cu.id=f.customer AND cu.enabled>0 GROUP BY cu.segment,f.discount");

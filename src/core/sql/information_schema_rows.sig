@@ -736,6 +736,7 @@ pub fn Rows(comptime config: types.Config) type {
                         const Database = @typeInfo(Db).pointer.child;
                         if (!Database.tempNamespaceVisible(space, self.snap) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
                         try self.schemaRow(space.slice(), CO.bootstrap_role);
+                        try self.schemaRow(space.toastSlice(), CO.bootstrap_role);
                     }
                 }
 
