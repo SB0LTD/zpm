@@ -334,31 +334,33 @@ fn inspectRoutedStartup(payload: []const u8, method: StartupMethod) !StartupAdmi
 const Writer = struct {
     bytes: []u8,
     at: usize = 0,
+    inline fn reserve(self: *Writer, size: usize) error{BufferTooSmall}![]u8 {
+        if (size > self.bytes.len - self.at) return error.BufferTooSmall;
+        const out = self.bytes[self.at..][0..size];
+        self.at += size;
+        return out;
+    }
     fn append(self: *Writer, bytes: []const u8) !void {
-        if (bytes.len > self.bytes.len - self.at) return error.BufferTooSmall;
-        @memcpy(self.bytes[self.at..][0..bytes.len], bytes);
-        self.at += bytes.len;
+        @memcpy(try self.reserve(bytes.len), bytes);
     }
     fn byte(self: *Writer, b: u8) !void {
-        try self.append(&.{b});
+        (try self.reserve(1))[0] = b;
     }
     fn u16be(self: *Writer, n: u16) !void {
-        try self.append(&.{ @truncate(n >> 8), @truncate(n) });
+        std.mem.writeInt(u16, (try self.reserve(2))[0..2], n, .big);
     }
     fn u32be(self: *Writer, n: u32) !void {
-        var b: [4]u8 = undefined;
-        write32(&b, n);
-        try self.append(&b);
+        write32(try self.reserve(4), n);
     }
     fn string(self: *Writer, s: []const u8) !void {
         try self.append(s);
         try self.byte(0);
     }
     fn begin(self: *Writer, tag: u8) !usize {
-        try self.byte(tag);
-        const p = self.at;
-        try self.u32be(4);
-        return p;
+        const header = try self.reserve(5);
+        header[0] = tag;
+        write32(header[1..], 4);
+        return self.at - 4;
     }
     fn end(self: *Writer, p: usize) void {
         write32(self.bytes[p..][0..4], @intCast(self.at - p));
@@ -807,6 +809,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         inline_slots: InlineStorage = .{},
         storage: ?Storage = null,
         heap: Heap = .{},
+        /// Hints into caller-owned statement slots. Always verify the full
+        /// name and live state: closing, reusing or moving a slot is safe.
+        statement_hints: [32]usize = @splat(0),
         /// What an extended-protocol 54000 ran out of (its message).
         capacity: Capacity = .statements,
         /// Largest accepted frame (LIM-28; configureMaxMessage).
@@ -3189,13 +3194,23 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.missing.set(name[0..@min(name.len, self.missing.bytes.len)]) catch {};
             return error.PortalNotFound;
         }
-        /// Slot 0 is the unnamed statement; named ones are found by hash.
+        /// Slot 0 is the unnamed statement. A named Bind normally reuses a
+        /// checked hint; collisions or reused slots fall back to the scan.
         fn findStatement(self: *Self, name: []const u8) ?*Statement {
             const list = self.statementSlots();
             if (list.len == 0) return null;
             if (name.len == 0) return if (list[0].live) &list[0] else null;
             const hash = nameHash(name);
-            for (list[1..]) |*s| if (s.live and s.hash == hash and equal(s.name.slice(), name)) return s;
+            const hint = &self.statement_hints[hash % self.statement_hints.len];
+            if (hint.* != 0 and hint.* < list.len) {
+                const stmt = &list[hint.*];
+                if (stmt.live and stmt.hash == hash and equal(stmt.name.slice(), name)) return stmt;
+            }
+            for (list[1..], 1..) |*stmt, index| {
+                if (!stmt.live or stmt.hash != hash or !equal(stmt.name.slice(), name)) continue;
+                hint.* = index;
+                return stmt;
+            }
             return null;
         }
         fn findPortal(self: *Self, name: []const u8) ?*Portal {
@@ -3508,20 +3523,41 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn dataCell(self: *const Self, w: *Writer, cell: anytype, data_type: @TypeOf(@as(DB.Result, undefined).column_types[0]), session: *const T.Session, binary: bool, nominal_column: ?usize) !void {
-            if (cell.* == .null_value) return w.u32be(0xffffffff);
+            // When the length is known, reserve the prefix and payload
+            // together and write directly into their final response offsets.
+            switch (cell.*) {
+                .null_value => return w.u32be(0xffffffff),
+                .integer => |n| if (binary) {
+                    const size = T.binaryIntegerBytes(data_type);
+                    const field = try w.reserve(4 + size);
+                    write32(field[0..4], @intCast(size));
+                    T.writeBinaryInteger(data_type, n, field[4..]);
+                    return;
+                },
+                .boolean => |b| {
+                    const field = try w.reserve(5);
+                    write32(field[0..4], 1);
+                    field[4] = if (binary) @intFromBool(b) else if (b) 't' else 'f';
+                    return;
+                },
+                .text => |*t| {
+                    const text = t.slice();
+                    const field = try w.reserve(4 + text.len);
+                    write32(field[0..4], @intCast(text.len));
+                    @memcpy(field[4..], text);
+                    return;
+                },
+                else => {},
+            }
             const length = w.at;
             try w.u32be(0);
             const start = w.at;
             switch (cell.*) {
-                .null_value => unreachable,
-                .integer => |n| if (binary) {
-                    w.at += T.sendBinary(cell, data_type, session, w.bytes[w.at..]) catch return error.BufferTooSmall;
-                } else if (if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null) |size| {
+                .null_value, .boolean, .text => unreachable,
+                .integer => |n| if (if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null) |size| {
                     // regclass / regtype / regnamespace (B11 wave 6): the name.
                     w.at += size;
                 } else try w.number(n),
-                .boolean => |b| try w.byte(if (binary) @intFromBool(b) else if (b) 't' else 'f'),
-                .text => |*t| try w.append(t.slice()),
                 else => {
                     const nominal = if (binary) null else if (nominal_column) |i| try self.nominalText(i, cell, session, w.bytes[w.at..]) else null;
                     const size = nominal orelse ((if (binary) T.sendBinary(cell, data_type, session, w.bytes[w.at..]) else T.sendText(cell, session, w.bytes[w.at..])) catch return error.BufferTooSmall);

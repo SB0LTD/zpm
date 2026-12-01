@@ -608,6 +608,7 @@ fn extended() !void {
     const row = (try frames.next()).?;
     // INTEGER is int4 on the PostgreSQL path whatever integer_bits says.
     try check(u32be(row.body[2..6]) == 4 and equal(row.body[6..10], "\x00\x00\x00\x2a"));
+    try check(equal(row.body[10..], "\x00\x00\x00\x0a" ++ "a'b; -- $1" ++ "\x00\x00\x00\x01\x01"));
     try check(equal(s.result.rows[0].cells[1].text.slice(), "a'b; -- $1"));
     try sync(s, db);
     try tags(try close(s, db, 'S', "insert"), "3");
@@ -1045,6 +1046,26 @@ fn statementLifecycle() !void {
     try tags(try parse(s, db, "c", "SELECT * FROM t", &.{}), "1");
     try state(try query(s, db, "DEALLOCATE c; DROP TABLE t"), "42601");
     try tags(try close(s, db, 'S', "c"), "3");
+
+    // A and a share a hint bucket. Neither a collision nor a slot reused
+    // after Close can change which prepared statement executes.
+    try tags(try parse(s, db, "a", "SELECT 11", &.{}), "1");
+    try tags(try parse(s, db, "A", "SELECT 22", &.{}), "1");
+    for ([_][]const u8{ "a", "A", "a", "a" }, [_]i64{ 11, 22, 11, 11 }) |name, want| {
+        try tags(try bind(s, db, "", name, &.{}, 0, 0), "2");
+        try tags(try execute(s, db, "", 0), "DC");
+        try check(s.result.rows[0].cells[0].integer == want);
+        try sync(s, db);
+    }
+    try tags(try close(s, db, 'S', "a"), "3");
+    try tags(try parse(s, db, "fresh", "SELECT 33", &.{}), "1");
+    try state(try bind(s, db, "", "a", &.{}, 0, 0), "26000");
+    try sync(s, db);
+    try tags(try parse(s, db, "a", "SELECT 44", &.{}), "1");
+    try tags(try bind(s, db, "", "a", &.{}, 0, 0), "2");
+    try tags(try execute(s, db, "", 0), "DC");
+    try check(s.result.rows[0].cells[0].integer == 44);
+    try sync(s, db);
 }
 fn malformed() !void {
     const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
