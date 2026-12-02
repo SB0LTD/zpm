@@ -57,6 +57,26 @@ zpm run
 
 ---
 
+## Linux loopback socket redirection
+
+The optional pure-Sig probe redirects TCP traffic between processes in one
+dedicated cgroup v2. Both endpoints must be in that cgroup before opening
+sockets. The probe is scoped to the selected service port, the loopback
+address and its network namespace.
+
+Build the Linux probe with Sig 0.6.7 and run it from a process with permission
+to attach BPF programs to the dedicated cgroup.
+
+```sh
+sig build tcp-loopback-probe -Doptimize=ReleaseFast
+sig-out/bin/tcp-loopback-probe "$CGROUP_PATH" "$SERVICE_PORT" duplex
+```
+
+After the probe prints `ready`, start the listener and clients in that
+cgroup. Keep the probe's stdin open while the participants use the transport.
+Stop both endpoints before closing the probe's stdin. Supported modes are
+`duplex` and `replies`. RamSQL's verified scope is same-host plaintext PostgreSQL.
+
 ## Commands
 
 | Command | Alias | Description |
