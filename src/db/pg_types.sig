@@ -164,15 +164,32 @@ pub fn Types(comptime Result: type) type {
             return .{ .geo = text };
         }
 
+        pub fn binaryIntegerBytes(data_type: DataType) usize {
+            return switch (data_type) {
+                .smallint => 2,
+                .integer32, .oid, .xid => 4,
+                else => 8,
+            };
+        }
+
+        /// The caller reserves binaryIntegerBytes(data_type) bytes first.
+        pub inline fn writeBinaryInteger(data_type: DataType, value: i64, out: []u8) void {
+            switch (data_type) {
+                .smallint => std.mem.writeInt(i16, out[0..2], @intCast(value), .big),
+                .integer32 => std.mem.writeInt(i32, out[0..4], @intCast(value), .big),
+                .oid, .xid => std.mem.writeInt(u32, out[0..4], @intCast(value), .big),
+                else => std.mem.writeInt(i64, out[0..8], value, .big),
+            }
+        }
+
         pub fn sendBinary(cell: *const Cell, data_type: DataType, session: *const Session, out: []u8) Error!usize {
             var at: usize = 0;
             switch (cell.*) {
                 .null_value => {},
-                .integer => |value| switch (data_type) {
-                    .smallint => try putInt(i16, out, &at, @intCast(value)),
-                    .integer32 => try putInt(i32, out, &at, @intCast(value)),
-                    .oid, .xid => try putInt(u32, out, &at, @intCast(value)),
-                    else => try putInt(i64, out, &at, value),
+                .integer => |value| {
+                    at = binaryIntegerBytes(data_type);
+                    if (at > out.len) return error.BufferTooSmall;
+                    writeBinaryInteger(data_type, value, out);
                 },
                 .boolean => |value| try put(out, &at, &.{@intFromBool(value)}),
                 .text => |*value| {

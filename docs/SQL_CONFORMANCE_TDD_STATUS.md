@@ -1,6 +1,17 @@
 # SQL conformance TDD checkpoint
 
-## Pending: distributed readers and released Sig 0.6.7
+## Prepared PostgreSQL wire path candidate
+
+Named Bind can use a direct statement-slot hint after verifying liveness,
+hash and the full case-sensitive name. Slot collisions and replacements
+fall back to the existing lookup. The codec reserves frame headers and
+fixed-length data fields in one step, then writes their final bytes directly.
+Binary integer payloads share the existing width and signedness rules.
+The Sig 0.6.7 Windows ReleaseSafe PostgreSQL contract passed 17,262
+assertions, including collision/close/reuse and byte-exact response checks.
+End-to-end throughput awaits the published-image dbMeter checks.
+
+## Merged: distributed readers and released Sig 0.6.7
 
 The next runtime candidate adds `worker_thread.ReaderSlotGate`: cache-line
 isolated, caller-indexed reader indicators replace the shared reader-count RMW
@@ -21,11 +32,12 @@ The mandatory ARM macOS job now runs worker contracts in both modes too.
 
 Sig [0.6.7](https://github.com/SB0LTD/sig/releases/tag/sig-0.6.7-zig0.17.0.659265f)
 has shipped from `659265f1`, after both consolidation merges, with all release
-jobs green. This candidate pins the official SDK hashes on every host. Fresh
-actual-SDK CI, stock PG16/18 round trips and dbMeter qualification remain pending.
-The two eight-client PK misses remain open; no performance claim is inferred
-from removing shared RMWs. Existing CI spin profiles (46399170121) show server
-kernel CPU dominates user CPU, so changes need end-to-end measurement.
+jobs green. The official SDK hashes verify on all four hosts. ZPM #396 and
+RamSQL #142 merged as `b818cb27` and `28cab6b9` after the full RamSQL release
+matrix and both stock PG16/PG18 round-trip directions passed. The focused
+original dbMeter cases passed correctness and p99 and reached 1.89x at 100K
+and 1.86x at 1M rows with eight clients. Existing spin profiles (46399170121)
+show server kernel CPU dominates user CPU. Both 2x throughput gates remain open.
 
 ## Shipped to main, 1 December 2026
 

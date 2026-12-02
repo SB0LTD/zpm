@@ -43,7 +43,35 @@ fn deep(_: ?*anyopaque) void {
     while (at < frame.len) : (at += 4096) sum += frame[at];
     deep_sum.store(sum, .release);
 }
+const Pin = struct {
+    target: usize,
+    pinned: bool = false,
+
+    fn entry(raw: ?*anyopaque) void {
+        const self: *Pin = @ptrCast(@alignCast(raw.?));
+        workers.affinity.pinCurrent(self.target) catch return;
+        var one: [1]usize = undefined;
+        const active = workers.affinity.current(&one) orelse return;
+        self.pinned = active.len == 1 and active[0] == self.target;
+    }
+};
+
+fn affinityContract() !void {
+    var before_buffer: [1024]usize = undefined;
+    const before = workers.affinity.current(&before_buffer) orelse return error.NoEffectiveAffinity;
+    try check(before.len != 0);
+    var worker: workers.Thread = .{};
+    var plan: Pin = .{ .target = before[before.len - 1] };
+    try worker.start(&Pin.entry, &plan);
+    try worker.join();
+    try check(plan.pinned);
+    var after_buffer: [1024]usize = undefined;
+    const after = workers.affinity.current(&after_buffer) orelse return error.NoEffectiveAffinity;
+    try check(std.mem.eql(usize, before, after));
+}
+
 pub fn main(init: std.process.Init) !void {
+    if (comptime workers.affinity.available) try affinityContract();
     try check(mutex.tryLock());
     try check(!mutex.tryLock());
     mutex.unlock();

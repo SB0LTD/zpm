@@ -13,6 +13,7 @@
 //!   os_sync_wait_on_address needs macOS 14.4).
 const std = @import("std");
 const builtin = @import("builtin");
+pub const affinity = @import("worker_affinity.sig");
 /// libc-linked targets start workers with pthreads.
 const posix_threads = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag == .macos);
 pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos;

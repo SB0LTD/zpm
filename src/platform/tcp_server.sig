@@ -11,6 +11,16 @@ const is_windows = builtin.os.tag == .windows;
 
 pub const Socket = if (is_windows) win.SOCKET else linux.fd_t;
 pub const invalid_socket: Socket = if (is_windows) win.INVALID_SOCKET else -1;
+
+/// The Linux CPU that most recently received packets for this socket.
+pub fn incomingCpu(socket: Socket) ?usize {
+    if (comptime builtin.os.tag != .linux) return null;
+    var cpu: i32 = -1;
+    var size: linux.socklen_t = @sizeOf(i32);
+    const status = linux.getsockopt(socket, linux.SOL.SOCKET, linux.SO.INCOMING_CPU, @ptrCast(&cpu), &size);
+    if (linux.errno(status) != .SUCCESS or size != @sizeOf(i32) or cpu < 0) return null;
+    return @intCast(cpu);
+}
 /// Capacity of the legacy stack-backed wait wrapper. Winsock select reserves
 /// one additional descriptor for the listener.
 pub const max_clients: usize = 63;
