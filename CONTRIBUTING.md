@@ -22,6 +22,27 @@ sig build zpm -Doptimize=ReleaseFast
 
 ## Running Tests
 
+PRs and pushes to `main` use a Linux smoke job. It exercises PostgreSQL wire
+behavior, durable files and logs, the generated SB0 fixture, and the real ZPM
+CLI and child process. The job also picks one of six short SQL or platform
+contracts using the tested commit SHA and records it in the run summary.
+
+**Rotating qualification** runs one broader lane nightly on the default branch.
+Over 19 scheduled runs in a complete shuffled cycle, it visits all 15
+OS/shard combinations, both PostgreSQL oracles, the macOS stack contract,
+and the full Linux source suite. Rerunning a job selects the same lane.
+If GitHub drops a scheduled event before creating a run, the next run takes the
+next slot. Review any failed or cancelled lane in Actions.
+
+Dispatch the full workflows on the candidate branch when full qualification
+is needed. The database coverage job still requires receipts from every
+platform and shard in that mode.
+
+```sh
+gh workflow run ci.yml --ref <branch>
+gh workflow run database-platforms.yml --ref <branch>
+```
+
 ```bash
 # CLI + pkg module tests (from zpm/cli/)
 cd zpm/cli

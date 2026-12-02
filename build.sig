@@ -225,6 +225,15 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("mysql", "src/db/mysql.sig");
     _ = try ctx.addModule("tds", "src/db/tds.sig");
     _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/tcp_loopback_probe.sig",
+        .output_name = "tcp-loopback-probe",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .imports = &.{importEntry("tcp_loopback", "src/platform/tcp_loopback_linux.sig")},
+        .compiler_path = "",
+    });
     _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
     // Explicit opt-in: this fixture touches about 1.2 GB and checks 100M values
     // twice. Do not silently add its resource cost to the ordinary test graph.
