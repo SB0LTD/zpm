@@ -374,6 +374,7 @@ pub fn Database(comptime config: Config) type {
         pub const indexRunWords = S.indexRunWords;
         pub const index_node_words = S.node_words;
         pub const integralRowWords = S.integralRowWords;
+        pub const packedRowWords = S.packedRowWords;
         pub const ReplayScratch = C.Scratch;
         /// Config.external_write_sets: the replay overlay is caller-bound,
         /// sized for the largest record (capacity lane, B12 wave 7).
@@ -2388,6 +2389,13 @@ pub fn Database(comptime config: Config) type {
                 pub fn cell(self: PrimaryKeyView, index: usize, scratch: *Cell) *const Cell {
                     return S.borrowVersionCell(self.table, self.version.?, self.columns[index], scratch);
                 }
+
+                pub fn textBytes(self: PrimaryKeyView, index: usize) ?[]const u8 {
+                    const version = self.version orelse return null;
+                    const kind = self.types[index];
+                    if (kind != .text and kind != .varchar) return null;
+                    return S.borrowPackedText(self.table, version, self.columns[index]);
+                }
             };
 
             pub fn cachedPrimaryKeyView(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
@@ -3112,6 +3120,8 @@ pub fn Database(comptime config: Config) type {
             /// this many u64 words per version, including the null bitmap.
             /// CREATE uses the first compatible free bank in caller order.
             integral_row_words: usize = 0,
+            /// Equips a typed bank for mixed rows and owned text references.
+            mixed_version_rows: bool = false,
             /// Hashes provisioned for this table. Null uses the configured
             /// default. An explicit smaller count keeps the same logical
             /// index capacity and scans MVCC versions for the other indexes,
@@ -3166,6 +3176,7 @@ pub fn Database(comptime config: Config) type {
                 if (index_slots[1] != 0) return error.InvalidParameterValue;
                 offsets[8] = if (hashes != 0) try appendLayout(&cursor, u32, index_slots[0]) else cursor;
                 if (!S.integral_enabled and budget.integral_row_words != 0) return error.InvalidParameterValue;
+                if (budget.mixed_version_rows and (!S.integral_enabled or budget.integral_row_words == 0)) return error.InvalidParameterValue;
                 if (comptime S.split_versions) offsets[9] = try appendLayout(&cursor, S.VersionRow, if (budget.integral_row_words == 0) versions else 0);
                 if (comptime S.integral_enabled) {
                     const words = @mulWithOverflow(versions, budget.integral_row_words);
@@ -3378,6 +3389,7 @@ pub fn Database(comptime config: Config) type {
                     .version_rows = if (comptime S.split_versions) try storageView(S.VersionRow, bytes, offsets[9], if (budget.integral_row_words == 0) budget.versions else 0) else {},
                     .integral_rows = if (comptime S.integral_enabled) try storageView(u64, bytes, offsets[10], budget.versions * budget.integral_row_words) else {},
                     .integral_row_words = if (S.integral_enabled) budget.integral_row_words else {},
+                    .mixed_version_rows = if (S.integral_enabled) budget.mixed_version_rows else {},
                     .row_index = try storageView(u32, bytes, offsets[2], ri),
                     .key_index = try storageView(u32, bytes, offsets[3], ki),
                     .hash_load = budget.hash_load,
@@ -3497,7 +3509,8 @@ pub fn Database(comptime config: Config) type {
 
         fn copyBankFits(dst: *const S.Table, src: *const S.Table) bool {
             return dst.rows.len >= src.row_high and dst.versions.len >= src.version_high and dst.row_index.len != 0 and dst.key_index.len != 0 and
-                S.indexFits(dst, src.index_count, src.version_used) and S.schemaFits(dst, src.columns[0..src.column_count]);
+                S.indexFits(dst, src.index_count, src.version_used) and S.schemaFits(dst, src.columns[0..src.column_count]) and
+                S.versionPayloadsFit(dst, src);
         }
 
         const CopyBankPlan = struct {
