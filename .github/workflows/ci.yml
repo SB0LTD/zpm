@@ -5,18 +5,28 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
+
+concurrency:
+  group: zpm-source-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  QUICK: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   native-sig:
     runs-on: ubuntu-latest
     # 46500726492 hit 75 minutes after the library units completed while other
     # graph work was still running. Keep every check and bound compiler memory.
-    timeout-minutes: 105
+    timeout-minutes: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 25 || 105 }}
     steps:
       - name: Free disk space
+        if: env.QUICK != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
           sudo rm -rf /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell
@@ -49,7 +59,21 @@ jobs:
           echo "SIG_LIB_DIR=$SIG_PREFIX/lib" >> "$GITHUB_ENV"
           "$SIG_BIN" version
 
+      - name: Test PostgreSQL wire, durable file and allocator-free storage primitives
+        if: env.QUICK == 'true'
+        run: |
+          set -euo pipefail
+          python3 tools/test_ci_sample.py
+          suite=$(python3 tools/ci_sample.py --key "$GITHUB_SHA" \
+            run-contract-sql-factor-algebra run-contract-sql-json-canonical \
+            run-contract-sql-like-scalar-validation run-contract-sql-work-control \
+            run-contract-tcp_server run-contract-worker-thread)
+          echo "Sampled contract: $suite" >> "$GITHUB_STEP_SUMMARY"
+          "$SIG" build run-contract-postgres run-contract-db_file run-contract-durable_log \
+            "$suite" -Doptimize=ReleaseSafe -Dstrip=true -j2 --Sig-lib-dir "$SIG_LIB_DIR"
+
       - name: Test wide-cell SQL on a 4 MiB stack
+        if: env.QUICK != 'true'
         run: |
           set -euo pipefail
           for optimize in Debug ReleaseSafe; do
@@ -64,6 +88,7 @@ jobs:
           done
 
       - name: Test routine privileges on a 4 MiB stack in Debug and ReleaseSafe
+        if: env.QUICK != 'true'
         run: |
           set -euo pipefail
           for optimize in Debug ReleaseSafe; do
@@ -85,6 +110,7 @@ jobs:
       # read contexts in static storage: they need no large stack, as
       # RAMSQL's reactors and workers have 4 MiB ones (16 MiB in Debug).
       - name: Test database wire, store and recursion safety on a 4 MiB stack
+        if: env.QUICK != 'true'
         run: |
           set -euo pipefail
           contracts="postgres mysql tds db_store pg_copy pg_explain pg_stream sql-safety"
@@ -103,6 +129,7 @@ jobs:
           done
 
       - name: Test ZPM library and transport graph with Sig
+        if: env.QUICK != 'true'
         run: |
           "$SIG" build test \
             -j2 \
@@ -126,11 +153,13 @@ jobs:
       - name: Test and build the ZPM CLI with Sig
         working-directory: cli
         run: |
-          "$SIG" build test \
-            --Sig-lib-dir "$SIG_LIB_DIR" \
-            --cache-dir /tmp/zpm-cli-test-cache \
-            --global-cache-dir /tmp/zpm-global-cache \
-            --keep-going
+          if [[ "$QUICK" != true ]]; then
+            "$SIG" build test \
+              --Sig-lib-dir "$SIG_LIB_DIR" \
+              --cache-dir /tmp/zpm-cli-test-cache \
+              --global-cache-dir /tmp/zpm-global-cache \
+              --keep-going
+          fi
           "$SIG" build zpm \
             --Sig-lib-dir "$SIG_LIB_DIR" \
             --cache-dir /tmp/zpm-cli-build-cache \

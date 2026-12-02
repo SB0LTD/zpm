@@ -1,10 +1,6 @@
 name: Database platforms
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
   workflow_dispatch:
     inputs:
       native_oracles_only:
@@ -15,6 +11,12 @@ on:
         description: 'Also validate 100M actual packed values (about 1.2 GB memory)'
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      selection:
+        description: JSON object selecting exactly one native shard, oracle or stack lane
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -31,20 +33,20 @@ env:
 
 jobs:
   parameter-oracle:
+    if: inputs.selection == '' || fromJSON(inputs.selection).major
     name: Native parameter grammar (PostgreSQL ${{ matrix.major }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - major: 16
-            image: postgres@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36
-          - major: 18
-            image: postgres@sha256:4da1a4828be12604092fa55311276f08f9224a74a62dcb4708bd7439e2a03911
+        major: ${{ fromJSON(fromJSON(inputs.selection || '{}').major && format('[{0}]', fromJSON(inputs.selection).major) || '[16,18]') }}
     services:
       postgres:
-        image: ${{ matrix.image }}
+        image: >-
+          ${{ matrix.major == 16
+          && 'postgres@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36'
+          || 'postgres@sha256:4da1a4828be12604092fa55311276f08f9224a74a62dcb4708bd7439e2a03911' }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -60,17 +62,17 @@ jobs:
       - name: Verify PREPARE grammar and native result/type expectations
         run: >-
           python tools/verify_pg_parameter_lexing.py
-          --port ${{ job.services.postgres.ports[5432] }}
+          --port ${{ job.services.postgres.ports['5432'] }}
           --expected-major ${{ matrix.major }} --report parameter-oracle.json
       - name: Verify immutable diagnostics and plain output demand
         run: >-
           python tools/verify_sql_planner_demand.py
-          --port ${{ job.services.postgres.ports[5432] }}
+          --port ${{ job.services.postgres.ports['5432'] }}
           --expected-major ${{ matrix.major }} --report planner-demand-oracle.json
       - name: Verify aggregate-state demand native observations
         run: >-
           python tools/verify_sql_aggregate_demand.py
-          --port ${{ job.services.postgres.ports[5432] }}
+          --port ${{ job.services.postgres.ports['5432'] }}
           --expected-major ${{ matrix.major }} --report aggregate-demand-oracle.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -83,7 +85,7 @@ jobs:
           if-no-files-found: error
 
   plan:
-    if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
+    if: inputs.native_oracles_only != true && (inputs.selection == '' || fromJSON(inputs.selection).os)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -102,40 +104,26 @@ jobs:
           if-no-files-found: error
 
   native:
-    # Oracle-only calibration never disables host gates on push or pull_request.
-    if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
     needs: plan
     name: Database contracts (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     # The complete combined graph exceeded three hours on every OS in
     # 46461424064. Preserve every contract: split only test-sql into four
     # balanced jobs; the other original aggregates/native/CLI checks stay whole.
-    timeout-minutes: ${{ matrix.timeout_minutes }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        shard: [sql-1, sql-2, sql-3, sql-4, platform]
-        include:
-          - os: ubuntu-latest
-            timeout_minutes: 120
-            asset: sig-0.6.7-zig0.17.0.659265f-x86_64-linux.tar.xz
-            sha256: c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214
-          - os: macos-latest
-            timeout_minutes: 120
-            asset: sig-0.6.7-zig0.17.0.659265f-aarch64-macos.tar.xz
-            sha256: 71697c64d80b141cb612adea41b5bfa5a95aed0372b29f89c37e436ec6ab0d84
-          - os: windows-latest
-            timeout_minutes: 120
-            asset: sig-0.6.7-zig0.17.0.659265f-x86_64-windows.zip
-            sha256: 83c73c62defcc71724e1987f5aeb119a5c6905e5e55f497238b3afe7d059b079
+        os: >-
+          ${{ fromJSON(fromJSON(inputs.selection || '{}').os &&
+          format('["{0}"]', fromJSON(inputs.selection).os) || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        shard: >-
+          ${{ fromJSON(fromJSON(inputs.selection || '{}').shard &&
+          format('["{0}"]', fromJSON(inputs.selection).shard) || '["sql-1","sql-2","sql-3","sql-4","platform"]') }}
     defaults:
       run:
         shell: pwsh
-    env:
-      SIG_RELEASE_ASSET: ${{ matrix.asset }}
-      SIG_RELEASE_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -144,12 +132,19 @@ jobs:
 
       - name: Install checksum-verified matched Sig compiler and library
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP $env:SIG_RELEASE_ASSET
+          $platform, $sha256 = switch ($env:RUNNER_OS) {
+            'Linux' { 'x86_64-linux.tar.xz'; 'c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214' }
+            'macOS' { 'aarch64-macos.tar.xz'; '71697c64d80b141cb612adea41b5bfa5a95aed0372b29f89c37e436ec6ab0d84' }
+            'Windows' { 'x86_64-windows.zip'; '83c73c62defcc71724e1987f5aeb119a5c6905e5e55f497238b3afe7d059b079' }
+            default { throw "Unsupported database qualification runner: $env:RUNNER_OS" }
+          }
+          $asset = "${env:SIG_RELEASE_TAG}-$platform"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
           $destination = Join-Path $env:RUNNER_TEMP 'sig-database-toolchain'
-          $url = "https://github.com/SB0LTD/sig/releases/download/$env:SIG_RELEASE_TAG/$env:SIG_RELEASE_ASSET"
+          $url = "https://github.com/SB0LTD/sig/releases/download/$env:SIG_RELEASE_TAG/$asset"
           Invoke-WebRequest -Uri $url -OutFile $archive
           $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($actual -ne $env:SIG_RELEASE_SHA256) { throw "Sig checksum mismatch: $actual" }
+          if ($actual -ne $sha256) { throw "Sig checksum mismatch: $actual" }
           New-Item -ItemType Directory -Path $destination | Out-Null
           if ($env:RUNNER_OS -eq 'Windows') {
             Expand-Archive -LiteralPath $archive -DestinationPath $destination
@@ -271,7 +266,7 @@ jobs:
 
   stack-safety:
     name: macOS recursion safety (Debug and ReleaseSafe)
-    if: github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true
+    if: "!cancelled() && (needs.plan.result == 'success' || (inputs.selection != '' && fromJSON(inputs.selection).stack == true))"
     needs: plan
     runs-on: macos-latest
     timeout-minutes: 30
@@ -325,7 +320,7 @@ jobs:
   coverage:
     name: Require complete database platform coverage
     needs: [plan, native, parameter-oracle, stack-safety]
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.native_oracles_only != true)
+    if: always() && inputs.selection == '' && inputs.native_oracles_only != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

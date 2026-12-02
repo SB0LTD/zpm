@@ -1,0 +1,55 @@
+name: Rotating qualification
+
+on:
+  schedule:
+    - cron: '43 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lane: ${{ steps.lane.outputs.lane }}
+      selection: ${{ steps.lane.outputs.selection }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the next lane in the shuffled cycle
+        id: lane
+        env:
+          PYTHONPATH: tools
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          from ci_sample import select
+          from database_shards import PLATFORMS, SHARDS
+
+          lanes = {
+              f"{os_name}/{shard}": {"os": os_name, "shard": shard}
+              for os_name in PLATFORMS for shard in SHARDS
+          }
+          lanes.update({"postgres/16": {"major": 16}, "postgres/18": {"major": 18},
+                        "macos-stack": {"stack": True}, "linux-full": {}})
+          lane = select(lanes, run_number=int(os.environ["GITHUB_RUN_NUMBER"]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"Scheduled lane: {lane}", file=summary)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"lane={lane}", file=output)
+              print(f"selection={json.dumps(lanes[lane], separators=(',', ':'))}", file=output)
+          PY
+
+  linux:
+    needs: select
+    if: needs.select.outputs.lane == 'linux-full'
+    uses: ./.github/workflows/ci.yml
+
+  database:
+    needs: select
+    if: needs.select.outputs.lane != 'linux-full'
+    uses: ./.github/workflows/database-platforms.yml
+    with:
+      selection: ${{ needs.select.outputs.selection }}
