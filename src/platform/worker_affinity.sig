@@ -33,3 +33,41 @@ pub fn pinCurrent(cpu: usize) !void {
     mask[cpu / word_bits] = @as(usize, 1) << @intCast(cpu % word_bits);
     try linux.sched_setaffinity(0, &mask);
 }
+
+// Linux uapi struct sched_attr through SCHED_ATTR_SIZE_VER1. A fair task's
+// runtime is its requested time slice on kernels that support custom slices.
+const SchedulingAttributes = extern struct {
+    size: u32 = @sizeOf(SchedulingAttributes),
+    policy: u32 = 0,
+    flags: u64 = 0,
+    nice: i32 = 0,
+    priority: u32 = 0,
+    runtime: u64 = 0,
+    deadline: u64 = 0,
+    period: u64 = 0,
+    util_min: u32 = 0,
+    util_max: u32 = 0,
+};
+
+fn schedulingAttributes() !SchedulingAttributes {
+    var settings: SchedulingAttributes = .{};
+    const result = linux.syscall4(.sched_getattr, 0, @intFromPtr(&settings), @sizeOf(SchedulingAttributes), 0);
+    if (linux.errno(result) != .SUCCESS) return error.FairSliceUnavailable;
+    return settings;
+}
+
+/// Requests a slice for the current SCHED_OTHER thread. The scheduler class,
+/// nice value and CPU affinity are preserved. Older Linux kernels can ignore
+/// the request, so check the kernel's effective value before reporting success.
+pub fn setCurrentFairSlice(nanoseconds: u64) !void {
+    if (comptime !available) return error.FairSliceUnavailable;
+    var settings = try schedulingAttributes();
+    if (settings.policy != 0 or settings.runtime == 0 or nanoseconds == 0)
+        return error.FairSliceUnavailable;
+    if (settings.runtime == nanoseconds) return;
+    settings.size = @sizeOf(SchedulingAttributes);
+    settings.runtime = nanoseconds;
+    const result = linux.syscall3(.sched_setattr, 0, @intFromPtr(&settings), 0);
+    if (linux.errno(result) != .SUCCESS) return error.FairSliceUnavailable;
+    if ((try schedulingAttributes()).runtime != nanoseconds) return error.FairSliceUnavailable;
+}
