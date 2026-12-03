@@ -1,7 +1,7 @@
 //! Opt-in exact committed group synopses. The bounded metadata budget must
 //! fall back without limiting SQL, and never expose an uncommitted transition.
 const std=@import("std");const sql=@import("sql");
-const DB=sql.Database(.{.tables=1,.columns=8,.rows_per_table=64,.tx_writes=192,
+const DB=sql.Database(.{.tables=3,.columns=8,.rows_per_table=64,.tx_writes=192,
     .work_rows=128,.result_rows=64,.text_bytes=64,.integer_bits=32,.summary_groups=8});
 const Item=struct {alive:bool=false,key:?i64=null,v:?i64=null,w:?i64=null,label:bool=false};
 const Group=struct {key:?i64=null,count:i64=0,cv:i64=0,cw:i64=0,total:i64=0,wide:i128=0,labels:i64=0};
@@ -9,7 +9,9 @@ const Rows=[64]Item;
 const ddl="CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, w BIGINT, label TEXT)";
 const query="SELECT g,COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t GROUP BY g ORDER BY g NULLS FIRST";
 const scan="SELECT g,COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t WHERE id >= 0 GROUP BY g ORDER BY g NULLS FIRST";
+const filtered = "SELECT COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t WHERE g IN (-1,0,1) AND g >= 0";
 var db:DB=.{};var copy:DB=.{};var producer:DB=.{};var replay:DB=.{};
+var join_db: DB = .{};
 var result:DB.Result=.{};var model:Rows=@splat(.{});var assertions:usize=0;
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("rollup assertion {d}\n",.{assertions});return error.RollupContractFailed;}}
 fn same(a:?i64,b:?i64)bool {return if(a)|x|if(b)|y|x==y else false else b==null;}
@@ -39,6 +41,38 @@ fn read(database:*DB,rows:*const Rows,metadata:bool,slot:?u16) !void {
     if(slot)|s|try database.statement(s,query,&result,.{}) else try database.execute(query,&result);
     try verify(database,rows,metadata);
 }
+fn readFiltered(rows: *const Rows, metadata: bool, slot: ?u16) !void {
+    if (slot) |owner| try db.statement(owner, filtered, &result, .{}) else try db.execute(filtered, &result);
+    try verifyFiltered(rows, metadata);
+}
+
+fn verifyFiltered(rows: *const Rows, metadata: bool) !void {
+    var expected: Group = .{};
+    for (rows) |row| {
+        const key = row.key orelse continue;
+        if (!row.alive or key < 0 or key > 1) continue;
+        expected.count += 1;
+        expected.labels += @intFromBool(row.label);
+        if (row.v) |value| {
+            expected.cv += 1;
+            expected.total += value;
+        }
+        if (row.w) |value| {
+            expected.cw += 1;
+            expected.wide += value;
+        }
+    }
+    try check(result.row_count == 1 and result.column_count == 5);
+    const cells = &result.rows[0].cells;
+    try check(cells[0].integer == expected.count and cells[1].integer == expected.cv and cells[4].integer == expected.labels);
+    try check(if (expected.cv == 0) cells[2] == .null_value else cells[2].integer == expected.total);
+    var text: [64]u8 = undefined;
+    try check(if (expected.cw == 0) cells[3] == .null_value else
+        std.mem.eql(u8, cells[3].text.slice(), try std.fmt.bufPrint(&text, "{d}", .{expected.wide})));
+    const stats = db.workspace.query.stream_stats;
+    try check(stats.summary_plans == @intFromBool(metadata));
+    try check(stats.summary_rows == if (metadata) @as(usize, @intCast(expected.count)) else 0);
+}
 fn insert(database:*DB,id:usize,item:Item) !void {
     var text:[256]u8=undefined;var k:[32]u8=undefined;var v:[32]u8=undefined;var w:[32]u8=undefined;
     const key=if(item.key)|x|try std.fmt.bufPrint(&k,"{d}",.{x}) else "NULL";
@@ -49,6 +83,7 @@ fn insert(database:*DB,id:usize,item:Item) !void {
 fn failedFlush(_: ?*anyopaque,_:[]const u8) anyerror!void {try read(&db,&model,true,null);return error.InjectedFlushFailure;}
 fn normal() !void {
     try db.execute(ddl,&result);try read(&db,&model,true,null);
+    try readFiltered(&model, true, null);
     for(0..32)|i|{
         model[i]=.{.alive=true,.key=if(i%5==0)null else @as(i64,@intCast(i%3))-1,
             .v=if(i%7==0)null else @as(i64,@intCast(i))-17,
@@ -57,6 +92,12 @@ fn normal() !void {
     }
     try check(!db.tables[0].rollups[0].valid and db.tables[0].rollups[1].valid);
     try db.execute(scan,&result);try verify(&db,&model,false);
+    try readFiltered(&model, true, null);
+    try db.execute("SELECT COUNT(*),SUM(v) FROM t WHERE g = 99", &result);
+    try check(result.rows[0].cells[0].integer == 0 and result.rows[0].cells[1] == .null_value);
+    try check(db.workspace.query.stream_stats.summary_plans == 1);
+    try db.execute("SELECT COUNT(*) FROM t WHERE g >= 0 AND v >= 0", &result);
+    try check(db.workspace.query.stream_stats.summary_plans == 0);
     var buffer:[65536]u8=undefined;var used:usize=0;
     if(db.executeChanges("UPDATE t SET v = 99 WHERE id = 0",&result,&buffer,&used,null,failedFlush)) |_| return error.ExpectedFailure
         else |err|try check(err==error.InjectedFlushFailure);
@@ -64,6 +105,8 @@ fn normal() !void {
     const writer=try db.begin();try db.statement(writer,"UPDATE t SET v = 7",&result,.{});
     var changed=model;for(&changed)|*item|if(item.alive){item.v=7;};
     try read(&db,&model,true,null);try read(&db,&changed,false,writer);
+    try readFiltered(&model, true, null);
+    try readFiltered(&changed, false, writer);
     try db.savepoint(writer,"s");try db.statement(writer,"DELETE FROM t WHERE id < 8",&result,.{});
     _=try db.rollbackTo(writer,"s");try read(&db,&changed,false,writer);
     db.publishCommit(writer);model=changed;try read(&db,&model,true,null);
@@ -71,10 +114,17 @@ fn normal() !void {
     const blocker=try db.begin();try db.statement(blocker,"DROP TABLE t",&result,.{});
     const reader=try db.begin();
     if(db.statement(reader,query,&result,.{})) |_|return error.ExpectedPark else |err|try check(err==error.WouldBlock);
+    const filtered_reader = try db.begin();
+    if (db.statement(filtered_reader, filtered, &result, .{})) |_| return error.ExpectedPark
+        else |err| try check(err == error.WouldBlock);
+    db.txs[filtered_reader].fresh = false;
     db.txs[reader].fresh=false;db.abort(blocker);
-    try db.execute("UPDATE t SET g = 2, v = -11 WHERE id = 0",&result);
+    try db.execute("UPDATE t SET g = 1, v = -11 WHERE id = 0",&result);
     try db.statement(reader,query,&result,.{.@"resume"=true});try verify(&db,&model,false);db.abort(reader);
-    model[0].key=2;model[0].v=-11;try read(&db,&model,true,null);
+    try db.statement(filtered_reader, filtered, &result, .{ .@"resume" = true });
+    try verifyFiltered(&model, false);
+    db.abort(filtered_reader);
+    model[0].key=1;model[0].v=-11;try read(&db,&model,true,null);
     try copy.copyFromInto(&db);const copied_model=model;
     var rng:u64=271828;var text:[256]u8=undefined;
     for(0..256)|i|{
@@ -88,6 +138,7 @@ fn normal() !void {
             try db.execute(try std.fmt.bufPrint(&text,"UPDATE t SET g = {d}, v = {d} WHERE id = {d}",.{@as(i64,@intCast(rng%3))-1,value,id}),&result);
             model[id].key=@as(i64,@intCast(rng%3))-1;model[id].v=value;}
         try read(&db,&model,true,null);
+        if (i % 11 == 0) try readFiltered(&model, true, null);
         if(i%17==0){try db.execute(scan,&result);try verify(&db,&model,false);}
     }
     try read(&copy,&copied_model,true,null);
@@ -99,6 +150,7 @@ fn normal() !void {
     // Budget overflow disables only the optimization, not SQL correctness.
     try db.execute("UPDATE t SET g = id",&result);for(&model,0..)|*item,i|if(item.alive){item.key=@intCast(i);};
     try check(!db.tables[0].rollups[1].valid);try read(&db,&model,false,null);
+    try readFiltered(&model, false, null);
     try db.execute("DELETE FROM t",&result);model=@splat(.{});
     try check(db.tables[0].rollups[1].valid);try read(&db,&model,true,null);
     for(0..4)|i|{model[i]=.{.alive=true,.key=@intCast(i),.v=1,.w=2};try insert(&db,i,model[i]);}
@@ -139,4 +191,59 @@ fn recovery() !void {
         try check(producer.tables[0].rollups[1].valid==replay.tables[0].rollups[1].valid and producer.tables[0].rollups[1].used==replay.tables[0].rollups[1].used);
     }
 }
-pub fn main() !void {try normal();try recovery();std.debug.print("{{\"suite\":\"sql-rollup\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});}
+
+fn joined() !void {
+    try join_db.execute("CREATE TABLE facts(id INT PRIMARY KEY, k INT, v INT, w BIGINT)", &result);
+    try join_db.execute("CREATE TABLE labels(id INT PRIMARY KEY, region INT, label TEXT)", &result);
+    try join_db.execute("CREATE TABLE regions(id INT PRIMARY KEY, label TEXT)", &result);
+    try join_db.execute("INSERT INTO facts VALUES (1,1,8,9223372036854775807),(2,2,NULL,9223372036854775807),(3,2,4,NULL),(4,3,5,-5),(5,9,99,100),(6,NULL,177,200),(7,4,NULL,NULL)", &result);
+    try join_db.execute("INSERT INTO labels VALUES (1,10,'a'),(2,10,'a'),(3,20,NULL),(4,30,'missing')", &result);
+    try join_db.execute("INSERT INTO regions VALUES (10,'east'),(20,NULL)", &result);
+    const two = "SELECT d.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id GROUP BY d.label ORDER BY d.label NULLS FIRST";
+    const three = "SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id GROUP BY r.label ORDER BY r.label NULLS FIRST";
+    try join_db.execute(two, &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and join_db.workspace.query.stream_stats.summary_rows == 5);
+    try check(result.row_count == 3 and result.rows[0].cells[0] == .null_value and result.rows[0].cells[3].integer == 5);
+    const merged = result.rows[1].cells;
+    try check(std.mem.eql(u8, merged[0].text.slice(), "a") and merged[1].integer == 3 and merged[2].integer == 2 and merged[3].integer == 12);
+    try check(std.mem.eql(u8, merged[4].text.slice(), "18446744073709551614"));
+    try check(result.rows[2].cells[1].integer == 1 and result.rows[2].cells[2].integer == 0 and result.rows[2].cells[3] == .null_value);
+    try join_db.execute(three, &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and join_db.workspace.query.stream_stats.summary_rows == 4);
+    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "east") and result.rows[1].cells[3].integer == 12);
+    const before = result;
+    try join_db.execute("SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id WHERE f.id>0 GROUP BY r.label ORDER BY r.label NULLS FIRST", &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == before.row_count);
+    for (0..result.row_count) |row| for (0..result.column_count) |column| {
+        try check(DB.compareCells(&result.rows[row].cells[column], &before.rows[row].cells[column]) == 0);
+    };
+    const writer = try join_db.begin();
+    try join_db.statement(writer, "UPDATE facts SET k=3 WHERE id=1", &result, .{});
+    try join_db.statement(writer, three, &result, .{});
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.rows[0].cells[3].integer == 13);
+    try join_db.execute(three, &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and result.rows[0].cells[3].integer == 5);
+    join_db.abort(writer);
+
+    const blocker = try join_db.begin();
+    try join_db.statement(blocker, "DROP TABLE regions", &result, .{});
+    const reader = try join_db.begin();
+    if (join_db.statement(reader, three, &result, .{})) |_| return error.ExpectedPark
+    else |err| try check(err == error.WouldBlock);
+    join_db.txs[reader].fresh = false;
+    join_db.abort(blocker);
+    try join_db.execute("UPDATE regions SET label='west' WHERE id=10", &result);
+    try join_db.statement(reader, three, &result, .{ .@"resume" = true });
+    try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "east"));
+    join_db.abort(reader);
+    try join_db.execute(three, &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "west"));
+
+    try join_db.execute("SELECT d.label, COUNT(*), SUM(f.v) FROM facts f JOIN labels d ON f.k=d.id AND d.region <> 20 GROUP BY d.label ORDER BY d.label", &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.rows[0].cells[2].integer == 12);
+    try join_db.execute("INSERT INTO facts VALUES (8,31,1,2),(9,32,1,2),(10,33,1,2),(11,34,1,2)", &result);
+    try join_db.execute(three, &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == 2 and result.rows[1].cells[3].integer == 12);
+}
+
+pub fn main() !void {try normal();try recovery();try joined();std.debug.print("{{\"suite\":\"sql-rollup\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});}
