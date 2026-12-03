@@ -26,6 +26,7 @@
 //! may return one immediate reply (ACK or RST). Packets produced here are
 //! IPv4 + TCP (no link-layer header).
 
+const std = @import("std");
 const checksum = @import("net_checksum");
 const ipv4 = @import("net_ipv4");
 
@@ -312,9 +313,9 @@ pub const Connection = struct {
     /// counters are zero; clearing 96 KB per connection would be waste),
     /// and give back a borrowed big window and big send buffer.
     pub fn reset(self: *Connection) void {
-        if (self.big < BIG_WINDOWS) big_window_used[self.big] = false;
+        if (self.big < BIG_WINDOWS) currentState().big_window_used[self.big] = false;
         self.big = NO_BIG_WINDOW;
-        if (self.big_send < BIG_SENDS) big_send_used[self.big_send] = false;
+        if (self.big_send < BIG_SENDS) currentState().big_send_used[self.big_send] = false;
         self.big_send = NO_BIG_SEND;
         self.state = .closed;
         self.active = false;
@@ -405,11 +406,11 @@ pub const Connection = struct {
 
     /// The send ring: the borrowed big buffer, or the slot's own.
     fn sendRing(self: *Connection) []u8 {
-        return if (self.big_send < BIG_SENDS) &big_sends[self.big_send] else &self.send_buf;
+        return if (self.big_send < BIG_SENDS) &currentState().big_sends[self.big_send] else &self.send_buf;
     }
 
     fn sendView(self: *const Connection) []const u8 {
-        return if (self.big_send < BIG_SENDS) &big_sends[self.big_send] else &self.send_buf;
+        return if (self.big_send < BIG_SENDS) &currentState().big_sends[self.big_send] else &self.send_buf;
     }
 
     fn sendCap(self: *const Connection) usize {
@@ -431,11 +432,11 @@ pub const Connection = struct {
 
     /// The receive ring: the borrowed big window, or the slot's own.
     fn recvRing(self: *Connection) []u8 {
-        return if (self.big < BIG_WINDOWS) &big_windows[self.big] else &self.recv_small;
+        return if (self.big < BIG_WINDOWS) &currentState().big_windows[self.big] else &self.recv_small;
     }
 
     fn recvView(self: *const Connection) []const u8 {
-        return if (self.big < BIG_WINDOWS) &big_windows[self.big] else &self.recv_small;
+        return if (self.big < BIG_WINDOWS) &currentState().big_windows[self.big] else &self.recv_small;
     }
 
     fn recvCap(self: *const Connection) usize {
@@ -472,46 +473,88 @@ pub const Connection = struct {
 // Pool, clock, entropy
 // ══════════════════════════════════════════════════════════════════════════════
 
-var connections: [MAX_CONNECTIONS]Connection = undefined;
-var pool_ready = false;
 const NO_BIG_WINDOW: u8 = 0xFF;
-var big_windows: [BIG_WINDOWS][RECV_BUF_SIZE]u8 = undefined;
-var big_window_used: [BIG_WINDOWS]bool = @splat(false);
 const NO_BIG_SEND: u8 = 0xFF;
-var big_sends: [BIG_SENDS][BIG_SEND_SIZE]u8 = undefined;
-var big_send_used: [BIG_SENDS]bool = @splat(false);
-var clock_us: u64 = 0;
-var isn_key: u64 = 0x9E37_79B9_7F4A_7C15;
-var next_local_port: u16 = 49152;
 
-fn pool() *[MAX_CONNECTIONS]Connection {
-    if (!pool_ready) {
-        for (&connections) |*c| {
+/// Closed connection slots and large receive/send windows belong to their
+/// packet worker. The legacy API uses its own default storage when no
+/// worker storage is selected. A handle is meaningful only in its owner.
+pub const WorkerState = struct {
+    connections: []Connection,
+    big_windows: [][RECV_BUF_SIZE]u8,
+    big_sends: [][BIG_SEND_SIZE]u8,
+    big_window_used: [BIG_WINDOWS]bool = @splat(false),
+    big_send_used: [BIG_SENDS]bool = @splat(false),
+    /// Let a prompt application reply acknowledge one short PUSH segment.
+    /// Two segments, loss recovery, FIN and window pressure still ACK now.
+    short_reply_ack_us: u16 = 0,
+    pool_ready: bool = false,
+    clock_us: u64 = 0,
+    isn_key: u64 = 0x9E37_79B9_7F4A_7C15,
+    next_local_port: u16 = 49152,
+
+    pub fn init(slots: []Connection, receive_windows: [][RECV_BUF_SIZE]u8, send_windows: [][BIG_SEND_SIZE]u8) !WorkerState {
+        if (slots.len == 0 or slots.len > 255 or receive_windows.len > BIG_WINDOWS or send_windows.len > BIG_SENDS)
+            return error.InvalidTcpStorage;
+        return .{ .connections = slots, .big_windows = receive_windows, .big_sends = send_windows };
+    }
+};
+
+var default_connections: [MAX_CONNECTIONS]Connection = undefined;
+var default_windows: [BIG_WINDOWS][RECV_BUF_SIZE]u8 = undefined;
+var default_sends: [BIG_SENDS][BIG_SEND_SIZE]u8 = undefined;
+var default_state: WorkerState = .{
+    .connections = &default_connections, .big_windows = &default_windows, .big_sends = &default_sends,
+};
+const worker_storage = if (@import("builtin").os.tag == .linux) struct {
+    threadlocal var selected: ?*WorkerState = null;
+} else struct {};
+
+/// Select caller-owned packet state for the current Linux worker. Finish
+/// all socket work before rebinding or releasing the underlying memory.
+pub fn selectWorkerState(state: ?*WorkerState) void {
+    if (comptime @import("builtin").os.tag == .linux) {
+        worker_storage.selected = state;
+    } else {
+        std.debug.assert(state == null);
+    }
+}
+
+inline fn currentState() *WorkerState {
+    if (comptime @import("builtin").os.tag == .linux) if (worker_storage.selected) |selected| return selected;
+    return &default_state;
+}
+
+fn pool() []Connection {
+    const storage = currentState();
+    if (!storage.pool_ready) {
+        for (storage.connections) |*c| {
             c.big = NO_BIG_WINDOW;
             c.big_send = NO_BIG_SEND;
             c.reset();
         }
-        pool_ready = true;
+        storage.pool_ready = true;
     }
-    return &connections;
+    return storage.connections;
 }
 
 fn conn(handle: u8) ?*Connection {
-    if (handle >= MAX_CONNECTIONS) return null;
-    const c = &pool()[handle];
+    const slots = pool();
+    if (handle >= slots.len) return null;
+    const c = &slots[handle];
     return if (c.active) c else null;
 }
 
 /// Mix caller entropy into ISN and ephemeral-port generation. Call once at
 /// boot with a hardware/firmware seed; ISNs are then unpredictable (RFC 6528).
 pub fn seed(entropy: u64) void {
-    isn_key = mix64(isn_key ^ entropy);
-    next_local_port = 49152 + @as(u16, @truncate(mix64(isn_key) % 16384));
+    currentState().isn_key = mix64(currentState().isn_key ^ entropy);
+    currentState().next_local_port = 49152 + @as(u16, @truncate(mix64(currentState().isn_key) % 16384));
 }
 
 /// Set the stack's clock (µs, monotonic). tick() sets it too.
 pub fn setClock(now_us: u64) void {
-    if (now_us > clock_us) clock_us = now_us;
+    if (now_us > currentState().clock_us) currentState().clock_us = now_us;
 }
 
 fn mix64(x0: u64) u64 {
@@ -526,21 +569,21 @@ fn generateISN(c: *const Connection) u32 {
         (@as(u64, c.remote_ip[0]) << 24) | (@as(u64, c.remote_ip[1]) << 16) |
         (@as(u64, c.remote_ip[2]) << 8) | c.remote_ip[3];
     // RFC 6528: ISN = M + F(4-tuple, secret), M a 4 µs clock.
-    return @as(u32, @truncate(mix64(isn_key ^ tuple))) +% @as(u32, @truncate(clock_us >> 2));
+    return @as(u32, @truncate(mix64(currentState().isn_key ^ tuple))) +% @as(u32, @truncate(currentState().clock_us >> 2));
 }
 
 fn allocPort(remote_ip: [4]u8, remote_port: u16) u16 {
     var tries: usize = 0;
     while (tries < 16384) : (tries += 1) {
-        const port = next_local_port;
-        next_local_port = if (next_local_port >= 65535) 49152 else next_local_port + 1;
+        const port = currentState().next_local_port;
+        currentState().next_local_port = if (currentState().next_local_port >= 65535) 49152 else currentState().next_local_port + 1;
         var used = false;
         for (pool()) |*c| {
             if (c.active and c.local_port == port and c.remote_port == remote_port and ipEqual(c.remote_ip, remote_ip)) used = true;
         }
         if (!used) return port;
     }
-    return next_local_port;
+    return currentState().next_local_port;
 }
 
 fn allocConn() ?*Connection {
@@ -551,7 +594,7 @@ fn allocConn() ?*Connection {
 }
 
 fn connHandle(c: *const Connection) u8 {
-    const base = @intFromPtr(&connections[0]);
+    const base = @intFromPtr(currentState().connections.ptr);
     return @intCast((@intFromPtr(c) - base) / @sizeOf(Connection));
 }
 
@@ -678,10 +721,10 @@ pub fn send(handle: u8, data: []const u8) usize {
 /// sequence number keeps its offset from SND.UNA.
 fn growSend(c: *Connection) void {
     if (c.big_send < BIG_SENDS) return;
-    for (&big_send_used, 0..) |*used, i| {
+    for (currentState().big_send_used[0..currentState().big_sends.len], 0..) |*used, i| {
         if (used.*) continue;
         used.* = true;
-        ringRead(&c.send_buf, c.snd_head, big_sends[i][0..c.snd_count]);
+        ringRead(&c.send_buf, c.snd_head, currentState().big_sends[i][0..c.snd_count]);
         c.snd_head = 0;
         c.big_send = @intCast(i);
         return;
@@ -795,7 +838,7 @@ pub fn generatePacket(handle: u8, pkt_buf: []u8) ?usize {
 /// sendFn receives complete IPv4+TCP packets.
 pub fn tick(now_us: u64, pkt_buf: []u8, sendFn: *const fn ([]const u8) void) void {
     setClock(now_us);
-    const now = clock_us;
+    const now = currentState().clock_us;
     for (pool()) |*c| {
         if (!c.active) continue;
         switch (c.state) {
@@ -851,12 +894,12 @@ pub fn tick(now_us: u64, pkt_buf: []u8, sendFn: *const fn ([]const u8) void) voi
 
 /// Compatibility driver for callers without a clock: advances 1 ms per call.
 pub fn tickAll(pkt_buf: []u8, sendFn: *const fn ([]const u8) void) void {
-    tick(clock_us + 1000, pkt_buf, sendFn);
+    tick(currentState().clock_us + 1000, pkt_buf, sendFn);
 }
 
 /// Returns false if the connection died.
 fn onRetransmitTimeout(c: *Connection, pkt_buf: []u8, sendFn: *const fn ([]const u8) void) bool {
-    const now = clock_us;
+    const now = currentState().clock_us;
     const handshaking = c.state == .syn_sent or c.state == .syn_received;
     if (!handshaking and c.snd_una == c.snd_max) {
         c.rto_deadline = 0; // nothing outstanding
@@ -891,7 +934,7 @@ fn onRetransmitTimeout(c: *Connection, pkt_buf: []u8, sendFn: *const fn ([]const
 }
 
 fn output(c: *Connection, buf: []u8) ?usize {
-    const now = clock_us;
+    const now = currentState().clock_us;
     switch (c.state) {
         .closed, .listen, .time_wait => {
             if (c.state == .time_wait and c.ack_now) return buildAck(c, buf);
@@ -1039,7 +1082,7 @@ fn processForConnection(c: *Connection, seg: *const Segment, tcp_data: []const u
         c.state = .established;
         c.rto_deadline = 0;
         c.retries = 0;
-        if (!c.syn_retransmitted and c.syn_time != 0) c.rtt.update(@intCast(@min(clock_us - c.syn_time, MAX_RTO_US)));
+        if (!c.syn_retransmitted and c.syn_time != 0) c.rtt.update(@intCast(@min(currentState().clock_us - c.syn_time, MAX_RTO_US)));
     } else {
         processAck(c, seg, payload.len);
     }
@@ -1089,7 +1132,7 @@ fn processSynSent(c: *Connection, seg: *const Segment, tcp_data: []const u8, rep
         c.state = .established;
         c.rto_deadline = 0;
         c.retries = 0;
-        if (!c.syn_retransmitted and c.syn_time != 0) c.rtt.update(@intCast(@min(clock_us - c.syn_time, MAX_RTO_US)));
+        if (!c.syn_retransmitted and c.syn_time != 0) c.rtt.update(@intCast(@min(currentState().clock_us - c.syn_time, MAX_RTO_US)));
         c.ack_now = true;
         return buildAck(c, reply_buf);
     }
@@ -1136,13 +1179,13 @@ fn processForListener(l: *Connection, seg: *const Segment, tcp_data: []const u8,
     c.snd_nxt = c.iss +% 1;
     c.snd_max = c.snd_nxt;
     c.snd_wnd = seg.window;
-    c.syn_time = clock_us;
-    c.rto_deadline = clock_us + c.rto();
+    c.syn_time = currentState().clock_us;
+    c.rto_deadline = currentState().clock_us + c.rto();
     return buildControl(c, FLAG_SYN | FLAG_ACK, c.iss, reply_buf);
 }
 
 fn processAck(c: *Connection, seg: *const Segment, payload_len: usize) void {
-    const now = clock_us;
+    const now = currentState().clock_us;
     if (seqGt(seg.ack, c.snd_max)) {
         c.ack_now = true; // acks something we never sent
         return;
@@ -1220,7 +1263,7 @@ fn processAck(c: *Connection, seg: *const Segment, payload_len: usize) void {
 }
 
 fn receive(c: *Connection, seg: *const Segment, payload_in: []const u8) void {
-    const now = clock_us;
+    const now = currentState().clock_us;
     var seq = seg.seq;
     var payload = payload_in;
     var fin = seg.flags & FLAG_FIN != 0;
@@ -1282,10 +1325,12 @@ fn receive(c: *Connection, seg: *const Segment, payload_in: []const u8) void {
             }
         } else if (take > 0 and !c.ack_now) {
             c.segs_unacked += 1;
-            if (c.segs_unacked >= 2 or seg.flags & FLAG_PSH != 0 and take < c.mss) {
+            const short_push = seg.flags & FLAG_PSH != 0 and take < c.mss;
+            const reply_delay = currentState().short_reply_ack_us;
+            if (c.segs_unacked >= 2 or (short_push and reply_delay == 0)) {
                 c.ack_now = true;
             } else if (c.delack_deadline == 0) {
-                c.delack_deadline = now + DELAYED_ACK_US;
+                c.delack_deadline = now + if (short_push) @as(u64, reply_delay) else DELAYED_ACK_US;
             }
         }
         return;
@@ -1321,10 +1366,10 @@ fn receive(c: *Connection, seg: *const Segment, payload_in: []const u8) void {
 /// taken back; the next ACK offers the rest.
 fn growWindow(c: *Connection) void {
     if (c.big < BIG_WINDOWS) return;
-    for (&big_window_used, 0..) |*used, i| {
+    for (currentState().big_window_used[0..currentState().big_windows.len], 0..) |*used, i| {
         if (used.*) continue;
         used.* = true;
-        ringRead(&c.recv_small, c.rcv_head, big_windows[i][0..SMALL_RECV_SIZE]);
+        ringRead(&c.recv_small, c.rcv_head, currentState().big_windows[i][0..SMALL_RECV_SIZE]);
         c.rcv_head = 0;
         c.big = @intCast(i);
         return;
@@ -1333,7 +1378,7 @@ fn growWindow(c: *Connection) void {
 
 fn enterTimeWait(c: *Connection) void {
     c.state = .time_wait;
-    c.time_wait_deadline = clock_us + TIME_WAIT_US;
+    c.time_wait_deadline = currentState().clock_us + TIME_WAIT_US;
     c.rto_deadline = 0;
 }
 
@@ -1413,7 +1458,7 @@ fn buildRetransmit(c: *Connection, buf: []u8) ?usize {
     if (c.snd_una == c.snd_max) return null;
     c.retransmits += 1;
     c.rtt_active = false;
-    if (c.rto_deadline == 0) c.rto_deadline = clock_us + c.rto();
+    if (c.rto_deadline == 0) c.rto_deadline = currentState().clock_us + c.rto();
     const outstanding_data: u32 = @min(c.snd_max -% c.snd_una, @as(u32, @intCast(c.snd_count)));
     if (outstanding_data > 0) {
         const len = @min(outstanding_data, @as(u32, c.mss));
@@ -1653,7 +1698,28 @@ fn ipEqual(a: [4]u8, b: [4]u8) bool {
 // Tests — two endpoints in one pool over a simulated wire
 // ══════════════════════════════════════════════════════════════════════════════
 
-const testing = @import("std").testing;
+const testing = std.testing;
+
+test "worker states keep identical socket handles independent" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var left_slots: [1]Connection = undefined;
+    var right_slots: [1]Connection = undefined;
+    var left = try WorkerState.init(&left_slots, &.{}, &.{});
+    var right = try WorkerState.init(&right_slots, &.{}, &.{});
+    const address = [4]u8{ 127, 0, 0, 1 };
+    defer selectWorkerState(null);
+    selectWorkerState(&left);
+    const left_listener = listen(address, 5432, 1) orelse return error.TestUnexpectedResult;
+    try testing.expect(listen(address, 5433, 1) == null);
+    selectWorkerState(&right);
+    try testing.expectEqual(State.closed, getState(left_listener));
+    const right_listener = listen(address, 5432, 1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(left_listener, right_listener);
+    close(right_listener);
+    try testing.expectEqual(State.closed, getState(right_listener));
+    selectWorkerState(&left);
+    try testing.expectEqual(State.listen, getState(left_listener));
+}
 
 const CLIENT_IP = [4]u8{ 10, 0, 0, 1 };
 const SERVER_IP = [4]u8{ 10, 0, 0, 2 };
@@ -1688,7 +1754,7 @@ const Wire = struct {
         var copies: usize = if (self.rand() % 100 < self.dup_pct) 2 else 1;
         while (copies > 0) : (copies -= 1) {
             if (self.n == CAP) return;
-            var at = clock_us + self.delay_us;
+            var at = currentState().clock_us + self.delay_us;
             if (self.rand() % 100 < self.reorder_pct) at += 1_000 + self.rand() % 20_000;
             self.q[self.n].at = at;
             self.q[self.n].order = self.order;
@@ -1733,9 +1799,9 @@ fn wireSend(pkt: []const u8) void {
 
 fn resetPool() void {
     for (pool()) |*c| c.reset();
-    big_window_used = @splat(false);
-    big_send_used = @splat(false);
-    clock_us = 1_000_000;
+    currentState().big_window_used = @splat(false);
+    currentState().big_send_used = @splat(false);
+    currentState().clock_us = 1_000_000;
     wire = Wire{};
     t_have_server = false;
 }
@@ -1748,7 +1814,7 @@ fn pattern(i: usize, salt: u8) u8 {
 fn run(ms: usize, pkt_buf: []u8, comptime done: fn () bool) bool {
     var step: usize = 0;
     while (step < ms) : (step += 1) {
-        const now = clock_us + 1000;
+        const now = currentState().clock_us + 1000;
         tick(now, pkt_buf, wireSend);
         wire.deliver(now);
         if (done()) return true;
@@ -1804,7 +1870,7 @@ fn transfer(total: usize, pkt_buf: []u8, max_ms: usize) !void {
             if (n == 0) break;
             s_sent += n;
         }
-        const now = clock_us + 1000;
+        const now = currentState().clock_us + 1000;
         tick(now, pkt_buf, wireSend);
         wire.deliver(now);
         // Consumers
@@ -1930,8 +1996,8 @@ test "tcp: big windows are borrowed by the slots that fill, and given back" {
     var step: usize = 0;
     while (step < 2_000 and sent < 3 * SMALL_RECV_SIZE) : (step += 1) {
         sent += send(t_client, buf[sent % buf.len ..]);
-        tick(clock_us + 1000, &pkt, wireSend);
-        wire.deliver(clock_us);
+        tick(currentState().clock_us + 1000, &pkt, wireSend);
+        wire.deliver(currentState().clock_us);
     }
     try testing.expectEqual(RECV_BUF_SIZE, pool()[t_server].recvCap());
     try testing.expect(pool()[t_server].rcv_count > SMALL_RECV_SIZE);
@@ -1940,8 +2006,8 @@ test "tcp: big windows are borrowed by the slots that fill, and given back" {
     while (at < sent) {
         const n = recv(t_server, &got);
         if (n == 0) {
-            tick(clock_us + 1000, &pkt, wireSend);
-            wire.deliver(clock_us);
+            tick(currentState().clock_us + 1000, &pkt, wireSend);
+            wire.deliver(currentState().clock_us);
             continue;
         }
         for (got[0..n], at..) |b, k| try testing.expectEqual(@as(u8, @truncate((k % buf.len) *% 7)), b);
@@ -1950,12 +2016,12 @@ test "tcp: big windows are borrowed by the slots that fill, and given back" {
     // Every big window taken: the next slot stays small; a freed slot's
     // window is taken again.
     const big = pool()[t_server].big;
-    for (&big_window_used) |*u| u.* = true;
+    for (&currentState().big_window_used) |*u| u.* = true;
     const other = connect(CLIENT_IP, SERVER_IP, 443) orelse return error.Pool;
     growWindow(&pool()[other]);
     try testing.expectEqual(SMALL_RECV_SIZE, pool()[other].recvCap());
     abort(t_server);
-    try testing.expect(!big_window_used[big]);
+    try testing.expect(!currentState().big_window_used[big]);
     growWindow(&pool()[other]);
     try testing.expectEqual(RECV_BUF_SIZE, pool()[other].recvCap());
     abort(other);
@@ -1968,8 +2034,8 @@ fn drainTo(want: usize, got: *usize, salt: u8, pkt: []u8) !void {
     var rb: [4096]u8 = undefined;
     var step: usize = 0;
     while (step < 20_000) : (step += 1) {
-        tick(clock_us + 1000, pkt, wireSend);
-        wire.deliver(clock_us);
+        tick(currentState().clock_us + 1000, pkt, wireSend);
+        wire.deliver(currentState().clock_us);
         while (true) {
             const n = recv(t_server, &rb);
             if (n == 0) break;
@@ -2011,12 +2077,12 @@ test "tcp: a sender that fills its own buffer borrows a big one, its queued byte
     // Every big one taken: another slot keeps its own; a freed slot's is
     // taken again.
     const big = pool()[t_client].big_send;
-    for (&big_send_used) |*u| u.* = true;
+    for (&currentState().big_send_used) |*u| u.* = true;
     const other = connect(CLIENT_IP, SERVER_IP, 443) orelse return error.Pool;
     growSend(&pool()[other]);
     try testing.expectEqual(SEND_BUF_SIZE, pool()[other].sendCap());
     abort(t_client);
-    try testing.expect(!big_send_used[big]);
+    try testing.expect(!currentState().big_send_used[big]);
     growSend(&pool()[other]);
     try testing.expectEqual(BIG_SEND_SIZE, pool()[other].sendCap());
     abort(other);
@@ -2042,7 +2108,7 @@ test "tcp: a stream to a server 60 ms away is not held to 32 KiB a round trip" {
             sent += n;
             if (n < chunk.len) break;
         }
-        const now = clock_us + 1000;
+        const now = currentState().clock_us + 1000;
         tick(now, &pkt, wireSend);
         wire.deliver(now);
         while (true) {
@@ -2073,8 +2139,8 @@ test "tcp: zero window stalls then resumes" {
     var step: usize = 0;
     while (step < 5_000) : (step += 1) {
         queued += send(t_client, &buf);
-        tick(clock_us + 1000, &pkt, wireSend);
-        wire.deliver(clock_us);
+        tick(currentState().clock_us + 1000, &pkt, wireSend);
+        wire.deliver(currentState().clock_us);
     }
     try testing.expectEqual(RECV_BUF_SIZE, pool()[t_server].rcv_count);
     try testing.expectEqual(@as(u32, 0), pool()[t_client].snd_wnd);
@@ -2083,8 +2149,8 @@ test "tcp: zero window stalls then resumes" {
     step = 0;
     while (step < 20_000 and drained < queued) : (step += 1) {
         drained += recv(t_server, &buf);
-        tick(clock_us + 1000, &pkt, wireSend);
-        wire.deliver(clock_us);
+        tick(currentState().clock_us + 1000, &pkt, wireSend);
+        wire.deliver(currentState().clock_us);
     }
     try testing.expectEqual(queued, drained);
 }

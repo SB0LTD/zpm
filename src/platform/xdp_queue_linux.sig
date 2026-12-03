@@ -125,6 +125,8 @@ pub fn Queue(comptime depth: u32) type {
         tx_live: [depth]bool = @splat(false),
         tx_free_len: u32 = depth,
         borrowed: ?u32 = null,
+        returned: [depth]u64 = undefined,
+        returned_len: u32 = 0,
 
         /// Copy mode is useful on virtual interfaces. Zero-copy mode requires
         /// a compatible NIC and fails if the kernel cannot honor it.
@@ -182,6 +184,7 @@ pub fn Queue(comptime depth: u32) type {
         /// is a shared-memory index check and performs no system call.
         pub fn receive(self: *Self) !?[]const u8 {
             if (self.borrowed != null) return error.PacketStillBorrowed;
+            self.refill();
             const head = self.rx.readable() orelse return null;
             const descriptor = self.rx.get(head);
             if (descriptor.addr >= tx_first or descriptor.options != 0 or descriptor.len == 0 or
@@ -194,10 +197,26 @@ pub fn Queue(comptime depth: u32) type {
         pub fn releaseReceived(self: *Self) !void {
             const head = self.borrowed orelse return error.NoBorrowedPacket;
             const address = self.rx.get(head).addr;
-            const tail = self.fill.writable() orelse return error.InvalidDescriptor;
+            const base = address - address % chunk_size;
             self.rx.consume(head);
-            self.fill.publish(tail, address - address % chunk_size);
             self.borrowed = null;
+            if (self.fill.writable()) |tail| {
+                self.fill.publish(tail, base);
+            } else {
+                // The driver may delay publishing its fill consumer while
+                // batching. Keep the reclaimed buffer until space is visible.
+                if (self.returned_len == depth) return error.InvalidDescriptor;
+                self.returned[self.returned_len] = base;
+                self.returned_len += 1;
+            }
+        }
+
+        fn refill(self: *Self) void {
+            while (self.returned_len != 0) {
+                const tail = self.fill.writable() orelse return;
+                self.returned_len -= 1;
+                self.fill.publish(tail, self.returned[self.returned_len]);
+            }
         }
 
         fn reclaim(self: *Self) !void {
@@ -233,7 +252,8 @@ pub fn Queue(comptime depth: u32) type {
         /// An interrupted or busy driver leaves queued packets owned by the
         /// kernel. The worker retries notification, never the packet.
         pub fn flush(self: *const Self) !bool {
-            if (!self.tx.needsWake()) return true;
+            if (@atomicLoad(u32, self.tx.producer, .monotonic) == @atomicLoad(u32, self.tx.consumer, .acquire) or
+                !self.tx.needsWake()) return true;
             const result = linux.sendto(self.fd, "", 0, linux.MSG.DONTWAIT, null, 0);
             switch (linux.errno(result)) {
                 .AGAIN, .INTR, .BUSY, .NOBUFS => return false,
