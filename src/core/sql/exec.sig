@@ -4489,7 +4489,8 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn summaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
-                @memset(states, .{});
+                // The native SB0 backend cannot lower a bulk fill of wide states.
+                for (states) |*state| state.* = .{};
                 try self.addSummaryStates(p, columns, rows, states);
             }
 
@@ -8756,7 +8757,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.distinct_bitmap_bytes+=distinct.words*8;
                     }
                     if (self.summaryEligible(p, table)) {
-                        try self.summaryStates(p, &table.summary.columns, table.summary.rows, states[0..p.agg_count]);
+                        try self.addSummaryStates(p, &table.summary.columns, table.summary.rows, states[0..p.agg_count]);
                         self.work.stream_stats.summary_rows += @intCast(table.summary.rows);
                         self.work.stream_stats.summary_plans += 1;
                     } else {
