@@ -336,9 +336,11 @@ pub fn Storage(comptime config: types.Config) type {
 
         const IntegralLayout = struct {
             offsets: [config.columns]usize = undefined,
+            wide_columns: [config.columns]bool = @splat(false),
             bytes: usize = 0,
+            out_of_line: bool = false,
 
-            fn forColumns(columns: []const V.Column) ?IntegralLayout {
+            fn forColumns(columns: []const V.Column, mixed: bool) ?IntegralLayout {
                 var layout: IntegralLayout = .{ .bytes = (columns.len + 7) / 8 };
                 for (columns, 0..) |column, i| {
                     layout.offsets[i] = layout.bytes;
@@ -346,11 +348,23 @@ pub fn Storage(comptime config: types.Config) type {
                         .smallint => @as(usize, 2),
                         .integer32, .oid, .date => 4,
                         .integer => 8,
-                        .varchar, .bpchar => text: {
-                            const length = character.declared(column.typmod) orelse return null;
-                            const bytes = @min(config.text_bytes, length * 4);
-                            if (bytes > 255) return null;
-                            break :text 1 + bytes;
+                        .boolean => if (mixed) 1 else return null,
+                        .real => if (mixed) 4 else return null,
+                        .double, .timestamp, .timestamptz, .time => if (mixed) 8 else return null,
+                        .text, .varchar, .bpchar, .bytea, .jsonb, .xml => text: {
+                            if (column.data_type == .varchar or column.data_type == .bpchar) {
+                                if (character.declared(column.typmod)) |length| {
+                                    const bytes = @min(config.text_bytes, length * 4);
+                                    if (bytes <= 255 and (!mixed or length <= config.text_bytes / 4))
+                                        break :text 1 + bytes;
+                                }
+                            }
+                            if (mixed) {
+                                layout.wide_columns[i] = true;
+                                layout.out_of_line = true;
+                                break :text @sizeOf(usize) + @max(config.text_bytes, @sizeOf(usize));
+                            }
+                            return null;
                         },
                         else => return null,
                     };
@@ -384,6 +398,7 @@ pub fn Storage(comptime config: types.Config) type {
             version_rows: if (split_versions) []VersionRow else void = if (split_versions) &.{} else {},
             integral_rows: if (integral_enabled) []u64 else void = if (integral_enabled) &.{} else {},
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
+            mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             row_index: []u32,
             key_index: []u32,
             hash_load: HashLoad = .half,
@@ -411,6 +426,7 @@ pub fn Storage(comptime config: types.Config) type {
                     if (comptime presence_enabled) if (self.scan_presence.len < (presenceWords(self.rows.len) catch return false)) return false;
                 }
                 if (comptime integral_enabled) {
+                    if (self.mixed_version_rows and self.integral_row_words == 0) return false;
                     if (self.integral_row_words != 0) {
                         const required = @mulWithOverflow(self.integral_row_words, self.versions.len);
                         if (required[1] != 0 or self.version_rows.len != 0 or self.integral_rows.len < required[0]) return false;
@@ -803,6 +819,7 @@ pub fn Storage(comptime config: types.Config) type {
             version_rows: if (split_versions) []VersionRow else void = if (split_versions) &.{} else {},
             integral_rows: if (integral_enabled) []u64 else void = if (integral_enabled) &.{} else {},
             integral_row_words: if (integral_enabled) usize else void = if (integral_enabled) 0 else {},
+            mixed_version_rows: if (integral_enabled) bool else void = if (integral_enabled) false else {},
             integral_layout: if (integral_enabled) IntegralLayout else void = if (integral_enabled) .{} else {},
             row_index: if (config.external_storage) []u32 else [row_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
             key_index: if (config.external_storage) []u32 else [key_index_capacity]u32 = if (config.external_storage) &.{} else @splat(0),
@@ -872,6 +889,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .version_rows = if (comptime split_versions) table.version_rows else {},
                 .integral_rows = if (comptime integral_enabled) table.integral_rows else {},
                 .integral_row_words = if (comptime integral_enabled) table.integral_row_words else {},
+                .mixed_version_rows = if (comptime integral_enabled) table.mixed_version_rows else {},
                 .row_index = table.row_index,
                 .key_index = table.key_index,
                 .scan_values = table.scan_values,
@@ -892,6 +910,7 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime integral_enabled) {
                 table.integral_rows = backing.integral_rows;
                 table.integral_row_words = backing.integral_row_words;
+                table.mixed_version_rows = backing.mixed_version_rows;
             }
             table.row_index = backing.row_index;
             table.key_index = backing.key_index;
@@ -1350,6 +1369,11 @@ pub fn Storage(comptime config: types.Config) type {
         /// holds in its worst case, and an insert allocates only nodes of
         /// the resulting tree.
         pub fn admitVersion(table: *const Table, cells: []const V.Cell) Error!void {
+            if (comptime integral_enabled) if (integralBank(table) and !table.mixed_version_rows) {
+                for (cells[0..table.column_count]) |*cell| {
+                    if (V.outOfLine(cell) != null) return error.TextCapacity;
+                }
+            };
             if (comptime !index_storage) return;
             for (table.indexes[0..table.index_count]) |*index| {
                 if (index.hash or index.catalogOnly()) continue;
@@ -2450,6 +2474,10 @@ pub fn Storage(comptime config: types.Config) type {
         /// Overwrites one cell of a version in place (a table rewrite or
         /// its replay; never a version another snapshot reads).
         pub fn setVersionCell(table: *Table, version: usize, column: usize, cell: V.Cell) void {
+            if (comptime integral_enabled) if (integralBank(table)) {
+                writeIntegralCell(table, mutableIntegralBytes(table, version), column, &cell);
+                return;
+            };
             mutableVersionRow(table, version)[column] = cell;
         }
 
@@ -2626,7 +2654,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.oid = oid;
             table.name = name;
             if (comptime integral_enabled) if (integralBank(table)) {
-                table.integral_layout = IntegralLayout.forColumns(columns).?;
+                table.integral_layout = IntegralLayout.forColumns(columns, table.mixed_version_rows).?;
             };
             table.column_count = columns.len;
             @memcpy(table.columns[0..columns.len], columns);
@@ -2670,7 +2698,7 @@ pub fn Storage(comptime config: types.Config) type {
             destination.column_count = source.column_count;
             @memcpy(destination.columns[0..source.column_count], source.columns[0..source.column_count]);
             if (comptime integral_enabled) if (integralBank(destination)) {
-                destination.integral_layout = IntegralLayout.forColumns(destination.columns[0..destination.column_count]).?;
+                destination.integral_layout = IntegralLayout.forColumns(destination.columns[0..destination.column_count], destination.mixed_version_rows).?;
             };
             destination.namespace = source.namespace;
             destination.primary_constraint_oid = source.primary_constraint_oid;
@@ -3268,16 +3296,39 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn integralRowWords(columns: []const V.Column) ?usize {
-            const layout = IntegralLayout.forColumns(columns) orelse return null;
+            return packedRowWords(columns, false);
+        }
+
+        pub fn packedRowWords(columns: []const V.Column, mixed: bool) ?usize {
+            const layout = IntegralLayout.forColumns(columns, mixed) orelse return null;
             return @max(1, (layout.bytes + 7) / 8);
         }
 
         /// The bound bank size and schema must agree before a table is installed.
         pub fn schemaFits(table: *const Table, columns: []const V.Column) bool {
             if (comptime integral_enabled) if (integralBank(table)) {
-                const words = integralRowWords(columns) orelse return false;
+                const words = packedRowWords(columns, table.mixed_version_rows) orelse return false;
                 return words <= table.integral_row_words;
             };
+            return true;
+        }
+
+        /// A legacy typed bank needs inline character payloads even when the
+        /// same schema can store external values in the source bank.
+        pub fn versionPayloadsFit(destination: *const Table, source: *const Table) bool {
+            if (comptime !integral_enabled) return true;
+            if (!integralBank(destination) or destination.mixed_version_rows) return true;
+            if (integralBank(source) and !source.integral_layout.out_of_line) return true;
+            for (source.columns[0..source.column_count], 0..) |*column, at| {
+                if (column.data_type != .varchar and column.data_type != .bpchar) continue;
+                const declared = character.declared(column.typmod) orelse return false;
+                if (declared <= config.text_bytes / 4) continue;
+                for (0..source.version_high) |index| {
+                    if (source.versions[index].rowLink() == 0) continue;
+                    var scratch: V.Cell = undefined;
+                    if (V.outOfLine(borrowVersionCell(source, index, at, &scratch)) != null) return false;
+                }
+            }
             return true;
         }
 
@@ -3286,9 +3337,45 @@ pub fn Storage(comptime config: types.Config) type {
             return true;
         }
 
-        fn readIntegral(table: *const Table, version: usize, column: usize) V.Cell {
+        inline fn integralBytes(table: *const Table, version: usize) []const u8 {
             const stride = table.integral_row_words;
-            const bytes = mem.sliceAsBytes(table.integral_rows[version * stride ..][0..stride]);
+            const words: []const u64 = table.integral_rows[version * stride ..][0..stride];
+            return mem.sliceAsBytes(words);
+        }
+
+        inline fn mutableIntegralBytes(table: *Table, version: usize) []u8 {
+            const stride = table.integral_row_words;
+            return mem.sliceAsBytes(table.integral_rows[version * stride ..][0..stride]);
+        }
+
+        fn packedTextBytes(bytes: []const u8, wide: bool) []const u8 {
+            const width = @sizeOf(usize);
+            const len: usize = if (wide) mem.readInt(usize, bytes[0..width], .little) else bytes[0];
+            const payload = bytes[if (wide) width else 1 ..];
+            if (wide and len > config.text_bytes) {
+                const ptr: [*]const u8 = @ptrFromInt(mem.readInt(usize, payload[0..width], .little));
+                return ptr[0..len];
+            }
+            return payload[0..len];
+        }
+
+        fn writePackedText(bytes: []u8, value: *const V.Text, mixed: bool) void {
+            const width = @sizeOf(usize);
+            const payload = bytes[if (mixed) width else 1 ..];
+            if (mixed) {
+                mem.writeInt(usize, bytes[0..width], value.len, .little);
+                if (value.indirect()) {
+                    mem.writeInt(usize, payload[0..width], @intFromPtr(value.slice().ptr), .little);
+                    return;
+                }
+            } else {
+                bytes[0] = @intCast(value.len);
+            }
+            @memcpy(payload[0..value.len], value.slice());
+        }
+
+        fn readIntegral(table: *const Table, version: usize, column: usize) V.Cell {
+            const bytes = integralBytes(table, version);
             const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
             if ((bytes[column / 8] & bit) == 0) return .null_value;
             const at = table.integral_layout.offsets[column];
@@ -3298,39 +3385,48 @@ pub fn Storage(comptime config: types.Config) type {
                 .oid => .{ .integer = mem.readInt(u32, bytes[at..][0..4], .little) },
                 .date => .{ .date = mem.readInt(i32, bytes[at..][0..4], .little) },
                 .integer => .{ .integer = mem.readInt(i64, bytes[at..][0..8], .little) },
-                .varchar, .bpchar => text: {
-                    var value: V.Text = .{ .len = bytes[at] };
-                    @memcpy(value.bytes[0..value.len], bytes[at + 1 ..][0..value.len]);
-                    break :text if (table.columns[column].data_type == .varchar) .{ .text = value } else .{ .bpchar = value };
-                },
+                .boolean => .{ .boolean = bytes[at] != 0 },
+                .real => .{ .float4 = @bitCast(mem.readInt(u32, bytes[at..][0..4], .little)) },
+                .double => .{ .float8 = @bitCast(mem.readInt(u64, bytes[at..][0..8], .little)) },
+                inline .timestamp, .timestamptz, .time => |kind| @unionInit(V.Cell, @tagName(kind), mem.readInt(i64, bytes[at..][0..8], .little)),
+                inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| @unionInit(
+                    V.Cell, @tagName(V.cellTag(kind)), V.Text.fromValueBytes(packedTextBytes(bytes[at..], table.integral_layout.wide_columns[column])),
+                ),
                 else => unreachable,
             };
         }
 
+        fn writeIntegralCell(table: *const Table, bytes: []u8, column: usize, cell: *const V.Cell) void {
+            const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
+            if (cell.* == .null_value) {
+                bytes[column / 8] &= ~bit;
+                return;
+            }
+            bytes[column / 8] |= bit;
+            const at = table.integral_layout.offsets[column];
+            switch (table.columns[column].data_type) {
+                .smallint => mem.writeInt(i16, bytes[at..][0..2], @intCast(cell.integer), .little),
+                .integer32 => mem.writeInt(i32, bytes[at..][0..4], @intCast(cell.integer), .little),
+                .oid => mem.writeInt(u32, bytes[at..][0..4], @intCast(cell.integer), .little),
+                .date => mem.writeInt(i32, bytes[at..][0..4], cell.date, .little),
+                .integer => mem.writeInt(i64, bytes[at..][0..8], cell.integer, .little),
+                .boolean => bytes[at] = @intFromBool(cell.boolean),
+                .real => mem.writeInt(u32, bytes[at..][0..4], @bitCast(cell.float4), .little),
+                .double => mem.writeInt(u64, bytes[at..][0..8], @bitCast(cell.float8), .little),
+                inline .timestamp, .timestamptz, .time => |kind| mem.writeInt(i64, bytes[at..][0..8], @field(cell, @tagName(kind)), .little),
+                inline .text, .varchar, .bpchar, .bytea, .jsonb, .xml => |kind| writePackedText(
+                    bytes[at..], &@field(cell, @tagName(V.cellTag(kind))), table.integral_layout.wide_columns[column],
+                ),
+                else => unreachable,
+            }
+        }
+
         /// Values have already passed DML coercion or change-record validation.
         fn writeIntegral(table: *Table, version: usize, cells: []const V.Cell) void {
-            const stride = table.integral_row_words;
-            const bytes = mem.sliceAsBytes(table.integral_rows[version * stride ..][0..stride]);
+            const bytes = mutableIntegralBytes(table, version);
             @memset(bytes[0 .. (table.column_count + 7) / 8], 0);
-            for (cells[0..table.column_count], 0..) |*cell, column| {
-                if (cell.* == .null_value) continue;
-                const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
-                bytes[column / 8] |= bit;
-                const at = table.integral_layout.offsets[column];
-                switch (table.columns[column].data_type) {
-                    .smallint => mem.writeInt(i16, bytes[at..][0..2], @intCast(cell.integer), .little),
-                    .integer32 => mem.writeInt(i32, bytes[at..][0..4], @intCast(cell.integer), .little),
-                    .oid => mem.writeInt(u32, bytes[at..][0..4], @intCast(cell.integer), .little),
-                    .date => mem.writeInt(i32, bytes[at..][0..4], cell.date, .little),
-                    .integer => mem.writeInt(i64, bytes[at..][0..8], cell.integer, .little),
-                    .varchar, .bpchar => {
-                        const value = if (cell.* == .text) cell.text.slice() else cell.bpchar.slice();
-                        bytes[at] = @intCast(value.len);
-                        @memcpy(bytes[at + 1 ..][0..value.len], value);
-                    },
-                    else => unreachable,
-                }
-            }
+            for (cells[0..table.column_count], 0..) |*cell, column| if (cell.* != .null_value)
+                writeIntegralCell(table, bytes, column, cell);
         }
 
         /// The view can borrow the arena or the caller's scratch. Use one
@@ -3362,10 +3458,22 @@ pub fn Storage(comptime config: types.Config) type {
             return &rowAtVersion(table, version)[column];
         }
 
+        /// Untyped wire text bytes, valid while the caller holds the version.
+        /// SQL value kinds with additional rendering rules use the cell view.
+        pub fn borrowPackedText(table: *const Table, version: usize, column: usize) ?[]const u8 {
+            if (comptime !integral_enabled) return null;
+            if (!integralBank(table)) return null;
+            const kind = table.columns[column].data_type;
+            if (kind != .text and kind != .varchar) return null;
+            const bytes = integralBytes(table, version);
+            const bit: u8 = @as(u8, 1) << @as(u3, @truncate(column));
+            if (bytes[column / 8] & bit == 0) return null;
+            return packedTextBytes(bytes[table.integral_layout.offsets[column]..], table.integral_layout.wide_columns[column]);
+        }
+
         /// Marks the out-of-line values of every version slot in use
         /// (value-heap lane, B12 wave 7): committed, pending and dead
-        /// versions alike until reclamation frees them. Integral banks
-        /// hold no out-of-line value.
+        /// versions alike until reclamation frees them.
         pub fn markValues(table: *const Table, heap: *value_heap.Heap) void {
             if (!heap.holdsValues()) return;
             // Cells the table keeps beside its versions: per-column order
@@ -3374,7 +3482,25 @@ pub fn Storage(comptime config: types.Config) type {
             if (comptime config.summary_groups != 0) for (&table.rollups) |*rollup| {
                 for (rollup.groups[0..rollup.used]) |*group| if (V.outOfLine(&group.key)) |bytes| heap.mark(bytes);
             };
-            if (comptime integral_enabled) if (integralBank(table)) return;
+            if (comptime integral_enabled) if (integralBank(table)) {
+                if (!table.integral_layout.out_of_line) return;
+                for (0..table.version_high) |index| {
+                    if (table.versions[index].rowLink() == 0) continue;
+                    const bytes = integralBytes(table, index);
+                    for (table.integral_layout.wide_columns[0..table.column_count], 0..) |wide, at| {
+                        if (!wide) continue;
+                        const bit: u8 = @as(u8, 1) << @as(u3, @truncate(at));
+                        if (bytes[at / 8] & bit == 0) continue;
+                        const payload = bytes[table.integral_layout.offsets[at]..];
+                        const width = @sizeOf(usize);
+                        const len = mem.readInt(usize, payload[0..width], .little);
+                        if (len <= config.text_bytes) continue;
+                        const ptr: [*]const u8 = @ptrFromInt(mem.readInt(usize, payload[width..][0..width], .little));
+                        heap.mark(ptr[0..len]);
+                    }
+                }
+                return;
+            };
             for (0..table.version_high) |index| {
                 if (table.versions[index].rowLink() == 0) continue;
                 for (rowAtVersion(table, index)) |*cell| if (V.outOfLine(cell)) |bytes| heap.mark(bytes);
@@ -3694,7 +3820,14 @@ pub fn Storage(comptime config: types.Config) type {
         pub inline fn prefetchVersion(table: *const Table, version: usize, columns: []const u16) void {
             if (version >= table.versions.len) return;
             @prefetch(&table.versions[version], .{});
-            if (comptime integral_enabled) if (integralBank(table)) return;
+            if (comptime integral_enabled) if (integralBank(table)) {
+                if (table.mixed_version_rows) {
+                    const bytes = integralBytes(table, version);
+                    @prefetch(bytes.ptr, .{});
+                    for (columns) |column| @prefetch(bytes.ptr + table.integral_layout.offsets[column], .{});
+                }
+                return;
+            };
             const row = rowAtVersion(table, version);
             for (columns) |column| @prefetch(&row[column], .{});
         }
@@ -3753,8 +3886,11 @@ pub fn Storage(comptime config: types.Config) type {
             if (offset < 0 or offset >= table.row_high) return;
             const ref = table.rows[@intCast(offset)].newest;
             if (ref == 0) return;
+            if (comptime integral_enabled) if (integralBank(table)) {
+                prefetchVersion(table, ref - 1, columns);
+                return;
+            };
             @prefetch(&table.versions[ref - 1], .{});
-            if (comptime integral_enabled) if (integralBank(table)) return;
             const row = rowAtVersion(table, ref - 1);
             for (columns) |column| {
                 const cell: [*]const u8 = @ptrCast(&row[column]);

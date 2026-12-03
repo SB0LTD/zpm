@@ -87,13 +87,17 @@ fn execute(database: *DB, source: []const u8) !void {
 }
 
 fn change(source: []const u8) !void {
+    try changeOn(&db, &recovered, source);
+}
+
+fn changeOn(origin: *DB, target: *DB, source: []const u8) !void {
     var used: usize = 0;
-    db.executeChanges(source, &result, &record, &used, null, null) catch |err| {
+    origin.executeChanges(source, &result, &record, &used, null, null) catch |err| {
         std.debug.print("{s}: {s}\n", .{ source, @errorName(err) });
         return err;
     };
     try check(used > 0);
-    recovered.applyChangeRecord(record[0..used], &replay) catch |err| {
+    target.applyChangeRecord(record[0..used], &replay) catch |err| {
         std.debug.print("replay {s}: {s}\n", .{ source, @errorName(err) });
         return err;
     };
@@ -277,6 +281,69 @@ fn fixedCharacterVersions() !void {
     try change("DROP TABLE labels_bounded");
 }
 
+fn mixedPayloads() !void {
+    const Fixtures = struct {
+        var stores: [3]DB = @splat(.{});
+        var backing: [3][131072]u8 align(64) = undefined;
+        var heaps: [3][16384]u8 align(64) = undefined;
+        var scratch: [3][8192]u8 = undefined;
+        var values: [8192]u8 = undefined;
+    };
+    var budgets = dense;
+    budgets[0].integral_row_words = 32;
+    budgets[0].mixed_version_rows = true;
+    for (&Fixtures.stores, &Fixtures.backing, &Fixtures.heaps, &Fixtures.scratch) |*store, *backing, *heap, *scratch| {
+        const size = try DB.backingBytesFor(budgets, refs);
+        try store.bindMemoryFor(backing[0..size], budgets, refs);
+        try store.bindValueMemory(heap, scratch, 8192);
+    }
+    const primary = &Fixtures.stores[0];
+    const replica = &Fixtures.stores[1];
+    const snapshot = &Fixtures.stores[2];
+    result.bindValueMemory(&Fixtures.values);
+
+    try changeOn(primary, replica, "CREATE TABLE message (id INT PRIMARY KEY, active BOOLEAN, rate REAL, score DOUBLE PRECISION, seen TIMESTAMP, body TEXT, bytes BYTEA)");
+    try check(primary.tables[0].mixed_version_rows and primary.tables[0].version_rows.len == 0);
+    const columns = primary.tables[0].columns[0..7];
+    try check(DB.integralRowWords(columns) == null and DB.packedRowWords(columns, true).? <= budgets[0].integral_row_words);
+    const insert = "INSERT INTO message VALUES (1,true,1.25,2.5,TIMESTAMP '2025-06-19 00:00:00','short','abc'::bytea), " ++
+        "(2,false,NULL,0,NULL,'" ++ ("x" ** 129) ++ "','\\x" ++ ("ab" ** 96) ++ "'), (3,NULL,NULL,NULL,NULL,'',NULL)";
+    try changeOn(primary, replica, insert);
+
+    const writer = try primary.begin();
+    try primary.statement(writer, "UPDATE message SET body=repeat('z',137) WHERE id=2", &result, .{});
+    primary.collectValues();
+    try primary.statement(writer, "SELECT body FROM message WHERE id=2", &result, .{});
+    try check(result.rows[0].cells[0].text.slice().len == 137 and result.rows[0].cells[0].text.slice()[0] == 'z');
+    try execute(primary, "SELECT body FROM message WHERE id=2");
+    try check(result.rows[0].cells[0].text.slice().len == 129 and result.rows[0].cells[0].text.slice()[0] == 'x');
+    primary.abort(writer);
+    try snapshot.copyFromInto(primary);
+    try changeOn(primary, replica, "UPDATE message SET active=true WHERE id=2");
+    primary.collectValues();
+    replica.collectValues();
+    snapshot.collectValues();
+
+    for ([_]*DB{ primary, replica, snapshot }) |store| {
+        try execute(store, "SELECT active,rate,score,seen,body,bytes FROM message ORDER BY id");
+        try check(result.row_count == 3);
+        const first = &result.rows[0].cells;
+        const long = &result.rows[1].cells;
+        const empty = &result.rows[2].cells;
+        try check(first[0].boolean and first[1].float4 == 1.25 and first[2].float8 == 2.5 and first[3] == .timestamp);
+        try check(std.mem.eql(u8, first[4].text.slice(), "short") and std.mem.eql(u8, first[5].bytea.slice(), "abc"));
+        try check(long[0].boolean == (store != snapshot) and long[1] == .null_value);
+        try check(long[4].text.slice().len == 129 and std.mem.allEqual(u8, long[4].text.slice(), 'x'));
+        try check(long[5].bytea.slice().len == 96 and std.mem.allEqual(u8, long[5].bytea.slice(), 0xab));
+        try check(empty[0] == .null_value and empty[4].text.slice().len == 0 and empty[5] == .null_value);
+    }
+    try check(snapshot.valueHeapStats().used_blocks >= 2);
+    try changeOn(primary, replica, "DELETE FROM message WHERE id=2");
+    primary.collectValues();
+    try execute(snapshot, "SELECT body,bytes FROM message WHERE id=2");
+    try check(result.rows[0].cells[0].text.slice().len == 129 and result.rows[0].cells[1].bytea.slice().len == 96);
+}
+
 pub fn main() !void {
     const dense_bytes = try DB.backingBytesFor(dense, refs);
     const mixed_bytes = try DB.backingBytesFor(mixed, refs);
@@ -333,5 +400,6 @@ pub fn main() !void {
         try check(result.row_count == 2 and result.rows[0].cells[0] == .null_value and result.rows[1].cells[0].integer == -32768);
     }
     try remapSnapshot();
+    try mixedPayloads();
     std.debug.print("{{\"suite\":\"sql-integral-versions\",\"pass\":true,\"assertions\":{d},\"saved_bytes\":{d},\"fact_payload_bytes\":48}}\n", .{ assertions, saving });
 }

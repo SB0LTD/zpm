@@ -155,7 +155,7 @@ pub fn Store(comptime config: types.Config) type {
                 var index: usize = 0;
                 while (index < table.version_high) : (index += 1) {
                     if (table.versions[index].rowLink() == 0) continue;
-                    for (0..config.columns) |column| {
+                    for (0..table.column_count) |column| {
                         var scratch: V.Cell = undefined;
                         const cell = S.borrowVersionCell(table, index, column, &scratch);
                         const bytes = V.outOfLine(cell) orelse continue;

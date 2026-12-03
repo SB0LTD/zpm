@@ -352,6 +352,11 @@ const Writer = struct {
     fn u32be(self: *Writer, n: u32) !void {
         write32(try self.reserve(4), n);
     }
+    fn textField(self: *Writer, text: []const u8) !void {
+        const field = try self.reserve(4 + text.len);
+        write32(field[0..4], @intCast(text.len));
+        @memcpy(field[4..], text);
+    }
     fn string(self: *Writer, s: []const u8) !void {
         try self.append(s);
         try self.byte(0);
@@ -1346,6 +1351,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try w.u16be(@intCast(view.columns.len));
             var scratch: @TypeOf(self.result.rows[0].cells[0]) = undefined;
             for (view.types, 0..) |data_type, index| {
+                if (comptime @hasDecl(KeyView, "textBytes")) if (view.textBytes(index)) |text| {
+                    try w.textField(text);
+                    continue;
+                };
                 const format_index = if (formats.len == 2) 1 else index * 2 + 1;
                 const binary = formats.len != 0 and formats[format_index] == 1;
                 try self.dataCell(w, view.cell(index, &scratch), data_type, session, binary, null);
@@ -3540,13 +3549,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     field[4] = if (binary) @intFromBool(b) else if (b) 't' else 'f';
                     return;
                 },
-                .text => |*t| {
-                    const text = t.slice();
-                    const field = try w.reserve(4 + text.len);
-                    write32(field[0..4], @intCast(text.len));
-                    @memcpy(field[4..], text);
-                    return;
-                },
+                .text => |*t| return w.textField(t.slice()),
                 else => {},
             }
             const length = w.at;
