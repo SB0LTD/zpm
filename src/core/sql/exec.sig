@@ -2198,6 +2198,11 @@ pub fn Exec(comptime config: types.Config) type {
             /// Adds the row in `ctx` to its group: the record of its key
             /// values, created with empty aggregate states on first sight.
             fn groupAdd(self: *Query, p: *const B.Plan, ctx: *E.Context, groups: *Groups) Error!void {
+                const states = try self.groupStates(p, ctx, groups);
+                try self.addAggregates(p, ctx, states);
+            }
+
+            fn groupStates(self: *Query, p: *const B.Plan, ctx: *E.Context, groups: *Groups) Error![]Accumulator {
                 var computed: [config.columns]V.Cell = undefined;
                 var keys: [config.columns]*const V.Cell = undefined;
                 var code: usize = 2166136261;
@@ -2250,7 +2255,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     bucket = (bucket + 1) & (groups.slots - 1);
                 }
-                try self.addAggregates(p, ctx, self.accumulators(at + states_at, p.agg_count));
+                return self.accumulators(at + states_at, p.agg_count);
             }
 
             /// The groups' rows in key order, the order the sorted grouping
@@ -4422,11 +4427,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// No computed/filter/distinct input is skipped. The caller proves
             /// this transaction has no writes; CSN protects pinned snapshots.
             fn summaryEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
-                return p.where == none and self.summaryInputsEligible(p, table);
+                return p.source_count == 1 and p.where == none and self.summaryInputsEligible(p, table);
             }
 
             fn summaryInputsEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
-                if(p.source_count!=1) return false;
                 if (!self.committed_only or !table.summary.valid or table.summary.csn > self.snap.csn) return false;
                 for (p.aggs[0..p.agg_count],0..) |agg,index| {
                     if(!p.aggregate_required[index]) continue;
@@ -4447,7 +4451,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// for exactly the groups that satisfy the conjunction.
             noinline fn filteredSummary(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
                 if (comptime config.summary_groups == 0) return null;
-                if (p.where == none or p.key_count != 0 or !self.summaryInputsEligible(p, table)) return null;
+                if (p.source_count != 1 or p.where == none or p.key_count != 0 or !self.summaryInputsEligible(p, table)) return null;
                 var predicates: [config.predicates]CompactPredicate = undefined;
                 var used: usize = 0;
                 if (!compactPredicates(self.pool, p.where, table, &predicates, &used, self.session) or used == 0) return null;
@@ -4485,16 +4489,79 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             fn summaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
+                @memset(states, .{});
+                try self.addSummaryStates(p, columns, rows, states);
+            }
+
+            fn addSummaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
                 for (p.aggs[0..p.agg_count], states,0..) |agg, *state,index| {
                     try self.session.checkpoint();
-                    state.* = .{};
                     if(!p.aggregate_required[index]) continue;
-                    if (agg.kind == .count_star) { state.count = rows; continue; }
+                    if (agg.kind == .count_star) { state.count += rows; continue; }
                     const column = &columns[self.pool.nodes[agg.arg].column];
-                    state.count = column.nonnull;
-                    state.wide = column.total;
-                    if (agg.kind == .sum and agg.ty == .int8) state.integer = @intCast(column.total);
+                    state.count += column.nonnull;
+                    state.wide += column.total;
+                    if (agg.kind == .sum and agg.ty == .int8) state.integer = @intCast(state.wide);
                 }
+            }
+
+            /// Join each exact fact-key group to its visible dimension rows
+            /// once. All fact rows in that group see the same dimension keys
+            /// and contribute their stored aggregate states as a unit.
+            noinline fn joinedSummary(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (comptime config.summary_groups == 0 or config.relations < 2) return null;
+                if (outer != null or p.correlated or p.key_count == 0 or p.agg_count == 0 or !streamEligible(p) or
+                    !self.repeatable() or self.collectingPlan(p)) return null;
+                for (p.sources[0..p.source_count]) |source| {
+                    if (source.sample_method != 0 or source.lateral or source.expansion or source.group_end != none or source.key != none) return null;
+                }
+                const fact = &self.tables[p.sources[0].table.?];
+                if (!self.summaryInputsEligible(p, fact)) return null;
+                const key = self.pool.nodes[p.sources[1].probe];
+                if (key.kind != .column or key.level != 0 or key.relation != 0 or !keyColumn(fact, key.column)) return null;
+                const rollup = &fact.rollups[key.column];
+                if (!rollup.valid) return null;
+                for (p.sources[1..p.source_count], 1..) |source, stage| {
+                    const dimension = &self.tables[source.table.?];
+                    const primary = dimension.primary_column orelse return null;
+                    const probe = self.pool.nodes[source.probe];
+                    if (probe.kind != .column or probe.level != 0 or probe.relation >= stage or
+                        (probe.relation == 0 and probe.column != key.column) or !keyColumn(dimension, primary) or
+                        !keyColumn(&self.tables[p.sources[probe.relation].table.?], probe.column) or
+                        !self.onIsProbe(source, primary, stage)) return null;
+                }
+                for (p.keys[0..p.key_count]) |id| {
+                    const group_key = self.pool.nodes[id];
+                    if (group_key.kind != .column or group_key.level != 0 or group_key.relation == 0 or group_key.relation >= p.source_count or
+                        !S.summaryKeyType(self.tables[p.sources[group_key.relation].table.?].columns[group_key.column].data_type)) return null;
+                }
+
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var scratch: [2]S.VersionRowScratch = undefined;
+                var groups = try self.groupsOpen(p, rollup.used);
+                var rows: usize = 0;
+                entries: for (rollup.groups[0..rollup.used]) |*entry| {
+                    try self.session.checkpoint();
+                    if (entry.rows == 0 or entry.key != .integer) continue;
+                    for (p.sources[1..p.source_count], 1..) |source, stage| {
+                        const dimension = &self.tables[source.table.?];
+                        const probe = self.pool.nodes[source.probe];
+                        var value: V.Cell = undefined;
+                        const cell = if (probe.relation == 0) &entry.key else try E.evalRef(&ctx, source.probe, &value);
+                        if (cell.* == .null_value) continue :entries;
+                        const version = S.lookupVersionAt(dimension, cell, self.snap) orelse continue :entries;
+                        ctx.tuple[stage] = S.borrowVersionRow(dimension, version, &scratch[stage - 1]);
+                    }
+                    const states = try self.groupStates(p, &ctx, &groups);
+                    try self.addSummaryStates(p, &entry.columns, entry.rows, states);
+                    rows += @intCast(entry.rows);
+                }
+                const result = try self.finish(p, try self.groupsRows(p, &groups, outer));
+                self.work.stream_stats.summary_plans += 1;
+                self.work.stream_stats.summary_rows += rows;
+                self.work.stream_stats.groups += groups.count;
+                return result;
             }
 
             const RollupSorter = struct {
@@ -10324,6 +10391,18 @@ pub fn Exec(comptime config: types.Config) type {
                     return self.groupingRollup(p, outer) catch |err| self.heldBy(.groups, err);
                 }
                 if (try self.indexAggregates(p, outer)) |rows| return self.finish(p, rows);
+                if (comptime config.summary_groups != 0 and config.relations >= 2) if (p.grouped and
+                    p.source_count >= 2 and p.source_count <= 3 and p.where == none) {
+                    const at = self.mark();
+                    const stats = self.work.stream_stats;
+                    if (self.joinedSummary(p, outer)) |result| {
+                        if (result) |rows| return rows;
+                    } else |err| {
+                        if (err != error.WorkspaceCapacity) return err;
+                        self.release(at);
+                        self.work.stream_stats = stats;
+                    }
+                };
                 // The driving item is one row by its primary key: the join
                 // from it is all the plan reads (the scan operators below
                 // would read the item whole).
