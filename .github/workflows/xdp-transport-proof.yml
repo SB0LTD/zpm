@@ -1,0 +1,43 @@
+name: AF_XDP live transport proof
+
+on:
+  push:
+    branches: [perf/linux-xdp-queue]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the pinned Sig SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK: sig-0.6.7-zig0.17.0.659265f-x86_64-linux
+        run: |
+          set -euo pipefail
+          gh release download sig-0.6.7-zig0.17.0.659265f -R SB0LTD/sig -p "$SDK.tar.xz" -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo "c1d88c2263ddcec99c62ca6a762ad1d8e41d9c34177682ee2e575e84c809d214  $SDK.tar.xz" | sha256sum -c -
+          tar xf "$SDK.tar.xz"
+          echo "XDP_SIG_SDK=$RUNNER_TEMP/$SDK" >> "$GITHUB_ENV"
+      - name: Compile the pure Sig proof
+        run: |
+          set -euo pipefail
+          "$XDP_SIG_SDK/bin/sig" build-exe --zig-lib-dir "$XDP_SIG_SDK/lib" -target x86_64-linux-musl -O ReleaseSafe \
+            --dep xdp_queue --dep net_tcp --dep net_ipv4 -Mroot=tests/test_xdp_queue_linux.sig \
+            -Mxdp_queue=src/platform/xdp_queue_linux.sig --dep net_checksum --dep net_ipv4 -Mnet_tcp=src/net/tcp.sig \
+            --dep net_checksum -Mnet_ipv4=src/net/ipv4.sig -Mnet_checksum=src/net/checksum.sig \
+            -femit-bin="$RUNNER_TEMP/xdp-contract"
+      - name: Exercise real Ethernet and stock TCP in isolated veth pairs
+        run: |
+          set -euo pipefail
+          if ! command -v ethtool >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ethtool
+          fi
+          sudo unshare --net python3 tools/test_xdp_queue.py "$RUNNER_TEMP/xdp-contract" ethernet 4096
+          sudo unshare --net python3 tools/test_xdp_queue.py "$RUNNER_TEMP/xdp-contract" tcp 512
