@@ -1578,6 +1578,9 @@ fn detachedPrimaryKeys() !void {
     s.* = .{};
     const context = &struct { var static_fixture: Raw.ReadContext = undefined; }.static_fixture;
     context.* = .{};
+    const cache = &struct { var static_fixture: Raw.ReadContext.PrimaryKeyCache = .{}; }.static_fixture;
+    db.bindPrimaryKeyPlans(cache);
+    context.primary_key_cache = cache;
     _ = try storeStartup(s, db, "");
     _ = try storeQuery(s, db, "CREATE TABLE pk (id BIGINT PRIMARY KEY)");
     _ = try storeQuery(s, db, "INSERT INTO pk VALUES (-9),(7)");
@@ -1746,6 +1749,22 @@ fn detachedPrimaryKeys() !void {
     _ = try fused_frames.next();
     const fused_row = (try fused_frames.next()).?;
     try check(equal(fused_row.body[6..14], "\xff\xff\xff\xff\xff\xff\xff\xf7"));
+
+    var expected: [64]u8 = undefined;
+    @memcpy(expected[0..fused.written], store_output[0..fused.written]);
+    const direct = (try s.handleReadyKeyExchange(db, exchange, &store_output)) orelse return error.MissedDirectKeyExchange;
+    try check(direct.consumed == fused.consumed and direct.written == fused.written);
+    try check(equal(store_output[0..direct.written], expected[0..fused.written]));
+    var missing = exchange;
+    missing.key.key = 99;
+    const empty = (try s.handleReadyKeyExchange(db, missing, &store_output)) orelse return error.MissedEmptyDirectKeyExchange;
+    try tags(store_output[0..empty.written], "2CZ");
+    db.engine_session.values.role = 2468;
+    try check(try s.handleReadyKeyExchange(db, exchange, &store_output) == null);
+    db.engine_session.values.role = 0;
+    db.notices.push(.notice, "00000", .{ "pending notice", "", "", "" });
+    try check(try s.handleReadyKeyExchange(db, exchange, &store_output) == null);
+    try check(db.takeNotice() != null);
 
     _ = try storeQuery(s, db, "UPDATE pk SET id=8 WHERE id=7");
     const after: Raw.Snapshot = .{.csn=store.database.csn};

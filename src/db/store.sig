@@ -3370,6 +3370,34 @@ pub fn Store(comptime Raw: type) type {
                 return view;
             }
 
+            /// A complete idle autocommit key exchange holds the same read
+            /// grant as a detached query. Its cached plan needs no borrowed
+            /// query workspace or session-dependent output conversion.
+            pub fn readyCachedPrimaryKey(self: *Connection, source: []const u8, oid: u32, key: ?i64, output: []u8) !?DetachedKeyView {
+                if (comptime DetachedKeyView == void or !@hasDecl(Raw.ReadContext, "readyKeyView") or !has_engine_session) return null;
+                if (self.in_transaction or !self.autocommit or self.tx != null or self.dialect != .postgres or
+                    self.store.max_query_work != 0 or self.settings.statement_timeout_ms != 0 or self.notices.len != 0 or
+                    self.notices.dropped != 0 or !self.detachedReadEligible()) return null;
+                const cache = self.primaryKeyPlans() orelse return null;
+                const data_type: @TypeOf(@as(Result, undefined).column_types[0]) = switch (oid) {
+                    20 => .integer,
+                    21 => .smallint,
+                    23 => .integer32,
+                    else => return null,
+                };
+                const values = &self.engine_session.values;
+                const profile: Raw.ReadContext.KeyProfile = .{
+                    // detachedReadEligible proved the bootstrap identity.
+                    // Detached binding uses the SQL session's default OID.
+                    .role = @as(Raw.SessionValues, .{}).role,
+                    .public_schema_on_path = values.publicSchemaOnPath(),
+                    .row_security = values.row_security,
+                    .restricted_relation_kinds = values.restricted_relation_kinds,
+                };
+                const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
+                return Raw.ReadContext.readyKeyView(&self.store.database, cache, profile, source, data_type, &argument, output);
+            }
+
             /// A lazy block's fused PK read: ACCESS SHARE on its table once
             /// the block materializes, and pg_stat_activity's statement.
             fn noteCachedKeyRead(self: *Connection, context: *const Raw.ReadContext, source: []const u8, snapshot: Raw.Snapshot, data_type: @TypeOf(@as(Result, undefined).column_types[0])) void {

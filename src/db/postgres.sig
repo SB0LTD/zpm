@@ -1282,6 +1282,25 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return .{ .consumed = exchange.consumed, .written = w.at };
         }
 
+        /// Encode an already-bound autocommit lookup under the caller's read
+        /// grant. Anything that can leave a portal or needs ordinary session
+        /// conversion stays on the detached/general decoder.
+        pub fn handleReadyKeyExchange(self: *Self, db: *DB, exchange: DetachedKeyExchange, output: []u8) error{BufferTooSmall}!?Reply {
+            if (comptime KeyView == void or !@hasDecl(DB, "readyCachedPrimaryKey")) return null;
+            if (self.portal_high != 0 or self.active_portal != null or self.deferred_portal_len != 0) return null;
+            if (output.len < try self.requiredCapacity()) return error.BufferTooSmall;
+            const view = (db.readyCachedPrimaryKey(exchange.key.source, exchange.key.oid, exchange.key.key, output) catch return null) orelse return null;
+            if (exchange.formats.len > 2 and exchange.formats.len / 2 != view.columns.len) return null;
+            var w: Writer = .{ .bytes = output };
+            try w.append("2\x00\x00\x00\x04");
+            const present = view.version != null;
+            if (present and !(self.projectedKeyRowIn(&w, exchange.formats, view, &utc_session, true) catch return null)) return null;
+            try w.append(if (present) "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I"
+                else "C\x00\x00\x00\x0dSELECT 0\x00Z\x00\x00\x00\x05I");
+            self.commit_rolled_back = false;
+            return .{ .consumed = exchange.consumed, .written = w.at };
+        }
+
         /// The unnamed portal after a fused PK read: run to completion.
         fn completeUnnamedPortal(self: *Self, row_count: usize) void {
             const unnamed = &self.portalSlots()[0];
@@ -1346,7 +1365,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         fn projectedKeyRow(self: *Self, db: *DB, w: *Writer, formats: []const u8, view: KeyView) !void {
-            const session = valueSession(db);
+            _ = try self.projectedKeyRowIn(w, formats, view, valueSession(db), false);
+        }
+
+        fn projectedKeyRowIn(self: *Self, w: *Writer, formats: []const u8, view: KeyView, session: *const T.Session, comptime direct: bool) !bool {
             const tag = try w.begin('D');
             try w.u16be(@intCast(view.columns.len));
             var scratch: @TypeOf(self.result.rows[0].cells[0]) = undefined;
@@ -1357,9 +1379,15 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 };
                 const format_index = if (formats.len == 2) 1 else index * 2 + 1;
                 const binary = formats.len != 0 and formats[format_index] == 1;
-                try self.dataCell(w, view.cell(index, &scratch), data_type, session, binary, null);
+                const cell = view.cell(index, &scratch);
+                if (direct) switch (cell.*) {
+                    .null_value, .integer, .boolean, .text => {},
+                    else => return false,
+                };
+                try self.dataCell(w, cell, data_type, session, binary, null);
             }
             w.end(tag);
+            return true;
         }
 
         /// Additional scheduling hint for unlimited Execute. Portal storage

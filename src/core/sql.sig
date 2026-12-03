@@ -1713,6 +1713,18 @@ pub fn Database(comptime config: Config) type {
                 len: usize = 0,
                 next: usize = 0,
             };
+            pub const KeyProfile = struct {
+                role: u32,
+                public_schema_on_path: bool,
+                row_security: bool,
+                restricted_relation_kinds: value_module.RestrictedRelationKinds,
+
+                fn matches(self: KeyProfile, db: *const Self, plan: *const PrimaryKeyPlan) bool {
+                    return plan.prepared_csn == db.csn and self.role == plan.role and
+                        self.public_schema_on_path == plan.public_schema_on_path and self.row_security == plan.row_security and
+                        std.meta.eql(self.restricted_relation_kinds, plan.restricted_relation_kinds);
+                }
+            };
             pub const retained_source_capacity = 1024;
             const BindingProfile = struct {
                 zone: @FieldType(value_module.Session, "zone"),
@@ -2253,22 +2265,27 @@ pub fn Database(comptime config: Config) type {
             /// The retained plan for this text and key type, if it is still
             /// current for `snapshot` (or a current "not a PK lookup").
             fn findCachedKey(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const CachedPrimaryKey {
-                const cache = self.keyCacheView();
+                if (self.dialect != .postgres) return null;
+                return findKey(self.keyCacheView(), db, source, snapshot, parameter, self.keyProfile());
+            }
+
+            fn keyProfile(self: *const Context) KeyProfile {
+                return .{
+                    .role = self.session.role, .public_schema_on_path = self.session.public_schema_on_path,
+                    .row_security = self.session.row_security, .restricted_relation_kinds = self.session.restricted_relation_kinds,
+                };
+            }
+
+            fn findKey(cache: *const PrimaryKeyCache, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType, profile: KeyProfile) ?*const CachedPrimaryKey {
                 for (cache.entries[0..cache.len]) |*cached| {
                     if (cached.len != source.len or cached.database != db or cached.plan.data_type != parameter or
                         !types.same(cached.source[0..cached.len], source)) continue;
-                    if (cached.negative) return if (self.keySettingsCurrent(db, &cached.plan)) cached else null;
-                    if (!snapshotMatches(cached.plan.snapshot, snapshot) or !self.primaryKeyTableCurrent(db, &cached.plan)) return null;
+                    if (!profile.matches(db, &cached.plan)) return null;
+                    if (cached.negative) return cached;
+                    if (!snapshotMatches(cached.plan.snapshot, snapshot) or !primaryTableCurrent(db, &cached.plan)) return null;
                     return cached;
                 }
                 return null;
-            }
-
-            /// No commit, role or setting change since `plan` was decided.
-            fn keySettingsCurrent(self: *const Context, db: *const Self, plan: *const PrimaryKeyPlan) bool {
-                return plan.prepared_csn == db.csn and self.session.role == plan.role and self.dialect == .postgres and
-                    self.session.public_schema_on_path == plan.public_schema_on_path and self.session.row_security == plan.row_security and
-                    std.meta.eql(self.session.restricted_relation_kinds, plan.restricted_relation_kinds);
             }
 
             /// Remember that `source` is not a PK lookup (until the next
@@ -2333,10 +2350,10 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn primaryKeyTableCurrent(self: *const Context, db: *const Self, plan: *const PrimaryKeyPlan) bool {
-                if (plan.prepared_csn != db.csn or self.session.role != plan.role or self.dialect != .postgres) return false;
-                if (self.session.public_schema_on_path != plan.public_schema_on_path or
-                    self.session.row_security != plan.row_security or
-                    !std.meta.eql(self.session.restricted_relation_kinds, plan.restricted_relation_kinds)) return false;
+                return self.dialect == .postgres and self.keyProfile().matches(db, plan) and primaryTableCurrent(db, plan);
+            }
+
+            fn primaryTableCurrent(db: *const Self, plan: *const PrimaryKeyPlan) bool {
                 const table = &db.tables[plan.select.table.?];
                 return table.live and table.oid == plan.oid and table.primary_column == plan.column and
                     table.columns[plan.column].data_type == plan.data_type;
@@ -2405,15 +2422,39 @@ pub fn Database(comptime config: Config) type {
                 const span = try StorageSpan.of(output);
                 if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(self))) return error.InvalidParameterValue;
                 try disjointDatabase(db, &.{span});
-                const table = &db.tables[plan.select.table.?];
-                if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
-                try self.session.checkpoint();
-                const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snapshot);
-                // The caller encodes these cells next: overlap their misses.
-                if (version) |hit| S.prefetchVersion(table, hit, plan.projection[0..plan.select.count]);
+                const view = try probeKeyView(db, plan, key, snapshot, &self.session);
                 self.workspace.query.read_stats = .{};
                 self.last_result_reused = false;
                 self.primary_key_cache_hits +%= 1;
+                return view;
+            }
+
+            /// Borrow a committed projection for a caller which owns the read
+            /// gate. The caller supplies the connection's current SQL profile.
+            /// Every projected type must have session-independent wire bytes.
+            pub fn readyKeyView(db: *const Self, cache: *const PrimaryKeyCache, profile: KeyProfile, source: []const u8, parameter: DataType, key: *const Cell, output: []u8) Error!?PrimaryKeyView {
+                if (db.detachedReadsBlocked()) return null;
+                const snapshot: Snapshot = .{ .csn = db.csn };
+                const cached = findKey(cache, db, source, snapshot, parameter, profile) orelse return null;
+                if (cached.negative or cached.plan.select.has_nominal_types) return null;
+                const plan = &cached.plan;
+                for (plan.select.types[0..plan.select.count]) |ty| switch (ty) {
+                    .integer, .integer32, .smallint, .boolean, .text, .varchar, .name => {},
+                    else => return null,
+                };
+                const span = try StorageSpan.of(output);
+                if (overlaps(span, try StorageSpan.of(source)) or overlaps(span, try objectSpan(cache))) return error.InvalidParameterValue;
+                try disjointDatabase(db, &.{span});
+                return try probeKeyView(db, plan, key, snapshot, null);
+            }
+
+            fn probeKeyView(db: *const Self, plan: *const PrimaryKeyPlan, key: *const Cell, snapshot: Snapshot, session: ?*const value_module.Session) Error!PrimaryKeyView {
+                const table = &db.tables[plan.select.table.?];
+                if (key.* != .null_value) try V.validate(&table.columns[plan.column], key);
+                if (session) |values| try values.checkpoint();
+                const version = if (key.* == .null_value) null else S.lookupVersionAt(table, key, snapshot);
+                // The encoder reads these cells synchronously under the gate.
+                if (version) |hit| S.prefetchVersion(table, hit, plan.projection[0..plan.select.count]);
                 return .{ .table = table, .version = version, .columns = plan.projection[0..plan.select.count], .types = plan.select.types[0..plan.select.count] };
             }
 
