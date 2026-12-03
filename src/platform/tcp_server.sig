@@ -8,6 +8,7 @@ const win = @import("win32.sig");
 const linux = std.os.linux;
 const darwin = std.c;
 const is_windows = builtin.os.tag == .windows;
+pub const linux_receive_ring = @import("tcp_receive_ring.sig");
 
 pub const Socket = if (is_windows) win.SOCKET else linux.fd_t;
 pub const invalid_socket: Socket = if (is_windows) win.INVALID_SOCKET else -1;

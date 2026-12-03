@@ -5,6 +5,8 @@ const tcp = @import("tcp_server");
 const linux = std.os.linux;
 const completion = @import("tcp_completion");
 const Queue = completion.Queue(2);
+const ReceiveRing = tcp.linux_receive_ring.Ring(2, 2, 128);
+var ring_buffers: ReceiveRing.Buffers = undefined;
 var assertions: usize = 0;
 var raw: [4]linux.io_uring_cqe = undefined;
 var events: [4]completion.Completion = undefined;
@@ -32,7 +34,86 @@ fn next(q: *Queue) !completion.Completion {
     return events[0];
 }
 
-fn loopback(q: *Queue) !void {
+fn nextReceive(ring: *ReceiveRing) !ReceiveRing.Event {
+    var event: [1]ReceiveRing.Event = undefined;
+    while (try ring.drain(raw[0..1], &event, true) != 1) {}
+    return event[0];
+}
+
+fn multishot(server: linux.fd_t, peer: linux.fd_t, mode: ReceiveRing.Mode) !void {
+    var ring = try ReceiveRing.initMode(&ring_buffers, mode);
+    if (mode != .deferred) {
+        const Collector = struct {
+            event: ?ReceiveRing.Event = null,
+            pub fn deliver(self: *@This(), event: ReceiveRing.Event) void {
+                self.event = event;
+            }
+        };
+        var collector: Collector = .{};
+        try ring.receive(0, server);
+        try check(try ring.consume(1, &collector) == 0);
+        try check((try tcp.send(peer, "mapped")) == 6);
+        if (!try ring.waitForReady(1000)) {
+            var ready: [0]bool = .{};
+            try check(try tcp.wait(ring.io.fd, &.{}, &ready, &ready, 1000));
+        }
+        try check(try ring.consume(1, &collector) == 1);
+        const event = collector.event orelse return error.ContractFailed;
+        try check(event.outcome == .data and std.mem.eql(u8, event.outcome.data.bytes, "mapped"));
+        ring.release(event.outcome.data);
+    } else {
+        try ring.receive(0, server);
+    }
+    // Three separated writes across one submission. Hold both returned
+    // buffers, verify exhaustion, then rearm and recover the unread bytes.
+    try check((try tcp.send(peer, "first")) == 5);
+    const first = try nextReceive(&ring);
+    try check(first.outcome == .data and std.mem.eql(u8, first.outcome.data.bytes, "first"));
+    try check(!ring.reusable(0));
+    try check((try tcp.send(peer, "second")) == 6);
+    const second = try nextReceive(&ring);
+    try check(second.outcome == .data and std.mem.eql(u8, second.outcome.data.bytes, "second"));
+    try check(first.outcome.data.id != second.outcome.data.id and !ring.reusable(0));
+    try check((try tcp.send(peer, "after-exhaustion")) == 16);
+    const exhausted = try nextReceive(&ring);
+    try check(exhausted.outcome == .rearm and ring.reusable(0));
+    try check(std.mem.eql(u8, first.outcome.data.bytes, "first"));
+    if (ring.deinit()) |_| return error.ClosedBorrowedRing else |err| try check(err == error.TcpReceiveBufferBorrowed);
+    ring.release(first.outcome.data);
+    ring.release(second.outcome.data);
+    try ring.receive(0, server);
+    const rest = try nextReceive(&ring);
+    try check(rest.outcome == .data and std.mem.eql(u8, rest.outcome.data.bytes, "after-exhaustion"));
+    ring.release(rest.outcome.data);
+    try check(try ring.cancel(0));
+    try check(!try ring.cancel(0) and !ring.reusable(0));
+    var terminal = false;
+    while (!ring.reusable(0)) {
+        var batch: [4]ReceiveRing.Event = undefined;
+        const ready = try ring.drain(&raw, &batch, true);
+        for (batch[0..ready]) |event| {
+            try check(event.outcome == .canceled and event.slot == 0);
+            terminal = true;
+        }
+    }
+    try check(terminal);
+    try ring.receive(0, server);
+    try check(linux.errno(linux.shutdown(peer, linux.SHUT.WR)) == .SUCCESS);
+    const eof = try nextReceive(&ring);
+    try check(eof.outcome == .eof and ring.reusable(0));
+    const descriptor = linux.eventfd(0, linux.EFD.CLOEXEC);
+    try check(linux.errno(descriptor) == .SUCCESS);
+    const eventfd: linux.fd_t = @intCast(descriptor);
+    defer _ = linux.close(eventfd);
+    var counter: u64 = 0;
+    try ring.armWake(eventfd, &counter);
+    const wake_value: u64 = 3;
+    try check(linux.write(eventfd, std.mem.asBytes(&wake_value), @sizeOf(u64)) == @sizeOf(u64));
+    try check((try nextReceive(&ring)).outcome == .wake and counter == 3);
+    try ring.deinit();
+}
+
+fn loopback(q: *Queue, mode: ReceiveRing.Mode) !void {
     const listener = try tcp.listen(.{127,0,0,1}, 0);
     defer tcp.close(listener);
     const raw_peer = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
@@ -66,11 +147,14 @@ fn loopback(q: *Queue) !void {
         at += got;
     }
     try check(std.mem.eql(u8,&reply,"completed"));
+    try multishot(server, peer, mode);
 }
 
 pub fn main() !void {
     var q = try Queue.init();
-    try loopback(&q);
+    try loopback(&q, .deferred);
+    try loopback(&q, .interrupting);
+    try loopback(&q, .cooperative);
     const sockets = try pair(true);
     defer _ = linux.close(sockets[0]);
     defer _ = linux.close(sockets[1]);
