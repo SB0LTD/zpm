@@ -4422,8 +4422,12 @@ pub fn Exec(comptime config: types.Config) type {
             /// No computed/filter/distinct input is skipped. The caller proves
             /// this transaction has no writes; CSN protects pinned snapshots.
             fn summaryEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
+                return p.where == none and self.summaryInputsEligible(p, table);
+            }
+
+            fn summaryInputsEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
                 if(p.source_count!=1) return false;
-                if (!self.committed_only or !table.summary.valid or table.summary.csn > self.snap.csn or p.where != none) return false;
+                if (!self.committed_only or !table.summary.valid or table.summary.csn > self.snap.csn) return false;
                 for (p.aggs[0..p.agg_count],0..) |agg,index| {
                     if(!p.aggregate_required[index]) continue;
                     if (agg.distinct or agg.filter != none) return false;
@@ -4436,6 +4440,48 @@ pub fn Exec(comptime config: types.Config) type {
                     if (node.kind != .column or node.level != 0 or node.relation != 0) return false;
                 }
                 return true;
+            }
+
+            /// An integer predicate on one column keeps or rejects each
+            /// group of that column in full. Fold the published group totals
+            /// for exactly the groups that satisfy the conjunction.
+            noinline fn filteredSummary(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                if (comptime config.summary_groups == 0) return null;
+                if (p.where == none or p.key_count != 0 or !self.summaryInputsEligible(p, table)) return null;
+                var predicates: [config.predicates]CompactPredicate = undefined;
+                var used: usize = 0;
+                if (!compactPredicates(self.pool, p.where, table, &predicates, &used, self.session) or used == 0) return null;
+                const key_column = predicates[0].column;
+                if (!keyColumn(table, key_column)) return null;
+                for (predicates[1..used]) |predicate| if (predicate.column != key_column) return null;
+                const rollup = &table.rollups[key_column];
+                if (!rollup.valid) return null;
+
+                var rows: i64 = 0;
+                var columns: [config.columns]S.ColumnSummary = @splat(.{});
+                for (rollup.groups[0..rollup.used]) |*entry| {
+                    try self.session.checkpoint();
+                    if (entry.rows == 0 or entry.key != .integer) continue;
+                    for (predicates[0..used]) |predicate| {
+                        if (!compactValueKeeps(entry.key.integer, predicate)) break;
+                    } else {
+                        rows += entry.rows;
+                        for (columns[0..table.column_count], entry.columns[0..table.column_count]) |*column, part| {
+                            column.nonnull += part.nonnull;
+                            column.total += part.total;
+                        }
+                    }
+                }
+                var states: [config.columns]Accumulator = undefined;
+                try self.summaryStates(p, &columns, rows, states[0..p.agg_count]);
+                var out: List = .{};
+                const at = try self.cells(p.agg_count);
+                try self.projectGroup(p, at, states[0..p.agg_count], outer, &out);
+                self.work.stream_stats.summary_plans += 1;
+                self.work.stream_stats.summary_rows += @intCast(rows);
+                self.work.stream_stats.groups += 1;
+                self.work.stream_stats.scratch_cells = @max(self.work.stream_stats.scratch_cells, p.agg_count);
+                return try self.finish(p, out);
             }
 
             fn summaryStates(self: *Query, p: *const B.Plan, columns: *const [config.columns]S.ColumnSummary, rows: i64, states: []Accumulator) Error!void {
@@ -4710,18 +4756,20 @@ pub fn Exec(comptime config: types.Config) type {
             inline fn compactKeep(table: *const S.Table, slot: usize, predicates: []const CompactPredicate) bool {
                 for (predicates) |predicate| {
                     if (!predicate.nonnull and table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(predicate.column)) == 0) return false;
-                    const value = S.scanValue(table, predicate.column, slot);
-                    const keep_row = if (predicate.list_count != 0)
-                        listHas(predicate.pool.?, predicate.list_head, predicate.list_count, value) == (predicate.op == .eq)
-                    else switch (predicate.op) {
-                        .eq => value == predicate.value, .ne => value != predicate.value,
-                        .lt => value < predicate.value, .le => value <= predicate.value,
-                        .gt => value > predicate.value, .ge => value >= predicate.value,
-                        else => unreachable,
-                    };
-                    if (!keep_row) return false;
+                    if (!compactValueKeeps(S.scanValue(table, predicate.column, slot), predicate)) return false;
                 }
                 return true;
+            }
+
+            inline fn compactValueKeeps(value: i64, predicate: CompactPredicate) bool {
+                if (predicate.list_count != 0)
+                    return listHas(predicate.pool.?, predicate.list_head, predicate.list_count, value) == (predicate.op == .eq);
+                return switch (predicate.op) {
+                    .eq => value == predicate.value, .ne => value != predicate.value,
+                    .lt => value < predicate.value, .le => value <= predicate.value,
+                    .gt => value > predicate.value, .ge => value >= predicate.value,
+                    else => unreachable,
+                };
             }
 
             fn liveMask(table:*const S.Table,start:usize,count:usize,dense:bool) u64 {
@@ -8591,6 +8639,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// ordinary query publication step succeeds.
             fn streamGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 const table = &self.tables[p.sources[0].table.?];
+                if (try self.filteredSummary(p, outer, table)) |rows| return rows;
                 const compact_scan = S.hasCompactScan(table);
                 const outer_stream = outerStream(p);
                 if (compact_scan and !outer_stream) {
