@@ -89,6 +89,17 @@ pub fn reserve(bytes: usize) Error!Region {
     return reserveFor(bytes, .default);
 }
 
+pub const bpf_mapping_supported = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+
+/// Borrow the BPF map descriptor and own only this virtual mapping.
+pub fn mapBpf(fd: i32, bytes: usize) Error!Region {
+    if (comptime !bpf_mapping_supported) return error.UnsupportedPlatform;
+    const native = @import("bpf_mapped_region_linux.sig");
+    if (pageSize() != native.page_bytes) return error.UnsupportedPlatform;
+    const mapped = native.Region.open(fd, bytes) catch return error.MemoryReservationFailed;
+    return .{ .bytes = mapped.bytes };
+}
+
 /// Like reserve. A .committed region of at least huge_region_threshold bytes
 /// on Linux starts on a huge_page_bytes boundary and is advised
 /// MADV_HUGEPAGE, so the kernel can back it with 2 MiB pages under the
