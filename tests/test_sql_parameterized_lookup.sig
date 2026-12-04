@@ -22,6 +22,8 @@ var backing: [main_bytes]u8 align(16) = undefined;
 const packed_budgets: [8]DB.TableBudget = init: {
     var budgets: [8]DB.TableBudget = @splat(.{ .rows = 4, .versions = 8 });
     budgets[0].integral_row_words = 3;
+    budgets[1].integral_row_words = 12;
+    budgets[1].mixed_version_rows = true;
     break :init budgets;
 };
 const packed_bytes = DB.backingBytesFor(packed_budgets, 4096) catch unreachable;
@@ -222,6 +224,45 @@ fn packedBank() !void {
     try check(try context.runPrimaryKey(&packed_db, snapshot, &minus_one, &result));
     try packed_db.execute("SELECT day AS leap_day,qty,id,day FROM packed_points WHERE id=-1", &expected);
     try compare();
+
+    const local = "SELECT qty,id FROM packed_points WHERE id=$1";
+    try check(try context.preparePrimaryKey(&packed_db, local, snapshot, .integer32));
+    const layout = context.cachedPackedPrimaryKeyView(&packed_db, local, snapshot, .integer32) orelse return error.MissingBank;
+    try check(layout.columns.len == 2 and layout.columns[0] == 1 and layout.columns[1] == 0);
+    const before = layout.bank.committedHead(-1, snapshot) orelse return error.MissingCommittedHead;
+    const quantity = layout.bank.field(layout.columns[0]).?;
+    const id = layout.bank.field(layout.columns[1]).?;
+    try check(before[quantity.present_byte] & quantity.present_mask == 0);
+    try check(id.encoding.integer == 4 and std.mem.readInt(i32, before[id.offset..][0..4], .little) == -1);
+    try check(layout.bank.committedHead(0, snapshot) == null);
+    try check(@intFromPtr(before.ptr) >= @intFromPtr(packed_backing[0..].ptr));
+    try check(@intFromPtr(before.ptr) + before.len <= @intFromPtr(packed_backing[0..].ptr) + packed_backing.len);
+
+    try packed_db.execute("UPDATE packed_points SET qty=72 WHERE id=-1", &expected);
+    try check(context.cachedPackedPrimaryKeyView(&packed_db, local, snapshot, .integer32) == null);
+    const updated: DB.Snapshot = .{ .csn = packed_db.csn };
+    try check(try context.preparePrimaryKey(&packed_db, local, updated, .integer32));
+    const next = context.cachedPackedPrimaryKeyView(&packed_db, local, updated, .integer32) orelse return error.MissingBank;
+    const after = next.bank.committedHead(-1, updated) orelse return error.MissingCommittedHead;
+    try check(after[quantity.present_byte] & quantity.present_mask != 0);
+    try check(std.mem.readInt(i32, after[quantity.offset..][0..4], .little) == 72);
+    try check(next.bank.committedHead(-1, snapshot) == null);
+
+    try packed_db.execute("CREATE TABLE packed_text (id INT PRIMARY KEY, label TEXT NOT NULL)", &expected);
+    try packed_db.execute("INSERT INTO packed_text VALUES (10,'canonical label')", &expected);
+    const text_query = "SELECT id,label FROM packed_text WHERE id=$1";
+    const with_text: DB.Snapshot = .{ .csn = packed_db.csn };
+    try check(try context.preparePrimaryKey(&packed_db, text_query, with_text, .integer32));
+    const strings = context.cachedPackedPrimaryKeyView(&packed_db, text_query, with_text, .integer32) orelse return error.MissingBank;
+    const field = strings.bank.field(strings.columns[1]).?;
+    const row = strings.bank.committedHead(10, with_text) orelse return error.MissingCommittedHead;
+    try check(field.encoding.text.inline_bytes == 64 and field.encoding.text.length_bytes == @sizeOf(usize));
+    const label_len = std.mem.readInt(usize, row[field.offset..][0..@sizeOf(usize)], .little);
+    try check(std.mem.eql(u8, row[field.offset + @sizeOf(usize)..][0..label_len], "canonical label"));
+    try packed_db.execute("INSERT INTO packed_text VALUES (25,'sparse')", &expected);
+    const sparse: DB.Snapshot = .{ .csn = packed_db.csn };
+    try check(try context.preparePrimaryKey(&packed_db, text_query, sparse, .integer32));
+    try check(context.cachedPackedPrimaryKeyView(&packed_db, text_query, sparse, .integer32) == null);
 }
 
 pub fn main() !void {

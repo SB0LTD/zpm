@@ -1734,6 +1734,16 @@ fn detachedPrimaryKeys() !void {
     const request = exchange_bytes[0..request_len];
     try check(s.detachedKeyExchange(request[0 .. request.len - 1]) == null);
     const exchange = s.detachedKeyExchange(request) orelse return error.MissingPrimaryKeyExchange;
+    const local = exchange.localRequest(request) orelse return error.MissingLocalKeyShape;
+    try check(local.match(request) == -9);
+    try check(exchange.localRequest(request[0 .. request.len - 1]) == null);
+    var other_key: [128]u8 = undefined;
+    @memcpy(other_key[0..request_len], request);
+    std.mem.writeInt(i64, other_key[local.key_offset..][0..8], 7, .big);
+    const changed = s.detachedKeyExchange(other_key[0..request_len]) orelse return error.MissingPrimaryKeyExchange;
+    try check(local.match(other_key[0..request_len]) == changed.key.key and changed.key.key == 7);
+    other_key[request_len - 1] = 5;
+    try check(local.match(other_key[0..request_len]) == null);
     s.result.row_count = 0;
     db.read_context = context;
     db.running_statement = true;
