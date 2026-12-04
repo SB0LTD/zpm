@@ -303,12 +303,17 @@ pub const Variant = struct {
     /// rule (single-sampled lines); else triangles (multisampled lines and
     /// every point are rectangles: two triangles each)
     lines: bool = false,
+    /// the colour targets of 32-bit floats (R32F, RG32F, RGBA32F): bit i,
+    /// target i's channels loaded, blended and stored as floats
+    /// (single-sampled draws only)
+    floats: u8 = 0,
 
     pub fn key(v: Variant) u32 {
-        return @as(u32, @intFromBool(v.stencil)) | @as(u32, std.math.log2_int(u32, v.samples)) << 1 | @as(u32, v.targets) << 3 | @as(u32, @intFromBool(v.lines)) << 11;
+        return @as(u32, @intFromBool(v.stencil)) | @as(u32, std.math.log2_int(u32, v.samples)) << 1 | @as(u32, v.targets) << 3 | @as(u32, @intFromBool(v.lines)) << 11 | @as(u32, v.floats) << 12;
     }
 
     fn name(v: Variant) []const u8 {
+        if (v.floats != 0) return if (v.stencil) "gl_raster_float_stencil" else "gl_raster_float";
         if (v.lines) return if (v.stencil) "gl_raster_lines_stencil" else "gl_raster_lines";
         if (v.samples > 1) return if (v.stencil) "gl_raster_ms_stencil" else "gl_raster_ms";
         if (v.targets != 1) return if (v.stencil) "gl_raster_mrt_stencil" else "gl_raster_mrt";
@@ -577,6 +582,13 @@ pub const Draw = struct {
     /// DrawBuffers with NONE first, a depth-only pass: `color` is then
     /// never touched and only names the draw's size).
     targets: [MAX_TARGETS]?Target = @splat(null),
+    /// A target the fragment code never writes left as it was (Direct3D:
+    /// a render target bound beside a pixel shader with no output for it
+    /// keeps its pixels, as Windows' drivers do), so the 3D engine takes
+    /// the draw with that target's channels off; else (GL) it is written
+    /// 0, by the compute kernels. Final Fantasy XIV's G-buffer passes
+    /// bind five targets and write one.
+    keep_unwritten: bool = false,
     color_off: bool = false,
     /// Multisampling (the images' `samples` > 1): the samples drawn, bit
     /// s for sample s (glSampleCoverage's, Vulkan's pSampleMask), and
@@ -643,10 +655,14 @@ pub const Draw = struct {
     /// The tile kernel the draw needs.
     pub fn variant(d: *const Draw) Variant {
         var mask: u8 = if (d.color_off) 0 else 1;
+        var floats: u8 = if (!d.color_off and d.color.format.floatTarget()) 1 else 0;
         for (d.targets[1..], 1..) |tg, ti| {
-            if (tg != null) mask |= @as(u8, 1) << @intCast(ti);
+            if (tg) |t| {
+                mask |= @as(u8, 1) << @intCast(ti);
+                if (t.img.format.floatTarget()) floats |= @as(u8, 1) << @intCast(ti);
+            }
         }
-        return .{ .stencil = d.stencil != null, .samples = d.samples(), .targets = mask, .lines = d.setupKind() == .lines };
+        return .{ .stencil = d.stencil != null, .samples = d.samples(), .targets = mask, .lines = d.setupKind() == .lines, .floats = floats };
     }
 };
 
@@ -2171,6 +2187,10 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         on[tt] = true;
         tb[tt] = k.binding();
     }
+    // (float targets: their channels as f32s, single-sampled only)
+    std.debug.assert(!ms or v.floats == 0);
+    var isf: [MAX_TARGETS]bool = @splat(false);
+    for (0..MAX_TARGETS) |tt| isf[tt] = on[tt] and v.floats >> @intCast(tt) & 1 != 0;
     const lx = k.tid(0);
     const ly = k.tid(1);
     const odd_x: V = if (sh.quads) k.cmp(.u32, .ne, r(k.op2(.@"and", .u32, r(lx), u(1))), u(0)) else .none;
@@ -2242,11 +2262,20 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
     }.f_;
     // the pixels (or samples) and their depth and stencil, loaded once
     var old_c: [MAX_TARGETS]V = @splat(.none);
+    var old_f: [MAX_TARGETS][4]V = @splat(@splat(.none));
     var old_d: V = .none;
     var old_s: V = .none;
     if (!ms) {
         for (0..MAX_TARGETS) |tt| {
             if (!on[tt]) continue;
+            if (isf[tt]) {
+                // (what a float target lacks reads 0, alpha 1)
+                for (0..4) |c| {
+                    old_f[tt][c] = k.reg(.f32);
+                    k.set(old_f[tt][c], .mov, f(if (c == 3) 1 else 0), no, no);
+                }
+                continue;
+            }
             old_c[tt] = k.reg(.u32);
             k.set(old_c[tt], .mov, u(0), no, no);
         }
@@ -2260,7 +2289,12 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
     k.ifp(r(inside));
     if (!ms) {
         for (0..MAX_TARGETS) |tt| {
-            if (on[tt]) loadPixel(&k, old_c[tt], tb[tt], c_off[tt], wide[tt], pair[tt]);
+            if (!on[tt]) continue;
+            if (isf[tt]) {
+                loadFloats(&k, old_f[tt], tb[tt], c_off[tt], bpp[tt]);
+                continue;
+            }
+            loadPixel(&k, old_c[tt], tb[tt], c_off[tt], wide[tt], pair[tt]);
         }
         k.ifp(r(d_on));
         k.setAux(old_d, .ld, r(d_off), no, no, @bitCast(kir.global(b_d, 32)));
@@ -2323,7 +2357,7 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         for (0..MAX_TARGETS) |tt| {
             if (!on[tt]) continue;
             for (&dst[tt]) |*d| d.* = k.reg(.f32);
-            const val = unpack(&k, old_c[tt], tt);
+            const val = if (isf[tt]) old_f[tt] else unpack(&k, old_c[tt], tt);
             for (0..4) |c| k.set(dst[tt][c], .mov, r(val[c]), no, no);
         }
         depth = k.reg(.u32);
@@ -2380,7 +2414,12 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         const jj = k.op2(.imin, .u32, r(jt), r(k.op2(.isub, .u32, r(n), u(1))));
         const lat = k.sel(.u32, r(listed), r(k.op3(.imad, .u32, r(jj), u(4), r(bbase))), u(0));
         const entry = k.load(.u32, memAt(b_t, 4), r(lat));
-        const tj = k.sel(.u32, r(listed), r(entry), r(jj));
+        // (a list's entry clamped below the draw's count too: the bin
+        // kernel's own compaction is the tile kernel's, and a count past
+        // what it wrote leaves a stale word in the list; its record read
+        // went 16 GiB past the scratch ring in Final Fantasy XIV's
+        // G-buffer pass, the index times the record's stride)
+        const tj = k.op2(.imin, .u32, r(k.sel(.u32, r(listed), r(entry), r(jj))), r(k.op2(.isub, .u32, r(ntri), u(1))));
         const jbase = k.op2(.shl, .u32, r(k.op2(.imul, .u32, r(tj), r(sstride))), u(2));
         const hit = k.op2(.pand, .pred, r(k.cmp(.u32, .lt, r(jt), r(n))), r(meets(&k, b_t, jbase, tx0, ty0, tx1, ty1)));
         const cut = compact(&k, sc, t, hit);
@@ -2393,7 +2432,16 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         k.loop();
         {
             k.brk(r(k.cmp(.u32, .ge, r(ix), r(cut.total))));
-            const tc = k.load(.u32, shAt(list), r(k.op2(.shl, .u32, r(ix), u(2))));
+            // (the triangle clamped below the draw's count: on the Legion's
+            // RTX this read now and then gives a stale shared word, never
+            // one a covered pixel uses (the picture is byte for byte the
+            // same clamped or not), but the record read at it went past
+            // the triangle buffer: a page fault, the GPU lost. A G-buffer
+            // pass of Final Fantasy XIV's, 1920x1080, every time with its
+            // records in a buffer of their own (tools/mrtfault). The
+            // emulated RTX, in either warp order, and KIR's interpreter
+            // never read one.)
+            const tc = k.op2(.imin, .u32, r(k.load(.u32, shAt(list), r(k.op2(.shl, .u32, r(ix), u(2))))), r(k.op2(.isub, .u32, r(ntri), u(1))));
             k.set(ix, .iadd, r(ix), u(1), no);
             const base = k.op2(.shl, .u32, r(k.op2(.imul, .u32, r(tc), r(sstride))), u(2));
             // coverage: single-sampled, `covered`; multisampled, `cmask`
@@ -2510,8 +2558,8 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
                             if (stencil_enabled or late) k.ifp(r(pass));
                             for (0..MAX_TARGETS) |tt| {
                                 if (!on[tt]) continue;
-                                const src = clamped(&k, outputOf(&io, tt));
-                                const out = blend(&k, src, dst[tt], k.cmp(.u32, .ne, r(k.param(.u32, tw(tt, .blend))), u(0)));
+                                const src = if (isf[tt]) unclamped(&k, outputOf(&io, tt)) else clamped(&k, outputOf(&io, tt));
+                                const out = blend(&k, src, dst[tt], k.cmp(.u32, .ne, r(k.param(.u32, tw(tt, .blend))), u(0)), !isf[tt]);
                                 for (0..4) |c| k.set(dst[tt][c], .mov, r(out[c]), no, no);
                             }
                             k.set(touched, .@"or", r(touched), u(1), no);
@@ -2613,7 +2661,7 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
                                         if (!on[tt]) continue;
                                         const m = sOff(ms_base, SLOT, cslot[tt], 0);
                                         const old = k.load(.u32, m, r(sa));
-                                        const out = blend(&k, src[tt], unpack(&k, old, tt), blends[tt]);
+                                        const out = blend(&k, src[tt], unpack(&k, old, tt), blends[tt], true);
                                         k.store(.u32, m, r(sa), r(merge(&k, old, pack(&k, out, tt), tt)));
                                     }
                                     k.set(touched, .@"or", r(touched), u(1), no);
@@ -2647,6 +2695,10 @@ pub fn rasterKernelFor(s: kir.Storage, p: *const Pipeline, v: Variant) kir.Kerne
         for (0..MAX_TARGETS) |tt| {
             if (!on[tt]) continue;
             if (!ms) {
+                if (isf[tt]) {
+                    storeFloats(&k, tb[tt], c_off[tt], bpp[tt], dst[tt], tt);
+                    continue;
+                }
                 storePixel(&k, tb[tt], c_off[tt], merge(&k, old_c[tt], pack(&k, dst[tt], tt), tt), wide[tt], pair[tt]);
                 continue;
             }
@@ -2776,6 +2828,43 @@ fn clamped(k: *kir.Kernel, c: [4]V) [4]V {
     return o;
 }
 
+/// A float target's output as it is (none written: 0).
+fn unclamped(k: *kir.Kernel, c: [4]V) [4]V {
+    var o: [4]V = undefined;
+    for (0..4) |x| o[x] = if (c[x] == .none) k.mov(.f32, f(0)) else c[x];
+    return o;
+}
+
+/// Whether a float target's pixel of `bpp` bytes has channel `c`.
+fn floatChan(k: *kir.Kernel, bpp: V, c: usize) V {
+    return k.cmp(.u32, .ge, r(bpp), u(@intCast(4 * (c + 1))));
+}
+
+/// A float target's pixel (R32F, RG32F or RGBA32F: 4, 8 or 16 bytes) into
+/// `dst`'s channels it has (the others as they were).
+fn loadFloats(k: *kir.Kernel, dst: [4]V, b: u8, off: V, bpp: V) void {
+    const w = k.reg(.u32);
+    for (0..4) |c| {
+        k.ifp(r(floatChan(k, bpp, c)));
+        k.setAux(w, .ld, r(off), no, no, @bitCast(memAt(b, @intCast(4 * c))));
+        k.set(dst[c], .mov, r(w), no, no);
+        k.endif();
+    }
+}
+
+/// A float target's channels it has stored, each one the colour mask
+/// keeps (its byte of the keep word: R 0, G 1, B 2, A 3) left as it was.
+fn storeFloats(k: *kir.Kernel, b: u8, off: V, bpp: V, val: [4]V, t: usize) void {
+    const keep = k.param(.u32, tw(t, .keep));
+    for (0..4) |c| {
+        const kept = k.cmp(.u32, .ne, r(k.op2(.@"and", .u32, r(keep), u(@as(u32, 0xff) << @intCast(8 * c)))), u(0));
+        const write = k.op2(.pand, .pred, r(floatChan(k, bpp, c)), r(k.op1(.pnot, .pred, r(kept))));
+        k.ifp(r(write));
+        k.store(.u32, memAt(b, @intCast(4 * c)), r(off), r(k.mov(.u32, r(val[c]))));
+        k.endif();
+    }
+}
+
 /// GL's and Vulkan's diamond-exit rule for the line record at `base`, at
 /// each pixel of the tile (its center in 1/LSUB pixel): the line crosses
 /// the pixel's diamond (|x - cx| + |y - cy| < 1/2, as the square
@@ -2870,7 +2959,9 @@ fn quadAny(k: *kir.Kernel, p: V) V {
 /// GL's blending of `src` over `dst` (both clamped to 0..1): every factor
 /// as c + ks*s + kd*d + ksa*s.a + kda*d.a, SRC_ALPHA_SATURATE apart, the
 /// five equations; `on` false: src. The result clamped to 0..1.
-fn blend(k: *kir.Kernel, src: [4]V, dst: [4]V, on: V) [4]V {
+/// Blending into a pixel (`unorm`: the result clamped to 0..1, as a
+/// normalized target keeps it; a float target's kept as it is).
+fn blend(k: *kir.Kernel, src: [4]V, dst: [4]V, on: V, unorm: bool) [4]V {
     const one_minus_da = k.op2(.fsub, .f32, f(1), r(dst[3]));
     const sat = k.op2(.fmin, .f32, r(src[3]), r(one_minus_da));
     const saturate = k.cmp(.u32, .ne, r(k.param(.u32, R_SATURATE)), u(0));
@@ -2887,7 +2978,7 @@ fn blend(k: *kir.Kernel, src: [4]V, dst: [4]V, on: V) [4]V {
         }
     }.f_;
     const combine = struct {
-        fn f_(kk: *kir.Kernel, eq: V, s: V, d: V, fs: V, fd: V) V {
+        fn f_(kk: *kir.Kernel, eq: V, s: V, d: V, fs: V, fd: V, clamp: bool) V {
             const ss = kk.op2(.fmul, .f32, r(s), r(fs));
             const dd = kk.op2(.fmul, .f32, r(d), r(fd));
             var x = kk.op2(.fadd, .f32, r(ss), r(dd));
@@ -2895,6 +2986,7 @@ fn blend(k: *kir.Kernel, src: [4]V, dst: [4]V, on: V) [4]V {
             x = kk.sel(.f32, r(kk.cmp(.u32, .eq, r(eq), u(2))), r(kk.op2(.fsub, .f32, r(dd), r(ss))), r(x));
             x = kk.sel(.f32, r(kk.cmp(.u32, .eq, r(eq), u(3))), r(kk.op2(.fmin, .f32, r(s), r(d))), r(x));
             x = kk.sel(.f32, r(kk.cmp(.u32, .eq, r(eq), u(4))), r(kk.op2(.fmax, .f32, r(s), r(d))), r(x));
+            if (!clamp) return x;
             return kk.op2(.fmin, .f32, r(kk.op2(.fmax, .f32, r(x), f(0))), f(1));
         }
     }.f_;
@@ -2904,11 +2996,11 @@ fn blend(k: *kir.Kernel, src: [4]V, dst: [4]V, on: V) [4]V {
         const fs0 = factor(k, R_SRC_RGB, c, src[c], dst[c], src[3], dst[3]);
         const fs = k.sel(.f32, r(saturate), r(sat), r(fs0));
         const fd = factor(k, R_DST_RGB, c, src[c], dst[c], src[3], dst[3]);
-        out[c] = k.sel(.f32, r(on), r(combine(k, eq_rgb, src[c], dst[c], fs, fd)), r(src[c]));
+        out[c] = k.sel(.f32, r(on), r(combine(k, eq_rgb, src[c], dst[c], fs, fd, unorm)), r(src[c]));
     }
     const fsa = factor(k, R_SRC_A, 0, src[3], dst[3], src[3], dst[3]);
     const fda = factor(k, R_DST_A, 0, src[3], dst[3], src[3], dst[3]);
-    out[3] = k.sel(.f32, r(on), r(combine(k, k.param(.u32, R_EQ_A), src[3], dst[3], fsa, fda)), r(src[3]));
+    out[3] = k.sel(.f32, r(on), r(combine(k, k.param(.u32, R_EQ_A), src[3], dst[3], fsa, fda, unorm)), r(src[3]));
     return out;
 }
 

@@ -2606,7 +2606,7 @@ test "draw: colour targets of both layouts (a block-linear target 0, targets of 
     }
 }
 
-test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) beside a depth image go to the RTX's 3D engine, made block linear, cleared word by word, written unclamped and blended in floats; off the 3D engine they are not drawn" {
+test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) beside a depth image go to the RTX's 3D engine, made block linear, cleared word by word, written unclamped and blended in floats; off the 3D engine the compute raster draws them alike, block linear or rows" {
     Rtx3d.engine3d = .{};
     Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
     Rtx.dev.withEngine(&Rtx3d.engine3d);
@@ -2661,15 +2661,161 @@ test "draw: float colour targets (RGBA32F, R32F: Direct3D's float targets) besid
         try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[at * 4 ..][0..4]);
         try std.testing.expectEqual(@as(f32, 3) + (@as(f32, @floatFromInt(x)) + 0.5) / 64, p1[at]);
     };
-    // off the 3D engine: not drawn (the compute raster writes 8-bit
-    // pixels), counted, the target as it was
+    // off the 3D engine: the compute raster, its float targets' channels
+    // in floats (Variant.floats): the same sums, into the block-linear
+    // targets filled again, then into targets of rows (Final Fantasy
+    // XIV's: views and mipmapped textures the 3D engine cannot take
+    // beside depth)
     e.compute_only = true;
     defer e.compute_only = false;
+    var r0 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&r0);
+    var r1 = e.newImage(W, H, .r32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&r1);
+    for ([_][2]*engine.Image{ .{ &t0, &t1 }, .{ &r0, &r1 } }) |pair| {
+        e.fillWords(pair[0], pair[0].bounds(), .{ f(0.5), f(-1), f(2), f(1) });
+        e.fillWords(pair[1], pair[1].bounds(), .{ f(3), 0, 0, 0 });
+        e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+        const not_drawn = e.stats.float_not_drawn;
+        const on_compute = e.stats.compute_draws;
+        var dc = d;
+        dc.color = pair[0];
+        dc.targets[1] = .{ .img = pair[1] };
+        try featDraw(e, dc, &ab, &q);
+        try std.testing.expectEqual(not_drawn, e.stats.float_not_drawn);
+        try std.testing.expect(e.stats.compute_draws > on_compute);
+        e.read(pair[0], 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
+        e.read(pair[1], 0, 0, W, H, std.mem.sliceAsBytes(&p1), W * 4, .r32f);
+        for (0..H) |y| for (0..W) |x| {
+            const at = y * W + x;
+            try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[at * 4 ..][0..4]);
+            try std.testing.expectEqual(@as(f32, 3) + (@as(f32, @floatFromInt(x)) + 0.5) / 64, p1[at]);
+        };
+    }
+    // a colour mask on the compute raster: green and alpha kept
+    e.fillWords(&r0, r0.bounds(), .{ f(0.5), f(-1), f(2), f(1) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    var dm = d;
+    dm.color = &r0;
+    dm.targets[1] = null;
+    dm.keep = 0xff00_ff00;
+    try featDraw(e, dm, &ab, &q);
+    e.read(&r0, 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
+    try std.testing.expectEqualSlices(f32, &.{ 4.5, -1, 2.5, 1 }, p0[0..4]);
+}
+
+test "draw: 8-bit and float colour targets in one draw beside depth (a target never written among them) on the compute raster, the RTX's sm_120 tile kernel: each target its own format" {
+    Rtx3d.engine3d = .{};
+    Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
+    Rtx.dev.withEngine(&Rtx3d.engine3d);
+    eng_rtx.init(.{ .dev = Rtx.dev.device(), .work = &Rtx.work, .cpu_work = &cpu_work, .slabs = &rtx_slabs, .graphics = true });
+    defer eng_rtx.deinit();
+    defer eng_rtx.unloadPipeline(&mrt_pipe);
+    const e = &eng_rtx;
+    const f = struct {
+        fn w(x: f32) u32 {
+            return @bitCast(x);
+        }
+    }.w;
+    // (as Final Fantasy XIV's G-buffer pass: RGBA8 0, 1, 2 and RGBA32F 3;
+    // mrt_pipe writes 0, 1 and 3, not 2)
+    var t0 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t0);
+    var t1 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t1);
+    var t2 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t2);
+    var t3 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&t3);
+    var zd = e.newImageSamples(W, H, .d24s8, 1) orelse return error.OutOfMemory;
+    defer e.freeImage(&zd);
+    var ab = e.newBuffer(12 * 16) orelse return error.OutOfMemory;
+    defer e.freeImage(&ab);
+    try std.testing.expect(e.promote(&t0));
+    e.fill(&t0, t0.bounds(), 0, 0);
+    e.fill(&t1, t1.bounds(), 0, 0);
+    e.fill(&t2, t2.bounds(), 0x4433_2211, 0);
+    e.fillWords(&t3, t3.bounds(), .{ f(9), f(9), f(9), f(9) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    e.compute_only = true;
+    defer e.compute_only = false;
+    const col = rgba(.{ 0.25, 0.5, 0.75, 1 });
+    var d = raster.Draw{ .pipe = &mrt_pipe, .color = &t0, .depth = &zd, .depth_test = true, .depth_write = true, .depth_func = 0b001, .uniforms = &col };
+    d.targets[1] = .{ .img = &t1, .blend = false };
+    d.targets[2] = .{ .img = &t2, .blend = false };
+    d.targets[3] = .{ .img = &t3, .blend = false };
     const not_drawn = e.stats.float_not_drawn;
+    const q = fullQuad(0);
     try featDraw(e, d, &ab, &q);
-    try std.testing.expectEqual(not_drawn + 1, e.stats.float_not_drawn);
-    e.read(&t0, 0, 0, W, H, std.mem.sliceAsBytes(&p0), W * 16, .rgba32f);
-    try std.testing.expectEqualSlices(f32, &.{ 4.5, -3, 2.5, 2 }, p0[0..4]);
+    try std.testing.expectEqual(not_drawn, e.stats.float_not_drawn);
+    var p0: [W * H * 4]u8 = undefined;
+    var p1: [W * H * 4]u8 = undefined;
+    var p3: [W * H * 4]f32 = undefined;
+    e.read(&t0, 0, 0, W, H, &p0, W * 4, .rgba8);
+    e.read(&t1, 0, 0, W, H, &p1, W * 4, .rgba8);
+    e.read(&t3, 0, 0, W, H, std.mem.sliceAsBytes(&p3), W * 16, .rgba32f);
+    for (0..H) |y| for (0..W) |x| {
+        const at = y * W + x;
+        try std.testing.expectEqualSlices(u8, &.{ 64, 128, 191, 255 }, p0[at * 4 ..][0..4]);
+        try std.testing.expectEqual(@as(u8, 64), p1[at * 4 + 1]);
+        // (output 3: 0.5 and y/32 in floats; blue and alpha not written: 0)
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, (@as(f32, @floatFromInt(y)) + 0.5) / 32, 0, 0 }, p3[at * 4 ..][0..4]);
+    };
+}
+
+test "draw: Direct3D's targets the fragment code never writes kept as they were (Draw.keep_unwritten): the 3D engine takes the draw, their channels off" {
+    Rtx3d.engine3d = .{};
+    Rtx.dev.init(&Rtx.arena, &Rtx.view, &Rtx.emu_work);
+    Rtx.dev.withEngine(&Rtx3d.engine3d);
+    eng_rtx.init(.{ .dev = Rtx.dev.device(), .work = &Rtx.work, .cpu_work = &cpu_work, .slabs = &rtx_slabs, .graphics = true });
+    defer eng_rtx.deinit();
+    defer eng_rtx.unloadPipeline(&mrt_pipe);
+    const e = &eng_rtx;
+    const f = struct {
+        fn w(x: f32) u32 {
+            return @bitCast(x);
+        }
+    }.w;
+    // (mrt_pipe writes outputs 0, 1 and 3; target 2 bound, never written)
+    var t0 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t0);
+    var t1 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t1);
+    var t2 = e.newImage(W, H, .rgba8) orelse return error.OutOfMemory;
+    defer e.freeImage(&t2);
+    var t3 = e.newImage(W, H, .rgba32f) orelse return error.OutOfMemory;
+    defer e.freeImage(&t3);
+    var zd = e.newImageSamples(W, H, .d24s8, 1) orelse return error.OutOfMemory;
+    defer e.freeImage(&zd);
+    var ab = e.newBuffer(12 * 16) orelse return error.OutOfMemory;
+    defer e.freeImage(&ab);
+    try std.testing.expect(e.promote(&t0));
+    e.fill(&t0, t0.bounds(), 0, 0);
+    e.fill(&t1, t1.bounds(), 0, 0);
+    e.fill(&t2, t2.bounds(), 0x4433_2211, 0);
+    e.fillWords(&t3, t3.bounds(), .{ f(9), f(9), f(9), f(9) });
+    e.fillDepth(&zd, zd.bounds(), 1.0, 0, 0xff);
+    const col = rgba(.{ 0.25, 0.5, 0.75, 1 });
+    var d = raster.Draw{ .pipe = &mrt_pipe, .color = &t0, .depth = &zd, .depth_test = true, .depth_write = true, .depth_func = 0b001, .uniforms = &col, .keep_unwritten = true };
+    d.targets[1] = .{ .img = &t1, .blend = false };
+    d.targets[2] = .{ .img = &t2, .blend = false };
+    d.targets[3] = .{ .img = &t3, .blend = false };
+    const gfx = e.stats.graphics_draws;
+    const q = fullQuad(0);
+    try featDraw(e, d, &ab, &q);
+    if (e.stats.graphics_draws != gfx + 1) {
+        for (e.said_compute) |w| if (w.len != 0) std.debug.print("keep_unwritten: on the compute kernels: {s}\n", .{w});
+        return error.WrongRasterizer;
+    }
+    var p0: [W * H * 4]u8 = undefined;
+    var p2: [W * H * 4]u8 = undefined;
+    e.read(&t0, 0, 0, W, H, &p0, W * 4, .rgba8);
+    e.read(&t2, 0, 0, W, H, &p2, W * 4, .rgba8);
+    for (0..W * H) |i| {
+        try std.testing.expectEqualSlices(u8, &.{ 64, 128, 191, 255 }, p0[i * 4 ..][0..4]);
+        // (target 2: its fill, untouched)
+        try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 0x44 }, p2[i * 4 ..][0..4]);
+    }
 }
 
 /// The RTX's compiler, but a tile kernel (gl_raster...) too big for it, as
