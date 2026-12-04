@@ -2,6 +2,22 @@
 //! The session and store must admit execution separately from matching.
 const std = @import("std");
 
+pub const columns_max = 8;
+pub const reply_max = 256;
+pub const bind_complete = "2\x00\x00\x00\x04";
+pub const select_ready = "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
+
+/// One bounded canonical column. Width zero selects inline text with a
+/// length prefix. Integers are stored little-endian and sent big-endian.
+pub const Column = extern struct {
+    offset: u32 = 0,
+    bitmap_byte: u32 = 0,
+    bitmap_mask: u32 = 0,
+    width: u32 = 0,
+    text_prefix: u32 = 0,
+    text_capacity: u32 = 0,
+};
+
 pub const Request = extern struct {
     // An optimization budget. Larger frames keep the ordinary PostgreSQL path.
     pub const max_bytes = 128;
@@ -49,27 +65,26 @@ pub const Request = extern struct {
 /// A server-owned publication slot for a narrow canonical lookup. The
 /// transport must additionally verify its own connection identity and
 /// ordinary-byte cursor. Capture does not arm a socket.
-pub fn CanonicalInt32(comptime Layout: type) type {
+pub fn CanonicalProjection(comptime Layout: type) type {
+    const PlanRecord = extern struct {
+        arena_epoch: u64,
+        snapshot: u64,
+        backend_cookie: u64,
+        consumed: u64,
+        peer_port: u32,
+        column_count: u32,
+        key: Column,
+        request: Request,
+        layout: Layout,
+        columns: [columns_max]Column,
+    };
     return extern struct {
         const Self = @This();
+        pub const Plan = PlanRecord;
+        pub const slot_bytes = 512;
         sequence: u64 = 0,
         plan: Plan = std.mem.zeroes(Plan),
-
-        pub const Plan = extern struct {
-            arena_epoch: u64,
-            snapshot: u64,
-            backend_cookie: u64,
-            consumed: u64,
-            peer_port: u32,
-            key_offset: u32,
-            key_present_byte: u32,
-            key_present_mask: u32,
-            output_offset: u32,
-            output_present_byte: u32,
-            output_present_mask: u32,
-            request: Request,
-            layout: Layout,
-        };
+        padding: [slot_bytes - @sizeOf(u64) - @sizeOf(Plan)]u8 = @splat(0),
 
         pub fn clear(self: *Self) void {
             const before = @atomicLoad(u64, &self.sequence, .monotonic);
@@ -91,22 +106,48 @@ pub fn CanonicalInt32(comptime Layout: type) type {
     };
 }
 
-/// BindComplete, a one-column binary int4 DataRow, SELECT 1 and idle
+/// BindComplete, one DataRow, SELECT 1 and idle
 /// ReadyForQuery. Any additional message must go through the reactor.
-pub fn int32Response(bytes: []const u8) bool {
-    const prefix = "2\x00\x00\x00\x04D\x00\x00\x00\x0e\x00\x01\x00\x00\x00\x04";
-    const suffix = "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
-    if (bytes.len != prefix.len + 4 + suffix.len) return false;
-    return std.mem.eql(u8, prefix, bytes[0..prefix.len]) and
-        std.mem.eql(u8, suffix, bytes[prefix.len + 4 ..]);
+pub fn canonicalResponse(bytes: []const u8, columns: []const Column) bool {
+    if (columns.len == 0 or columns.len > columns_max or bytes.len > reply_max or
+        bytes.len < bind_complete.len + 7 + select_ready.len) return false;
+    if (!std.mem.eql(u8, bind_complete, bytes[0..bind_complete.len])) return false;
+    const end = bytes.len - select_ready.len;
+    if (!std.mem.eql(u8, select_ready, bytes[end..])) return false;
+    const row = bytes[bind_complete.len..end];
+    if (row[0] != 'D' or std.mem.readInt(u32, row[1..5], .big) != row.len - 1 or
+        std.mem.readInt(u16, row[5..7], .big) != columns.len) return false;
+    var offset: usize = 7;
+    for (columns) |field| {
+        if (row.len - offset < 4) return false;
+        const length = std.mem.readInt(u32, row[offset..][0..4], .big);
+        offset += 4;
+        if (length == std.math.maxInt(u32)) continue;
+        if (length > row.len - offset) return false;
+        if (field.width == 0) {
+            if (length > field.text_capacity) return false;
+        } else if (length != field.width) return false;
+        offset += length;
+    }
+    return offset == row.len;
 }
 
-test "an int4 reply cannot hide a notice or a transaction status" {
+test "a canonical reply cannot hide a notice or a transaction status" {
     const testing = std.testing;
     const idle = "2\x00\x00\x00\x04D\x00\x00\x00\x0e\x00\x01\x00\x00\x00\x04\xff\xff\xff\xecC\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
-    try testing.expect(int32Response(idle));
-    try testing.expect(!int32Response("N\x00\x00\x00\x04" ++ idle));
-    try testing.expect(!int32Response(idle[0 .. idle.len - 1] ++ "T"));
+    const fields = &[_]Column{.{ .width = 4 }};
+    try testing.expect(canonicalResponse(idle, fields));
+    try testing.expect(!canonicalResponse("N\x00\x00\x00\x04" ++ idle, fields));
+    try testing.expect(!canonicalResponse(idle[0 .. idle.len - 1] ++ "T", fields));
+}
+
+test "one row retains variable UTF-8, empty, and null fields" {
+    const testing = std.testing;
+    const frame = bind_complete ++ "D\x00\x00\x00\x1d\x00\x04" ++
+        "\x00\x00\x00\x04\x00\x00\x00\x13\x00\x00\x00\x03\xe2\x82\xac\x00\x00\x00\x00\xff\xff\xff\xff" ++ select_ready;
+    const fields = &[_]Column{ .{ .width = 4 }, .{ .text_capacity = 3 }, .{ .text_capacity = 5 }, .{ .width = 8 } };
+    try testing.expect(canonicalResponse(frame, fields));
+    try testing.expect(!canonicalResponse(frame, &.{ .{ .width = 4 }, .{ .text_capacity = 2 }, .{ .text_capacity = 5 }, .{ .width = 8 } }));
 }
 
 test "exact wire guard rejects every nonparameter mutation" {

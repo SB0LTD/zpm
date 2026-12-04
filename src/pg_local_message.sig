@@ -1,0 +1,292 @@
+//! Ordered same-host PostgreSQL point reads over a canonical mapped arena.
+const bpf = @import("platform/bpf_socket_context.sig");
+const wire = @import("db/pg_local_key.sig");
+const Layout = @import("core/sql/packed_key_layout.sig").MappedLayout;
+const Slot = wire.CanonicalProjection(Layout);
+
+const page_bytes = 4096;
+const Page = [page_bytes]u8;
+const Match = bpf.Match;
+
+inline fn page(offset: u64) ?*Page {
+    const index = offset >> 12;
+    if (index > 0xffffffff) return null;
+    return bpf.lookup(Page, .arena, @intCast(index));
+}
+
+inline fn read(comptime T: type, offset: u64) ?T {
+    const memory = page(offset) orelse return null;
+    const within = offset & (page_bytes - 1);
+    if (within > page_bytes - @sizeOf(T)) return null;
+    const bytes: *align(1) const volatile T = @ptrCast(&memory[within]);
+    return bytes.*;
+}
+
+inline fn redirect(ctx: *bpf.Message, cookie: *const u64) i32 {
+    return bpf.helper(fn (*bpf.Message, usize, *const u64, u64) callconv(.c) i32, 71)(
+        ctx, bpf.resource(.sockets), cookie, 1,
+    );
+}
+
+inline fn put(comptime T: type, out: *[wire.reply_max]u8, offset: usize, number: T) void {
+    const bytes: *align(1) T = @ptrCast(&out[offset]);
+    bytes.* = @byteSwap(number);
+}
+
+inline fn packetByte(address: usize, end: usize) ?*volatile u8 {
+    // Keep the one-past pointer for the verifier. LLVM otherwise reduces
+    // the comparison to address < end, which Linux cannot use as a bound.
+    const next = asm volatile ("%[next] = %[address]\n%[next] += 1"
+        : [next] "=r" (-> usize),
+        : [address] "r" (address),
+    );
+    return if (next <= end) @ptrFromInt(address) else null;
+}
+
+inline fn checkedIndex(value: usize, comptime mask: usize) usize {
+    // Retain the bound on the pointer's actual offset after LLVM combines
+    // the surrounding arithmetic.
+    const immediate = comptime @import("std").fmt.comptimePrint("{d}", .{mask});
+    return asm volatile ("%[output] = %[index]\n%[output] &= " ++ immediate
+        : [output] "=r" (-> usize),
+        : [index] "r" (value),
+    );
+}
+
+inline fn field(row: *Page, base: usize, column: *const volatile wire.Column, out: *[wire.reply_max]u8, position: usize) ?usize {
+    const bitmap = base + @as(usize, column.bitmap_byte);
+    const offset = base + @as(usize, column.offset);
+    if (position > wire.reply_max - 4 or bitmap >= page_bytes or offset > page_bytes - 8) return null;
+    const mask = column.bitmap_mask;
+    if (@as(*const volatile u8, &row[bitmap]).* & mask == 0) {
+        put(u32, out, position, 0xffffffff);
+        return position + 4;
+    }
+    const width = column.width;
+    if (width != 0) {
+        if (position > wire.reply_max - 12) return null;
+        put(u32, out, position, width);
+        const payload = position + 4;
+        switch (width) {
+            2 => put(u16, out, payload, @as(*align(1) const volatile u16, @ptrCast(&row[offset])).*),
+            4 => put(u32, out, payload, @as(*align(1) const volatile u32, @ptrCast(&row[offset])).*),
+            8 => put(u64, out, payload, @as(*align(1) const volatile u64, @ptrCast(&row[offset])).*),
+            else => return null,
+        }
+        return payload + width;
+    }
+    const prefix = column.text_prefix;
+    const length: u64 = switch (prefix) {
+        1 => @as(*const volatile u8, &row[offset]).*,
+        8 => @as(*align(1) const volatile u64, @ptrCast(&row[offset])).*,
+        else => return null,
+    };
+    if (length > column.text_capacity or length > wire.reply_max - 4) return null;
+    const payload = position + 4;
+    if (length > wire.reply_max - payload or length > page_bytes - offset - prefix) return null;
+    put(u32, out, position, @intCast(length));
+    var index: usize = 0;
+    while (index < length and index < wire.reply_max - 4) : (index += 8) {
+        // The next cell or command tag overwrites any trailing bytes of the
+        // last word. Both eight-byte accesses still need their own bounds.
+        const to = payload + index;
+        const from = offset + prefix + index;
+        if (to > wire.reply_max - 8 or from > page_bytes - 8) return null;
+        const to_at = checkedIndex(to, wire.reply_max - 1);
+        const from_at = checkedIndex(from, page_bytes - 1);
+        if (to_at > wire.reply_max - 8 or from_at > page_bytes - 8) return null;
+        const source: *align(1) const volatile u64 = @ptrCast(&row[from_at]);
+        const destination: *align(1) volatile u64 = @ptrCast(&out[to_at]);
+        destination.* = source.*;
+    }
+    return payload + length;
+}
+
+inline fn planSlot(flow: *bpf.Flow) ?*const volatile Slot {
+    const offset = bpf.load(&flow.plan_offset);
+    if (offset < page_bytes or offset & (Slot.slot_bytes - 1) != 0) return null;
+    const slot_page = page(offset) orelse return null;
+    const within = offset & (page_bytes - Slot.slot_bytes);
+    return @alignCast(@ptrCast(&slot_page[within]));
+}
+
+inline fn match(ctx: *bpf.Message, signature: *const volatile wire.Request) ?u32 {
+    const size = ctx.size;
+    if (size > wire.Request.max_bytes or size != signature.len or size < 4) return null;
+    const key_at = signature.key_offset;
+    if (signature.key_bytes != 4 or @as(usize, key_at) + 4 > size) return null;
+    const data = ctx.data;
+    const end = ctx.data_end;
+    var value: u32 = 0;
+    var index: usize = 0;
+    while (index < size and index < wire.Request.max_bytes) : (index += 1) {
+        const byte = (packetByte(data + index, end) orelse return null).*;
+        if (index >= key_at and index < @as(usize, key_at) + 4) {
+            value = (value << 8) | byte;
+        } else if (byte != signature.bytes[index]) return null;
+    }
+    return value;
+}
+
+inline fn encode(ctx: *bpf.Message, flow: *bpf.Flow, who: bpf.Identity, ticket: u64, out: *[wire.reply_max]u8) ?usize {
+    const matched = bpf.lookup(Match, .scratch, 0) orelse return null;
+    if (matched.cookie != who.own or matched.ticket != ticket) return null;
+    const value = matched.key;
+    const slot = planSlot(flow) orelse return null;
+    const sequence = slot.sequence;
+    if (sequence == 0 or sequence & 1 != 0 or sequence != matched.sequence) return null;
+    const plan = &slot.plan;
+    const epoch_page = page(0) orelse return null;
+    const epoch_word: *align(1) const volatile u64 = @ptrCast(epoch_page);
+    const epoch = epoch_word.*;
+    if (epoch == 0 or epoch & 1 != 0 or epoch != plan.arena_epoch) return null;
+    if (plan.backend_cookie != who.peer or plan.consumed != ticket >> 1 or plan.peer_port != ctx.ends.local_port) return null;
+
+    const layout = &plan.layout;
+    const row_index: u64 = @bitCast(@as(i64, @as(i32, @bitCast(value))) -% layout.key_base);
+    if (row_index >= layout.row_count) return null;
+    const link = read(u32, layout.row_directory + row_index * layout.row_slot_bytes + layout.newest_offset) orelse return null;
+    if (link == 0 or link > layout.version_capacity) return null;
+    const version = layout.version_headers + @as(u64, link - 1) * layout.version_bytes;
+    const row_link = read(u32, version + layout.version_row_link_offset) orelse return null;
+    if (row_link != row_index + 1) return null;
+    const created = read(u64, version + layout.creation_csn_offset) orelse return null;
+    if (created == 0 or created > plan.snapshot) return null;
+    if ((read(u32, version + layout.deletion_epoch_offset) orelse return null) != 0) return null;
+    const row_offset = layout.row_values + @as(u64, link - 1) * layout.row_stride;
+    const row = page(row_offset) orelse return null;
+    const base = row_offset & (page_bytes - 1);
+    const key_bitmap = base + @as(usize, plan.key.bitmap_byte);
+    const key_offset = base + @as(usize, plan.key.offset);
+    if (key_bitmap >= page_bytes or key_offset > page_bytes - 4 or
+        @as(*const volatile u8, &row[key_bitmap]).* & plan.key.bitmap_mask == 0)
+        return null;
+    const actual: *align(1) const volatile u32 = @ptrCast(&row[key_offset]);
+    if (actual.* != value) return null;
+
+    const count = plan.column_count;
+    const columns = ((count -% 1) & (wire.columns_max - 1)) + 1;
+    if (count != columns) return null;
+    inline for (wire.bind_complete, 0..) |byte, i| out[i] = byte;
+    out[5] = 'D';
+    put(u16, out, 10, @intCast(columns));
+    var length: usize = 12;
+    var column: usize = 0;
+    while (column < columns and column < wire.columns_max) : (column += 1) {
+        const index_in_slot = checkedIndex(column, wire.columns_max - 1);
+        if (column != index_in_slot) return null;
+        length = field(row, base, &plan.columns[index_in_slot], out, length) orelse return null;
+    }
+    if (length < 12 or length > wire.reply_max - wire.select_ready.len) return null;
+    put(u32, out, 6, @intCast(length - 6));
+    inline for (wire.select_ready, 0..) |byte, i| out[length + i] = byte;
+    if (slot.sequence != sequence or epoch_word.* != epoch or bpf.load(&flow.cursor.word) != ticket or
+        bpf.load(&flow.backend) != who.peer or bpf.load(&flow.client) != who.own)
+        return null;
+    return length + wire.select_ready.len;
+}
+
+inline fn forward(flow: *bpf.Flow, size: u32) void {
+    const bytes = @as(u64, size) << 1;
+    var previous = bpf.load(&flow.cursor.word);
+    var tries: u32 = 0;
+    while (tries < 3) : (tries += 1) {
+        const cursor = previous & ~@as(u64, 1);
+        const next = if (bytes > 0xfffffffffffffffe - cursor) 0xfffffffffffffffe else cursor + bytes;
+        previous = @cmpxchgStrong(u64, &flow.cursor.word, previous, next, .seq_cst, .seq_cst) orelse return;
+    }
+    _ = @atomicRmw(u64, &flow.cursor.word, .Xchg, 0xfffffffffffffffe, .seq_cst);
+}
+
+inline fn run(ctx: *bpf.Message, comptime execution_stage: bool) i32 {
+    @setEvalBranchQuota(10000);
+    const is_backend = ctx.ends.local_port == bpf.resource(.service);
+    const port = if (is_backend) @byteSwap(ctx.ends.remote_port) else ctx.ends.local_port;
+    const sock = ctx.sk orelse return bpf.pass;
+    const identity = bpf.identity(sock, null, 0) orelse return bpf.pass;
+    const flow = bpf.lookup(bpf.Flow, .flows, port) orelse return bpf.pass;
+    const own = identity.own;
+    if (is_backend) {
+        if (execution_stage) return bpf.drop;
+        const peer = identity.peer;
+        if (bpf.load(&flow.backend) != own or bpf.load(&flow.client) != peer)
+            return bpf.pass;
+        // A paired sender keeps all replies in the same ingress FIFO. A
+        // closed destination must never switch a live socket to another queue.
+        if (redirect(ctx, &peer) != bpf.pass) {
+            bpf.store(&flow.backend, 0);
+            return bpf.drop;
+        }
+        bpf.store(&flow.ordered_backend, own);
+        return bpf.pass;
+    }
+    if (bpf.load(&flow.client) != own) return bpf.pass;
+    const size = ctx.size;
+    const ticket = bpf.load(&flow.cursor.word);
+    if ((ticket & 1) == 0 or bpf.load(&flow.approved_client) != own) {
+        forward(flow, size);
+        return bpf.pass;
+    }
+    const peer = bpf.load(&flow.approved_backend);
+    if (peer == 0 or peer != bpf.load(&flow.backend)) {
+        forward(flow, size);
+        return bpf.pass;
+    }
+
+    if (!execution_stage) {
+        offer(ctx, flow, own, ticket);
+        // An unmatched request or an unavailable execution stage leaves
+        // the complete original message on the normal socket.
+        forward(flow, size);
+        return bpf.pass;
+    }
+    var reply: [wire.reply_max]u8 = undefined;
+    @memset(&reply, 0);
+    const length = encode(ctx, flow, .{ .own = own, .peer = peer }, ticket, &reply) orelse {
+        forward(flow, size);
+        return bpf.pass;
+    };
+    if (length == 0 or length > wire.reply_max) return bpf.drop;
+    if (length != size) {
+        const Resize = fn (*bpf.Message, u32, u32, u64) callconv(.c) i32;
+        const resized = if (length > size)
+            bpf.helper(Resize, 90)(ctx, 0, @intCast(length - size), 0)
+        else
+            bpf.helper(Resize, 91)(ctx, 0, @intCast(size - length), 0);
+        if (resized != 0) {
+            forward(flow, size);
+            return bpf.pass;
+        }
+    }
+    // A mutated request must never enter the backend's SQL stream.
+    if (bpf.helper(fn (*bpf.Message, u32, u32, u64) callconv(.c) i32, 63)(ctx, 0, @intCast(length), 0) != 0)
+        return bpf.drop;
+    const data = ctx.data;
+    const end = ctx.data_end;
+    var i: usize = 0;
+    while (i < length and i < wire.reply_max) : (i += 1) {
+        const destination = packetByte(data + i, end) orelse return bpf.drop;
+        destination.* = reply[i];
+    }
+    if (redirect(ctx, &own) != bpf.pass) return bpf.drop;
+    _ = @atomicRmw(u64, &flow.direct, .Add, 1, .monotonic);
+    return bpf.pass;
+}
+
+inline fn offer(ctx: *bpf.Message, flow: *bpf.Flow, own: u64, ticket: u64) void {
+    const slot = planSlot(flow) orelse return;
+    const sequence = slot.sequence;
+    if (sequence == 0 or sequence & 1 != 0) return;
+    const key = match(ctx, &slot.plan.request) orelse return;
+    const matched = bpf.lookup(Match, .scratch, 0) orelse return;
+    matched.* = .{ .cookie = own, .ticket = ticket, .sequence = sequence, .key = key };
+    _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), 0);
+}
+
+export fn verdict(ctx: *bpf.Message) i32 {
+    return run(ctx, false);
+}
+
+export fn execute(ctx: *bpf.Message) linksection(".text.execute") i32 {
+    return run(ctx, true);
+}

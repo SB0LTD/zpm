@@ -121,6 +121,11 @@ pub fn socketCookie(fd: Socket) ?u64 {
     return cookie;
 }
 
+pub const LocalFlowRegistry = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+    @import("tcp_local_flow.sig").Registry
+else
+    void;
+
 /// null means the accept queue is empty. Accepted sockets are nonblocking,
 /// have TCP_NODELAY enabled, and must be closed by the caller.
 pub fn accept(listener: Socket) Error!?Socket {
