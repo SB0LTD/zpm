@@ -37,7 +37,6 @@ pub const Message = extern struct {
 };
 
 pub const Identity = extern struct { own: u64, peer: u64 };
-pub const Match = extern struct { cookie: u64, ticket: u64, sequence: u64, key: u32 };
 
 // Distinct 64-bit constants in the encoded instructions. The privileged
 // launcher substitutes the matching fd before asking Linux to verify a program.

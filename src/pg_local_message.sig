@@ -6,7 +6,7 @@ const Slot = wire.CanonicalProjection(Layout);
 
 const page_bytes = 4096;
 const Page = [page_bytes]u8;
-const Match = bpf.Match;
+const Match = wire.KernelRead;
 
 inline fn page(offset: u64) ?*Page {
     const index = offset >> 12;
@@ -33,10 +33,11 @@ inline fn put(comptime T: type, out: *[wire.reply_max]u8, offset: usize, number:
     bytes.* = @byteSwap(number);
 }
 
-inline fn packetByte(address: usize, end: usize) ?*volatile u8 {
+inline fn packetPointer(address: usize, end: usize, comptime width: usize) ?*volatile u8 {
     // Keep the one-past pointer for the verifier. LLVM otherwise reduces
     // the comparison to address < end, which Linux cannot use as a bound.
-    const next = asm volatile ("%[next] = %[address]\n%[next] += 1"
+    const immediate = comptime if (width == 1) "1" else "8";
+    const next = asm volatile ("%[next] = %[address]\n%[next] += " ++ immediate
         : [next] "=r" (-> usize),
         : [address] "r" (address),
     );
@@ -120,7 +121,7 @@ inline fn match(ctx: *bpf.Message, signature: *const volatile wire.Request) ?u32
     var value: u32 = 0;
     var index: usize = 0;
     while (index < size and index < wire.Request.max_bytes) : (index += 1) {
-        const byte = (packetByte(data + index, end) orelse return null).*;
+        const byte = (packetPointer(data + index, end, 1) orelse return null).*;
         if (index >= key_at and index < @as(usize, key_at) + 4) {
             value = (value << 8) | byte;
         } else if (byte != signature.bytes[index]) return null;
@@ -128,9 +129,9 @@ inline fn match(ctx: *bpf.Message, signature: *const volatile wire.Request) ?u32
     return value;
 }
 
-inline fn encode(ctx: *bpf.Message, flow: *bpf.Flow, who: bpf.Identity, ticket: u64, out: *[wire.reply_max]u8) ?usize {
-    const matched = bpf.lookup(Match, .scratch, 0) orelse return null;
+inline fn encode(ctx: *bpf.Message, flow: *bpf.Flow, who: bpf.Identity, ticket: u64, matched: *Match) ?usize {
     if (matched.cookie != who.own or matched.ticket != ticket) return null;
+    const out = &matched.reply;
     const value = matched.key;
     const slot = planSlot(flow) orelse return null;
     const sequence = slot.sequence;
@@ -198,7 +199,9 @@ inline fn forward(flow: *bpf.Flow, size: u32) void {
     _ = @atomicRmw(u64, &flow.cursor.word, .Xchg, 0xfffffffffffffffe, .seq_cst);
 }
 
-inline fn run(ctx: *bpf.Message, comptime execution_stage: bool) i32 {
+const Stage = enum { match, encode, send };
+
+inline fn run(ctx: *bpf.Message, comptime stage: Stage) i32 {
     @setEvalBranchQuota(10000);
     const is_backend = ctx.ends.local_port == bpf.resource(.service);
     const port = if (is_backend) @byteSwap(ctx.ends.remote_port) else ctx.ends.local_port;
@@ -207,7 +210,7 @@ inline fn run(ctx: *bpf.Message, comptime execution_stage: bool) i32 {
     const flow = bpf.lookup(bpf.Flow, .flows, port) orelse return bpf.pass;
     const own = identity.own;
     if (is_backend) {
-        if (execution_stage) return bpf.drop;
+        if (stage != .match) return bpf.drop;
         const peer = identity.peer;
         if (bpf.load(&flow.backend) != own or bpf.load(&flow.client) != peer)
             return bpf.pass;
@@ -233,19 +236,34 @@ inline fn run(ctx: *bpf.Message, comptime execution_stage: bool) i32 {
         return bpf.pass;
     }
 
-    if (!execution_stage) {
+    if (stage == .match) {
         offer(ctx, flow, own, ticket);
         // An unmatched request or an unavailable execution stage leaves
         // the complete original message on the normal socket.
         forward(flow, size);
         return bpf.pass;
     }
-    var reply: [wire.reply_max]u8 = undefined;
-    @memset(&reply, 0);
-    const length = encode(ctx, flow, .{ .own = own, .peer = peer }, ticket, &reply) orelse {
+    const matched = bpf.lookup(Match, .scratch, 0) orelse {
         forward(flow, size);
         return bpf.pass;
     };
+    if (stage == .encode) {
+        if (encode(ctx, flow, .{ .own = own, .peer = peer }, ticket, matched)) |length| {
+            matched.length = @intCast(length);
+            _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), 1);
+        }
+        forward(flow, size);
+        return bpf.pass;
+    }
+    if (matched.cookie != own or matched.ticket != ticket) {
+        forward(flow, size);
+        return bpf.pass;
+    }
+    return send(ctx, flow, own, size, matched);
+}
+
+inline fn send(ctx: *bpf.Message, flow: *bpf.Flow, own: u64, size: u32, matched: *const Match) i32 {
+    const length = matched.length;
     if (length == 0 or length > wire.reply_max) return bpf.drop;
     if (length != size) {
         const Resize = fn (*bpf.Message, u32, u32, u64) callconv(.c) i32;
@@ -264,9 +282,17 @@ inline fn run(ctx: *bpf.Message, comptime execution_stage: bool) i32 {
     const data = ctx.data;
     const end = ctx.data_end;
     var i: usize = 0;
+    while (i + 8 <= length and i <= wire.reply_max - 8) : (i += 8) {
+        const destination = packetPointer(data + i, end, 8) orelse return bpf.drop;
+        const value: *align(1) const u64 = @ptrCast(&matched.reply[i]);
+        asm volatile ("*(u64 *)(%[destination] + 0) = %[value]"
+            :
+            : [destination] "r" (destination), [value] "r" (value.*),
+        );
+    }
     while (i < length and i < wire.reply_max) : (i += 1) {
-        const destination = packetByte(data + i, end) orelse return bpf.drop;
-        destination.* = reply[i];
+        const destination = packetPointer(data + i, end, 1) orelse return bpf.drop;
+        destination.* = matched.reply[i];
     }
     if (redirect(ctx, &own) != bpf.pass) return bpf.drop;
     _ = @atomicRmw(u64, &flow.direct, .Add, 1, .monotonic);
@@ -279,14 +305,21 @@ inline fn offer(ctx: *bpf.Message, flow: *bpf.Flow, own: u64, ticket: u64) void 
     if (sequence == 0 or sequence & 1 != 0) return;
     const key = match(ctx, &slot.plan.request) orelse return;
     const matched = bpf.lookup(Match, .scratch, 0) orelse return;
-    matched.* = .{ .cookie = own, .ticket = ticket, .sequence = sequence, .key = key };
+    matched.cookie = own;
+    matched.ticket = ticket;
+    matched.sequence = sequence;
+    matched.key = key;
     _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), 0);
 }
 
 export fn verdict(ctx: *bpf.Message) i32 {
-    return run(ctx, false);
+    return run(ctx, .match);
 }
 
 export fn execute(ctx: *bpf.Message) linksection(".text.execute") i32 {
-    return run(ctx, true);
+    return run(ctx, .encode);
+}
+
+export fn transmit(ctx: *bpf.Message) linksection(".text.transmit") i32 {
+    return run(ctx, .send);
 }

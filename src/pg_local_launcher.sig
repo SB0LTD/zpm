@@ -144,9 +144,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer _ = linux.close(storage);
     const sockets = try bpf.map_create(.sockhash, 8, 4, 2 * @import("platform/tcp_local_flow.sig").port_count);
     defer _ = linux.close(sockets);
-    const stage = try bpf.map_create(.prog_array, 4, 4, 1);
+    const stage = try bpf.map_create(.prog_array, 4, 4, 2);
     defer _ = linux.close(stage);
-    const scratch = try bpf.map_create(.percpu_array, 4, @sizeOf(socket.Match), 1);
+    const scratch = try bpf.map_create(.percpu_array, 4, @sizeOf(@import("db/pg_local_key.sig").KernelRead), 1);
     defer _ = linux.close(scratch);
     const bindings: Bindings = .{
         .sockets = sockets, .flows = flows, .storage = storage, .arena = arena, .service = port,
@@ -157,6 +157,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const execution = try load("pg_local_execution.bin", .sk_msg, bindings, 2);
     defer _ = linux.close(execution);
     try bpf.map_update_elem(stage, std.mem.asBytes(&@as(u32, 0)), std.mem.asBytes(&execution), 0);
+    const transmission = try load("pg_local_transmission.bin", .sk_msg, bindings, 2);
+    defer _ = linux.close(transmission);
+    try bpf.map_update_elem(stage, std.mem.asBytes(&@as(u32, 1)), std.mem.asBytes(&transmission), 0);
     const verdict = try load("pg_local_message.bin", .sk_msg, bindings, 2); // BPF_F_ANY_ALIGNMENT on x86-64
     defer _ = linux.close(verdict);
     try attach(sockets, verdict, .prog_attach);

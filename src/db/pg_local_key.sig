@@ -7,6 +7,16 @@ pub const reply_max = 256;
 pub const bind_complete = "2\x00\x00\x00\x04";
 pub const select_ready = "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
 
+/// Private per-CPU handoff between the three non-sleeping socket programs.
+pub const KernelRead = extern struct {
+    cookie: u64,
+    ticket: u64,
+    sequence: u64,
+    key: u32,
+    length: u32,
+    reply: [reply_max]u8,
+};
+
 /// One bounded canonical column. Width zero selects inline text with a
 /// length prefix. Integers are stored little-endian and sent big-endian.
 pub const Column = extern struct {
