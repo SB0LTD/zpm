@@ -36,7 +36,7 @@ inline fn put(comptime T: type, out: *[wire.reply_max]u8, offset: usize, number:
     );
 }
 
-inline fn unaligned(comptime T: type, address: *const u8) T {
+inline fn unaligned(comptime T: type, address: *const volatile u8) T {
     const width = comptime @typeName(T);
     const loaded = asm volatile ("%[value] = *(" ++ width ++ " *)(%[source] + 0)"
         : [value] "=r" (-> u64),
@@ -48,7 +48,12 @@ inline fn unaligned(comptime T: type, address: *const u8) T {
 inline fn packetPointer(address: usize, end: usize, comptime width: usize) ?*volatile u8 {
     // Keep the one-past pointer for the verifier. LLVM otherwise reduces
     // the comparison to address < end, which Linux cannot use as a bound.
-    const immediate = comptime if (width == 1) "1" else "8";
+    const immediate = comptime switch (width) {
+        1 => "1",
+        4 => "4",
+        8 => "8",
+        else => unreachable,
+    };
     const next = asm volatile ("%[next] = %[address]\n%[next] += " ++ immediate
         : [next] "=r" (-> usize),
         : [address] "r" (address),
@@ -154,6 +159,15 @@ inline fn planSlot(flow: *bpf.Flow) ?*const volatile Slot {
     return @alignCast(@ptrCast(&slot_page[within]));
 }
 
+inline fn equalMask(lhs: usize, rhs: usize) u64 {
+    // Bounded byte positions have no sign bit. This emits all ones only
+    // for equality and keeps the packet word loop free of mask branches.
+    return asm volatile ("%[mask] = %[lhs]\n%[mask] ^= %[rhs]\n%[mask] += -1\n%[mask] s>>= 63"
+        : [mask] "=&r" (-> u64),
+        : [lhs] "r" (lhs), [rhs] "r" (rhs),
+    );
+}
+
 inline fn match(ctx: *bpf.Message, signature: *const volatile wire.Request) ?u32 {
     const size = ctx.size;
     if (size > wire.Request.max_bytes or size != signature.len or size < 4) return null;
@@ -161,15 +175,25 @@ inline fn match(ctx: *bpf.Message, signature: *const volatile wire.Request) ?u32
     if (signature.key_bytes != 4 or @as(usize, key_at) + 4 > size) return null;
     const data = ctx.data;
     const end = ctx.data_end;
-    var value: u32 = 0;
+    const key = packetPointer(data + key_at, end, 4) orelse return null;
+    const value = @byteSwap(unaligned(u32, key));
+    const key_word = @as(usize, key_at) & ~@as(usize, 7);
+    const shift: u6 = @truncate(@as(u64, key_at) << 3);
+    const low = @as(u64, 0xffffffff) << shift;
+    const high = if (shift <= 32) 0 else @as(u64, 0xffffffff) >> @as(u6, @intCast(64 - @as(u7, shift)));
+    var difference: u64 = 0;
     var index: usize = 0;
+    while (index + 8 <= size and index <= wire.Request.max_bytes - 8) : (index += 8) {
+        const frame = packetPointer(data + index, end, 8) orelse return null;
+        const expected = unaligned(u64, &signature.bytes[index]);
+        const parameter = (low & equalMask(index, key_word)) | (high & equalMask(index, key_word + 8));
+        difference |= (unaligned(u64, frame) & ~parameter) ^ expected;
+    }
     while (index < size and index < wire.Request.max_bytes) : (index += 1) {
         const byte = (packetPointer(data + index, end, 1) orelse return null).*;
-        if (index >= key_at and index < @as(usize, key_at) + 4) {
-            value = (value << 8) | byte;
-        } else if (byte != signature.bytes[index]) return null;
+        if (index < key_at or index >= @as(usize, key_at) + 4) difference |= byte ^ signature.bytes[index];
     }
-    return value;
+    return if (difference == 0) value else null;
 }
 
 inline fn encode(ctx: *bpf.Message, flow: *bpf.Flow, who: bpf.Identity, ticket: u64, matched: *Match) ?usize {
