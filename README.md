@@ -234,6 +234,7 @@ zpm module library. They are organized by the four-layer hierarchy above.
 | `@zpm/sql` | Allocator-free in-memory SQL with bounded caller-owned storage; see [SQL contracts](docs/sql.md) |
 | `@zpm/math` | Sin/cos approximations, lerp, interpolation, pure math |
 | `@zpm/json` | Minimal JSON parser |
+| `@zpm/opentype` | TrueType/OpenType reader: glyphs, metrics, outlines to any path, kerning, style, family names |
 | `@zpm/ai-core` | Caller-owned arenas, tensor bounds, deadline scheduling, device interfaces, and copy-on-write pages |
 | `@zpm/model-observability` | Fixed-capacity model/device tracing, replay cursors, and latency histograms |
 | `@zpm/multimodal-now` | Confidence/freshness fusion with bounded compute budgets |
