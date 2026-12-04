@@ -5,6 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const bpf = linux.BPF;
 const Insn = bpf.Insn;
+pub const PeerCpus = @import("tcp_peer_cpu_linux.sig").PeerCpus;
 
 pub const Direction = enum { replies, duplex };
 
@@ -109,6 +110,42 @@ fn verdict(map: linux.fd_t, service: u16, direction: Direction) [13]Insn {
     };
 }
 
+fn peerCpuVerdict(map: linux.fd_t, cpu_map: linux.fd_t, service: u16) [28]Insn {
+    const client = 16;
+    const reply = 19;
+    const redirect = 21;
+    return .{
+        Insn.ldx(.word, .r7, .r1, field(Message, "local_port")),
+        Insn.jeq(.r7, @as(i32, service), skip(1, reply)),
+        Insn.mov(.r6, .r1),
+        Insn.stx(.word, .r10, -4, .r7),
+        Insn.ld_map_fd1(.r1, cpu_map),
+        Insn.ld_map_fd2(cpu_map),
+        Insn.mov(.r2, .r10),
+        Insn.add(.r2, -4),
+        Insn.call(.map_lookup_elem),
+        Insn.jeq(.r0, 0, skip(9, client)),
+        Insn.mov(.r8, .r0),
+        Insn.call(.get_smp_processor_id),
+        Insn.add(.r0, 1),
+        Insn.ldx(.double_word, .r1, .r8, 0),
+        Insn.jeq(.r1, .r0, skip(14, client)),
+        Insn.stx(.double_word, .r8, 0, .r0),
+        Insn.mov(.r1, .r6),
+        Insn.add(.r7, server_bank),
+        Insn.ja(skip(18, redirect)),
+        Insn.ldx(.word, .r7, .r1, field(Message, "remote_port")),
+        Insn.be(.word, .r7),
+        Insn.mov(.r3, .r7),
+        Insn.ld_map_fd1(.r2, map),
+        Insn.ld_map_fd2(map),
+        Insn.mov(.r4, ingress),
+        Insn.call(.msg_redirect_map),
+        Insn.mov(.r0, sk_pass),
+        Insn.exit(),
+    };
+}
+
 fn checked(result: usize) !linux.fd_t {
     return switch (linux.errno(result)) {
         .SUCCESS => @intCast(result),
@@ -150,11 +187,19 @@ pub const Shortcut = struct {
     /// cgroup-v2 directory. The kernel owns a fixed two-bank port map.
     /// All userspace instructions and log storage are fixed-size or caller-owned.
     pub fn init(cgroup: linux.fd_t, service: u16, direction: Direction, log: *bpf.Log) !Shortcut {
+        return initWithPeerCpus(cgroup, service, direction, null, log);
+    }
+
+    pub fn initWithPeerCpus(cgroup: linux.fd_t, service: u16, direction: Direction, peer_cpus: ?linux.fd_t, log: *bpf.Log) !Shortcut {
         if (service == 0) return error.InvalidSocketMap;
+        if (peer_cpus != null and direction != .duplex) return error.InvalidSocketMap;
         const netns = try netnsCookie();
         const sockets = try bpf.map_create(.sockmap, 4, 4, map_entries);
         errdefer _ = linux.close(sockets);
-        const message = try bpf.prog_load(.sk_msg, &verdict(sockets, service, direction), log, "GPL", 0, 0);
+        const message = if (peer_cpus) |fd|
+            try bpf.prog_load(.sk_msg, &peerCpuVerdict(sockets, fd, service), log, "GPL", 0, 0)
+        else
+            try bpf.prog_load(.sk_msg, &verdict(sockets, service, direction), log, "GPL", 0, 0);
         errdefer _ = linux.close(message);
         try attachType(sockets, message, .prog_attach);
         errdefer attachType(sockets, message, .prog_detach) catch {};

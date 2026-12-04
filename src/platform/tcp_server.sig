@@ -11,6 +11,7 @@ const is_windows = builtin.os.tag == .windows;
 
 pub const Socket = if (is_windows) win.SOCKET else linux.fd_t;
 pub const invalid_socket: Socket = if (is_windows) win.INVALID_SOCKET else -1;
+pub const PeerCpus = if (builtin.os.tag == .linux) @import("tcp_peer_cpu_linux.sig").PeerCpus else void;
 
 /// The Linux CPU that most recently received packets for this socket.
 pub fn incomingCpu(socket: Socket) ?usize {
