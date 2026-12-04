@@ -623,6 +623,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addTest(ctx, test_all, "test-text-analyze", "src/image/text_analyze.sig", &.{
         importEntry("image", "src/image/image.sig"),
     });
+    // ── Fonts (Layer 0: pure computation) ──
+    _ = try ctx.addModule("opentype", "src/font/opentype.sig");
+    _ = try addTest(ctx, test_all, "test-font-opentype", "src/font/opentype.sig", &.{});
     _ = try ctx.addModule("elementor_document", "src/elementor/document.sig");
     _ = try addTest(ctx, test_all, "test-elementor-document", "src/elementor/document.sig", &.{});
 
