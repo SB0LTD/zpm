@@ -7,14 +7,20 @@ pub const reply_max = 256;
 pub const bind_complete = "2\x00\x00\x00\x04";
 pub const select_ready = "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
 
-/// Private per-CPU handoff between the three non-sleeping socket programs.
+/// Private per-CPU handoff between the non-sleeping socket programs.
 pub const KernelRead = extern struct {
+    pub const Text = extern struct { from: u32, to: u32, length: u32 };
     cookie: u64,
     ticket: u64,
     sequence: u64,
     key: u32,
     length: u32,
     reply: [reply_max]u8,
+    row: u64,
+    epoch: u64,
+    text_count: u32,
+    next_text: u32,
+    text: [columns_max]Text,
 };
 
 /// One bounded canonical column. Width zero selects inline text with a

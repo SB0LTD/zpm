@@ -29,8 +29,20 @@ inline fn redirect(ctx: *bpf.Message, cookie: *const u64) i32 {
 }
 
 inline fn put(comptime T: type, out: *[wire.reply_max]u8, offset: usize, number: T) void {
-    const bytes: *align(1) T = @ptrCast(&out[offset]);
-    bytes.* = @byteSwap(number);
+    const width = comptime @typeName(T);
+    asm volatile ("*(" ++ width ++ " *)(%[target] + 0) = %[value]"
+        :
+        : [target] "r" (&out[offset]), [value] "r" (@as(u64, @byteSwap(number))),
+    );
+}
+
+inline fn unaligned(comptime T: type, address: *const u8) T {
+    const width = comptime @typeName(T);
+    const loaded = asm volatile ("%[value] = *(" ++ width ++ " *)(%[source] + 0)"
+        : [value] "=r" (-> u64),
+        : [source] "r" (address),
+    );
+    return @truncate(loaded);
 }
 
 inline fn packetPointer(address: usize, end: usize, comptime width: usize) ?*volatile u8 {
@@ -54,9 +66,12 @@ inline fn checkedIndex(value: usize, comptime mask: usize) usize {
     );
 }
 
-inline fn field(row: *Page, base: usize, column: *const volatile wire.Column, out: *[wire.reply_max]u8, position: usize) ?usize {
+inline fn field(row: *Page, base: usize, column: *const volatile wire.Column, matched: *Match, cursor: usize) ?usize {
+    const out = &matched.reply;
     const bitmap = base + @as(usize, column.bitmap_byte);
     const offset = base + @as(usize, column.offset);
+    if (cursor > wire.reply_max - 4) return null;
+    const position = checkedIndex(cursor, wire.reply_max - 1);
     if (position > wire.reply_max - 4 or bitmap >= page_bytes or offset > page_bytes - 8) return null;
     const mask = column.bitmap_mask;
     if (@as(*const volatile u8, &row[bitmap]).* & mask == 0) {
@@ -69,9 +84,9 @@ inline fn field(row: *Page, base: usize, column: *const volatile wire.Column, ou
         put(u32, out, position, width);
         const payload = position + 4;
         switch (width) {
-            2 => put(u16, out, payload, @as(*align(1) const volatile u16, @ptrCast(&row[offset])).*),
-            4 => put(u32, out, payload, @as(*align(1) const volatile u32, @ptrCast(&row[offset])).*),
-            8 => put(u64, out, payload, @as(*align(1) const volatile u64, @ptrCast(&row[offset])).*),
+            2 => put(u16, out, payload, unaligned(u16, &row[offset])),
+            4 => put(u32, out, payload, unaligned(u32, &row[offset])),
+            8 => put(u64, out, payload, unaligned(u64, &row[offset])),
             else => return null,
         }
         return payload + width;
@@ -79,28 +94,56 @@ inline fn field(row: *Page, base: usize, column: *const volatile wire.Column, ou
     const prefix = column.text_prefix;
     const length: u64 = switch (prefix) {
         1 => @as(*const volatile u8, &row[offset]).*,
-        8 => @as(*align(1) const volatile u64, @ptrCast(&row[offset])).*,
+        8 => unaligned(u64, &row[offset]),
         else => return null,
     };
     if (length > column.text_capacity or length > wire.reply_max - 4) return null;
     const payload = position + 4;
-    if (length > wire.reply_max - payload or length > page_bytes - offset - prefix) return null;
+    const source = offset + prefix;
+    if (length > wire.reply_max - payload or length > page_bytes - source) return null;
     put(u32, out, position, @intCast(length));
-    var index: usize = 0;
-    while (index < length and index < wire.reply_max - 4) : (index += 8) {
-        // The next cell or command tag overwrites any trailing bytes of the
-        // last word. Both eight-byte accesses still need their own bounds.
-        const to = payload + index;
-        const from = offset + prefix + index;
-        if (to > wire.reply_max - 8 or from > page_bytes - 8) return null;
-        const to_at = checkedIndex(to, wire.reply_max - 1);
-        const from_at = checkedIndex(from, page_bytes - 1);
-        if (to_at > wire.reply_max - 8 or from_at > page_bytes - 8) return null;
-        const source: *align(1) const volatile u64 = @ptrCast(&row[from_at]);
-        const destination: *align(1) volatile u64 = @ptrCast(&out[to_at]);
-        destination.* = source.*;
+    if (length != 0) {
+        const count = matched.text_count;
+        if (count >= wire.columns_max) return null;
+        matched.text[checkedIndex(count, wire.columns_max - 1)] = .{
+            .from = @intCast(source), .to = @intCast(payload), .length = @intCast(length),
+        };
+        matched.text_count = count + 1;
     }
     return payload + length;
+}
+
+inline fn copyText(matched: *Match) bool {
+    const next = matched.next_text;
+    if (next >= matched.text_count or next >= wire.columns_max) return false;
+    const span = matched.text[checkedIndex(next, wire.columns_max - 1)];
+    const row = page(matched.row) orelse return false;
+    var index: usize = 0;
+    const length = span.length;
+    if (length == 0 or length > wire.reply_max) return false;
+    while (index + 8 <= length and index <= wire.reply_max - 8) : (index += 8) {
+        const from = @as(usize, span.from) + index;
+        const to = @as(usize, span.to) + index;
+        if (from > page_bytes - 8 or to > wire.reply_max - 8) return false;
+        const source_offset = checkedIndex(from, page_bytes - 1);
+        const destination_offset = checkedIndex(to, wire.reply_max - 1);
+        if (source_offset > page_bytes - 8 or destination_offset > wire.reply_max - 8) return false;
+        const source = &row[source_offset];
+        const destination = &matched.reply[destination_offset];
+        _ = asm volatile ("%[value] = *(u64 *)(%[source] + 0)\n*(u64 *)(%[destination] + 0) = %[value]"
+            : [value] "=&r" (-> u64),
+            : [source] "r" (source), [destination] "r" (destination),
+        );
+    }
+    while (index < length and index < wire.reply_max) : (index += 1) {
+        const from = @as(usize, span.from) + index;
+        const to = @as(usize, span.to) + index;
+        if (from >= page_bytes or to >= wire.reply_max) return false;
+        const source: *const volatile u8 = &row[checkedIndex(from, page_bytes - 1)];
+        matched.reply[checkedIndex(to, wire.reply_max - 1)] = source.*;
+    }
+    matched.next_text = next + 1;
+    return true;
 }
 
 inline fn planSlot(flow: *bpf.Flow) ?*const volatile Slot {
@@ -176,15 +219,19 @@ inline fn encode(ctx: *bpf.Message, flow: *bpf.Flow, who: bpf.Identity, ticket: 
     while (column < columns and column < wire.columns_max) : (column += 1) {
         const index_in_slot = checkedIndex(column, wire.columns_max - 1);
         if (column != index_in_slot) return null;
-        length = field(row, base, &plan.columns[index_in_slot], out, length) orelse return null;
+        length = field(row, base, &plan.columns[index_in_slot], matched, length) orelse return null;
     }
     if (length < 12 or length > wire.reply_max - wire.select_ready.len) return null;
-    put(u32, out, 6, @intCast(length - 6));
-    inline for (wire.select_ready, 0..) |byte, i| out[length + i] = byte;
+    const row_end = checkedIndex(length, wire.reply_max - 1);
+    if (row_end < 12 or row_end > wire.reply_max - wire.select_ready.len) return null;
+    put(u32, out, 6, @intCast(row_end - 6));
+    inline for (wire.select_ready, 0..) |byte, i| out[row_end + i] = byte;
     if (slot.sequence != sequence or epoch_word.* != epoch or bpf.load(&flow.cursor.word) != ticket or
         bpf.load(&flow.backend) != who.peer or bpf.load(&flow.client) != who.own)
         return null;
-    return length + wire.select_ready.len;
+    matched.row = row_offset;
+    matched.epoch = epoch;
+    return row_end + wire.select_ready.len;
 }
 
 inline fn forward(flow: *bpf.Flow, size: u32) void {
@@ -199,7 +246,11 @@ inline fn forward(flow: *bpf.Flow, size: u32) void {
     _ = @atomicRmw(u64, &flow.cursor.word, .Xchg, 0xfffffffffffffffe, .seq_cst);
 }
 
-const Stage = enum { match, encode, send };
+const Stage = enum(u32) { encode, copy, send, match };
+
+inline fn nextStage(ctx: *bpf.Message, stage: Stage) void {
+    _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), @intFromEnum(stage));
+}
 
 inline fn run(ctx: *bpf.Message, comptime stage: Stage) i32 {
     @setEvalBranchQuota(10000);
@@ -250,12 +301,27 @@ inline fn run(ctx: *bpf.Message, comptime stage: Stage) i32 {
     if (stage == .encode) {
         if (encode(ctx, flow, .{ .own = own, .peer = peer }, ticket, matched)) |length| {
             matched.length = @intCast(length);
-            _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), 1);
+            nextStage(ctx, if (matched.text_count == 0) .send else .copy);
         }
         forward(flow, size);
         return bpf.pass;
     }
     if (matched.cookie != own or matched.ticket != ticket) {
+        forward(flow, size);
+        return bpf.pass;
+    }
+    if (stage == .copy) {
+        if (copyText(matched)) {
+            if (matched.next_text < matched.text_count) {
+                nextStage(ctx, .copy);
+            } else {
+                const epoch_page = page(0);
+                if (epoch_page) |base| {
+                    const epoch: *align(1) const volatile u64 = @ptrCast(base);
+                    if (epoch.* == matched.epoch) nextStage(ctx, .send);
+                }
+            }
+        }
         forward(flow, size);
         return bpf.pass;
     }
@@ -309,7 +375,9 @@ inline fn offer(ctx: *bpf.Message, flow: *bpf.Flow, own: u64, ticket: u64) void 
     matched.ticket = ticket;
     matched.sequence = sequence;
     matched.key = key;
-    _ = bpf.helper(fn (*bpf.Message, usize, u32) callconv(.c) i64, 12)(ctx, bpf.resource(.stage), 0);
+    matched.text_count = 0;
+    matched.next_text = 0;
+    nextStage(ctx, .encode);
 }
 
 export fn verdict(ctx: *bpf.Message) i32 {
@@ -318,6 +386,10 @@ export fn verdict(ctx: *bpf.Message) i32 {
 
 export fn execute(ctx: *bpf.Message) linksection(".text.execute") i32 {
     return run(ctx, .encode);
+}
+
+export fn copyTextStage(ctx: *bpf.Message) linksection(".text.copy") i32 {
+    return run(ctx, .copy);
 }
 
 export fn transmit(ctx: *bpf.Message) linksection(".text.transmit") i32 {
