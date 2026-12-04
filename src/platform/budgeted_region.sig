@@ -2,6 +2,9 @@
 const pages=@import("page_region");
 const budgets=@import("resource_budget");
 pub const Error=pages.Error || budgets.Error || error{InvalidOwner,AlreadyReserved};
+pub const bpf_mapping_supported = pages.bpf_mapping_supported;
+pub const bpf_page_bytes = 4096;
+pub const ReadPublication = @import("read_publication.sig").Epoch;
 pub const Region=struct {
     memory:pages.Region=.{},
     ledger:?*budgets.Ledger=null,
@@ -18,6 +21,16 @@ pub const Region=struct {
     /// rest when idle) and whose peaks the machine sampler observes as
     /// resident memory.
     pub fn reserveCharged(self:*Region,ledger:*budgets.Ledger,bytes:usize,charge:usize) Error!void {
+        return self.reserveWithBacking(ledger, bytes, charge, null);
+    }
+
+    /// The map already owns resident pages. Account for its full rounded
+    /// capacity while this process adopts it as storage.
+    pub fn mapBpf(self: *Region, ledger: *budgets.Ledger, fd: i32, bytes: usize) Error!void {
+        return self.reserveWithBacking(ledger, bytes, bytes, fd);
+    }
+
+    fn reserveWithBacking(self: *Region, ledger: *budgets.Ledger, bytes: usize, charge: usize, map_fd: ?i32) Error!void {
         if(self.owner!=0 or self.grant!=null or self.memory.bytes.len!=0) return error.AlreadyReserved;
         if(bytes==0 or charge==0) return error.InvalidCapacity;
         const page=pages.pageSize();if(page==0) return error.InvalidCapacity;
@@ -28,7 +41,8 @@ pub const Region=struct {
         errdefer ledger.release(token) catch @panic("lost failed OS reservation grant");
         // A fully charged region may use huge pages (page_region.Hint):
         // its resident memory cannot exceed the charge either way.
-        const memory=try pages.reserveFor(rounded,if(charge>=bytes) .committed else .default);
+        const memory = if (map_fd) |fd| try pages.mapBpf(fd, rounded) else
+            try pages.reserveFor(rounded, if (charge >= bytes) .committed else .default);
         self.memory=memory;self.ledger=ledger;self.grant=token;self.owner=@intFromPtr(self);
     }
     pub fn close(self:*Region) Error!void {

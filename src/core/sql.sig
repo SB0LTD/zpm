@@ -2371,6 +2371,28 @@ pub fn Database(comptime config: Config) type {
                 return plan.select.table;
             }
 
+            pub const PackedPrimaryKeyView = struct {
+                bank: S.PackedKeyBank,
+                columns: []const u16,
+            };
+            pub const PackedPrimaryKeyLayout = S.PackedKeyBank.MappedLayout;
+
+            /// Reuse the authorized plan and lend the canonical storage and
+            /// projection under current read ownership. An older snapshot,
+            /// or a physical layout outside the supported subset, stays on
+            /// the ordinary MVCC lookup path.
+            pub fn cachedPackedPrimaryKeyView(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?PackedPrimaryKeyView {
+                if (snapshot.csn != db.csn or snapshot.epoch != 0) return null;
+                const plan = self.cachedKeyPlan(db, source, snapshot, parameter) orelse return null;
+                if (plan.select.has_nominal_types) return null;
+                const bank = S.packedKeyBank(&db.tables[plan.select.table.?]) orelse return null;
+                const columns = plan.projection[0..plan.select.count];
+                for (columns) |column| {
+                    if (bank.field(column) == null) return null;
+                }
+                return .{ .bank = bank, .columns = columns };
+            }
+
             fn cachedKeyPlan(self: *const Context, db: *const Self, source: []const u8, snapshot: Snapshot, parameter: DataType) ?*const PrimaryKeyPlan {
                 if (db.detachedReadsBlocked()) return null;
                 const cached = self.findCachedKey(db, source, snapshot, parameter) orelse return null;

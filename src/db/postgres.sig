@@ -9,6 +9,7 @@ const sql = @import("sql");
 const LargeObject = sql.large_object_command;
 const pg_types = @import("pg_types.sig");
 const pg_copy = @import("pg_copy.sig");
+pub const local_key = @import("pg_local_key.sig");
 /// COPY data formats (text, csv, binary framing and escaping).
 pub const copy_format = pg_copy;
 pub const max_packet: usize = 65535;
@@ -1165,6 +1166,25 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             consumed: usize,
             /// The Bind body (a transaction block binds its unnamed portal).
             bind: []const u8 = &.{},
+
+            /// A one-message local transport can replay this shape with another
+            /// binary integer. The exchange must already be admitted by the
+            /// ordinary session and store. The shape carries no execution right.
+            pub fn localRequest(self: DetachedKeyExchange, frame: []const u8) ?local_key.Request {
+                if (frame.len != self.consumed or self.key.key == null) return null;
+                return self.captureLocalRequest(frame) catch null;
+            }
+
+            fn captureLocalRequest(self: DetachedKeyExchange, frame: []const u8) !?local_key.Request {
+                var fields: Reader = .{ .bytes = self.bind };
+                if (try fields.byte() != 0) return null;
+                _ = try fields.string(); // already resolved by detachedBind
+                if (try fields.u16be() != 1 or try fields.u16be() != 1 or try fields.u16be() != 1) return null;
+                const key = try fields.take(try fields.u32be());
+                const request = local_key.Request.capture(frame, key) orelse return null;
+                if (request.match(frame) != self.key.key) return null;
+                return request;
+            }
         };
 
         /// Recognize a complete unnamed Bind, unlimited Execute, and Sync.

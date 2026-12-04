@@ -3288,6 +3288,124 @@ pub fn Storage(comptime config: types.Config) type {
             return false;
         }
 
+        /// A view of the actual packed version arena, under the same read
+        /// ownership as visibleAt. These are the database's own bytes.
+        /// A consumer outside the database thread must supply equivalent
+        /// publication validation and keep the arena alive while reading.
+        pub const PackedKeyBank = struct {
+            table: *const Table,
+            key_base: i64,
+            slots: []const RowSlot,
+            versions: []const Version,
+            values: []const u8,
+            stride: usize,
+            primary_column: u16,
+
+            pub const Field = struct {
+                const Encoding = union(enum) { integer: u8, text: struct { length_bytes: u8, inline_bytes: usize } };
+                offset: usize,
+                present_byte: usize,
+                present_mask: u8,
+                encoding: Encoding,
+            };
+
+            /// Numeric coordinates for a reader of the same mapped arena.
+            /// Each lane can be checked by its own bounds before dereference.
+            pub const MappedLayout = @import("packed_key_layout.sig").MappedLayout;
+
+            /// Raw layouts change with the storage profile. Only the current
+            /// native version header is exposed by this first reader, and all
+            /// three arrays must belong to the supplied canonical mapping.
+            pub fn mappedLayout(self: PackedKeyBank, arena: []const u8) ?MappedLayout {
+                if (comptime !integral_enabled or compact_stamps) return null;
+                const directory = mappedOffset(arena, mem.sliceAsBytes(self.slots)) orelse return null;
+                const headers = mappedOffset(arena, mem.sliceAsBytes(self.table.versions)) orelse return null;
+                const values = mappedOffset(arena, mem.sliceAsBytes(self.table.integral_rows)) orelse return null;
+                return .{
+                    .row_directory = directory,
+                    .version_headers = headers,
+                    .row_values = values,
+                    .key_base = self.key_base,
+                    .row_count = @intCast(self.slots.len),
+                    .version_capacity = @intCast(self.table.versions.len),
+                    .row_slot_bytes = @sizeOf(RowSlot),
+                    .newest_offset = @offsetOf(RowSlot, "newest"),
+                    .version_bytes = @sizeOf(Version),
+                    .version_row_link_offset = @offsetOf(Version, "row_link"),
+                    .creation_csn_offset = @offsetOf(Version, "xmin_csn"),
+                    .deletion_epoch_offset = @offsetOf(Version, "xmax") + @offsetOf(TxRef, "epoch"),
+                    .row_stride = @intCast(self.stride),
+                };
+            }
+
+            fn mappedOffset(arena: []const u8, view: []const u8) ?u64 {
+                const base = @intFromPtr(arena.ptr);
+                const start = @intFromPtr(view.ptr);
+                if (start < base or start - base > arena.len) return null;
+                const offset = start - base;
+                if (view.len > arena.len - offset) return null;
+                return offset;
+            }
+
+            pub fn field(self: PackedKeyBank, column: usize) ?Field {
+                if (comptime !integral_enabled) return null;
+                if (column >= self.table.column_count) return null;
+                const offset = self.table.integral_layout.offsets[column];
+                const encoding: Field.Encoding = switch (self.table.columns[column].data_type) {
+                    .smallint => .{ .integer = 2 },
+                    .integer32 => .{ .integer = 4 },
+                    .integer => .{ .integer = 8 },
+                    .text, .varchar => text: {
+                        const prefix: usize = if (self.table.integral_layout.wide_columns[column]) @sizeOf(usize) else 1;
+                        const end = if (column + 1 < self.table.column_count) self.table.integral_layout.offsets[column + 1] else self.table.integral_layout.bytes;
+                        break :text .{ .text = .{ .length_bytes = @intCast(prefix), .inline_bytes = @min(config.text_bytes, end - offset - prefix) } };
+                    },
+                    else => return null,
+                };
+                return .{
+                    .offset = offset,
+                    .present_byte = column / 8,
+                    .present_mask = @as(u8, 1) << @as(u3, @truncate(column)),
+                    .encoding = encoding,
+                };
+            }
+
+            /// Borrow only an unambiguous committed head. A miss here is a
+            /// reason to use normal MVCC lookup, even if an older version
+            /// would match. In particular, do not follow uncommitted links.
+            pub fn committedHead(self: PackedKeyBank, key: i64, snapshot: Snapshot) ?[]const u8 {
+                if (comptime !integral_enabled) return null;
+                if (snapshot.epoch != 0) return null;
+                const offset = @as(i128, key) - self.key_base;
+                if (offset < 0 or offset >= self.slots.len) return null;
+                const head = self.slots[@intCast(offset)].newest;
+                if (head == 0 or head > self.versions.len) return null;
+                const version = &self.versions[head - 1];
+                const created_at = version.creationCsn();
+                if (version.rowLink() != offset + 1 or created_at == 0 or created_at > snapshot.csn or
+                    version.hasDeletion() or visibleAt(self.table, @intCast(offset), snapshot) != head - 1) return null;
+                var scratch: V.Cell = undefined;
+                const found = borrowVersionCell(self.table, head - 1, self.primary_column, &scratch);
+                if (found.* != .integer or found.integer != key) return null;
+                return integralBytes(self.table, head - 1);
+            }
+        };
+
+        pub fn packedKeyBank(table: *const Table) ?PackedKeyBank {
+            if (comptime !integral_enabled) return null;
+            if (!integralBank(table) or table.primary_directory.state != .candidate) return null;
+            const primary = table.primary_column orelse return null;
+            return .{
+                .table = table,
+                .key_base = table.primary_directory.base,
+                .slots = table.rows[0..table.row_high],
+                .versions = table.versions[0..table.version_high],
+                .values = mem.sliceAsBytes(table.integral_rows[0 .. table.version_high * table.integral_row_words]),
+                .stride = table.integral_row_words * @sizeOf(u64),
+                .primary_column = @intCast(primary),
+            };
+        }
+
         pub fn anyIntegralBank(tables: *const [config.tables]Table) bool {
             if (comptime integral_enabled) for (tables) |*table| {
                 if (integralBank(table)) return true;
