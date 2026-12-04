@@ -3309,6 +3309,58 @@ pub fn Storage(comptime config: types.Config) type {
                 encoding: Encoding,
             };
 
+            /// Numeric coordinates for a reader of the same mapped arena.
+            /// Each lane can be checked by its own bounds before dereference.
+            pub const MappedLayout = extern struct {
+                row_directory: u64,
+                version_headers: u64,
+                row_values: u64,
+                key_base: i64,
+                row_count: u32,
+                version_capacity: u32,
+                row_slot_bytes: u32,
+                newest_offset: u32,
+                version_bytes: u32,
+                version_row_link_offset: u32,
+                creation_csn_offset: u32,
+                deletion_epoch_offset: u32,
+                row_stride: u32,
+            };
+
+            /// Raw layouts change with the storage profile. Only the current
+            /// native version header is exposed by this first reader, and all
+            /// three arrays must belong to the supplied canonical mapping.
+            pub fn mappedLayout(self: PackedKeyBank, arena: []const u8) ?MappedLayout {
+                if (comptime !integral_enabled or compact_stamps) return null;
+                const directory = mappedOffset(arena, mem.sliceAsBytes(self.slots)) orelse return null;
+                const headers = mappedOffset(arena, mem.sliceAsBytes(self.table.versions)) orelse return null;
+                const values = mappedOffset(arena, mem.sliceAsBytes(self.table.integral_rows)) orelse return null;
+                return .{
+                    .row_directory = directory,
+                    .version_headers = headers,
+                    .row_values = values,
+                    .key_base = self.key_base,
+                    .row_count = @intCast(self.slots.len),
+                    .version_capacity = @intCast(self.table.versions.len),
+                    .row_slot_bytes = @sizeOf(RowSlot),
+                    .newest_offset = @offsetOf(RowSlot, "newest"),
+                    .version_bytes = @sizeOf(Version),
+                    .version_row_link_offset = @offsetOf(Version, "row_link"),
+                    .creation_csn_offset = @offsetOf(Version, "xmin_csn"),
+                    .deletion_epoch_offset = @offsetOf(Version, "xmax") + @offsetOf(TxRef, "epoch"),
+                    .row_stride = @intCast(self.stride),
+                };
+            }
+
+            fn mappedOffset(arena: []const u8, view: []const u8) ?u64 {
+                const base = @intFromPtr(arena.ptr);
+                const start = @intFromPtr(view.ptr);
+                if (start < base or start - base > arena.len) return null;
+                const offset = start - base;
+                if (view.len > arena.len - offset) return null;
+                return offset;
+            }
+
             pub fn field(self: PackedKeyBank, column: usize) ?Field {
                 if (comptime !integral_enabled) return null;
                 if (column >= self.table.column_count) return null;

@@ -2375,6 +2375,7 @@ pub fn Database(comptime config: Config) type {
                 bank: S.PackedKeyBank,
                 columns: []const u16,
             };
+            pub const PackedPrimaryKeyLayout = S.PackedKeyBank.MappedLayout;
 
             /// Reuse the authorized plan and lend the canonical storage and
             /// projection under current read ownership. An older snapshot,

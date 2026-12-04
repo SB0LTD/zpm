@@ -237,6 +237,14 @@ fn packedBank() !void {
     try check(layout.bank.committedHead(0, snapshot) == null);
     try check(@intFromPtr(before.ptr) >= @intFromPtr(packed_backing[0..].ptr));
     try check(@intFromPtr(before.ptr) + before.len <= @intFromPtr(packed_backing[0..].ptr) + packed_backing.len);
+    const mapped = layout.bank.mappedLayout(&packed_backing) orelse return error.MissingMappedLayout;
+    try check(mapped.key_base == -1 and mapped.row_count == 1 and mapped.version_capacity == 8);
+    try check(mapped.row_stride == 24 and mapped.row_values < packed_backing.len);
+    try check(layout.bank.mappedLayout(&backing) == null);
+    const directory_offset: usize = @intCast(mapped.row_directory + mapped.newest_offset);
+    const first_version = std.mem.readInt(u32, packed_backing[directory_offset..][0..4], .little);
+    const creation_offset: usize = @intCast(mapped.version_headers + (first_version - 1) * mapped.version_bytes + mapped.creation_csn_offset);
+    try check(std.mem.readInt(u64, packed_backing[creation_offset..][0..8], .little) == snapshot.csn);
 
     try packed_db.execute("UPDATE packed_points SET qty=72 WHERE id=-1", &expected);
     try check(context.cachedPackedPrimaryKeyView(&packed_db, local, snapshot, .integer32) == null);

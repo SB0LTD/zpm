@@ -2,7 +2,7 @@
 //! The session and store must admit execution separately from matching.
 const std = @import("std");
 
-pub const Request = struct {
+pub const Request = extern struct {
     // An optimization budget. Larger frames keep the ordinary PostgreSQL path.
     pub const max_bytes = 128;
 
@@ -45,6 +45,69 @@ pub const Request = struct {
         };
     }
 };
+
+/// A server-owned publication slot for a narrow canonical lookup. The
+/// transport must additionally verify its own connection identity and
+/// ordinary-byte cursor. Capture does not arm a socket.
+pub fn CanonicalInt32(comptime Layout: type) type {
+    return extern struct {
+        const Self = @This();
+        sequence: u64 = 0,
+        plan: Plan = std.mem.zeroes(Plan),
+
+        pub const Plan = extern struct {
+            arena_epoch: u64,
+            snapshot: u64,
+            backend_cookie: u64,
+            consumed: u64,
+            peer_port: u32,
+            key_offset: u32,
+            key_present_byte: u32,
+            key_present_mask: u32,
+            output_offset: u32,
+            output_present_byte: u32,
+            output_present_mask: u32,
+            request: Request,
+            layout: Layout,
+        };
+
+        pub fn clear(self: *Self) void {
+            const before = @atomicLoad(u64, &self.sequence, .monotonic);
+            if (before == 0 or before == std.math.maxInt(u64)) return;
+            _ = @atomicRmw(u64, &self.sequence, .Or, 1, .acq_rel);
+        }
+
+        pub fn publish(self: *Self, plan: Plan) void {
+            const current = @atomicLoad(u64, &self.sequence, .monotonic);
+            const odd = current | 1;
+            if (odd == std.math.maxInt(u64)) {
+                self.clear();
+                return;
+            }
+            _ = @atomicRmw(u64, &self.sequence, .Or, 1, .acq_rel);
+            self.plan = plan;
+            @atomicStore(u64, &self.sequence, odd + 1, .release);
+        }
+    };
+}
+
+/// BindComplete, a one-column binary int4 DataRow, SELECT 1 and idle
+/// ReadyForQuery. Any additional message must go through the reactor.
+pub fn int32Response(bytes: []const u8) bool {
+    const prefix = "2\x00\x00\x00\x04D\x00\x00\x00\x0e\x00\x01\x00\x00\x00\x04";
+    const suffix = "C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
+    if (bytes.len != prefix.len + 4 + suffix.len) return false;
+    return std.mem.eql(u8, prefix, bytes[0..prefix.len]) and
+        std.mem.eql(u8, suffix, bytes[prefix.len + 4 ..]);
+}
+
+test "an int4 reply cannot hide a notice or a transaction status" {
+    const testing = std.testing;
+    const idle = "2\x00\x00\x00\x04D\x00\x00\x00\x0e\x00\x01\x00\x00\x00\x04\xff\xff\xff\xecC\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I";
+    try testing.expect(int32Response(idle));
+    try testing.expect(!int32Response("N\x00\x00\x00\x04" ++ idle));
+    try testing.expect(!int32Response(idle[0 .. idle.len - 1] ++ "T"));
+}
 
 test "exact wire guard rejects every nonparameter mutation" {
     const testing = std.testing;
