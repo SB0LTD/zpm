@@ -2,14 +2,27 @@
 const bpf = @import("platform/bpf_socket_context.sig");
 const std = @import("std");
 
+inline fn mappedLoopback(address: *const [4]u32) bool {
+    return address[0] == 0 and address[1] == 0 and
+        address[2] == std.mem.nativeToBig(u32, 0x0000ffff) and address[3] == std.mem.nativeToBig(u32, 0x7f000001);
+}
+
 export fn register(ctx: *bpf.SockOps) i32 {
     const active = 4;
     const passive = 5;
     const state = 10;
     const op = ctx.op;
     if (op != active and op != passive and op != state) return bpf.pass;
-    const loopback = std.mem.nativeToBig(u32, 0x7f000001);
-    if (ctx.ends.family != 2 or ctx.ends.local_ip4 != loopback or ctx.ends.remote_ip4 != loopback) return bpf.pass;
+    switch (ctx.ends.family) {
+        2 => {
+            const loopback = std.mem.nativeToBig(u32, 0x7f000001);
+            if (ctx.ends.local_ip4 != loopback or ctx.ends.remote_ip4 != loopback) return bpf.pass;
+        },
+        // Java normally uses a dual-stack socket even for the literal
+        // 127.0.0.1. Admit only its IPv4-mapped loopback endpoints.
+        10 => if (!mappedLoopback(&ctx.ends.local_ip6) or !mappedLoopback(&ctx.ends.remote_ip6)) return bpf.pass,
+        else => return bpf.pass,
+    }
     if (bpf.helper(fn (*bpf.SockOps) callconv(.c) u64, 122)(ctx) != bpf.resource(.namespace)) return bpf.pass;
     const local = ctx.ends.local_port;
     const remote = @byteSwap(ctx.ends.remote_port);
