@@ -141,6 +141,7 @@ pub fn Exec(comptime config: types.Config) type {
             narrow_dense_plans: usize = 0,
             factor_plans: usize = 0,
             factor_keys: usize = 0,
+            membership_projection_rows: usize = 0,
             factor_selected_rows: usize = 0,
             factor_sparse_predicates: usize = 0,
             typed_group_plans: usize = 0,
@@ -5560,6 +5561,53 @@ pub fn Exec(comptime config: types.Config) type {
                     else=>false,
                 };
             }
+
+            /// Membership only observes whether a key occurs. Read eligible
+            /// dimension columns directly into the destination bitmap, without
+            /// building a SQL result row for each matching dimension row.
+            noinline fn projectMembership(self: *Query, plan: *const B.Plan, bitmap: []u64, origin: i64) Error!bool {
+                try stack_guard.check();
+                if (!partable(plan) or plan.source_count != 1 or plan.grouped or plan.correlated or plan.set_call_count != 0 or
+                    plan.order_count != 0 or plan.distinct != .none or plan.limit != 0xffffffffffffffff or
+                    plan.offset != 0 or plan.with_ties or plan.planned_error != null) return false;
+                const source = plan.sources[0];
+                if (source.sample_method != 0 or source.expansion) return false;
+                const table = &self.tables[source.table orelse return false];
+                const target = &self.pool.nodes[plan.targets[0]];
+                if (target.kind != .column or target.level != 0 or target.relation != 0 or
+                    !keyColumn(table, target.column) or !self.currentProjection(table)) return false;
+
+                const temporary = self.mark();
+                defer self.release(temporary);
+                var predicates: [config.predicates]CompactPredicate = undefined;
+                var used: usize = 0;
+                if (!try self.factorPredicates(plan.where, table, &predicates, &used, true)) return false;
+                const keys = S.scanColumn(table, target.column);
+                const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
+                const nonnull = table.summary.columns[target.column].nonnull == table.summary.rows;
+                const base: u64 = @bitCast(origin);
+                var lane_stats: FactLaneStats = .{};
+                var start: usize = 0;
+                while (start < table.scan_high) : (start += 64) {
+                    try self.session.checkpoint();
+                    const count = @min(@as(usize, 64), table.scan_high - start);
+                    var mask = liveMask(table, start, count, dense);
+                    for (predicates[0..used]) |predicate| {
+                        if (mask == 0) break;
+                        mask = laneRefineMask(table, start, count, mask, predicate, &lane_stats);
+                    }
+                    if (!nonnull) mask &= nonnullMask(table, start, count, target.column);
+                    while (mask != 0) {
+                        const index = @as(u64, @bitCast(keys.get(start + @ctz(mask)))) -% base;
+                        mask &= mask - 1;
+                        if (index / 64 >= bitmap.len) continue;
+                        bitmap[@intCast(index / 64)] |= @as(u64, 1) << @intCast(index % 64);
+                    }
+                }
+                self.work.stream_stats.membership_projection_rows += @intCast(table.summary.rows);
+                return true;
+            }
+
             /// Compile a positive, uncorrelated integral IN into the fact
             /// column's value domain. NULLs cannot pass a WHERE predicate.
             fn factorMembership(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
@@ -5582,16 +5630,18 @@ pub fn Exec(comptime config: types.Config) type {
                 @memset(bitmap[0..words], 0);
                 const temporary = self.mark();
                 defer self.release(temporary);
-                const rows = try self.run(plan_id, null);
-                for (self.handles(rows)) |at| {
-                    try self.session.checkpoint();
-                    const cell = &self.row(at)[0];
-                    if (cell.* == .null_value) continue;
-                    if (cell.* != .integer) return null;
-                    const offset = @as(i128, cell.integer) - bounds.low;
-                    if (offset < 0 or offset >= span) continue;
-                    const index: usize = @intCast(offset);
-                    bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
+                if (!try self.projectMembership(plan, bitmap[0..words], bounds.low)) {
+                    const rows = try self.run(plan_id, null);
+                    for (self.handles(rows)) |at| {
+                        try self.session.checkpoint();
+                        const cell = &self.row(at)[0];
+                        if (cell.* == .null_value) continue;
+                        if (cell.* != .integer) return null;
+                        const offset = @as(i128, cell.integer) - bounds.low;
+                        if (offset < 0 or offset >= span) continue;
+                        const index: usize = @intCast(offset);
+                        bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
+                    }
                 }
                 return .{ .column = column.column, .op = .eq, .value = bounds.low,
                     .nonnull = table.summary.columns[column.column].nonnull == table.summary.rows,

@@ -521,6 +521,7 @@ fn checkMembershipFold() !void {
     for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
     try exec(prefix ++ "s.product_id" ++ suffix);
     try check(result.row_count == rows and db.workspace.query.stream_stats.factor_plans == 1);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == customer_count);
     for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
         for (expected[0..3], row.cells[0..3]) |*a, *b| try check(Db.compareCells(a, b) == 0);
     }
