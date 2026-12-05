@@ -5627,12 +5627,15 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
-            /// Filter the narrow fact projection with bounded membership sets
-            /// before the grouped join. Preserve lazy evaluation if a set
-            /// raises on a row the written plan might never reach.
-            noinline fn groupedMembership(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
-                if (outer != null or p.correlated or p.source_count < 2 or !streamEligible(p) or self.work.written_only or
-                    !self.committed_only or self.collectingPlan(p) or !self.hasFactMembership(p.where) or self.poolState() != .sublinks) return null;
+            /// Use factorized execution when a pure subquery supplies a
+            /// membership filter or a grouped threshold. Fall back if eager
+            /// evaluation would raise an error the written plan can avoid.
+            noinline fn speculativeFactor(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (outer != null or p.correlated or p.source_count < 2 or !p.grouped or self.work.written_only or
+                    !self.committed_only or self.collectingPlan(p) or p.where == none) return null;
+                const membership = p.sources[0].table != null and streamEligible(p) and self.hasFactMembership(p.where);
+                const threshold = p.sources[0].table == null and p.source_count == 2;
+                if ((!membership and !threshold) or self.poolState() != .sublinks) return null;
                 if (self.session.control) |control| if (control.max_work != 0) return null;
                 for (self.plans.items[0..self.plans.len]) |*block| {
                     if (block.dml != B.no_dml or block.function != none or block.locking or block.carry) return null;
@@ -5643,7 +5646,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const saved = self.mark();
                 const stream = self.work.stream_stats;
                 const read = self.work.read_stats;
-                const result = self.factorGroup(p, outer, &self.tables[p.sources[0].table.?], true) catch |err| switch (err) {
+                const held = self.work.holding;
+                const attempt = if (membership) self.factorGroup(p, outer, &self.tables[p.sources[0].table.?], true) else
+                    self.nestedFactorGroup(p, outer, true);
+                const result = attempt catch |err| switch (err) {
                     error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected,
                     error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
                     else => null,
@@ -5652,6 +5658,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.release(saved);
                     self.work.stream_stats = stream;
                     self.work.read_stats = read;
+                    self.work.holding = held;
                 }
                 return result;
             }
@@ -6456,7 +6463,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var id=first;
                 for(0..config.expr_depth) |_| {
                     const node=self.pool.nodes[id];
-                    if(node.kind==.cast and node.ty==.numeric and node.typmod<0) {id=node.a;continue;}
+                    if(node.kind==.cast and node.ty==.numeric and node.typmod<0 and !node.domain_cast) {id=node.a;continue;}
                     if(node.kind==.column and node.level==0 and node.relation==0 and node.column<outputs.len) return outputs[node.column];
                     return .none;
                 }
@@ -6466,15 +6473,88 @@ pub fn Exec(comptime config: types.Config) type {
                 var id=first;
                 for(0..config.expr_depth) |_| {
                     const node=self.pool.nodes[id];
-                    if(node.kind==.cast and node.ty==.numeric and node.typmod<0) {id=node.a;continue;}
+                    if(node.kind==.cast and node.ty==.numeric and node.typmod<0 and !node.domain_cast) {id=node.a;continue;}
                     return integerOperand(&node,self.session);
                 }
                 return null;
             }
-            fn nestedPredicates(self:*const Query,id:u16,outputs:[]const NestedInput,out:[]NestedPredicate,used:*usize) bool {
+
+            fn nestedThreshold(self: *Query, id: u16, op: ast.Op, allow_scalar: bool) Error!?i64 {
+                if (self.nestedLiteral(id)) |value| return value;
+                if (!allow_scalar) return null;
+                const node = &self.pool.nodes[id];
+                if (node.kind != .scalar_subquery or node.func == .array_subquery) return null;
+                const plan = &self.plans.items[@intCast(node.integer)];
+                if (plan.correlated or plan.decor.count != 0 or plan.count != 1) return null;
+                const evaluation_context = self.context(null);
+                const value = try subquery(self, &evaluation_context, id);
+                return switch (value) {
+                    .integer => value.integer,
+                    .numeric => integerBound(op, &value.numeric),
+                    else => null,
+                };
+            }
+
+            /// The scalar global AVG(SUM(value) GROUP BY key) can read the
+            /// consumer's buckets if both producers cover the same rows and
+            /// use the same grouping and SUM input. Compare the integer
+            /// bucket to the canonical NUMERIC average rounded in the
+            /// appropriate direction.
+            fn nestedAveragePredicate(self: *const Query, term: u16, outputs: []const NestedInput, source: B.Source,
+                producer: *const B.Plan, key_column: u16, sum_index: usize, sum_column: u16, table: *const S.Table) ?NestedPredicate {
+                if (term == none) return null;
+                const cmp = &self.pool.nodes[term];
+                if (cmp.kind != .binary) return null;
+                var op = cmp.op;
+                var operand = cmp.b;
+                if (self.nestedInput(cmp.a, outputs) != .total) {
+                    if (self.nestedInput(cmp.b, outputs) != .total) return null;
+                    operand = cmp.a;
+                    op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => return null };
+                }
+                switch (op) { .lt, .le, .gt, .ge => {}, else => return null }
+                const sublink = &self.pool.nodes[operand];
+                if (sublink.kind != .scalar_subquery or sublink.ty != .numeric or sublink.func == .array_subquery) return null;
+                const avg = &self.plans.items[@intCast(sublink.integer)];
+                if (!nestedProducerShape(avg) or avg.decor.count != 0 or avg.where != none or avg.key_count != 0 or
+                    avg.count != 1 or avg.agg_count != 1) return null;
+                const average_agg = &avg.aggs[0];
+                if (average_agg.kind != .avg or average_agg.filter != none or average_agg.distinct or average_agg.ty != .numeric) return null;
+                const target = &self.pool.nodes[avg.targets[0]];
+                if (target.kind != .column or target.level != 0 or target.relation != group_relation or target.column != 0) return null;
+                const argument = &self.pool.nodes[average_agg.arg];
+                if (argument.kind != .column or argument.level != 0 or argument.relation != 0) return null;
+                const input = avg.sources[0];
+                if (input.table != null or input.view != null or input.lateral) return null;
+                if (source.cte != B.no_cte) {
+                    if (input.cte != source.cte or argument.column >= outputs.len or outputs[argument.column] != .total) return null;
+                } else {
+                    if (input.cte != B.no_cte or input.plan == none) return null;
+                    const other = &self.plans.items[input.plan];
+                    if (!nestedProducerShape(other) or other.key_count != 1 or other.agg_count != 1 or
+                        other.sources[0].table != producer.sources[0].table or !self.factPredicateProven(other.where, table) or
+                        argument.column >= other.count) return null;
+                    const other_key = &self.pool.nodes[other.keys[0]];
+                    if (other_key.kind != .column or other_key.level != 0 or other_key.relation != 0 or other_key.column != key_column) return null;
+                    const other_sum = &other.aggs[0];
+                    if (other_sum.kind != .sum or other_sum.ty != producer.aggs[sum_index].ty or other_sum.distinct or other_sum.filter != none) return null;
+                    const value = &self.pool.nodes[other_sum.arg];
+                    if (value.kind != .column or value.level != 0 or value.relation != 0 or value.column != sum_column) return null;
+                    const item = &self.pool.nodes[other.targets[argument.column]];
+                    if (item.kind != .column or item.level != 0 or item.relation != group_relation or item.column != 1) return null;
+                }
+                return .{ .input = .total, .op = op, .value = 0 };
+            }
+
+            fn nestedProducerShape(p: *const B.Plan) bool {
+                return partable(p) and p.grouped and !p.correlated and p.source_count == 1 and p.having == none and
+                    p.order_count == 0 and p.distinct == .none and p.limit == 0xffffffffffffffff and p.offset == 0 and
+                    !p.with_ties and p.set_call_count == 0 and p.planned_error == null;
+            }
+            fn nestedPredicates(self:*Query,id:u16,outputs:[]const NestedInput,out:[]NestedPredicate,used:*usize,allow_scalar:bool) Error!bool {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
-                if(node.kind==.and_op) return self.nestedPredicates(node.a,outputs,out,used) and self.nestedPredicates(node.b,outputs,out,used);
+                if(node.kind==.and_op) return (try self.nestedPredicates(node.a,outputs,out,used,allow_scalar)) and (try self.nestedPredicates(node.b,outputs,out,used,allow_scalar));
                 if(used.*==out.len) return false;
                 if(node.kind==.in_list) {
                     const input=self.nestedInput(node.a,outputs);if(input==.none) return false;
@@ -6490,13 +6570,16 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if(node.kind!=.binary) return false;
                 var op=node.op;switch(op){.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return false}
-                var input=self.nestedInput(node.a,outputs);var literal=self.nestedLiteral(node.b);
-                if(input==.none or literal==null) {
-                    input=self.nestedInput(node.b,outputs);literal=self.nestedLiteral(node.a);
+                var input=self.nestedInput(node.a,outputs);
+                var operand = node.b;
+                if(input==.none) {
+                    input=self.nestedInput(node.b,outputs);
+                    operand = node.a;
                     op=switch(op){.lt=>.gt,.le=>.ge,.gt=>.lt,.ge=>.le,else=>op};
                 }
-                if(input==.none or literal==null) return false;
-                out[used.*]=.{.input=input,.op=op,.value=literal.?};used.*+=1;return true;
+                if(input==.none) return false;
+                const threshold = (try self.nestedThreshold(operand, op, allow_scalar)) orelse return false;
+                out[used.*]=.{.input=input,.op=op,.value=threshold};used.*+=1;return true;
             }
             fn nestedValue(input:NestedInput,key:i64,bucket:*const NarrowBucket) i128 {
                 return switch(input){.key=>key,.rows=>bucket.rows,.total=>bucket.total,.none=>unreachable};
@@ -6800,34 +6883,39 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Carry a non-null COUNT/SUM producer directly into a grouped
             /// unique-key consumer. No producer Cell table or NUMERIC per key.
-            noinline fn nestedFactorGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context) Error!?List {
+            noinline fn nestedFactorGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context,allow_scalar:bool) Error!?List {
                 if(!allAggregatesRequired(p)) return null;
                 if(outer!=null or p.set_op!=.none or p.correlated or !p.grouped or p.source_count!=2 or p.key_count==0 or p.agg_count==0 or !self.committed_only) return null;
                 if(comptime config.numeric_digits<39) return null;
                 const source=p.sources[0];var producer_id=source.plan;
+                var references: usize = 1;
                 if(source.table!=null or source.view!=null or p.sources[1].table==null or p.sources[1].join!=.inner or p.sources[1].probe==none) return null;
                 if(source.cte!=B.no_cte) {
-                    // A shared/recursive producer owns a materialization lifetime.
-                    // Fuse only a single consumer, leaving that lifetime untouched.
+                    // Leave recursive and shared producer lifetimes intact.
+                    // A scalar average may be the second and final consumer.
                     for(self.plans.ctes[0..self.plans.cte_len]) |definition| if(definition.recursive) {return null;};
                     if(self.work.ctes[source.cte].state!=.idle) return null;
-                    var references:usize=0;for(self.plans.items[0..self.plans.len]) |plan| for(plan.sources[0..plan.source_count]) |item| {references+=@intFromBool(item.cte==source.cte);};
-                    if(references!=1) return null;
+                    references = 0;
+                    for(self.plans.items[0..self.plans.len]) |plan| for(plan.sources[0..plan.source_count]) |item| {references+=@intFromBool(item.cte==source.cte);};
+                    if (references != 1 and (!allow_scalar or references != 2)) return null;
                     producer_id=self.plans.ctes[source.cte].plan;
                 }
                 if(producer_id==none) return null;
                 const producer=&self.plans.items[producer_id];
-                if(producer.set_op!=.none or producer.correlated or !producer.grouped or producer.source_count!=1 or producer.sources[0].table==null or
-                    producer.having!=none or producer.key_count!=1 or producer.agg_count!=2 or producer.order_count!=0 or
-                    producer.distinct!=.none or producer.limit!=0xffffffffffffffff or producer.offset!=0) return null;
+                if (!nestedProducerShape(producer) or producer.sources[0].table == null or producer.key_count != 1 or
+                    producer.agg_count == 0 or producer.agg_count > 2) return null;
                 const table=&self.tables[producer.sources[0].table.?];
                 if (!S.hasCompactScan(table) or !table.summary.valid or table.summary.rows < 0 or table.summary.csn > self.snap.csn or table.scan_high != table.row_high or
                     !self.factPredicateProven(producer.where, table)) return null;
                 const key=self.pool.nodes[producer.keys[0]];
                 if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
-                var transitions:[2]Transition=undefined;if(!self.prepareTransitionsMode(producer,&transitions,false,true)) return null;
-                const count_index:usize=if(transitions[0].kind==.count_star) 0 else 1;const sum_index=1-count_index;
-                if(transitions[count_index].kind!=.count_star or (transitions[sum_index].kind!=.sum_integer and transitions[sum_index].kind!=.sum_wide)) return null;
+                var transitions:[2]Transition=undefined;
+                if(!self.prepareTransitionsMode(producer,transitions[0..producer.agg_count],false,true)) return null;
+                const count_index: ?usize = if (producer.agg_count == 1) null else if (transitions[0].kind == .count_star) 0 else 1;
+                if (count_index) |index| if (transitions[index].kind != .count_star) return null;
+                const sum_index = if (count_index) |index| 1 - index else 0;
+                if (producer.aggs[sum_index].kind != .sum) return null;
+                if(transitions[sum_index].kind!=.sum_integer and transitions[sum_index].kind!=.sum_wide) return null;
                 const sum_column=transitions[sum_index].column;
                 // The narrow producer state represents every prefix exactly.
                 // Nullable measures need a separate non-null count; defer those
@@ -6840,7 +6928,8 @@ pub fn Exec(comptime config: types.Config) type {
                 for(producer.targets[0..producer.count],0..) |id,column| {
                     const target=self.pool.nodes[id];
                     if(target.kind!=.column or target.level!=0 or target.relation!=group_relation) return null;
-                    outputs[column]=if(target.column==0) .key else if(target.column==1+count_index) .rows else if(target.column==1+sum_index) .total else return null;
+                    outputs[column] = if (target.column == 0) .key else if (target.column == 1 + sum_index) .total else
+                        if (count_index != null and target.column == 1 + count_index.?) .rows else return null;
                 }
                 const probe=self.pool.nodes[p.sources[1].probe];
                 if(probe.kind!=.column or probe.level!=0 or probe.relation!=0 or probe.column>=producer.count or outputs[probe.column]!=.key or !self.factorOn(p.sources[1].on,probe.column)) return null;
@@ -6864,7 +6953,14 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 var predicates:[config.predicates]NestedPredicate=undefined;var predicate_count:usize=0;
-                if(!self.nestedPredicates(p.where,outputs[0..producer.count],&predicates,&predicate_count)) return null;
+                const key_nonnull = table.summary.columns[key.column].nonnull == table.summary.rows;
+                const average = if (allow_scalar and key_nonnull)
+                    self.nestedAveragePredicate(p.where, outputs[0..producer.count], source, producer, key.column, sum_index, sum_column, table)
+                    else null;
+                if (average == null) {
+                    if (references != 1 or !try self.nestedPredicates(p.where, outputs[0..producer.count], &predicates, &predicate_count, allow_scalar))
+                        return null;
+                }
                 const stride=factor_header+p.agg_count*@sizeOf(NestedAggregate);const state_cells=(stride+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
                 const per_key=1+p.key_count+p.agg_count+state_cells+p.width+1;
                 const domain_budget=@min((self.work.cell_high-self.work.cell_low)/per_key,(self.work.ref_high-self.work.ref_low)/16);
@@ -6876,7 +6972,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const partial_ptr:[*]NarrowBucket=@ptrCast(@alignCast(&self.work.cells[partial_at]));const partial=partial_ptr[0..span];for(partial) |*bucket| bucket.*=.{};
                 var slots:usize=2;while(slots<span*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);const tickets=try self.refs(span);var groups:usize=0;
-                const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));const key_nonnull=table.summary.columns[key.column].nonnull==table.summary.rows;
+                const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
                 const NestedScan = struct {
                     table: *const S.Table,
                     keys: S.ScanColumn,
@@ -6950,6 +7046,23 @@ pub fn Exec(comptime config: types.Config) type {
                         bucket.rows += add.rows;
                         bucket.total += add.total;
                     }
+                }
+                if (average) |comparison| {
+                    var groups_present: i64 = 0;
+                    var total: i128 = 0;
+                    for (partial, 0..) |*bucket, index| {
+                        if (index % 1024 == 0) try self.session.checkpoint();
+                        groups_present += @intFromBool(bucket.rows != 0);
+                        total += bucket.total;
+                    }
+                    predicates[0] = comparison;
+                    if (groups_present != 0) {
+                        const sum = try self.numericOf(total);
+                        const count = try self.numericOf(groups_present);
+                        const mean = try Io.arithmetic(.div, &sum, &count, .numeric, self.session);
+                        predicates[0].value = integerBound(comparison.op, &mean.numeric) orelse return null;
+                    }
+                    predicate_count = 1;
                 }
                 var ctx=self.context(outer);var producer_cells:[config.columns]V.Cell=undefined;var key_cells:[config.columns]*const V.Cell=undefined;
                 var dimension_row: S.VersionRowScratch = undefined;
@@ -10611,7 +10724,7 @@ pub fn Exec(comptime config: types.Config) type {
                 };
                 if (comptime config.factorized_aggregates and S.compact_enabled and config.relations >= 2) {
                     if (!self.repeatable()) {
-                        if (try self.groupedMembership(p, outer)) |result| return result;
+                        if (try self.speculativeFactor(p, outer)) |result| return result;
                     }
                 }
                 // The driving item is one row by its primary key: the join
@@ -10632,7 +10745,7 @@ pub fn Exec(comptime config: types.Config) type {
                if (self.streamProjectionEligible(p, outer)) return self.streamProjection(p);
                 if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(self.repeatable()) {
                     const at=self.mark();const stats=self.work.stream_stats;
-                    if(self.nestedFactorGroup(p,outer)) |result| {if(result) |rows| return rows;} else |err| {
+                    if(self.nestedFactorGroup(p,outer,false)) |result| {if(result) |rows| return rows;} else |err| {
                         if(err!=error.WorkspaceCapacity) return err;
                         self.release(at);self.work.stream_stats=stats;
                     }
