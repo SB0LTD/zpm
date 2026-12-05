@@ -7729,14 +7729,84 @@ pub fn Exec(comptime config: types.Config) type {
                 return if (table.columns[column].data_type == .date) .{ .date = @intCast(value) } else .{ .integer = value };
             }
 
+            /// Exact mixed-radix IDs for small tuples of dictionary-coded
+            /// columns. Copy the label cells only when a tuple is first seen.
+            fn projectedTextTupleMap(self: *Query, p: *const B.Plan, labels: []const u16, keys: S.IntegerBounds,
+                key_span: usize, capacity: usize, record_cells: usize, mapping: u32, dictionary: u32) Error!?DimensionMap {
+                if (comptime !S.compact_enabled) return null;
+                if (p.source_count != 2) return null;
+                const dimension = &self.tables[p.sources[1].table orelse return null];
+                const pk = dimension.primary_column orelse return null;
+                if (!self.currentProjection(dimension) or !keyColumn(dimension, pk) or !self.onIsProbe(p.sources[1], pk, 1)) return null;
+
+                const Column = struct { view: S.TextCodes, bit: u64, stride: usize };
+                var storage_columns: [config.columns]Column = undefined;
+                const columns = storage_columns[0..labels.len];
+                var domain: usize = 1;
+                for (labels, columns) |id, *column| {
+                    const label = &self.pool.nodes[id];
+                    if (label.kind != .column or label.level != 0 or label.relation != 1) return null;
+                    const view = S.textCodes(dimension, label.column) orelse return null;
+                    column.* = .{ .view = view, .bit = @as(u64, 1) << @intCast(label.column), .stride = domain };
+                    const product = @mulWithOverflow(domain, view.count + 1);
+                    if (product[1] != 0 or product[0] > @max(key_span, 64)) return null;
+                    domain = product[0];
+                }
+                if (domain > self.work.ref_high - self.work.ref_low) return null;
+                const by_tuple = self.work.refs[try self.refs(domain)..][0..domain];
+                @memset(by_tuple, absent);
+                const first_record = self.work.cell_low;
+                const primary = S.scanColumn(dimension, pk);
+                const dense = dimension.summary.rows == @as(i64, @intCast(dimension.scan_high));
+                var groups: usize = 0;
+                var block: usize = 0;
+                while (block < dimension.scan_high) : (block += 64) {
+                    const count = @min(@as(usize, 64), dimension.scan_high - block);
+                    try self.session.checkpoints(count);
+                    var visible = liveMask(dimension, block, count, dense);
+                    while (visible != 0) {
+                        const slot = block + @ctz(visible);
+                        visible &= visible - 1;
+                        const offset = @as(i128, primary.get(slot)) - keys.low;
+                        if (offset < 0 or offset >= key_span) continue;
+                        const flags = dimension.scan_nonnull[slot];
+                        var tuple_id: usize = 0;
+                        for (columns) |column| {
+                            if (flags & column.bit != 0) tuple_id += (@as(usize, column.view.codes[slot]) + 1) * column.stride;
+                        }
+                        const entry = &by_tuple[tuple_id];
+                        if (entry.* == absent) {
+                            if (groups == capacity) return error.WorkspaceCapacity;
+                            const record = try self.cells(record_cells);
+                            for (columns, self.work.cells[record..][0..labels.len]) |column, *cell| {
+                                cell.* = if (flags & column.bit == 0) .null_value else
+                                    .{ .text = V.Text.fromValueBytes(column.view.text(column.view.codes[slot])) };
+                            }
+                            const bytes: [*]u8 = @ptrCast(&self.work.cells[record + labels.len]);
+                            @memset(bytes[0..(record_cells - labels.len) * @sizeOf(V.Cell)], 0);
+                            self.work.refs[dictionary + groups] = record;
+                            entry.* = record;
+                            groups += 1;
+                        }
+                        self.work.refs[mapping + @as(usize, @intCast(offset))] = entry.*;
+                    }
+                }
+                self.work.stream_stats.projected_maps += 1;
+                return .{ .mapping = mapping, .dictionary = dictionary, .groups = groups, .first_record = first_record };
+            }
+
             /// Inputs have already proven unique-key, nonthrowing dependencies
             /// in source order. Mapping cells own their label and zeroed payload.
             fn dimensionMap(self:*Query,p:*const B.Plan,labels:[]const u16,join_column:u16,keys:S.IntegerBounds,
                 key_span:usize,capacity:usize,record_cells:usize) Error!DimensionMap {
                 const mapping=try self.refs(key_span);@memset(self.work.refs[mapping..][0..key_span],absent);
+                const dictionary=try self.refs(capacity);
+                if (labels.len > 1) {
+                    if (try self.projectedTextTupleMap(p, labels, keys, key_span, capacity, record_cells, mapping, dictionary)) |projected| return projected;
+                }
                 var slots:usize=2;while(slots<capacity*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);
-                const dictionary=try self.refs(capacity);var group_ids:usize=0;
+                var group_ids:usize=0;
                 if (labels.len == 1) {
                     if (try self.projectedDimensionMap(p, labels[0], keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |projected| return projected;
                     if (try self.laneDimensionMap(p, labels[0], join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
