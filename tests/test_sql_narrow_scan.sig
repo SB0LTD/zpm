@@ -530,6 +530,27 @@ fn checkMembershipFold() !void {
     try check(result.row_count == 0 and db.workspace.query.stream_stats.factor_plans == 0);
 }
 
+fn checkMembershipAntijoin() !void {
+    const prefix = "SELECT segment, COUNT(*) FROM customers WHERE ";
+    const separator = " IN (SELECT s.customer_id FROM sales s WHERE s.id < 25000) AND ";
+    const suffix = " NOT IN (SELECT s.customer_id FROM sales s WHERE s.id > 60000) GROUP BY segment ORDER BY segment";
+    try exec(prefix ++ "id + 0" ++ separator ++ "id + 0" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.membership_projection_rows == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
+    try exec(prefix ++ "id" ++ separator ++ "id" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.membership_projection_rows == 2 * @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..2], row.cells[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls)");
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
+    try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls WHERE id < 0)");
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == customer_count);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
+}
+
 fn checkDimensionTuples() !void {
     const cases = .{
         .{
@@ -828,6 +849,7 @@ pub fn main(init: std.process.Init) !void {
     try checkScanBytes();
     try checkDimensionTuples();
     try checkMembershipFold();
+    try checkMembershipAntijoin();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
@@ -836,6 +858,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
     try checkMembershipFold();
+    try checkMembershipAntijoin();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
