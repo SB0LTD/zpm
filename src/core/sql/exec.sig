@@ -5270,6 +5270,7 @@ pub fn Exec(comptime config: types.Config) type {
                 high:usize=0,
                 columns:?u64=null,
                 prefix:?CompactPredicate=null,
+                complete_filter: []const CompactPredicate = &.{},
                 prefix_mask:u64=0,
                 prefix_start:usize=0,
                 cascade:[config.predicates]CompactPredicate=undefined,
@@ -5474,7 +5475,7 @@ pub fn Exec(comptime config: types.Config) type {
                 scan: while(cursor.next<cursor.high or cursor.prefix_mask!=0) {
                     var current:usize=undefined;
                     if(comptime S.compact_enabled) {
-                      if(cursor.prefix) |predicate| {
+                      if(cursor.prefix!=null or cursor.complete_filter.len!=0) {
                         while(cursor.prefix_mask==0 and cursor.next<cursor.high) {
                             const start=cursor.next;const count=@min(@as(usize,64),cursor.high-start);
                             try self.session.checkpoints(count);
@@ -5482,7 +5483,16 @@ pub fn Exec(comptime config: types.Config) type {
                             const visible=@popCount(mask);
                             self.work.stream_stats.rows+=visible;
                             try self.session.checkpoints(visible);
-                            mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
+                            if (cursor.prefix) |predicate| {
+                                mask &= predicateMask(table, start, count, predicate, &self.work.stream_stats.presence_rejected_blocks);
+                            } else {
+                                var lane_stats: FactLaneStats = .{};
+                                for (cursor.complete_filter) |predicate| {
+                                    if (mask == 0) break;
+                                    mask = laneRefineMask(table, start, count, mask, predicate, &lane_stats);
+                                }
+                                self.work.stream_stats.presence_rejected_blocks += lane_stats.rejected;
+                            }
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
@@ -5506,7 +5516,7 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.session.checkpoint();current=cursor.next;cursor.next+=1;
                     }
                     const fact_cells=self.streamFactRow(table,cursor,current) orelse continue;
-                    if(cursor.prefix==null) self.work.stream_stats.rows+=1;
+                    if(cursor.prefix==null and cursor.complete_filter.len==0) self.work.stream_stats.rows+=1;
                     ctx.row=null;ctx.tuple[0]=fact_cells;
                     if(p.source_count>1 and early and !try self.earlyKeep(ctx,p.where,0,require_infallible)) continue;
                     for(p.sources[1..p.source_count],1..) |*source,stage| {
@@ -5528,7 +5538,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         if(stage+1<p.source_count and early and !try self.earlyKeep(ctx,p.where,stage,require_infallible)) continue :scan;
                     }
-                    if(try keep(ctx,p.where,null)) return true;
+                    if(cursor.complete_filter.len!=0 or try keep(ctx,p.where,null)) return true;
                 }
                 return false;
             }
@@ -5565,28 +5575,29 @@ pub fn Exec(comptime config: types.Config) type {
             /// Membership only observes whether a key occurs. Read eligible
             /// dimension columns directly into the destination bitmap, without
             /// building a SQL result row for each matching dimension row.
-            noinline fn projectMembership(self: *Query, plan: *const B.Plan, bitmap: []u64, origin: i64) Error!bool {
+            noinline fn projectMembership(self: *Query, plan: *const B.Plan, bitmap: []u64, origin: i64, track_nulls: bool) Error!?bool {
                 try stack_guard.check();
                 if (!partable(plan) or plan.source_count != 1 or plan.grouped or plan.correlated or plan.set_call_count != 0 or
                     plan.order_count != 0 or plan.distinct != .none or plan.limit != 0xffffffffffffffff or
-                    plan.offset != 0 or plan.with_ties or plan.planned_error != null) return false;
+                    plan.offset != 0 or plan.with_ties or plan.planned_error != null) return null;
                 const source = plan.sources[0];
-                if (source.sample_method != 0 or source.expansion) return false;
-                const table = &self.tables[source.table orelse return false];
+                if (source.sample_method != 0 or source.expansion) return null;
+                const table = &self.tables[source.table orelse return null];
                 const target = &self.pool.nodes[plan.targets[0]];
                 if (target.kind != .column or target.level != 0 or target.relation != 0 or
-                    !keyColumn(table, target.column) or !self.currentProjection(table)) return false;
+                    !keyColumn(table, target.column) or !self.currentProjection(table)) return null;
 
                 const temporary = self.mark();
                 defer self.release(temporary);
                 var predicates: [config.predicates]CompactPredicate = undefined;
                 var used: usize = 0;
-                if (!try self.factorPredicates(plan.where, table, &predicates, &used, true)) return false;
+                if (!try self.factorPredicates(plan.where, table, &predicates, &used, true)) return null;
                 const keys = S.scanColumn(table, target.column);
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
                 const nonnull = table.summary.columns[target.column].nonnull == table.summary.rows;
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
+                var has_null = false;
                 var start: usize = 0;
                 while (start < table.scan_high) : (start += 64) {
                     try self.session.checkpoint();
@@ -5596,7 +5607,11 @@ pub fn Exec(comptime config: types.Config) type {
                         if (mask == 0) break;
                         mask = laneRefineMask(table, start, count, mask, predicate, &lane_stats);
                     }
-                    if (!nonnull) mask &= nonnullMask(table, start, count, target.column);
+                    if (!nonnull) {
+                        const keys_present = nonnullMask(table, start, count, target.column);
+                        has_null = has_null or (track_nulls and mask & ~keys_present != 0);
+                        mask &= keys_present;
+                    }
                     while (mask != 0) {
                         const index = @as(u64, @bitCast(keys.get(start + @ctz(mask)))) -% base;
                         mask &= mask - 1;
@@ -5605,15 +5620,18 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 self.work.stream_stats.membership_projection_rows += @intCast(table.summary.rows);
-                return true;
+                return has_null;
             }
 
-            /// Compile a positive, uncorrelated integral IN into the fact
-            /// column's value domain. NULLs cannot pass a WHERE predicate.
+            /// Compile uncorrelated integral membership into the fact
+            /// column's value domain. For NOT IN require a nonnull fact
+            /// input and preserve the unknown result from a NULL on the right.
             fn factorMembership(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
-                if (node.negated or node.op != .eq or node.input_ctype == .indeterminate) return null;
+                if (node.op != .eq or node.input_ctype == .indeterminate) return null;
                 const column = &self.pool.nodes[node.a];
                 if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
+                const nonnull = table.summary.columns[column.column].nonnull == table.summary.rows;
+                if (node.negated and !nonnull) return null;
                 const plan_id: u16 = @intCast(node.integer);
                 const plan = &self.plans.items[plan_id];
                 if (plan.correlated or plan.decor.count != 0 or plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
@@ -5630,12 +5648,18 @@ pub fn Exec(comptime config: types.Config) type {
                 @memset(bitmap[0..words], 0);
                 const temporary = self.mark();
                 defer self.release(temporary);
-                if (!try self.projectMembership(plan, bitmap[0..words], bounds.low)) {
+                var has_null = false;
+                if (try self.projectMembership(plan, bitmap[0..words], bounds.low, node.negated)) |projected_null| {
+                    has_null = projected_null;
+                } else {
                     const rows = try self.run(plan_id, null);
                     for (self.handles(rows)) |at| {
                         try self.session.checkpoint();
                         const cell = &self.row(at)[0];
-                        if (cell.* == .null_value) continue;
+                        if (cell.* == .null_value) {
+                            has_null = true;
+                            continue;
+                        }
                         if (cell.* != .integer) return null;
                         const offset = @as(i128, cell.integer) - bounds.low;
                         if (offset < 0 or offset >= span) continue;
@@ -5643,8 +5667,15 @@ pub fn Exec(comptime config: types.Config) type {
                         bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
                     }
                 }
+                if (node.negated) {
+                    if (has_null) {
+                        @memset(bitmap[0..words], 0);
+                    } else {
+                        for (bitmap[0..words]) |*word| word.* = ~word.*;
+                    }
+                }
                 return .{ .column = column.column, .op = .eq, .value = bounds.low,
-                    .nonnull = table.summary.columns[column.column].nonnull == table.summary.rows,
+                    .nonnull = nonnull,
                     .membership = bitmap[0..words] };
             }
 
@@ -5672,16 +5703,25 @@ pub fn Exec(comptime config: types.Config) type {
                 const node = &self.pool.nodes[id];
                 return switch (node.kind) {
                     .and_op => self.hasFactMembership(node.a) or self.hasFactMembership(node.b),
-                    .in_subquery => !node.negated and node.op == .eq and self.pool.nodes[node.a].kind == .column,
+                    .in_subquery => node.op == .eq and self.pool.nodes[node.a].kind == .column,
                     else => false,
                 };
+            }
+
+            noinline fn membershipGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                if (p.source_count != 1) return self.factorGroup(p, outer, table, true);
+                if (!self.currentProjection(table)) return null;
+                var predicates: [config.predicates]CompactPredicate = undefined;
+                var count: usize = 0;
+                if (!try self.factorPredicates(p.where, table, &predicates, &count, true) or count == 0) return null;
+                return try self.streamGroup(p, outer, predicates[0..count]);
             }
 
             /// Use factorized execution when a pure subquery supplies a
             /// membership filter or a grouped threshold. Fall back if eager
             /// evaluation would raise an error the written plan can avoid.
             noinline fn speculativeFactor(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
-                if (outer != null or p.correlated or p.source_count < 2 or !p.grouped or self.work.written_only or
+                if (outer != null or p.correlated or p.source_count == 0 or !p.grouped or self.work.written_only or
                     !self.committed_only or self.collectingPlan(p) or p.where == none) return null;
                 const membership = p.sources[0].table != null and streamEligible(p) and self.hasFactMembership(p.where);
                 const threshold = p.sources[0].table == null and p.source_count == 2;
@@ -5697,7 +5737,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const stream = self.work.stream_stats;
                 const read = self.work.read_stats;
                 const held = self.work.holding;
-                const attempt = if (membership) self.factorGroup(p, outer, &self.tables[p.sources[0].table.?], true) else
+                const attempt = if (membership) self.membershipGroup(p, outer, &self.tables[p.sources[0].table.?]) else
                     self.nestedFactorGroup(p, outer, true);
                 const result = attempt catch |err| switch (err) {
                     error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected,
@@ -9073,10 +9113,10 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Aggregate states and projections remain private until the
             /// ordinary query publication step succeeds.
-            fn streamGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+            fn streamGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context, complete_filter: []const CompactPredicate) Error!List {
                 const table = &self.tables[p.sources[0].table.?];
-                if (try self.filteredSummary(p, outer, table)) |rows| return rows;
-                const compact_scan = S.hasCompactScan(table);
+                if (complete_filter.len == 0) if (try self.filteredSummary(p, outer, table)) |rows| return rows;
+                const compact_scan = complete_filter.len == 0 and S.hasCompactScan(table);
                 const outer_stream = outerStream(p);
                 if (compact_scan and !outer_stream) {
                     if(comptime config.dimension_distinct_groups and S.compact_enabled) {
@@ -9096,7 +9136,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var ctx = self.context(outer);
                 var out: List = .{};
                 if (comptime config.summary_groups != 0) {
-                    if (p.key_count == 1 and self.summaryEligible(p, table)) {
+                    if (complete_filter.len == 0 and p.key_count == 1 and self.summaryEligible(p, table)) {
                         const key = &self.pool.nodes[p.keys[0]];
                         if (key.kind == .column and key.level == 0 and key.relation == 0 and S.summaryKeyType(table.columns[key.column].data_type)) {
                             const rollup = &table.rollups[key.column];
@@ -9113,7 +9153,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
-                var cursor:StreamCursor=.{};
+                var cursor:StreamCursor=.{.complete_filter=complete_filter};
                 self.prepareStreamCursor(p,&cursor,early);
                 if (p.key_count == 0) {
                     var states: [config.columns]Accumulator = undefined;
@@ -9124,7 +9164,7 @@ pub fn Exec(comptime config: types.Config) type {
                         @memset(self.distinctWords(bitmap_at,distinct.words),0);
                         self.work.stream_stats.distinct_bitmap_bytes+=distinct.words*8;
                     }
-                    if (self.summaryEligible(p, table)) {
+                    if (complete_filter.len == 0 and self.summaryEligible(p, table)) {
                         try self.addSummaryStates(p, &table.summary.columns, table.summary.rows, states[0..p.agg_count]);
                         self.work.stream_stats.summary_rows += @intCast(table.summary.rows);
                         self.work.stream_stats.summary_plans += 1;
@@ -9152,7 +9192,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const capacity = @min(cell_budget / (record_cells + p.width), ref_budget / 8);
                 var slots: usize = 2;
                 while (slots < capacity * 2) slots *= 2;
-                if(!distinct.active and p.source_count==1) if (self.denseDomain(p, table, slots)) |domain| return self.denseGroup(p, outer, table, domain, capacity, record_cells);
+                if(complete_filter.len==0 and !distinct.active and p.source_count==1) if (self.denseDomain(p, table, slots)) |domain| return self.denseGroup(p, outer, table, domain, capacity, record_cells);
                 var buckets: u32 = undefined;
                 var tickets: u32 = undefined;
                 var groups: usize = 0;
@@ -10840,7 +10880,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (streamable) {
                     const at = self.mark();
                     const stats = self.work.stream_stats;
-                    if (self.streamGroup(p, outer)) |rows| return rows else |err| {
+                    if (self.streamGroup(p, outer, &.{})) |rows| return rows else |err| {
                         // Hash state can cost more than sorted runs at high
                         // cardinality. Preserve queries that fit the existing
                         // workspace by retrying that operator only when replay
