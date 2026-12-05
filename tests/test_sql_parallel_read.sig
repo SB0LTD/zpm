@@ -221,7 +221,25 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, clock_query);
     try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 2000);
 
+    const threshold = "WITH totals AS (SELECT cat, SUM(amount) AS total FROM points GROUP BY cat) " ++
+        "SELECT COUNT(*), MAX(total) FROM totals WHERE total > (SELECT AVG(total) FROM totals)";
+    try cachedRead(context, result, threshold);
+    try check(!context.last_result_reused and result.row_count == 1);
+    const count_above = result.rows[0].cells[0].integer;
+    try cachedRead(&contexts[1], &results[1], threshold);
+    try check(contexts[1].last_result_reused and results[1].rows[0].cells[0].integer == count_above);
+    const nested_clock = "SELECT COUNT(*), (SELECT statement_timestamp()) FROM points";
+    context.session.statement_us = 3000;
+    try cachedRead(context, result, nested_clock);
+    context.session.statement_us = 4000;
+    try cachedRead(context, result, nested_clock);
+    try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 4000);
+
     try db.execute("UPDATE points SET amount=0 WHERE id=0", &main_result);
+    try cachedRead(context, result, threshold);
+    try check(!context.last_result_reused and result.row_count == 1);
+    try cachedRead(context, result, threshold);
+    try check(context.last_result_reused);
     try cachedRead(context, result, grouped);
     try check(!context.last_result_reused and result.rows[0].cells[2].integer == first_sum + 23);
     try cachedRead(context, result, grouped);
