@@ -519,6 +519,10 @@ fn checkDimensionTuples() !void {
             "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
             "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
         },
+        .{
+            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
+            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
+        },
     };
     inline for (cases, 0..) |pair, index| {
         try exec(pair[1]);
@@ -528,7 +532,7 @@ fn checkDimensionTuples() !void {
         for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected, row.cells[0..5]);
         try exec(pair[0]);
         const stats = db.workspace.query.stream_stats;
-        try check(if (index == 0) stats.dimension_group_plans == 1 else stats.dimension_distinct_plans == 1);
+        try check(if (index == 1) stats.dimension_distinct_plans == 1 else stats.dimension_group_plans == 1);
         try check(result.row_count == rows);
         for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
             for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
@@ -682,10 +686,12 @@ fn inListCases() !void {
         if (!listed(&.{ 0, 2, 4 }, grp.get(slot))) out_count += 1;
         if (val.get(slot) > 990000) above += 1;
     }
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (1, 3, 5)", in_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (5, 3, 1, 3, 12, -4)", in_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp NOT IN (0, 2, 4)", out_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (77)", 0);
+    // Include a second column so a single-column group synopsis cannot
+    // satisfy the query before the typed IN-list scan is exercised.
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (1, 3, 5) AND id >= 1", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (5, 3, 1, 3, 12, -4) AND id >= 1", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp NOT IN (0, 2, 4) AND id >= 1", out_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (77) AND id >= 1", 0);
 
     try exec("SELECT id, val FROM t_filter WHERE grp IN (1, 3, 5) AND val > 900000");
     try checkListedRows(&.{ 1, 3, 5 }, false, 900000);
@@ -717,8 +723,8 @@ fn inListCases() !void {
         if (i % 7 == 0) continue;
         if (i % 5 == 1 or i % 5 == 2) nulls_in += 1 else nulls_out += 1;
     }
-    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g IN (1, 2)", nulls_in);
-    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g NOT IN (1, 2)", nulls_out);
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g IN (1, 2) AND id >= 1", nulls_in);
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g NOT IN (1, 2) AND id >= 1", nulls_out);
 }
 
 /// ORDER BY val [DESC] LIMIT 10 against a loop over the live slots (ties by

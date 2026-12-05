@@ -4326,6 +4326,38 @@ pub fn Exec(comptime config: types.Config) type {
                 return column;
             }
 
+            fn caseLabelLiteral(self: *const Query, id: u16) bool {
+                if (id == none) return true;
+                return switch (self.pool.nodes[id].kind) {
+                    .null_literal, .bool_literal, .int_literal, .text_literal => true,
+                    else => false,
+                };
+            }
+
+            /// A searched CASE over one integral fact column and literal
+            /// labels can be resolved once per value of its bounded domain.
+            fn caseKeyMemoColumn(self: *const Query, id: u16) ?*const ast.Node {
+                const expression = &self.pool.nodes[id];
+                if (expression.kind != .case_expr or expression.a != none or !self.caseLabelLiteral(expression.c)) return null;
+                var key: ?*const ast.Node = null;
+                var arm = expression.b;
+                while (arm != none) : (arm = self.pool.nodes[arm].next) {
+                    const entry = &self.pool.nodes[arm];
+                    if (entry.kind != .when_arm or !self.caseLabelLiteral(entry.b)) return null;
+                    const condition = &self.pool.nodes[entry.a];
+                    if (condition.kind != .binary) return null;
+                    switch (condition.op) { .eq, .ne, .le, .lt, .ge, .gt => {}, else => return null }
+                    const left = &self.pool.nodes[condition.a];
+                    const right = &self.pool.nodes[condition.b];
+                    const column = if (left.kind == .column and right.kind == .int_literal) left else
+                        if (right.kind == .column and left.kind == .int_literal) right else return null;
+                    if (column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
+                    if (key) |prior| if (prior.column != column.column or prior.ty != column.ty) return null;
+                    key = column;
+                }
+                return key;
+            }
+
             fn addAggregates(self: *Query, p: *const B.Plan, ctx: *E.Context, states: []Accumulator) Error!void {
                 for (p.aggs[0..p.agg_count], states,0..) |*agg, *acc,index| {
                     if(!p.aggregate_required[index]) continue;
@@ -8390,8 +8422,13 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
-            /// Formats every day of the admitted domain before a lane scan, so
-            /// lanes never evaluate SQL. Any failure keeps the lazy order.
+            fn dimensionMemoValue(column: ast.Node, scalar: i64) V.Cell {
+                return if (column.ty == .date) .{ .date = @intCast(scalar) } else .{ .integer = scalar };
+            }
+
+            /// Resolve the admitted domain before the fact scan, so lanes
+            /// read labels without evaluating SQL. A failed pre-evaluation
+            /// leaves the value for the lazy path to resolve in scan order.
             fn resolveDateKeys(self: *Query, keys: *DateKeys, input: *const DimensionTransitions, scan: DimensionScan) bool {
                 var date_values: [config.columns]V.Cell = undefined;
                 var date_context = self.context(null);
@@ -8399,7 +8436,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (self.work.refs[keys.days + index] != absent) continue;
                     const null_bucket = index == scan.fact_span - 1;
                     if (null_bucket and scan.fact_nonnull) continue;
-                    const value: V.Cell = if (null_bucket) .null_value else .{ .date = @intCast(@as(i128, scan.fact_low) + index) };
+                    const value: V.Cell = if (null_bucket) .null_value else dimensionMemoValue(input.fact_key, @intCast(@as(i128, scan.fact_low) + index));
                     _ = self.dateGroupIndex(keys, index, value, input.fact_key_id, &input.fact_key, &date_context, &date_values) catch return false;
                 }
                 return true;
@@ -8541,7 +8578,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const cached = self.work.refs[formatted_keys.days + fact_index];
                             if (cached != absent) break :blk @as(usize, cached);
                             break :blk try self.dateGroupIndex(formatted_keys, fact_index,
-                                if (has_key) .{ .date = @intCast(scalar) } else .null_value, input.fact_key_id, fact_key, &date_context, &date_values);
+                                if (has_key) dimensionMemoValue(fact_key.*, scalar) else .null_value, input.fact_key_id, fact_key, &date_context, &date_values);
                         } else fact_index;
                         const state = partial + value * scan.stride;
                         factorRows(state).* += 1;
@@ -8565,7 +8602,7 @@ pub fn Exec(comptime config: types.Config) type {
                     !self.committed_only or !table.summary.valid or table.summary.rows<=0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
                 if(comptime config.numeric_digits<39) return null;
                 if (!format_dates and p.source_count != 2) return null;
-                if (mode != .numeric and p.key_count != 2) return null;
+                if (rollup and p.key_count != 2) return null;
                 const source=p.sources[1];
                 if(source.probe==none) return null;
                 const join_key=self.pool.nodes[source.probe];
@@ -8589,7 +8626,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact_position = fact_index orelse return null;
                 if (rollup and fact_position != 1) return null;
                 const fact_key_id = p.keys[fact_position];
-                const fact_key = if (format_dates) (self.dateKeyMemoColumn(fact_key_id) orelse return null).* else self.pool.nodes[fact_key_id];
+                const fact_key = if (format_dates) (self.dateKeyMemoColumn(fact_key_id) orelse self.caseKeyMemoColumn(fact_key_id) orelse return null).* else self.pool.nodes[fact_key_id];
                 if (fact_key.kind != .column or fact_key.level != 0 or fact_key.relation != 0 or
                     (!format_dates and !value_module.integral(fact_key.ty))) return null;
                 var transitions:[config.columns]Transition=undefined;
@@ -8752,7 +8789,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.dimension_group_channels += channel_count;
                 self.work.stream_stats.narrow_dimension_group_plans += @intFromBool(Aggregate == NarrowFactorAggregate);
                 self.work.stream_stats.nonnull_dimension_group_plans += @intFromBool(all_nonnull);
-                if (format_dates) self.work.stream_stats.dimension_date_group_plans += 1;
+                if (format_dates and fact_key.ty == .date) self.work.stream_stats.dimension_date_group_plans += 1;
                 if(rollup) self.work.stream_stats.dimension_rollup_plans+=1;
                 self.work.stream_stats.groups+=records.count;
                 self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,self.work.cell_low-cell_start);
