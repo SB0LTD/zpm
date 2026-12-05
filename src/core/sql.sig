@@ -2594,6 +2594,9 @@ pub fn Database(comptime config: Config) type {
                         .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal,
                         .column, .unary, .binary, .and_op, .or_op, .not_op, .test_op,
                         .between, .in_list, .like, .case_expr, .when_arm, .coalesce, .nullif => {},
+                        // Each subquery's plan receives the same allowlist below.
+                        // Ineligible nested blocks disqualify the whole statement.
+                        .scalar_subquery, .exists_subquery, .in_subquery => {},
                         .cast => switch (node.ty) {
                             .date, .timestamp, .timestamptz => {
                                 if (!node.date_bound) {
@@ -2620,7 +2623,7 @@ pub fn Database(comptime config: Config) type {
                 var analytical = false;
                 for (plans.items[0..plans.len]) |*block| {
                     analytical = analytical or block.grouped or block.window_count != 0;
-                    if (block.function != ast.none or block.dml != B.no_dml or block.correlated or
+                    if (block.function != ast.none or block.dml != B.no_dml or block.correlated or block.locking or block.carry or
                         block.set_op != .none or block.values != ast.none) return false;
                     if ((block.limit != 0xffffffffffffffff or block.offset != 0 or
                         block.limit_expr != ast.none or block.offset_expr != ast.none) and block.order_count == 0) return false;
