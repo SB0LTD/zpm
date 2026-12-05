@@ -9,7 +9,7 @@
 //   • issuer_raw / subject_raw — the RDNSequence DER (compared for chain links)
 //   • not_before / not_after   — validity as Unix seconds
 //   • SPKI             — subject public key (RSA n/e or EC point) + its algorithm
-//   • SAN dNSNames     — for hostname verification
+//   • SAN dNSNames and iPAddresses — for hostname verification
 //   • basicConstraints — is_ca + path_len (for intermediate/root checks)
 //   • keyUsage / extKeyUsage — keyCertSign on issuers, serverAuth on the leaf
 //   • nameConstraints  — the raw NameConstraints DER (checked by x509_verify)
@@ -444,8 +444,22 @@ pub fn hostnameMatches(pattern: []const u8, host: []const u8) bool {
     return eqlIgnoreCase(pattern, host);
 }
 
-/// Does any SAN dNSName match `host`?
+/// Does the certificate name `host`? A DNS name matches a SAN dNSName; an
+/// IPv4 or IPv6 address literal matches a SAN iPAddress of the same bytes
+/// (RFC 6125 §6.2.1, RFC 5280 §4.2.1.6) and never a dNSName.
 pub fn certMatchesHost(cert: *const Cert, host: []const u8) bool {
+    var ipb: [16]u8 = undefined;
+    if (ipAddressBytes(host, &ipb)) |ip| {
+        if (cert.san_raw.len == 0) return false;
+        var c = asn1.Cursor.init(cert.san_raw);
+        const seq = c.expect(asn1.TAG_SEQUENCE) catch return false;
+        var g = asn1.intoSequence(seq);
+        while (!g.atEnd()) {
+            const name = g.next() catch return false;
+            if (name.tag == asn1.contextPrimitive(7) and bytesEqual(name.data, ip)) return true;
+        }
+        return false;
+    }
     if (cert.san_raw.len > 0) {
         var c = asn1.Cursor.init(cert.san_raw);
         const seq = c.expect(asn1.TAG_SEQUENCE) catch return false;
@@ -461,6 +475,91 @@ pub fn certMatchesHost(cert: *const Cert, host: []const u8) bool {
         if (hostnameMatches(cert.san[i], host)) return true;
     }
     return false;
+}
+
+/// An IPv4 address literal (four decimal parts) or an IPv6 one (hex groups,
+/// one "::" at most): its 4 or 16 bytes, in `out`. Null: not an address.
+pub fn ipAddressBytes(s: []const u8, out: *[16]u8) ?[]const u8 {
+    if (indexOfByte(s, ':') == null) {
+        var parts: usize = 0;
+        var v: u32 = 0;
+        var digits: usize = 0;
+        for (s) |c| {
+            if (c >= '0' and c <= '9') {
+                v = v * 10 + (c - '0');
+                digits += 1;
+                if (v > 255 or digits > 3) return null;
+            } else if (c == '.' and digits > 0 and parts < 3) {
+                out[parts] = @intCast(v);
+                parts += 1;
+                v = 0;
+                digits = 0;
+            } else return null;
+        }
+        if (parts != 3 or digits == 0) return null;
+        out[3] = @intCast(v);
+        return out[0..4];
+    }
+    var groups: [8]u16 = undefined;
+    var n: usize = 0;
+    var gap: ?usize = null;
+    var i: usize = 0;
+    if (s.len >= 2 and s[0] == ':' and s[1] == ':') {
+        gap = 0;
+        i = 2;
+    }
+    while (i < s.len) {
+        var g: u32 = 0;
+        var k: usize = 0;
+        while (i < s.len and k < 4) : (i += 1) {
+            const d = hexDigit(s[i]) orelse break;
+            g = g * 16 + d;
+            k += 1;
+        }
+        if (k == 0 or n == 8) return null;
+        groups[n] = @intCast(g);
+        n += 1;
+        if (i == s.len) break;
+        if (s[i] != ':') return null;
+        i += 1;
+        if (i < s.len and s[i] == ':') {
+            if (gap != null) return null;
+            gap = n;
+            i += 1;
+        } else if (i == s.len) return null;
+    }
+    if (gap) |at| {
+        if (n == 8) return null;
+        var full = [_]u16{0} ** 8;
+        var j: usize = 0;
+        while (j < at) : (j += 1) full[j] = groups[j];
+        const tail = n - at;
+        j = 0;
+        while (j < tail) : (j += 1) full[8 - tail + j] = groups[at + j];
+        groups = full;
+    } else if (n != 8) return null;
+    for (groups, 0..) |g, k| {
+        out[2 * k] = @intCast(g >> 8);
+        out[2 * k + 1] = @truncate(g);
+    }
+    return out[0..16];
+}
+
+fn hexDigit(c: u8) ?u32 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn bytesEqual(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x != y) return false;
+    }
+    return true;
 }
 
 fn indexOfByte(s: []const u8, b: u8) ?usize {
@@ -501,6 +600,34 @@ test "x509: hostname wildcard matching" {
     try testing.expect(!hostnameMatches("*.binance.com", "binance.com")); // needs a label
     try testing.expect(!hostnameMatches("*.binance.com", "a.b.binance.com")); // one label only
     try testing.expect(hostnameMatches("STREAM.BINANCE.COM", "stream.binance.com"));
+}
+
+test "x509: IP address literals" {
+    var b: [16]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, ipAddressBytes("1.1.1.1", &b).?);
+    try testing.expectEqualSlices(u8, &.{ 192, 168, 0, 255 }, ipAddressBytes("192.168.0.255", &b).?);
+    const v6 = ipAddressBytes("2606:4700:4700::1111", &b).?;
+    try testing.expectEqualSlices(u8, &.{ 0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 }, v6);
+    try testing.expectEqualSlices(u8, &(.{0} ** 15 ++ .{1}), ipAddressBytes("::1", &b).?);
+    try testing.expect(ipAddressBytes("one.one.one.one", &b) == null);
+    try testing.expect(ipAddressBytes("1.2.3", &b) == null);
+    try testing.expect(ipAddressBytes("1.2.3.4.5", &b) == null);
+    try testing.expect(ipAddressBytes("256.1.1.1", &b) == null);
+    try testing.expect(ipAddressBytes("1::2::3", &b) == null);
+    try testing.expect(ipAddressBytes("1:2:3:4:5:6:7:8:9", &b) == null);
+    try testing.expect(ipAddressBytes("", &b) == null);
+}
+
+test "x509: an address matches an iPAddress name, never a dNSName" {
+    // GeneralNames { dNSName "a.test", dNSName "1.1.1.1", iPAddress 1.0.0.1 }
+    const raw = [_]u8{ 0x30, 0x17, 0x82, 0x06, 'a', '.', 't', 'e', 's', 't', 0x82, 0x07, '1', '.', '1', '.', '1', '.', '1', 0x87, 0x04, 1, 0, 0, 1 };
+    const cert = Cert{ .san_raw = &raw };
+    try testing.expect(certMatchesHost(&cert, "a.test"));
+    try testing.expect(certMatchesHost(&cert, "1.0.0.1"));
+    try testing.expect(!certMatchesHost(&cert, "1.1.1.1")); // (a dNSName that looks like one)
+    try testing.expect(!certMatchesHost(&cert, "::1"));
+    const none = Cert{};
+    try testing.expect(!certMatchesHost(&none, "1.0.0.1"));
 }
 
 test "x509: UTCTime to unix seconds" {

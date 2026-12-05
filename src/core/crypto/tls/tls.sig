@@ -492,20 +492,8 @@ fn encodeAlpn(protocols: []const []const u8, out: *[MAX_ALPN_WIRE]u8) Error!u8 {
 
 /// An IPv4 or IPv6 address literal: no server_name for it (RFC 6066 §3).
 fn isIpLiteral(host: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, host, ':') != null) return true;
-    var dots: usize = 0;
-    var digits: usize = 0;
-    for (host) |c| {
-        if (c == '.') {
-            if (digits == 0) return false;
-            dots += 1;
-            digits = 0;
-        } else if (c >= '0' and c <= '9') {
-            digits += 1;
-            if (digits > 3) return false;
-        } else return false;
-    }
-    return dots == 3 and digits != 0;
+    var b: [16]u8 = undefined;
+    return x509.ipAddressBytes(host, &b) != null;
 }
 
 /// A TLS 1.3 client handshake driven by the caller: `start` gives the
