@@ -509,6 +509,32 @@ fn oracles() !void {
 
 var expected_groups: [1024][5]Db.Cell = undefined;
 
+fn checkAggregateThreshold() !void {
+    const prefix = "SELECT cu.segment, COUNT(*), SUM(t.total), MAX(t.total) FROM " ++
+        "(SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s WHERE ";
+    const suffix = " GROUP BY s.customer_id) t JOIN customers cu ON cu.id=t.customer_id WHERE t.total > " ++
+        "(SELECT AVG(t2.total) FROM (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s " ++
+        "WHERE s.id <> -2 GROUP BY s.customer_id) t2) GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST";
+    try exec(prefix ++ "s.id + 0 <> -1" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.nested_factor_plans == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..4], row.cells[0..4]);
+    try exec(prefix ++ "s.id <> -1" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
+    try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("WITH t AS (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s GROUP BY s.customer_id) " ++
+        "SELECT cu.segment, COUNT(*), SUM(t.total), MAX(t.total) FROM t JOIN customers cu ON cu.id=t.customer_id " ++
+        "WHERE (SELECT AVG(t2.total) FROM t t2) < t.total GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST");
+    try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
+    try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+}
+
 fn checkMembershipFold() !void {
     const prefix = "SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id " ++
         "JOIN regions r ON r.id=st.region_id WHERE s.id <> -1 AND ";
@@ -828,6 +854,7 @@ pub fn main(init: std.process.Init) !void {
     try checkScanBytes();
     try checkDimensionTuples();
     try checkMembershipFold();
+    try checkAggregateThreshold();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
@@ -836,6 +863,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
     try checkMembershipFold();
+    try checkAggregateThreshold();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
