@@ -65,6 +65,7 @@ const HS_CERTIFICATE: u8 = 11;
 const HS_CERT_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
 const HS_KEY_UPDATE: u8 = 24;
+const HS_NEW_SESSION_TICKET: u8 = 4;
 const HS_MESSAGE_HASH: u8 = 254;
 
 const TLS12: u16 = 0x0303;
@@ -405,24 +406,461 @@ pub fn handshake(transport: Transport, hostname: []const u8, now: i64) Error!Con
 /// is null the embedded CA bundle is used, so this is a strict superset of
 /// `handshake` with identical default behavior. Pass a provider to validate
 /// against exactly your own anchors. Consumes the entropy like handshake().
+///
+/// A loop over the sans-I/O `Client`: whole records from the transport in,
+/// its flights out.
 pub fn handshakeWithRoots(transport: Transport, hostname: []const u8, now: i64, roots_fn: ?RootsFn) Error!Conn {
-    var hs = Handshaker{ .transport = transport, .hostname = hostname, .now = now, .roots_fn = roots_fn };
-    if (!takeEntropy(&hs.entropy)) return Error.NoEntropy;
-    defer hs.wipe();
-    return hs.run();
+    var entropy: [64]u8 = undefined;
+    if (!takeEntropy(&entropy)) return Error.NoEntropy;
+    defer std.crypto.secureZero(u8, &entropy);
+    var client: Client = undefined;
+    try client.init(.{ .hostname = hostname, .now = now, .roots_fn = roots_fn }, &entropy);
+    defer client.wipe();
+    var out: [Client.MAX_OUTPUT]u8 = undefined;
+    try transport.writeAll(out[0..try client.start(&out)]);
+    var rec: [records.header_bytes + MAX_RECORD]u8 = undefined;
+    while (!client.done()) {
+        try transport.readExact(rec[0..records.header_bytes]);
+        const len = records.bodyLength(rec[0..records.header_bytes]) catch return Error.BadRecord;
+        try transport.readExact(rec[records.header_bytes..][0..len]);
+        const step = try client.feed(rec[0 .. records.header_bytes + len], &out);
+        if (step.written != 0) try transport.writeAll(out[0..step.written]);
+    }
+    return client.conn(transport);
 }
+
+// ── The sans-I/O client ─────────────────────────────────────────────────
+//
+// The handshake as a state machine over caller-owned buffers, for hosts whose
+// TLS API hands bytes in and out rather than owning a socket (Windows'
+// SChannel: InitializeSecurityContext, EncryptMessage, DecryptMessage).
+// `Client` runs the handshake; `Session` protects the records after it.
+// Neither allocates nor does I/O.
+
+/// Who decides whether the server's certificate chain is trusted.
+pub const ChainCheck = enum {
+    /// This module: the chain must lead to a trust anchor (roots_fn's, or the
+    /// embedded bundle) and the leaf must name `hostname`.
+    verify,
+    /// The caller, from peerCertificate(), before it trusts the connection
+    /// (SChannel's manual credential validation). The handshake still
+    /// requires the server's CertificateVerify, made with the leaf's key, and
+    /// its Finished.
+    caller,
+};
+
+pub const ClientOptions = struct {
+    /// The server's name: sent as server_name (SNI) unless empty or an IP
+    /// address literal, and, with `chain_check = .verify`, matched against
+    /// the leaf certificate.
+    hostname: []const u8,
+    /// Unix seconds, for certificate validity (`.verify`).
+    now: i64,
+    roots_fn: ?RootsFn = null,
+    chain_check: ChainCheck = .verify,
+    /// ALPN protocols to offer, most wanted first; empty offers none.
+    alpn: []const []const u8 = &.{"http/1.1"},
+};
+
+/// What one `Client.feed` call did.
+pub const Progress = struct {
+    /// Input bytes used: whole records only. The rest is the caller's: more
+    /// of a record still arriving, or records after the handshake (they
+    /// belong to the Session).
+    consumed: usize,
+    /// Bytes written to `out`, to send to the server.
+    written: usize,
+    /// Nothing could be used: the first record needs this many bytes in all
+    /// (header included). 0 otherwise.
+    needed: usize,
+};
+
+/// Wire form of the ALPN offer (ProtocolNameList contents), most 255 bytes.
+const MAX_ALPN_WIRE: usize = 255;
+const DEFAULT_ALPN_WIRE = [_]u8{8} ++ "http/1.1".*;
+
+fn encodeAlpn(protocols: []const []const u8, out: *[MAX_ALPN_WIRE]u8) Error!u8 {
+    var n: usize = 0;
+    for (protocols) |p| {
+        if (p.len == 0 or p.len > 255 or n + 1 + p.len > out.len) return Error.UnsupportedParams;
+        out[n] = @intCast(p.len);
+        @memcpy(out[n + 1 ..][0..p.len], p);
+        n += 1 + p.len;
+    }
+    return @intCast(n);
+}
+
+/// An IPv4 or IPv6 address literal: no server_name for it (RFC 6066 §3).
+fn isIpLiteral(host: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, host, ':') != null) return true;
+    var dots: usize = 0;
+    var digits: usize = 0;
+    for (host) |c| {
+        if (c == '.') {
+            if (digits == 0) return false;
+            dots += 1;
+            digits = 0;
+        } else if (c >= '0' and c <= '9') {
+            digits += 1;
+            if (digits > 3) return false;
+        } else return false;
+    }
+    return dots == 3 and digits != 0;
+}
+
+/// A TLS 1.3 client handshake driven by the caller: `start` gives the
+/// ClientHello, `feed` takes what the server sent and gives what to answer,
+/// until `done`; then `session` (or `conn`) carries the connection.
+/// Large (its handshake buffers): keep it in place once `init` ran (it
+/// points into itself), and `wipe` it when finished with it.
+pub const Client = struct {
+    /// Room `start` and `feed` may need in `out`.
+    pub const MAX_OUTPUT: usize = 2048;
+
+    hs: Handshaker,
+    host: [255]u8,
+
+    pub fn init(self: *Client, opts: ClientOptions, entropy: *const [64]u8) Error!void {
+        if (opts.hostname.len > self.host.len) return Error.UnsupportedParams;
+        self.hs = .{ .hostname = &.{}, .now = opts.now, .roots_fn = opts.roots_fn, .chain_check = opts.chain_check };
+        @memcpy(self.host[0..opts.hostname.len], opts.hostname);
+        self.hs.hostname = self.host[0..opts.hostname.len];
+        self.hs.alpn_wire_len = try encodeAlpn(opts.alpn, &self.hs.alpn_wire);
+        self.hs.entropy = entropy.*;
+    }
+
+    /// The ClientHello record, into `out`; its length.
+    pub fn start(self: *Client, out: []u8) Error!usize {
+        if (self.hs.phase != .start) return Error.UnexpectedMessage;
+        self.hs.out = .{ .buf = out };
+        self.hs.sendClientHello(0) catch |e| return self.fail(e);
+        self.hs.phase = .server_hello;
+        return self.hs.out.len;
+    }
+
+    /// Take the server's records from `input`, as many whole ones as it
+    /// holds, until the handshake is done; answers go into `out`.
+    pub fn feed(self: *Client, input: []const u8, out: []u8) Error!Progress {
+        switch (self.hs.phase) {
+            .failed => return Error.HandshakeFailed,
+            .start => return Error.UnexpectedMessage,
+            .done => return .{ .consumed = 0, .written = 0, .needed = 0 },
+            .server_hello, .flight => {},
+        }
+        self.hs.out = .{ .buf = out };
+        var pos: usize = 0;
+        while (self.hs.phase != .done and pos < input.len) {
+            const fr = records.frame(input[pos..]) catch return self.fail(Error.BadRecord);
+            switch (fr) {
+                .incomplete => |need| {
+                    if (pos == 0) return .{ .consumed = 0, .written = 0, .needed = need };
+                    break;
+                },
+                .complete => |n| {
+                    self.hs.feedRecord(input[pos..][0..n]) catch |e| return self.fail(e);
+                    pos += n;
+                },
+            }
+        }
+        return .{ .consumed = pos, .written = self.hs.out.len, .needed = 0 };
+    }
+
+    pub fn done(self: *const Client) bool {
+        return self.hs.phase == .done;
+    }
+
+    pub fn failed(self: *const Client) bool {
+        return self.hs.phase == .failed;
+    }
+
+    /// The negotiated cipher suite's id (0x1301..0x1303), once the
+    /// ServerHello came.
+    pub fn suiteId(self: *const Client) u16 {
+        return self.hs.suite.id;
+    }
+
+    /// The key exchange group the server chose (0x001d X25519, 0x0017 P-256).
+    pub fn group(self: *const Client) u16 {
+        return self.hs.server_group;
+    }
+
+    pub fn negotiatedAlpn(self: *const Client) []const u8 {
+        return self.hs.neg_alpn[0..self.hs.neg_alpn_len];
+    }
+
+    /// The description of the alert the server sent, if one ended the
+    /// handshake (RFC 8446 §6).
+    pub fn alertReceived(self: *const Client) ?u8 {
+        return self.hs.alert;
+    }
+
+    /// How many certificates the server sent (0 before its Certificate).
+    pub fn peerCertificateCount(self: *const Client) usize {
+        var n: usize = 0;
+        while (self.peerCertificate(n) != null) n += 1;
+        return n;
+    }
+
+    /// The DER of the server's certificate `index` (0: its own), as sent.
+    pub fn peerCertificate(self: *const Client, index: usize) ?[]const u8 {
+        return certificateDer(self.hs.certbuf[0..self.hs.certlen], index);
+    }
+
+    /// The connection's record keys, once done.
+    pub fn session(self: *const Client) Session {
+        const hl = self.hs.suite.hash_len;
+        var s = Session{
+            .suite = self.hs.suite,
+            .client_app = RecordKeys.initSuite(self.hs.suite, self.hs.c_app[0..hl]),
+            .server_app = RecordKeys.initSuite(self.hs.suite, self.hs.s_app[0..hl]),
+            .client_secret = self.hs.c_app,
+            .server_secret = self.hs.s_app,
+        };
+        @memcpy(s.alpn[0..self.hs.neg_alpn_len], self.hs.neg_alpn[0..self.hs.neg_alpn_len]);
+        s.alpn_len = self.hs.neg_alpn_len;
+        return s;
+    }
+
+    /// A blocking Conn over `transport`, once done.
+    pub fn conn(self: *const Client, transport: Transport) Conn {
+        const hl = self.hs.suite.hash_len;
+        var c = Conn{
+            .transport = transport,
+            .suite = self.hs.suite,
+            .client_app = RecordKeys.initSuite(self.hs.suite, self.hs.c_app[0..hl]),
+            .server_app = RecordKeys.initSuite(self.hs.suite, self.hs.s_app[0..hl]),
+            .server_app_secret = self.hs.s_app,
+            .client_app_secret = self.hs.c_app,
+        };
+        @memcpy(c.alpn[0..self.hs.neg_alpn_len], self.hs.neg_alpn[0..self.hs.neg_alpn_len]);
+        c.alpn_len = self.hs.neg_alpn_len;
+        return c;
+    }
+
+    /// Scrub every secret the handshake held.
+    pub fn wipe(self: *Client) void {
+        self.hs.wipe();
+    }
+
+    fn fail(self: *Client, e: Error) Error {
+        self.hs.phase = .failed;
+        self.hs.wipe();
+        return e;
+    }
+};
+
+/// The DER of certificate `index` in a Certificate message body.
+fn certificateDer(body: []const u8, index: usize) ?[]const u8 {
+    if (body.len == 0) return null;
+    var r = Reader{ .buf = body };
+    const ctx_len = r.getU8() catch return null;
+    r.skip(ctx_len) catch return null;
+    const list_len = r.getU24() catch return null;
+    var list = Reader{ .buf = r.take(list_len) catch return null };
+    var i: usize = 0;
+    while (list.remaining() >= 3) : (i += 1) {
+        const cert_len = list.getU24() catch return null;
+        const der = list.take(cert_len) catch return null;
+        const ext_len = list.getU16() catch return null;
+        list.skip(ext_len) catch return null;
+        if (i == index) return der;
+    }
+    return null;
+}
+
+/// An established connection's record protection, over caller-owned
+/// buffers: one record sealed or opened in place at a time. Post-handshake
+/// messages (NewSessionTicket, KeyUpdate) are handled inside `open`.
+pub const Session = struct {
+    pub const header_bytes = records.header_bytes;
+    /// After the content of a sealed record: its inner content type and the
+    /// AEAD tag (no padding is added).
+    pub const trailer_bytes = 1 + gcm.TAG_LEN;
+    pub const max_content = records.max_plaintext_bytes;
+
+    suite: Suite,
+    client_app: RecordKeys,
+    server_app: RecordKeys,
+    client_secret: [48]u8,
+    server_secret: [48]u8,
+    alpn: [32]u8 = @splat(0),
+    alpn_len: u8 = 0,
+    /// The server asked for our KeyUpdate (update_requested): RFC 8446
+    /// §4.6.3, it goes before our next application data (`keyUpdate`).
+    key_update_owed: bool = false,
+    /// The server sent close_notify: nothing more comes.
+    peer_closed: bool = false,
+    // A post-handshake message being read across records.
+    pm_hdr: [4]u8 = @splat(0),
+    pm_hdr_len: u8 = 0,
+    pm_left: usize = 0,
+
+    pub fn negotiatedAlpn(self: *const Session) []const u8 {
+        return self.alpn[0..self.alpn_len];
+    }
+
+    /// Protect `content_len` bytes of application data already at
+    /// buf[header_bytes..]; the record (header, ciphertext, trailer) is
+    /// returned from buf[0..].
+    pub fn seal(self: *Session, buf: []u8, content_len: usize) Error![]const u8 {
+        if (content_len == 0 or content_len > max_content) return Error.BufferTooSmall;
+        return self.client_app.sealProtected(buf, .application_data, content_len, 0) catch |e| recordError(e);
+    }
+
+    /// The close_notify alert record, into buf.
+    pub fn closeNotify(self: *Session, buf: []u8) Error![]const u8 {
+        if (buf.len < header_bytes + 2) return Error.BufferTooSmall;
+        buf[header_bytes] = 1; // warning
+        buf[header_bytes + 1] = 0; // close_notify
+        return self.client_app.sealProtected(buf, .alert, 2, 0) catch |e| recordError(e);
+    }
+
+    /// Our KeyUpdate(update_not_requested) record, into buf; our sending
+    /// keys move on after it.
+    pub fn keyUpdate(self: *Session, buf: []u8) Error![]const u8 {
+        if (buf.len < header_bytes + 5) return Error.BufferTooSmall;
+        @memcpy(buf[header_bytes..][0..5], &[_]u8{ HS_KEY_UPDATE, 0, 0, 1, 0 });
+        const rec = self.client_app.sealProtected(buf, .handshake, 5, 0) catch |e| return recordError(e);
+        nextTrafficSecret(self.suite, &self.client_secret);
+        self.client_app = RecordKeys.initSuite(self.suite, self.client_secret[0..self.suite.hash_len]);
+        self.key_update_owed = false;
+        return rec;
+    }
+
+    pub const Opened = union(enum) {
+        /// Application data, decrypted in place inside the record.
+        data: []u8,
+        /// Post-handshake handshake bytes, taken care of (a ticket, a
+        /// KeyUpdate: `key_update_owed` says whether to answer one).
+        handshake,
+        /// The server closed the connection (close_notify).
+        close_notify,
+        /// The server ended it with an error alert (its description).
+        alert: u8,
+    };
+
+    /// Open one complete record (header included) in place.
+    pub fn open(self: *Session, record: []u8) Error!Opened {
+        if (record.len < header_bytes) return Error.BadRecord;
+        // (an alert in the clear: a peer that could not decrypt ours)
+        if (record[0] == REC_ALERT and record.len == header_bytes + 2) return self.alertOf(record[header_bytes..][0..2]);
+        if (record[0] != REC_APPDATA) return Error.UnexpectedMessage;
+        const p = self.server_app.openProtected(record) catch |e| return recordError(e);
+        const content = record[header_bytes..][0..p.content.len];
+        switch (p.content_type) {
+            .application_data => {
+                if (self.pm_hdr_len != 0 or self.pm_left != 0) return Error.UnexpectedMessage;
+                return .{ .data = content };
+            },
+            .alert => return self.alertOf(content[0..2]),
+            .handshake => {
+                try self.postHandshake(content);
+                return .handshake;
+            },
+        }
+    }
+
+    fn alertOf(self: *Session, a: *const [2]u8) Opened {
+        // (user_canceled is a warning that close_notify follows)
+        if (a[1] == 0 or a[1] == 90) {
+            self.peer_closed = true;
+            return .close_notify;
+        }
+        return .{ .alert = a[1] };
+    }
+
+    /// NewSessionTicket (no resumption here: skipped) and KeyUpdate, read
+    /// as a stream: a message may span records. A KeyUpdate ends its record
+    /// (RFC 8446 §5.1: it changes keys).
+    fn postHandshake(self: *Session, bytes: []const u8) Error!void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (self.pm_hdr_len < 4) {
+                self.pm_hdr[self.pm_hdr_len] = bytes[i];
+                self.pm_hdr_len += 1;
+                i += 1;
+                if (self.pm_hdr_len < 4) continue;
+                const len = (@as(usize, self.pm_hdr[1]) << 16) | (@as(usize, self.pm_hdr[2]) << 8) | self.pm_hdr[3];
+                switch (self.pm_hdr[0]) {
+                    HS_NEW_SESSION_TICKET => {
+                        if (len == 0) return Error.UnexpectedMessage;
+                        self.pm_left = len;
+                    },
+                    HS_KEY_UPDATE => {
+                        if (len != 1) return Error.UnexpectedMessage;
+                        self.pm_left = 1;
+                    },
+                    else => return Error.UnexpectedMessage,
+                }
+                continue;
+            }
+            if (self.pm_hdr[0] == HS_KEY_UPDATE) {
+                const request = bytes[i];
+                i += 1;
+                if (request > 1 or i != bytes.len) return Error.UnexpectedMessage;
+                nextTrafficSecret(self.suite, &self.server_secret);
+                self.server_app = RecordKeys.initSuite(self.suite, self.server_secret[0..self.suite.hash_len]);
+                if (request == 1) self.key_update_owed = true;
+                self.pm_hdr_len = 0;
+                self.pm_left = 0;
+                continue;
+            }
+            const take = @min(self.pm_left, bytes.len - i);
+            i += take;
+            self.pm_left -= take;
+            if (self.pm_left == 0) self.pm_hdr_len = 0;
+        }
+    }
+
+    /// Scrub the traffic secrets.
+    pub fn wipe(self: *Session) void {
+        std.crypto.secureZero(u8, &self.client_secret);
+        std.crypto.secureZero(u8, &self.server_secret);
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.client_app));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.server_app));
+    }
+};
+
+fn recordError(e: records.Error) Error {
+    return switch (e) {
+        error.DecryptFailed => Error.DecryptFailed,
+        error.BufferTooSmall => Error.BufferTooSmall,
+        error.UnexpectedMessage => Error.UnexpectedMessage,
+        error.KeyUseLimit, error.UnsupportedCipherSuite, error.InvalidSecret => Error.UnsupportedParams,
+        error.BadRecord, error.RecordOverflow => Error.BadRecord,
+    };
+}
+
+/// Bytes handshake messages are written to: the caller's `out`.
+const Sink = struct {
+    buf: []u8 = &.{},
+    len: usize = 0,
+    fn write(self: *Sink, data: []const u8) Error!void {
+        if (data.len > self.buf.len - self.len) return Error.BufferTooSmall;
+        @memcpy(self.buf[self.len..][0..data.len], data);
+        self.len += data.len;
+    }
+};
 
 // The handshake driver keeps all transient state (keys, transcript, buffers).
 const Handshaker = struct {
-    transport: Transport,
     hostname: []const u8,
     now: i64,
     /// Injected trust-root provider; null selects the embedded CA bundle.
     roots_fn: ?RootsFn = null,
+    chain_check: ChainCheck = .verify,
+    alpn_wire: [MAX_ALPN_WIRE]u8 = undefined,
+    alpn_wire_len: u8 = 0,
+    phase: Phase = .start,
+    flight: FlightState = .encrypted_extensions,
+    out: Sink = .{},
+    /// The alert that ended the handshake, if the server sent one.
+    alert: ?u8 = null,
     transcript: Transcript = .{},
     /// This handshake's private copy of the entropy pool (see takeEntropy).
     entropy: [64]u8 = [_]u8{0} ** 64,
     suite: Suite = SUITE_AES128,
+    server_group: u16 = 0,
     priv: [32]u8 = undefined, // X25519 private scalar
     priv_p256: [32]u8 = undefined, // P-256 private scalar
     // Key shares carried by the latest ClientHello: the server's key_share
@@ -442,26 +880,34 @@ const Handshaker = struct {
     // self.suite.hash_len (32 for SHA-256 suites, 48 for SHA-384).
     client_hs_secret: [48]u8 = undefined,
     server_hs_secret: [48]u8 = undefined,
+    // Application traffic secrets, derived at the server Finished.
+    c_app: [48]u8 = undefined,
+    s_app: [48]u8 = undefined,
     // Handshake byte stream. Servers commonly coalesce EncryptedExtensions,
     // Certificate, CertificateVerify and Finished into ONE record (Google,
     // Cloudflare, api.anthropic.com), and a large Certificate may span several
     // records, so messages are cut from this stream instead of one per record.
-    // Records are read and decrypted in place at hs_end; a returned message
-    // stays valid until the next readEncryptedHandshake call.
+    // Records are decrypted in place at hs_end; a message cut from it stays
+    // valid until the next record is fed.
     hsbuf: [MAX_HS_MSG + MAX_RECORD]u8 = undefined,
     hs_start: usize = 0,
     hs_end: usize = 0,
     // Stable storage for the Certificate message. The parsed x509.Cert values
     // hold slices INTO this buffer, so it must outlive the rest of the flight
     // (later records reuse hsbuf and would otherwise clobber the cert bytes
-    // before verifyChain runs).
+    // before verifyChain runs). It stays for peerCertificate().
     certbuf: [MAX_HS_MSG]u8 = undefined,
     certlen: usize = 0,
-    // The server's Certificate passed chain validation, and its
-    // CertificateVerify then proved possession of the leaf's private key.
-    // verifyServerFinished refuses to run unless both are set.
+    chain: [MAX_CERTS]x509.Cert = undefined,
+    chain_len: usize = 0,
+    // The server's Certificate was accepted (validated, or left to the
+    // caller), and its CertificateVerify then proved possession of the
+    // leaf's private key. verifyServerFinished refuses to run unless both
+    // are set.
     chain_ok: bool = false,
     cv_ok: bool = false,
+
+    const Phase = enum { start, server_hello, flight, done, failed };
 
     /// Scrub the key-exchange secrets once the handshake is over (either way).
     fn wipe(self: *Handshaker) void {
@@ -470,49 +916,117 @@ const Handshaker = struct {
         std.crypto.secureZero(u8, &self.priv_p256);
         std.crypto.secureZero(u8, &self.client_hs_secret);
         std.crypto.secureZero(u8, &self.server_hs_secret);
+        std.crypto.secureZero(u8, &self.c_app);
+        std.crypto.secureZero(u8, &self.s_app);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.ks));
         std.crypto.secureZero(u8, std.mem.asBytes(&self.ks384));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.hs_client));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.hs_server));
     }
 
-    fn run(self: *Handshaker) Error!Conn {
-        try self.sendClientHello(0);
-        if (try self.readServerHello()) {
-            // HelloRetryRequest: readServerHello replaced ClientHello1 in the
-            // transcript with message_hash(Hash(CH1)) and appended the HRR.
-            // Send CH2 with a key_share only for the requested group.
-            try self.sendClientHello(self.retry_group);
-            if (try self.readServerHello()) return Error.HandshakeFailed; // a second HRR is illegal
+    // ── records in ──
+
+    /// One complete record from the server.
+    fn feedRecord(self: *Handshaker, rec: []const u8) Error!void {
+        const hdr: *const [5]u8 = rec[0..5];
+        const body = rec[5..];
+        switch (self.phase) {
+            .server_hello => {
+                switch (hdr[0]) {
+                    // (the middlebox-compatibility ChangeCipherSpec, after a HelloRetryRequest)
+                    REC_CHANGE_CIPHER_SPEC => {
+                        if (!self.hrr_done) return Error.UnexpectedMessage;
+                        return checkCcs(body);
+                    },
+                    REC_ALERT => return self.alertIn(body),
+                    REC_HANDSHAKE => {},
+                    else => return Error.UnexpectedMessage,
+                }
+                try self.appendHs(body);
+                while (try self.nextMessage()) |msg| {
+                    if (msg.msg_type != HS_SERVER_HELLO) return Error.UnexpectedMessage;
+                    const hrr = try self.processServerHello(msg);
+                    // Keys change after either: nothing may follow in the record.
+                    if (self.hs_start != self.hs_end) return Error.UnexpectedMessage;
+                    self.hs_start = 0;
+                    self.hs_end = 0;
+                    if (hrr) {
+                        try self.sendClientHello(self.retry_group);
+                    } else {
+                        self.phase = .flight;
+                    }
+                    return;
+                }
+            },
+            .flight => {
+                switch (hdr[0]) {
+                    REC_CHANGE_CIPHER_SPEC => return checkCcs(body),
+                    REC_ALERT => return self.alertIn(body),
+                    REC_APPDATA => {},
+                    else => return Error.UnexpectedMessage,
+                }
+                if (body.len <= gcm.TAG_LEN) return Error.BadRecord;
+                self.compactHs();
+                if (self.hs_end + body.len > self.hsbuf.len) return Error.BufferTooSmall;
+                const dst = self.hsbuf[self.hs_end..][0..body.len];
+                @memcpy(dst, body);
+                const body_len = body.len - gcm.TAG_LEN;
+                var tag: [16]u8 = undefined;
+                @memcpy(&tag, dst[body_len..]);
+                const nc = self.hs_server.nonce();
+                if (!self.hs_server.open(&nc, dst[0..body_len], hdr, &tag)) return Error.DecryptFailed;
+                self.hs_server.seq += 1;
+                const inner = try records.decodeInner(dst[0..body_len]);
+                switch (inner.content_type) {
+                    REC_HANDSHAKE => {
+                        if (inner.content.len == 0) return Error.UnexpectedMessage;
+                        self.hs_end += inner.content.len;
+                    },
+                    REC_ALERT => return self.alertIn(inner.content),
+                    else => return Error.UnexpectedMessage,
+                }
+                while (self.phase == .flight) {
+                    const msg = (try self.nextMessage()) orelse break;
+                    try self.onFlightMessage(msg);
+                }
+            },
+            .start, .done, .failed => return Error.UnexpectedMessage,
         }
-        // From here, handshake records are encrypted with handshake keys.
-        try self.readEncryptedFlight();
+    }
 
-        // Derive application traffic secrets over the transcript through the
-        // server Finished (RFC 8446 §7.1). This MUST happen before we append
-        // the client Finished to the transcript — the server keys its
-        // application records over Hash(ClientHello…server Finished), so
-        // including the client Finished here would desync every app record.
-        var c_app: [48]u8 = undefined;
-        var s_app: [48]u8 = undefined;
-        defer std.crypto.secureZero(u8, &c_app);
-        defer std.crypto.secureZero(u8, &s_app);
-        self.deriveApp(&c_app, &s_app);
+    fn checkCcs(body: []const u8) Error!void {
+        if (body.len != 1 or body[0] != 1) return Error.UnexpectedMessage;
+    }
 
-        // Client Finished is sent under the handshake keys; it folds itself into
-        // the transcript but no longer affects the application secrets above.
-        try self.sendClientFinished();
+    fn alertIn(self: *Handshaker, body: []const u8) Error!void {
+        if (body.len == 2) self.alert = body[1];
+        return Error.HandshakeFailed;
+    }
 
-        const hl = self.suite.hash_len;
-        var conn = Conn{
-            .transport = self.transport,
-            .suite = self.suite,
-            .client_app = RecordKeys.initSuite(self.suite, c_app[0..hl]),
-            .server_app = RecordKeys.initSuite(self.suite, s_app[0..hl]),
-            .server_app_secret = s_app,
-            .client_app_secret = c_app,
-        };
-        @memcpy(conn.alpn[0..self.neg_alpn_len], self.neg_alpn[0..self.neg_alpn_len]);
-        conn.alpn_len = self.neg_alpn_len;
-        return conn;
+    fn compactHs(self: *Handshaker) void {
+        if (self.hs_start == 0) return;
+        const pending = self.hs_end - self.hs_start;
+        std.mem.copyForwards(u8, self.hsbuf[0..pending], self.hsbuf[self.hs_start..self.hs_end]);
+        self.hs_start = 0;
+        self.hs_end = pending;
+    }
+
+    fn appendHs(self: *Handshaker, bytes: []const u8) Error!void {
+        self.compactHs();
+        if (self.hs_end + bytes.len > self.hsbuf.len) return Error.BufferTooSmall;
+        @memcpy(self.hsbuf[self.hs_end..][0..bytes.len], bytes);
+        self.hs_end += bytes.len;
+    }
+
+    /// The next whole handshake message in the stream, or null.
+    fn nextMessage(self: *Handshaker) Error!?HandshakeMsg {
+        const pending = self.hsbuf[self.hs_start..self.hs_end];
+        if (pending.len < 4) return null;
+        const mlen = (@as(usize, pending[1]) << 16) | (@as(usize, pending[2]) << 8) | pending[3];
+        if (mlen > MAX_HS_MSG) return Error.BufferTooSmall;
+        if (pending.len < 4 + mlen) return null;
+        self.hs_start += 4 + mlen;
+        return .{ .msg_type = pending[0], .body = pending[4 .. 4 + mlen], .raw = pending[0 .. 4 + mlen] };
     }
 
     // ── suite-aware handshake helpers (dispatch on self.suite.hash) ──
@@ -583,7 +1097,7 @@ const Handshaker = struct {
         var pubkey_p256: [65]u8 = undefined;
         const have_p256 = p256.ecdhKeypair(&self.priv_p256, &pubkey_p256);
 
-        var body: [1024]u8 = undefined;
+        var body: [1536]u8 = undefined;
         var w = Writer{ .buf = &body };
         w.putU16(TLS12); // legacy_version
         w.bytes(self.entropy[32..64]); // 32-byte random
@@ -597,13 +1111,13 @@ const Handshaker = struct {
         w.putU8(1);
         w.putU8(0);
         // extensions
-        var ext: [512]u8 = undefined;
+        var ext: [1024]u8 = undefined;
         var ew = Writer{ .buf = &ext };
-        writeSni(&ew, self.hostname);
+        if (self.hostname.len != 0 and !isIpLiteral(self.hostname)) writeSni(&ew, self.hostname);
         writeSupportedVersions(&ew);
         writeSupportedGroups(&ew);
         writeSigAlgs(&ew);
-        writeAlpn(&ew);
+        writeAlpn(&ew, self.alpn_wire[0..self.alpn_wire_len]);
         if (only_group == 0) {
             writeKeyShare(&ew, &pubkey, &pubkey_p256, have_p256);
             self.sent_x25519 = true;
@@ -641,13 +1155,12 @@ const Handshaker = struct {
     }
 
     // ── ServerHello (returns true if the message was a HelloRetryRequest) ──
-    fn readServerHello(self: *Handshaker) Error!bool {
-        const msg = try self.readPlainHandshake();
-        if (msg.msg_type != HS_SERVER_HELLO) return Error.UnexpectedMessage;
+    fn processServerHello(self: *Handshaker, msg: HandshakeMsg) Error!bool {
         var r = Reader{ .buf = msg.body };
         _ = try r.getU16(); // legacy_version
         const random = try r.take(32);
         const is_hrr = eqBytes32(random, &HRR_RANDOM);
+        if (is_hrr and self.hrr_done) return Error.HandshakeFailed; // a second HRR is illegal
         const sid_len = try r.getU8();
         try r.skip(sid_len);
         const suite = suiteById(try r.getU16()) orelse return Error.UnsupportedParams;
@@ -681,11 +1194,13 @@ const Handshaker = struct {
         // so the client hash must include ServerHello or every encrypted record
         // (starting with EncryptedExtensions) fails to decrypt.
         self.transcript.add(msg.raw);
-        // extensions: find key_share → server group + public key
+        // extensions: find key_share → server group + public key; a server
+        // that negotiated anything but TLS 1.3 is refused.
         var server_pub: [65]u8 = undefined;
         var server_pub_len: usize = 0;
         var server_group: u16 = 0;
         var got_ks = false;
+        var tls13 = false;
         while (ext.remaining() >= 4) {
             const etype = try ext.getU16();
             const elen = try ext.getU16();
@@ -700,9 +1215,14 @@ const Handshaker = struct {
                     server_pub_len = kp.len;
                     got_ks = true;
                 }
+            } else if (etype == 43) { // supported_versions: the selected one
+                var vr = Reader{ .buf = edata };
+                tls13 = (try vr.getU16()) == TLS13;
             }
         }
+        if (!tls13) return Error.UnsupportedParams;
         if (!got_ks) return Error.HandshakeFailed;
+        self.server_group = server_group;
 
         // ECDHE shared secret → handshake secrets over transcript(CH..SH).
         var shared: [32]u8 = undefined;
@@ -760,64 +1280,69 @@ const Handshaker = struct {
     // MITM could present a real site's chain without its private key.
     const FlightState = enum { encrypted_extensions, certificate, certificate_verify, finished };
 
-    fn readEncryptedFlight(self: *Handshaker) Error!void {
-        var chain_buf: [MAX_CERTS]x509.Cert = undefined;
-        var chain_len: usize = 0;
-        var state: FlightState = .encrypted_extensions;
-
-        while (true) {
-            const msg = try self.readEncryptedHandshake();
-            switch (state) {
-                .encrypted_extensions => {
-                    if (msg.msg_type != HS_ENCRYPTED_EXTENSIONS) return Error.UnexpectedMessage;
-                    self.parseEncryptedExtensions(msg.body);
-                    self.transcript.add(msg.raw);
-                    state = .certificate;
-                },
-                .certificate => {
-                    if (msg.msg_type != HS_CERTIFICATE) return Error.UnexpectedMessage;
-                    // Copy the Certificate body into stable storage before
-                    // parsing: the resulting x509.Cert values slice into it and
-                    // must survive the CertVerify/Finished records that reuse
-                    // the handshake stream buffer.
-                    if (msg.body.len > self.certbuf.len) return Error.BufferTooSmall;
-                    @memcpy(self.certbuf[0..msg.body.len], msg.body);
-                    self.certlen = msg.body.len;
-                    chain_len = try parseCertificateMsg(self.certbuf[0..self.certlen], &chain_buf);
-                    try self.verifyServerChain(chain_buf[0..chain_len]);
-                    self.transcript.add(msg.raw);
-                    state = .certificate_verify;
-                },
-                .certificate_verify => {
-                    if (msg.msg_type != HS_CERT_VERIFY) return Error.UnexpectedMessage;
-                    // Signed over Hash(ClientHello .. Certificate), i.e. the
-                    // transcript so far; verifyCertVerify folds CV in after.
-                    var th: [48]u8 = undefined;
-                    const hl = self.thash(&th);
-                    try self.verifyCertVerify(msg, chain_buf[0..chain_len], th[0..hl]);
-                    state = .finished;
-                },
-                .finished => {
-                    if (msg.msg_type != HS_FINISHED) return Error.UnexpectedMessage;
-                    try self.verifyServerFinished(msg);
-                    // The client's next flight is under new keys: no server
-                    // handshake bytes may trail the Finished (RFC 8446 §5.1).
-                    if (self.hs_start != self.hs_end) return Error.UnexpectedMessage;
-                    return;
-                },
-            }
+    fn onFlightMessage(self: *Handshaker, msg: HandshakeMsg) Error!void {
+        switch (self.flight) {
+            .encrypted_extensions => {
+                if (msg.msg_type != HS_ENCRYPTED_EXTENSIONS) return Error.UnexpectedMessage;
+                self.parseEncryptedExtensions(msg.body);
+                self.transcript.add(msg.raw);
+                self.flight = .certificate;
+            },
+            .certificate => {
+                if (msg.msg_type != HS_CERTIFICATE) return Error.UnexpectedMessage;
+                // Copy the Certificate body into stable storage before
+                // parsing: the resulting x509.Cert values slice into it and
+                // must survive the CertVerify/Finished records that reuse
+                // the handshake stream buffer.
+                if (msg.body.len > self.certbuf.len) return Error.BufferTooSmall;
+                @memcpy(self.certbuf[0..msg.body.len], msg.body);
+                self.certlen = msg.body.len;
+                self.chain_len = try parseCertificateMsg(self.certbuf[0..self.certlen], &self.chain);
+                try self.verifyServerChain(self.chain[0..self.chain_len]);
+                self.transcript.add(msg.raw);
+                self.flight = .certificate_verify;
+            },
+            .certificate_verify => {
+                if (msg.msg_type != HS_CERT_VERIFY) return Error.UnexpectedMessage;
+                // Signed over Hash(ClientHello .. Certificate), i.e. the
+                // transcript so far; verifyCertVerify folds CV in after.
+                var th: [48]u8 = undefined;
+                const hl = self.thash(&th);
+                try self.verifyCertVerify(msg, self.chain[0..self.chain_len], th[0..hl]);
+                self.flight = .finished;
+            },
+            .finished => {
+                if (msg.msg_type != HS_FINISHED) return Error.UnexpectedMessage;
+                try self.verifyServerFinished(msg);
+                // The client's next flight is under new keys: no server
+                // handshake bytes may trail the Finished (RFC 8446 §5.1).
+                if (self.hs_start != self.hs_end) return Error.UnexpectedMessage;
+                // Application traffic secrets over the transcript through
+                // the server Finished (RFC 8446 §7.1), BEFORE the client
+                // Finished joins it: the server keys its application records
+                // over Hash(ClientHello…server Finished).
+                self.deriveApp(&self.c_app, &self.s_app);
+                // Client Finished is sent under the handshake keys.
+                try self.sendClientFinished();
+                self.phase = .done;
+            },
         }
     }
 
     /// Validate the server's certificate chain against the trust store: the
     /// injected provider's anchors when there is one, otherwise the embedded
-    /// roots that could anchor this chain.
+    /// roots that could anchor this chain. With `.caller` the chain is the
+    /// caller's to judge (peerCertificate()); its leaf key still has to sign
+    /// the CertificateVerify.
     fn verifyServerChain(self: *Handshaker, chain: []const x509.Cert) Error!void {
         if (chain.len == 0) return Error.CertInvalid;
-        if (self.roots_fn) |rf| {
-            try verifyChainWithProvider(chain, rf, self.hostname, self.now);
-        } else {
-            try verifyChainWithBundle(chain, self.hostname, self.now);
+        switch (self.chain_check) {
+            .verify => if (self.roots_fn) |rf| {
+                try verifyChainWithProvider(chain, rf, self.hostname, self.now);
+            } else {
+                try verifyChainWithBundle(chain, self.hostname, self.now);
+            },
+            .caller => {},
         }
         self.chain_ok = true;
     }
@@ -879,7 +1404,7 @@ const Handshaker = struct {
         self.transcript.add(body[0 .. 4 + vl]);
     }
 
-    // ── record helpers ──
+    // ── records out ──
 
     const HandshakeMsg = struct {
         msg_type: u8,
@@ -889,13 +1414,14 @@ const Handshaker = struct {
 
     fn writeHandshake(self: *Handshaker, msg_type: u8, body: []const u8) Error!void {
         var hdr: [4]u8 = .{ msg_type, @intCast(body.len >> 16), @intCast((body.len >> 8) & 0xFF), @intCast(body.len & 0xFF) };
+        var rec: [5]u8 = .{ REC_HANDSHAKE, 0x03, 0x01, @intCast((body.len + 4) >> 8), @intCast((body.len + 4) & 0xFF) };
+        if (rec.len + hdr.len + body.len > self.out.buf.len - self.out.len) return Error.BufferTooSmall;
         // Add to transcript, then send as a plaintext handshake record.
         self.transcript.add(&hdr);
         self.transcript.add(body);
-        var rec: [5]u8 = .{ REC_HANDSHAKE, 0x03, 0x01, @intCast((body.len + 4) >> 8), @intCast((body.len + 4) & 0xFF) };
-        try self.transport.writeAll(&rec);
-        try self.transport.writeAll(&hdr);
-        try self.transport.writeAll(body);
+        try self.out.write(&rec);
+        try self.out.write(&hdr);
+        try self.out.write(body);
     }
 
     fn writeEncrypted(self: *Handshaker, content_type: u8, plaintext: []const u8) Error!void {
@@ -905,73 +1431,14 @@ const Handshaker = struct {
         buf[plaintext.len] = content_type;
         const total = inner_len + gcm.TAG_LEN;
         var hdr: [5]u8 = .{ REC_APPDATA, 0x03, 0x03, @intCast(total >> 8), @intCast(total & 0xFF) };
+        if (hdr.len + total > self.out.buf.len - self.out.len) return Error.BufferTooSmall;
         const n = self.hs_client.nonce();
         var tag: [16]u8 = undefined;
         self.hs_client.seal(&n, buf[0..inner_len], &hdr, &tag);
         self.hs_client.seq += 1;
-        try self.transport.writeAll(&hdr);
-        try self.transport.writeAll(buf[0..inner_len]);
-        try self.transport.writeAll(&tag);
-    }
-
-    /// Read a plaintext handshake record (ServerHello phase) and return the
-    /// contained handshake message. Skips the middlebox-compatibility
-    /// ChangeCipherSpec a server may send after a HelloRetryRequest.
-    fn readPlainHandshake(self: *Handshaker) Error!HandshakeMsg {
-        while (true) {
-            var hdr: [5]u8 = undefined;
-            try self.transport.readExact(&hdr);
-            const len = records.bodyLength(&hdr) catch return Error.BadRecord;
-            try self.transport.readExact(self.hsbuf[0..len]);
-            if (hdr[0] == REC_CHANGE_CIPHER_SPEC and self.hrr_done) continue;
-            if (hdr[0] == REC_ALERT) return Error.HandshakeFailed;
-            if (hdr[0] != REC_HANDSHAKE) return Error.UnexpectedMessage;
-            return sliceHandshake(self.hsbuf[0..len]);
-        }
-    }
-
-    /// Return the next encrypted handshake message (post-ServerHello), reading
-    /// and decrypting records until one is complete. Skips the compatibility
-    /// ChangeCipherSpec record; an alert ends the handshake.
-    fn readEncryptedHandshake(self: *Handshaker) Error!HandshakeMsg {
-        while (true) {
-            const pending = self.hsbuf[self.hs_start..self.hs_end];
-            if (pending.len >= 4) {
-                const mlen = (@as(usize, pending[1]) << 16) | (@as(usize, pending[2]) << 8) | pending[3];
-                if (mlen > MAX_HS_MSG) return Error.BufferTooSmall;
-                if (pending.len >= 4 + mlen) {
-                    self.hs_start += 4 + mlen;
-                    return .{ .msg_type = pending[0], .body = pending[4 .. 4 + mlen], .raw = pending[0 .. 4 + mlen] };
-                }
-            }
-            // Need another record: move the partial message to the front.
-            if (self.hs_start > 0) {
-                std.mem.copyForwards(u8, self.hsbuf[0..pending.len], pending);
-                self.hs_start = 0;
-                self.hs_end = pending.len;
-            }
-            var hdr: [5]u8 = undefined;
-            try self.transport.readExact(&hdr);
-            const len = records.bodyLength(&hdr) catch return Error.BadRecord;
-            if (self.hs_end + len > self.hsbuf.len) return Error.BufferTooSmall;
-            const rec = self.hsbuf[self.hs_end..][0..len];
-            try self.transport.readExact(rec);
-            if (hdr[0] == REC_CHANGE_CIPHER_SPEC) continue;
-            if (hdr[0] == REC_ALERT) return Error.HandshakeFailed;
-            if (hdr[0] != REC_APPDATA or len < gcm.TAG_LEN) return Error.BadRecord;
-            const body_len = len - gcm.TAG_LEN;
-            var tag: [16]u8 = undefined;
-            @memcpy(&tag, rec[body_len..len]);
-            const nc = self.hs_server.nonce();
-            if (!self.hs_server.open(&nc, rec[0..body_len], &hdr, &tag)) return Error.DecryptFailed;
-            self.hs_server.seq += 1;
-            const inner = try records.decodeInner(rec[0..body_len]);
-            switch (inner.content_type) {
-                REC_HANDSHAKE => self.hs_end += inner.content.len,
-                REC_ALERT => return Error.HandshakeFailed,
-                else => return Error.UnexpectedMessage,
-            }
-        }
+        try self.out.write(&hdr);
+        try self.out.write(buf[0..inner_len]);
+        try self.out.write(&tag);
     }
 };
 
@@ -1083,14 +1550,15 @@ fn writeSupportedGroups(w: *Writer) void {
 }
 
 /// ALPN extension advertising http/1.1 (extensible: add h2 for HTTP/2 later).
-fn writeAlpn(w: *Writer) void {
-    const proto = "http/1.1";
-    // ext: type(16) len(2) | list_len(2) | [ proto_len(1) proto ]
+/// `list`: the ProtocolNameList contents (length-prefixed names); none
+/// offered when empty.
+fn writeAlpn(w: *Writer, list: []const u8) void {
+    if (list.len == 0) return;
+    // ext: type(16) len(2) | list_len(2) | list
     w.putU16(16); // application_layer_protocol_negotiation
-    w.putU16(@intCast(2 + 1 + proto.len)); // ext body len
-    w.putU16(@intCast(1 + proto.len)); // ProtocolNameList length
-    w.putU8(@intCast(proto.len));
-    w.bytes(proto);
+    w.putU16(@intCast(2 + list.len)); // ext body len
+    w.putU16(@intCast(list.len)); // ProtocolNameList length
+    w.bytes(list);
 }
 
 fn writeSigAlgs(w: *Writer) void {
@@ -1336,7 +1804,7 @@ test "tls: HRR sentinel random is recognized" {
 test "tls: ALPN extension advertises http/1.1" {
     var buf: [64]u8 = undefined;
     var w = Writer{ .buf = &buf };
-    writeAlpn(&w);
+    writeAlpn(&w, &DEFAULT_ALPN_WIRE);
     const out = w.slice();
     // ext type 16 (0x00 0x10), then body. Body = ext_len(2) list_len(2) plen(1) proto.
     try testing.expectEqual(@as(u8, 0x00), out[0]);
@@ -1349,7 +1817,7 @@ test "tls: ALPN extension advertises http/1.1" {
 }
 
 test "tls: parseEncryptedExtensions reads server ALPN selection" {
-    var hs: Handshaker = .{ .transport = undefined, .hostname = "x", .now = 0 };
+    var hs: Handshaker = .{ .hostname = "x", .now = 0 };
     // EncryptedExtensions body: ext_list_len(2) | ALPN ext (type 16):
     //   type(2)=0x0010 len(2) | list_len(2) plen(1) "h2"
     var b: [32]u8 = undefined;
@@ -1817,6 +2285,260 @@ test "tls: Cert(untrusted self key), CV, Cert(real), Fin is rejected" {
 test "tls: CertificateVerify before Certificate is rejected" {
     var fs = fakeServer(&.{ .ee, .cv, .cert, .fin });
     try testing.expectError(Error.UnexpectedMessage, pkiHandshake(&fs));
+}
+
+// ── The sans-I/O client, driven by hand ──
+
+/// Run `client` against `fs`, handing it the server's bytes `chunk` at a
+/// time (as a socket might), until it is done.
+fn driveClient(fs: *FakeServer, client: *Client, chunk: usize) !void {
+    var out: [Client.MAX_OUTPUT]u8 = undefined;
+    try FakeServer.writeFn(fs, out[0..try client.start(&out)]);
+    var in: [24 * 1024]u8 = undefined;
+    var have: usize = 0; // bytes handed to the client so far, not consumed
+    var stream: [24 * 1024]u8 = undefined;
+    var stream_len: usize = 0;
+    var stream_pos: usize = 0;
+    while (!client.done()) {
+        if (stream_pos == stream_len) {
+            stream_len = try FakeServer.readFn(fs, &stream);
+            stream_pos = 0;
+            if (stream_len == 0) return Error.Io;
+        }
+        const n = @min(chunk, stream_len - stream_pos);
+        @memcpy(in[have..][0..n], stream[stream_pos..][0..n]);
+        stream_pos += n;
+        have += n;
+        const step = try client.feed(in[0..have], &out);
+        if (step.consumed == 0 and !client.done()) try testing.expect(step.needed > have);
+        std.mem.copyForwards(u8, in[0 .. have - step.consumed], in[step.consumed..have]);
+        have -= step.consumed;
+        if (step.written != 0) try FakeServer.writeFn(fs, out[0..step.written]);
+    }
+    try testing.expectEqual(@as(usize, 0), have);
+}
+
+fn startClient(client: *Client, opts: ClientOptions) Error!void {
+    try client.init(opts, &TEST_ENTROPY);
+}
+
+test "tls engine: the server's bytes one at a time complete the handshake" {
+    var fs = fakeServer(&.{ .ee_alpn, .cert, .cv, .fin });
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .roots_fn = pkiRoots });
+    try driveClient(&fs, &client, 1);
+    try testing.expect(fs.clientFinishedOk());
+    try testing.expectEqual(TLS_AES_128_GCM_SHA256, client.suiteId());
+    try testing.expectEqual(GROUP_X25519, client.group());
+    try testing.expectEqualSlices(u8, "http/1.1", client.negotiatedAlpn());
+    try testing.expectEqual(@as(usize, 2), client.peerCertificateCount());
+    try testing.expectEqualSlices(u8, &pki.leaf_der, client.peerCertificate(0).?);
+    try testing.expectEqualSlices(u8, &pki.inter_der, client.peerCertificate(1).?);
+    try testing.expect(client.peerCertificate(2) == null);
+    // (done: more input is left alone)
+    var out: [16]u8 = undefined;
+    const after = try client.feed(&[_]u8{ 23, 3, 3, 0, 1, 0 }, &out);
+    try testing.expectEqual(@as(usize, 0), after.consumed);
+    client.wipe();
+}
+
+test "tls engine: HelloRetryRequest to P-256 under SHA-384, 7 bytes at a time" {
+    var fs = fakeServer(&.{ .ee, .cert, .cv, .fin });
+    fs.suite = SUITE_AES256;
+    fs.group = GROUP_SECP256R1;
+    fs.hrr_group = GROUP_SECP256R1;
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .roots_fn = pkiRoots });
+    try driveClient(&fs, &client, 7);
+    try testing.expect(fs.clientFinishedOk());
+    try testing.expectEqual(TLS_AES_256_GCM_SHA384, client.suiteId());
+    try testing.expectEqual(GROUP_SECP256R1, client.group());
+}
+
+test "tls engine: a partial header asks for the header, a partial record for all of it" {
+    var fs = fakeServer(&.{ .ee, .cert, .cv, .fin });
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .roots_fn = pkiRoots });
+    var out: [Client.MAX_OUTPUT]u8 = undefined;
+    try FakeServer.writeFn(&fs, out[0..try client.start(&out)]);
+    var stream: [24 * 1024]u8 = undefined;
+    const n = try FakeServer.readFn(&fs, &stream);
+    const p1 = try client.feed(stream[0..3], &out);
+    try testing.expectEqual(Progress{ .consumed = 0, .written = 0, .needed = 5 }, p1);
+    const first = 5 + ((@as(usize, stream[3]) << 8) | stream[4]);
+    const p2 = try client.feed(stream[0 .. first - 1], &out);
+    try testing.expectEqual(first, p2.needed);
+    // The rest in one piece: every whole record is used.
+    const p3 = try client.feed(stream[0..n], &out);
+    try testing.expectEqual(n, p3.consumed);
+    try testing.expect(client.done());
+    try FakeServer.writeFn(&fs, out[0..p3.written]);
+    try testing.expect(fs.clientFinishedOk());
+}
+
+test "tls engine: chain_check .caller leaves the chain to the caller, not the signature" {
+    // A chain with no path to any trusted root: refused by .verify ...
+    var fs = fakeServer(&.{ .ee, .cert, .cv, .fin });
+    fs.chain = &.{&pki.leaf_der};
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .roots_fn = pkiRoots });
+    try testing.expectError(Error.CertInvalid, driveClient(&fs, &client, 4096));
+    try testing.expect(client.failed());
+    var out: [64]u8 = undefined;
+    try testing.expectError(Error.HandshakeFailed, client.feed(&[_]u8{ 23, 3, 3, 0, 1, 0 }, &out));
+    // ... accepted for the caller to judge, with a wrong host name too ...
+    fs = fakeServer(&.{ .ee, .cert, .cv, .fin });
+    fs.chain = &.{&pki.leaf_der};
+    try startClient(&client, .{ .hostname = "elsewhere.test", .now = 0, .chain_check = .caller });
+    try driveClient(&fs, &client, 4096);
+    try testing.expect(fs.clientFinishedOk());
+    try testing.expectEqual(@as(usize, 1), client.peerCertificateCount());
+    // ... but its CertificateVerify must still be the leaf key's.
+    fs = fakeServer(&.{ .ee, .cert, .cv_bad_sig, .fin });
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .chain_check = .caller });
+    if (driveClient(&fs, &client, 4096)) |_| return error.TestUnexpectedResult else |_| {}
+    fs = fakeServer(&.{ .ee, .cert, .fin });
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .chain_check = .caller });
+    try testing.expectError(Error.UnexpectedMessage, driveClient(&fs, &client, 4096));
+}
+
+test "tls engine: an alert from the server is kept" {
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW });
+    var out: [Client.MAX_OUTPUT]u8 = undefined;
+    _ = try client.start(&out);
+    try testing.expectError(Error.HandshakeFailed, client.feed(&[_]u8{ 21, 3, 3, 0, 2, 2, 40 }, &out));
+    try testing.expectEqual(@as(?u8, 40), client.alertReceived());
+}
+
+test "tls engine: server_name is left out for IP literals and empty names" {
+    try testing.expect(isIpLiteral("192.168.1.20"));
+    try testing.expect(isIpLiteral("::1"));
+    try testing.expect(isIpLiteral("2001:db8::7"));
+    try testing.expect(!isIpLiteral("tls.galaxy.test"));
+    try testing.expect(!isIpLiteral("1.2.3"));
+    try testing.expect(!isIpLiteral("1.2.3.4.5"));
+    try testing.expect(!isIpLiteral("1234.2.3.4"));
+    try testing.expect(!isIpLiteral("1.2.3.4x"));
+    var client: Client = undefined;
+    var out: [Client.MAX_OUTPUT]u8 = undefined;
+    for ([_][]const u8{ "10.0.0.1", "" }) |host| {
+        try startClient(&client, .{ .hostname = host, .now = 0, .alpn = &.{} });
+        const ch = out[0..try client.start(&out)];
+        // (no ALPN offered, no server_name)
+        try testing.expect(std.mem.indexOf(u8, ch, "http/1.1") == null);
+        if (host.len != 0) try testing.expect(std.mem.indexOf(u8, ch, host) == null);
+    }
+    try startClient(&client, .{ .hostname = "a.example", .now = 0, .alpn = &.{ "h2", "http/1.1" } });
+    const ch = out[0..try client.start(&out)];
+    try testing.expect(std.mem.indexOf(u8, ch, "a.example") != null);
+    try testing.expect(std.mem.indexOf(u8, ch, &[_]u8{ 0, 16, 0, 14, 0, 12, 2, 'h', '2', 8 }) != null);
+    try testing.expectError(Error.UnsupportedParams, client.init(.{ .hostname = "x", .now = 0, .alpn = &.{""} }, &TEST_ENTROPY));
+}
+
+/// The server's side of `s`: what it seals, `s` opens, and back.
+fn mirrorSession(s: *const Session) Session {
+    const hl = s.suite.hash_len;
+    return .{
+        .suite = s.suite,
+        .client_app = RecordKeys.initSuite(s.suite, s.server_secret[0..hl]),
+        .server_app = RecordKeys.initSuite(s.suite, s.client_secret[0..hl]),
+        .client_secret = s.server_secret,
+        .server_secret = s.client_secret,
+    };
+}
+
+fn engineSession() !Session {
+    var fs = fakeServer(&.{ .ee, .cert, .cv, .fin });
+    var client: Client = undefined;
+    try startClient(&client, .{ .hostname = PKI_HOST, .now = PKI_NOW, .roots_fn = pkiRoots });
+    try driveClient(&fs, &client, 4096);
+    defer client.wipe();
+    return client.session();
+}
+
+fn sealWith(s: *Session, buf: []u8, data: []const u8) ![]u8 {
+    @memcpy(buf[Session.header_bytes..][0..data.len], data);
+    const rec = try s.seal(buf, data.len);
+    try testing.expectEqual(Session.header_bytes + data.len + Session.trailer_bytes, rec.len);
+    return buf[0..rec.len];
+}
+
+/// A handshake-content record from the peer.
+fn sealHandshake(peer: *Session, buf: []u8, content: []const u8) ![]u8 {
+    @memcpy(buf[Session.header_bytes..][0..content.len], content);
+    const rec = try peer.client_app.sealProtected(buf, .handshake, content.len, 0);
+    return buf[0..rec.len];
+}
+
+test "tls engine: session records both ways, in place" {
+    var s = try engineSession();
+    var peer = mirrorSession(&s);
+    var buf: [256]u8 = undefined;
+    const r1 = try sealWith(&s, &buf, "GET / HTTP/1.1");
+    try testing.expectEqualSlices(u8, "GET / HTTP/1.1", (try peer.open(r1)).data);
+    const r2 = try sealWith(&peer, &buf, "HTTP/1.1 200 OK");
+    try testing.expectEqualSlices(u8, "HTTP/1.1 200 OK", (try s.open(r2)).data);
+    // A record changed on the way does not open.
+    const r3 = try sealWith(&peer, &buf, "more");
+    r3[7] ^= 1;
+    try testing.expectError(Error.DecryptFailed, s.open(r3));
+    s.wipe();
+}
+
+test "tls engine: tickets are skipped, also split across records" {
+    var s = try engineSession();
+    var peer = mirrorSession(&s);
+    var buf: [256]u8 = undefined;
+    try testing.expect((try s.open(try sealHandshake(&peer, &buf, &.{ 4, 0, 0, 5, 1, 2 }))) == .handshake);
+    // (application data inside a ticket is refused)
+    var probe = s;
+    var probe_peer = peer;
+    try testing.expectError(Error.UnexpectedMessage, probe.open(try sealWith(&probe_peer, &buf, "x")));
+    try testing.expect((try s.open(try sealHandshake(&peer, &buf, &.{ 3, 4, 5, 4, 0, 0, 1, 9 }))) == .handshake);
+    try testing.expectEqualSlices(u8, "after", (try s.open(try sealWith(&peer, &buf, "after"))).data);
+}
+
+test "tls engine: KeyUpdate both ways" {
+    var s = try engineSession();
+    var peer = mirrorSession(&s);
+    var buf: [256]u8 = undefined;
+    // The server updates its keys and asks for ours.
+    try testing.expect((try s.open(try sealHandshake(&peer, &buf, &.{ HS_KEY_UPDATE, 0, 0, 1, 1 }))) == .handshake);
+    try testing.expect(s.key_update_owed);
+    nextTrafficSecret(peer.suite, &peer.client_secret);
+    peer.client_app = RecordKeys.initSuite(peer.suite, peer.client_secret[0..peer.suite.hash_len]);
+    try testing.expectEqualSlices(u8, "new keys", (try s.open(try sealWith(&peer, &buf, "new keys"))).data);
+    // Ours.
+    const ku = try s.keyUpdate(&buf);
+    try testing.expect((try peer.open(buf[0..ku.len])) == .handshake);
+    try testing.expect(!s.key_update_owed);
+    try testing.expect(!peer.key_update_owed);
+    try testing.expectEqualSlices(u8, "both", (try peer.open(try sealWith(&s, &buf, "both"))).data);
+    // A KeyUpdate must end its record; its request byte is 0 or 1.
+    var probe = s;
+    var probe_peer = peer;
+    try testing.expectError(Error.UnexpectedMessage, probe.open(try sealHandshake(&probe_peer, &buf, &.{ HS_KEY_UPDATE, 0, 0, 1, 0, 4 })));
+    probe = s;
+    probe_peer = peer;
+    try testing.expectError(Error.UnexpectedMessage, probe.open(try sealHandshake(&probe_peer, &buf, &.{ HS_KEY_UPDATE, 0, 0, 1, 2 })));
+}
+
+test "tls engine: close_notify and error alerts" {
+    var s = try engineSession();
+    var peer = mirrorSession(&s);
+    var buf: [256]u8 = undefined;
+    var probe = s;
+    var probe_peer = peer;
+    @memcpy(buf[5..7], &[_]u8{ 2, 20 });
+    const fatal = try probe_peer.client_app.sealProtected(&buf, .alert, 2, 0);
+    try testing.expectEqual(Session.Opened{ .alert = 20 }, try probe.open(buf[0..fatal.len]));
+    const cn = try peer.closeNotify(&buf);
+    try testing.expect((try s.open(buf[0..cn.len])) == .close_notify);
+    try testing.expect(s.peer_closed);
+    // A plaintext alert (the peer could not read ours).
+    var plain = [_]u8{ 21, 3, 3, 0, 2, 2, 51 };
+    try testing.expectEqual(Session.Opened{ .alert = 51 }, try s.open(&plain));
 }
 
 test "tls: missing EncryptedExtensions and duplicate EE are rejected" {
