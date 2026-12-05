@@ -9950,6 +9950,21 @@ pub fn load(out_certs: []x509.Cert) usize {
 /// the Mozilla snapshot above stays the fast path; this widens anchor coverage.
 const web = @import("ca_roots_web.sig");
 
+/// The whole embedded store, in two lists (the Mozilla snapshot, then the
+/// web store; a root may be in both).
+pub const ROOT_LISTS = [_][]const []const u8{ &ROOT_DERS, &web.DERS };
+
+/// The DER a root parsed from the embedded store came from (its slices point
+/// into it), or null for a certificate parsed from elsewhere.
+pub fn derOf(cert: *const x509.Cert) ?[]const u8 {
+    const at = @intFromPtr(cert.tbs_raw.ptr);
+    for (ROOT_LISTS) |list| for (list) |der| {
+        const start = @intFromPtr(der.ptr);
+        if (at >= start and at < start + der.len) return der;
+    };
+    return null;
+}
+
 /// Parse the roots that could anchor `chain` — those whose subject is the
 /// issuer (or the subject) of a certificate in it — into `out`. Searches both
 /// the embedded Mozilla roots (ROOT_DERS) and the broad web store (web.DERS).
@@ -9984,6 +9999,17 @@ fn eql(a: []const u8, b: []const u8) bool {
 }
 
 const testing = @import("std").testing;
+
+test "ca_bundle: derOf finds a loaded root's DER" {
+    var roots: [4]x509.Cert = undefined;
+    const n = load(&roots);
+    try testing.expect(n > 0);
+    try testing.expectEqual(ROOT_DERS[0].ptr, derOf(&roots[0]).?.ptr);
+    var copy: [8192]u8 = undefined;
+    @memcpy(copy[0..ROOT_DERS[0].len], ROOT_DERS[0]);
+    const elsewhere = try x509.parse(copy[0..ROOT_DERS[0].len]);
+    try testing.expect(derOf(&elsewhere) == null);
+}
 
 test "ca_bundle: embedded roots parse and are CAs" {
     var buf: [MAX_ROOTS]x509.Cert = undefined;

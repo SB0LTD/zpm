@@ -319,8 +319,31 @@ pub fn verifyChain(
     //    end-entity certificate usable for TLS server authentication.
     if (!x509.certMatchesHost(leaf, hostname)) return Error.HostnameMismatch;
     try checkLeaf(leaf);
+    _ = try verifyPath(chain, roots, now);
+}
 
-    // 2. Walk leaf → up. At each cert: it must be in its validity window and
+/// Where a validated path ends.
+pub const Path = struct {
+    /// How many of `chain` (from the leaf) the path uses; certificates after
+    /// them were not needed.
+    used: usize,
+    /// The index in `roots` of the trust anchor that issued chain[used - 1];
+    /// null when chain[used - 1] is itself a trusted root (sent by the
+    /// server), or anchored in the system store.
+    anchor: ?usize,
+};
+
+/// verifyChain without the host name and the TLS-server leaf checks: the
+/// chain must lead from its leaf to a trust anchor in `roots`, each link
+/// signed, in its validity window, and within its issuers' constraints. For
+/// hosts that build certificate chains for other purposes (Windows'
+/// CertGetCertificateChain) and check names and usage themselves.
+pub fn verifyPath(chain: []const x509.Cert, roots: []const x509.Cert, now: i64) Error!Path {
+    if (chain.len == 0) return Error.EmptyChain;
+    if (chain.len > MAX_CHAIN) return Error.ChainTooLong;
+    const leaf = &chain[0];
+
+    // Walk leaf → up. At each cert: it must be in its validity window and
     //    carry no unknown critical extension; an intermediate must also honour
     //    its own constraints. If a trusted root issued it, the chain is
     //    anchored (subject to the root's constraints). Otherwise the NEXT cert
@@ -339,13 +362,13 @@ pub fn verifyChain(
         }
         if (issuedByRoot(cert, roots, now)) |root| {
             try checkCaConstraints(root, below, leaf);
-            return;
+            return .{ .used = i + 1, .anchor = (@intFromPtr(root) - @intFromPtr(roots.ptr)) / @sizeOf(x509.Cert) };
         }
         // A server may send the root itself (as its own "intermediate").
-        if (i > 0 and isTrustedRoot(cert, roots)) return;
+        if (i > 0 and isTrustedRoot(cert, roots)) return .{ .used = i + 1, .anchor = null };
         if (i + 1 == chain.len) {
             // Last resort for the top of the chain: the OS trust store.
-            if (try trySystemRoots(cert, below, leaf, now)) return;
+            if (try trySystemRoots(cert, below, leaf, now)) return .{ .used = i + 1, .anchor = null };
             break;
         }
         const issuer = &chain[i + 1];
@@ -403,6 +426,23 @@ test "x509_verify: full real Binance chain anchors to DigiCert root" {
     // A time inside all three validity windows (2026-06-01T00:00:00Z).
     const now: i64 = 1780272000;
     try verifyChain(&chain, &roots, "stream.binance.com", now);
+}
+
+test "x509_verify: verifyPath names the anchor, and ignores the host name" {
+    const tv = @import("testvec.sig");
+    const leaf = try x509.parse(&tv.binance_leaf_der);
+    const inter = try x509.parse(&tv.binance_intermediate_der);
+    const root = try x509.parse(&tv.digicert_root_g2_der);
+    const other = try x509.parse(&tv.binance_leaf_der); // (not a CA: no anchor)
+    const now: i64 = 1780272000;
+    const p = try verifyPath(&.{ leaf, inter }, &.{ other, root }, now);
+    try testing.expectEqual(@as(usize, 2), p.used);
+    try testing.expectEqual(@as(?usize, 1), p.anchor);
+    // The root sent along: the path ends at it.
+    const q = try verifyPath(&.{ leaf, inter, root }, &.{root}, now);
+    try testing.expectEqual(@as(usize, 2), q.used);
+    try testing.expectError(Error.UntrustedRoot, verifyPath(&.{ leaf, inter }, &.{}, now));
+    try testing.expectError(Error.Expired, verifyPath(&.{ leaf, inter }, &.{root}, now + 10 * 365 * 86400));
 }
 
 test "x509_verify: chain rejects wrong hostname" {
