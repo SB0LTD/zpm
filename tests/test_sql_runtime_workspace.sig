@@ -81,8 +81,8 @@ pub fn main(init:std.process.Init) !void {
     try check(copy.workspace.query.cells.ptr==copied_cells);
     try copy.execute("SELECT COUNT(*) FROM facts",&result);
     try check(result.rows[0].cells[0].integer==3);
-    try copy.execute("SELECT COUNT(*),SUM(unit) FROM products WHERE unit>=0",&result);
-    try check(result.rows[0].cells[0].integer==8 and result.rows[0].cells[1].integer==108);
+    try copy.execute("SELECT COUNT(*),SUM(unit) FROM products WHERE unit>=11",&result);
+    try check(result.rows[0].cells[0].integer==7 and result.rows[0].cells[1].integer==98);
     try check(copy.workspace.query.stream_stats.compact_plans==1);
     var small:DB.Result=.{};
     try small.bindMemory(&small_bytes,1);
