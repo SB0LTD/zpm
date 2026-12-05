@@ -591,6 +591,10 @@ fn checkDimensionTuples() !void {
             "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
             "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
         },
+        .{
+            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
+            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id WHERE s.id + 0 <> -1 GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
+        },
     };
     inline for (cases, 0..) |pair, index| {
         try exec(pair[1]);
@@ -601,6 +605,7 @@ fn checkDimensionTuples() !void {
         try exec(pair[0]);
         const stats = db.workspace.query.stream_stats;
         try check(if (index == 1) stats.dimension_distinct_plans == 1 else stats.dimension_group_plans == 1);
+        if (index == 3) try check(stats.projected_maps == 1 and stats.dimension_probes == 0);
         try check(result.row_count == rows);
         for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
             for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
@@ -846,14 +851,17 @@ pub fn main(init: std.process.Init) !void {
     try exec("CREATE TABLE stores(id INT PRIMARY KEY,region_id INT NOT NULL,name TEXT NOT NULL)");
     try exec("CREATE TABLE categories(id INT PRIMARY KEY,name TEXT NOT NULL)");
     try exec("CREATE TABLE products(id INT PRIMARY KEY,category_id INT NOT NULL,unit_price_cents INT NOT NULL)");
-    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT)");
+    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT,tier TEXT NOT NULL)");
     try exec("CREATE TABLE tags(id INT PRIMARY KEY,name TEXT NOT NULL)");
     try exec("INSERT INTO regions VALUES (1,'North'),(2,'South'),(3,'East'),(4,'West'),(5,'Central')");
     try exec("INSERT INTO stores SELECT s, s % 5 + 1, 'Store ' || s FROM generate_series(1, 200) s");
     try exec("INSERT INTO categories SELECT c, 'Category ' || lpad(c::text, 2, '0') FROM generate_series(1, 20) c");
     try exec("INSERT INTO products SELECT p, p % 20 + 1, 100 + (p * 7919) % 10000 FROM generate_series(1, 1000) p");
-    try exec("INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END FROM generate_series(1, 10000) c");
-    try exec("INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END FROM generate_series(10001, 20000) c");
+    const customer_sql = "INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END, " ++
+        "CASE WHEN c % 3 = 0 THEN 'Gold' ELSE 'Silver' END FROM generate_series({d}, {d}) c";
+    var customer_text: [512]u8 = undefined;
+    try exec(try std.fmt.bufPrint(&customer_text, customer_sql, .{ 1, 10000 }));
+    try exec(try std.fmt.bufPrint(&customer_text, customer_sql, .{ 10001, 20000 }));
     try exec("INSERT INTO tags SELECT t, 'tag-' || t FROM generate_series(1, 4000) t");
     var text: [1024]u8 = undefined;
     var low: usize = 1;
