@@ -507,6 +507,35 @@ fn oracles() !void {
     try oracleTopN(false);
 }
 
+var expected_groups: [1024][5]Db.Cell = undefined;
+
+fn checkDimensionTuples() !void {
+    const cases = .{
+        .{
+            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
+            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
+        },
+        .{
+            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
+            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
+        },
+    };
+    inline for (cases, 0..) |pair, index| {
+        try exec(pair[1]);
+        try check(db.workspace.query.stream_stats.dimension_group_plans == 0 and db.workspace.query.stream_stats.dimension_distinct_plans == 0);
+        const rows = result.row_count;
+        try check(rows != 0 and rows <= expected_groups.len);
+        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected, row.cells[0..5]);
+        try exec(pair[0]);
+        const stats = db.workspace.query.stream_stats;
+        try check(if (index == 0) stats.dimension_group_plans == 1 else stats.dimension_distinct_plans == 1);
+        try check(result.row_count == rows);
+        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+            for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+        }
+    }
+}
+
 /// Projected filter output of `width` columns (id, grp, val in that order,
 /// first `width`) against a loop: every cell a reader can see belongs to
 /// this statement, and each returned cell costs 16 written bytes.
@@ -770,12 +799,14 @@ pub fn main(init: std.process.Init) !void {
     try checkCodecs();
     try checkDictionaries();
     try checkScanBytes();
+    try checkDimensionTuples();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
     // Holes in the fact directory: the oracles skip non-live slots too.
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
+    try checkDimensionTuples();
     try oracles();
     try inListCases();
     try wideAfterNarrow();

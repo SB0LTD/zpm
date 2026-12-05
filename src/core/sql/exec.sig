@@ -4427,7 +4427,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// No computed/filter/distinct input is skipped. The caller proves
             /// this transaction has no writes; CSN protects pinned snapshots.
             fn summaryEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
-                return p.source_count == 1 and p.where == none and self.summaryInputsEligible(p, table);
+                return p.source_count == 1 and self.summaryInputsEligible(p, table) and self.factPredicateProven(p.where, table);
             }
 
             fn summaryInputsEligible(self: *const Query, p: *const B.Plan, table: *const S.Table) bool {
@@ -4517,7 +4517,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (source.sample_method != 0 or source.lateral or source.expansion or source.group_end != none or source.key != none) return null;
                 }
                 const fact = &self.tables[p.sources[0].table.?];
-                if (!self.summaryInputsEligible(p, fact)) return null;
+                if (!self.summaryInputsEligible(p, fact) or !self.factPredicateProven(p.where, fact)) return null;
                 const key = self.pool.nodes[p.sources[1].probe];
                 if (key.kind != .column or key.level != 0 or key.relation != 0 or !keyColumn(fact, key.column)) return null;
                 const rollup = &fact.rollups[key.column];
@@ -4819,6 +4819,33 @@ pub fn Exec(comptime config: types.Config) type {
                     .nonnull = table.summary.columns[a.column].nonnull == table.summary.rows };
                 used.* += 1;
                 return true;
+            }
+
+            /// An integer comparison over a committed, non-null fact column
+            /// is true for every visible row if its conservative bounds prove it.
+            /// Pending writes, older snapshots and possibly raising expressions
+            /// retain the original predicate and its three-valued semantics.
+            fn factPredicateProven(self: *const Query, id: u16, table: *const S.Table) bool {
+                if (id == none) return true;
+                if (!self.committed_only or !table.summary.valid or table.summary.csn > self.snap.csn) return false;
+                const node = &self.pool.nodes[id];
+                if (node.kind == .and_op) return self.factPredicateProven(node.a, table) and self.factPredicateProven(node.b, table);
+                if (node.kind != .binary) return false;
+                var leaf: [1]CompactPredicate = undefined;
+                var count: usize = 0;
+                if (!compactPredicates(self.pool, id, table, &leaf, &count, self.session) or !leaf[0].nonnull) return false;
+                const predicate = leaf[0];
+                const bounds = table.integer_bounds[predicate.column];
+                if (!bounds.known) return false;
+                return switch (predicate.op) {
+                    .eq => bounds.low == predicate.value and bounds.high == predicate.value,
+                    .ne => predicate.value < bounds.low or predicate.value > bounds.high,
+                    .lt => bounds.high < predicate.value,
+                    .le => bounds.high <= predicate.value,
+                    .gt => bounds.low > predicate.value,
+                    .ge => bounds.low >= predicate.value,
+                    else => false,
+                };
             }
 
             inline fn compactKeep(table: *const S.Table, slot: usize, predicates: []const CompactPredicate) bool {
@@ -5505,6 +5532,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op) return self.factorPredicates(node.a,table,out,used) and self.factorPredicates(node.b,table,out,used);
+                if (self.factPredicateProven(id, table)) return true;
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
                 if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
@@ -6658,10 +6686,11 @@ pub fn Exec(comptime config: types.Config) type {
                 if(producer_id==none) return null;
                 const producer=&self.plans.items[producer_id];
                 if(producer.set_op!=.none or producer.correlated or !producer.grouped or producer.source_count!=1 or producer.sources[0].table==null or
-                    producer.where!=none or producer.having!=none or producer.key_count!=1 or producer.agg_count!=2 or producer.order_count!=0 or
+                    producer.having!=none or producer.key_count!=1 or producer.agg_count!=2 or producer.order_count!=0 or
                     producer.distinct!=.none or producer.limit!=0xffffffffffffffff or producer.offset!=0) return null;
                 const table=&self.tables[producer.sources[0].table.?];
-                if (!S.hasCompactScan(table) or !table.summary.valid or table.summary.rows < 0 or table.summary.csn > self.snap.csn or table.scan_high != table.row_high) return null;
+                if (!S.hasCompactScan(table) or !table.summary.valid or table.summary.rows < 0 or table.summary.csn > self.snap.csn or table.scan_high != table.row_high or
+                    !self.factPredicateProven(producer.where, table)) return null;
                 const key=self.pool.nodes[producer.keys[0]];
                 if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
                 var transitions:[2]Transition=undefined;if(!self.prepareTransitionsMode(producer,&transitions,false,true)) return null;
@@ -7670,18 +7699,20 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Inputs have already proven unique-key, nonthrowing dependencies
             /// in source order. Mapping cells own their label and zeroed payload.
-            fn dimensionMap(self:*Query,p:*const B.Plan,label_id:u16,join_column:u16,keys:S.IntegerBounds,
+            fn dimensionMap(self:*Query,p:*const B.Plan,labels:[]const u16,join_column:u16,keys:S.IntegerBounds,
                 key_span:usize,capacity:usize,record_cells:usize) Error!DimensionMap {
                 const mapping=try self.refs(key_span);@memset(self.work.refs[mapping..][0..key_span],absent);
                 var slots:usize=2;while(slots<capacity*2) slots*=2;
                 const buckets=try self.refs(slots);@memset(self.work.refs[buckets..][0..slots],absent);
                 const dictionary=try self.refs(capacity);var group_ids:usize=0;
-                if (try self.projectedDimensionMap(p, label_id, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |projected| return projected;
-                if (try self.laneDimensionMap(p, label_id, join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
+                if (labels.len == 1) {
+                    if (try self.projectedDimensionMap(p, labels[0], keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |projected| return projected;
+                    if (try self.laneDimensionMap(p, labels[0], join_column, keys, key_span, capacity, record_cells, mapping, buckets, slots, dictionary)) |lane_map| return lane_map;
+                }
                 const first_record=self.work.cell_low;
                 var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
                 var tuple_rows: TupleRows = undefined;
-                const label=self.pool.nodes[label_id];
+                var values: [config.columns]*const V.Cell = undefined;
                 for(0..key_span) |index| {
                     try self.session.checkpoint();self.work.stream_stats.dimension_group_keys+=1;
                     fact[join_column]=.{.integer=@intCast(@as(i128,keys.low)+index)};
@@ -7697,19 +7728,29 @@ pub fn Exec(comptime config: types.Config) type {
                         if(source.on!=none and (try E.truth(&ctx,source.on))!=true) {matched=false;break;}
                     }
                     if(!matched) continue;
-                    const value=E.columnRef(&ctx,&label);
-                    var bucket=(if(value.*==.null_value) @as(usize,0x9e3779b9) else V.hash(value))&(slots-1);
+                    var hash: usize = 0;
+                    for (labels, values[0..labels.len]) |id, *value| {
+                        value.* = E.columnRef(&ctx, &self.pool.nodes[id]);
+                        const part = if (value.*.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(value.*);
+                        hash = (hash *% 16777619) ^ part;
+                    }
+                    var bucket = hash & (slots - 1);
                     while(true) {
                         try self.session.checkpoint();self.work.stream_stats.probes+=1;
                         const found=self.work.refs[buckets+bucket];
                         if(found==absent) {
                             if(group_ids==capacity) return error.WorkspaceCapacity;
-                            const record=try self.cells(record_cells);self.work.cells[record]=value.*;
-                            const bytes:[*]u8=@ptrCast(&self.work.cells[record+1]);@memset(bytes[0..(record_cells-1)*@sizeOf(V.Cell)],0);
+                            const record = try self.cells(record_cells);
+                            for (self.work.cells[record..][0..labels.len], values[0..labels.len]) |*cell, value| cell.* = value.*;
+                            const bytes: [*]u8 = @ptrCast(&self.work.cells[record + labels.len]);
+                            @memset(bytes[0..(record_cells - labels.len) * @sizeOf(V.Cell)], 0);
                             self.work.refs[dictionary+group_ids]=record;self.work.refs[buckets+bucket]=record;
                             self.work.refs[mapping+index]=record;group_ids+=1;break;
                         }
-                        if(V.compare(value,&self.work.cells[found])==0) {self.work.refs[mapping+index]=found;break;}
+                        const equal = for (self.work.cells[found..][0..labels.len], values[0..labels.len]) |*cell, value| {
+                            if (V.compare(value, cell) != 0) break false;
+                        } else true;
+                        if (equal) {self.work.refs[mapping+index]=found;break;}
                         bucket=(bucket+1)&(slots-1);
                     }
                 }
@@ -7771,16 +7812,19 @@ pub fn Exec(comptime config: types.Config) type {
             /// individual foreign keys: counts cannot be added across key-local
             /// distinct sets. Reuse the existing admitted bitmap domains.
             noinline fn dimensionDistinctGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
-                if(outer!=null or p.correlated or p.source_count<2 or p.key_count!=1 or p.agg_count==0 or p.where!=none or
+                if(outer!=null or p.correlated or p.source_count<2 or p.key_count==0 or p.agg_count==0 or !self.factPredicateProven(p.where,table) or
                     !self.committed_only or !table.summary.valid or table.summary.rows<=0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
                 if(comptime config.numeric_digits<39) return null;
                 if(p.sources[1].probe==none) return null;
                 const join_key=self.pool.nodes[p.sources[1].probe];
                 if(join_key.kind!=.column or join_key.level!=0 or join_key.relation!=0 or !value_module.integral(join_key.ty)) return null;
                 if (!self.dimensionChain(p, join_key.column)) return null;
-                const label=self.pool.nodes[p.keys[0]];
-                if(label.kind!=.column or label.level!=0 or label.relation==0 or label.relation>=p.source_count or
-                    !S.summaryKeyType(self.tables[p.sources[label.relation].table.?].columns[label.column].data_type)) return null;
+                const labels = p.keys[0..p.key_count];
+                for (labels) |id| {
+                    const label = &self.pool.nodes[id];
+                    if (label.kind != .column or label.level != 0 or label.relation == 0 or label.relation >= p.source_count or
+                        !S.summaryKeyType(self.tables[p.sources[label.relation].table.?].columns[label.column].data_type)) return null;
+                }
                 var transitions:[config.columns]Transition=undefined;
                 if(!self.prepareTransitionsMode(p,transitions[0..p.agg_count],true,false)) return null;
                 const distinct=self.distinctLayout(p) orelse return null;if(!distinct.active) return null;
@@ -7794,12 +7838,13 @@ pub fn Exec(comptime config: types.Config) type {
                 if(span128<=0 or span128>=available_refs) return null;const span:usize=@intCast(span128);
                 const state_bytes=factor_header+p.agg_count*@sizeOf(FactorAggregate);
                 const state_cells=(state_bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
-                const record_base=1+@as(usize,p.agg_count)+state_cells;
+                const state_offset = labels.len + p.agg_count;
+                const record_base = state_offset + state_cells;
                 const record_sum=@addWithOverflow(record_base,distinct.cells);if(record_sum[1]!=0) return null;
                 const record_cells=record_sum[0];const output_sum=@addWithOverflow(record_cells,@as(usize,p.width));if(output_sum[1]!=0) return null;
                 const capacity=@min(span,@min(available_cells/output_sum[0],(available_refs-span)/8));if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
-                const map=try self.dimensionMap(p,p.keys[0],join_key.column,keys,span,capacity,record_cells);
+                const map = try self.dimensionMap(p, labels, join_key.column, keys, span, capacity, record_cells);
                 const records_to=self.work.cell_low;
                 const key_nonnull=table.summary.columns[join_key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
@@ -7807,7 +7852,7 @@ pub fn Exec(comptime config: types.Config) type {
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 var distinct_scan: DistinctScan = .{ .table = table, .transitions = transitions[0..p.agg_count], .key = S.scanColumn(table, join_key.column),
                     .key_bit = @as(u64, 1) << @intCast(join_key.column), .key_nonnull = key_nonnull, .dense = dense, .low = @bitCast(keys.low),
-                    .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = 1 + @as(usize, p.agg_count),
+                    .mapping = self.work.refs[map.mapping..].ptr, .cells = self.cellBase(), .state_offset = state_offset,
                     .seen_offset = record_base, .region_from = map.first_record, .region_cells = records_to - map.first_record, .shadow_from = 0 };
                 for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
                     distinct_scan.columns[index] = S.scanColumn(table, item.column);
@@ -7848,8 +7893,8 @@ pub fn Exec(comptime config: types.Config) type {
                     if (index == 0) continue;
                     const delta = distinct_scan.delta(index);
                     for (self.work.refs[map.dictionary..][0..map.groups]) |record| {
-                        const into: [*]u8 = @ptrCast(&self.work.cells[record + 1 + p.agg_count]);
-                        const from: [*]u8 = @ptrCast(&self.work.cells[record + delta + 1 + p.agg_count]);
+                        const into: [*]u8 = @ptrCast(&self.work.cells[record + state_offset]);
+                        const from: [*]u8 = @ptrCast(&self.work.cells[record + delta + state_offset]);
                         if (factorRows(from).* == 0) continue;
                         factorRows(into).* += factorRows(from).*;
                         for (factorStates(into, p.agg_count), factorStates(from, p.agg_count)) |*state, add| {
@@ -7865,12 +7910,12 @@ pub fn Exec(comptime config: types.Config) type {
                 // Each distinct membership update is charged as before.
                 try self.session.checkpoints(distinct_updates);
                 if(map.groups>1) {
-                    const scratch=try self.refs(map.groups);const sorter:GroupSorter=.{.query=self,.width=1};
+                    const scratch=try self.refs(map.groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
                     _=try sort_module.mergeSort(self.work.refs[map.dictionary..][0..map.groups],self.work.refs[scratch..][0..map.groups],&sorter);
                 }
                 var out:List=.{};var groups:usize=0;
                 for(self.work.refs[map.dictionary..][0..map.groups]) |record| {
-                    const bytes:[*]u8=@ptrCast(&self.work.cells[record+1+p.agg_count]);if(factorRows(bytes).*==0) continue;
+                    const bytes:[*]u8=@ptrCast(&self.work.cells[record+state_offset]);if(factorRows(bytes).*==0) continue;
                     var values:[config.columns]Accumulator=undefined;
                     const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct.words);
                     for (factorStates(bytes, p.agg_count), transitions[0..p.agg_count], p.aggs[0..p.agg_count], distinct.domains[0..p.agg_count], values[0..p.agg_count]) |channel, item, agg, domain, *value| {
@@ -7904,12 +7949,14 @@ pub fn Exec(comptime config: types.Config) type {
                 join_column: u16,
                 fact_key_id: u16,
                 fact_key: ast.Node,
-                dimension_position: usize,
+                fact_position: usize,
+                labels: []const u16,
                 channels: []const Transition,
                 aggregate_channels: []const u16,
             };
             const DimensionScan = struct {
                 mapping: u32,
+                label_cells: usize,
                 key_span: usize = 0,
                 join_low: i64,
                 fact_low: i64,
@@ -7956,13 +8003,17 @@ pub fn Exec(comptime config: types.Config) type {
                 return count;
             }
 
-            fn appendDimensionGroup(self: *Query, p: *const B.Plan, records: *List, dimension_position: usize,
-                label: V.Cell, fact_value: V.Cell, record: u32, bucket: usize) Error!void {
-                const at = try self.cells(4 + p.agg_count);
-                self.work.cells[at + dimension_position] = label;
-                self.work.cells[at + 1 - dimension_position] = fact_value;
-                self.work.cells[at + 2 + p.agg_count] = .{ .integer = record };
-                self.work.cells[at + 3 + p.agg_count] = .{ .integer = @intCast(bucket) };
+            fn appendDimensionGroup(self: *Query, p: *const B.Plan, records: *List, fact_position: usize,
+                fact_value: V.Cell, record: ?u32, bucket: usize) Error!void {
+                const at = try self.cells(p.key_count + p.agg_count + 2);
+                const keys = self.work.cells[at..][0..p.key_count];
+                if (record) |source| {
+                    @memcpy(keys[0..fact_position], self.work.cells[source..][0..fact_position]);
+                    @memcpy(keys[fact_position + 1 ..], self.work.cells[source + fact_position ..][0 .. p.key_count - fact_position - 1]);
+                } else @memset(keys, .null_value);
+                keys[fact_position] = fact_value;
+                self.work.cells[at + p.key_count + p.agg_count] = .{ .integer = record orelse 0 };
+                self.work.cells[at + p.key_count + p.agg_count + 1] = .{ .integer = @intCast(bucket) };
                 try self.push(records, at);
             }
 
@@ -7990,6 +8041,7 @@ pub fn Exec(comptime config: types.Config) type {
                     mapping: [*]const u32,
                     days: [*]const u32,
                     cells: [*]V.Cell,
+                    label_cells: usize,
                     region_from: usize,
                     region_cells: usize,
                     shadow_from: usize = 0,
@@ -8103,7 +8155,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (count == 0) continue;
                             const ordinal = slot / buckets;
                             const value = slot % buckets;
-                            const state = cell_bytes + (records_from + ordinal * record_cells + 1) * @sizeOf(V.Cell) + value * scan.stride;
+                            const state = cell_bytes + (records_from + ordinal * record_cells + scan.label_cells) * @sizeOf(V.Cell) + value * scan.stride;
                             factorRows(state).* += count;
                             for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, k| {
                                 const lane_totals: [*]const Total = @ptrCast(@alignCast(base + compactTotalsAt(groups) + k * groups * @sizeOf(Total)));
@@ -8119,7 +8171,7 @@ pub fn Exec(comptime config: types.Config) type {
                     fn fusedRange(scan: *Scan, index: usize, start: usize, end: usize, comptime n: usize, sums: [n]usize) bool {
                         const block_rows = 1024;
                         const cell_bytes: [*]u8 = @ptrCast(scan.cells);
-                        const shift = scan.delta(index) + 1;
+                        const shift = scan.delta(index) + scan.label_cells;
                         var joins: [block_rows]u32 = undefined;
                         var facts: [block_rows]u32 = undefined;
                         var values: [n][block_rows]i64 = undefined;
@@ -8166,7 +8218,7 @@ pub fn Exec(comptime config: types.Config) type {
                         comptime n: usize, sums: [n]usize) bool {
                         const block_rows = 1024;
                         const cell_bytes: [*]u8 = @ptrCast(scan.cells);
-                        const shift = scan.delta(index) + 1;
+                        const shift = scan.delta(index) + scan.label_cells;
                         const joins: [*]const J = @ptrCast(@alignCast(scan.join.bytes));
                         const join_shift: u32 = @truncate(@as(u64, @bitCast(scan.join.base)) -% scan.join_low);
                         const facts: [*]const F = @ptrCast(@alignCast(scan.fact.bytes));
@@ -8243,7 +8295,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         const block_rows = 1024;
                         const cell_bytes: [*]u8 = @ptrCast(scan.cells);
-                        const shift = scan.delta(index) + 1;
+                        const shift = scan.delta(index) + scan.label_cells;
                         var states: [block_rows][*]u8 = undefined;
                         var offsets: [block_rows]u16 = undefined;
                         var joins: [block_rows]u32 = undefined;
@@ -8299,7 +8351,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (scan.compact_cells != 0) return scan.compactRange(index, start, end);
                         if (all_nonnull and scan.dense) return scan.denseRange(index, start, end);
                         const table = scan.table;
-                        const shift = scan.delta(index) + 1;
+                        const shift = scan.delta(index) + scan.label_cells;
                         var lane_stats = scan.stats[index];
                         defer scan.stats[index] = lane_stats;
                         var block = start;
@@ -8412,7 +8464,7 @@ pub fn Exec(comptime config: types.Config) type {
                     .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .join_low = @bitCast(scan.join_low),
                     .fact_low = @bitCast(scan.fact_low), .fact_span = scan.fact_span, .stride = scan.stride,
                     .mapping = self.work.refs[scan.mapping..].ptr, .days = if (format_dates) self.work.refs[formatted_keys.days..].ptr else self.refBase(),
-                    .cells = self.cellBase(), .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
+                    .cells = self.cellBase(), .label_cells = scan.label_cells, .region_from = scan.records_from, .region_cells = scan.records_to - scan.records_from };
                 for (input.channels, 0..) |item, index| {
                     lanes_scan.columns[index] = S.scanColumn(table, item.column);
                     lanes_scan.bits[index] = if (scan.channel_nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
@@ -8439,9 +8491,9 @@ pub fn Exec(comptime config: types.Config) type {
                     // Cell followed by its bucket states, record_cells apart.
                     var record = scan.records_from;
                     while (record + scan.record_cells <= scan.records_to) : (record += scan.record_cells) {
-                        const into: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
+                        const into: [*]u8 = @ptrCast(&self.work.cells[record + scan.label_cells]);
                         for (1..lanes) |index| {
-                            const from: [*]u8 = @ptrCast(&self.work.cells[record + lanes_scan.delta(index) + 1]);
+                            const from: [*]u8 = @ptrCast(&self.work.cells[record + lanes_scan.delta(index) + scan.label_cells]);
                             for (0..scan.buckets) |bucket| {
                                 const add = from + bucket * scan.stride;
                                 const rows = factorRows(add).*;
@@ -8481,7 +8533,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const key: usize = @intCast(@as(i128, S.scanValue(table, join_column, slot)) - scan.join_low);
                         const record = self.work.refs[scan.mapping + key];
                         if (record == absent) continue;
-                        const partial: [*]u8 = @ptrCast(&self.work.cells[record + 1]);
+                        const partial: [*]u8 = @ptrCast(&self.work.cells[record + scan.label_cells]);
                         const has_key = all_nonnull or scan.fact_nonnull or flags & (@as(u64, 1) << @intCast(fact_key.column)) != 0;
                         const scalar = if (has_key) S.scanValue(table, fact_key.column, slot) else 0;
                         const fact_index: usize = if (has_key) @intCast(@as(i128, scalar) - scan.fact_low) else scan.fact_span - 1;
@@ -8509,24 +8561,37 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn dimensionGroup(self:*Query,comptime mode:DimensionGroupMode,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
                 const format_dates = mode == .date_format;
                 const rollup = mode == .rollup;
-                if(outer!=null or p.correlated or p.source_count<2 or p.key_count!=2 or p.agg_count==0 or p.where!=none or
+                if(outer!=null or p.correlated or p.source_count<2 or p.key_count<2 or p.agg_count==0 or !self.factPredicateProven(p.where,table) or
                     !self.committed_only or !table.summary.valid or table.summary.rows<=0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
                 if(comptime config.numeric_digits<39) return null;
                 if (!format_dates and p.source_count != 2) return null;
+                if (mode != .numeric and p.key_count != 2) return null;
                 const source=p.sources[1];
                 if(source.probe==none) return null;
                 const join_key=self.pool.nodes[source.probe];
                 if(join_key.kind!=.column or join_key.level!=0 or join_key.relation!=0 or !value_module.integral(join_key.ty)) return null;
-                const fact_position:usize=if(self.pool.nodes[p.keys[0]].relation==0) 0 else 1;
-                const dimension_position=1-fact_position;
-                if (rollup and dimension_position != 0) return null;
+                if (!self.dimensionChain(p, join_key.column)) return null;
+                var fact_index: ?usize = null;
+                var labels: [config.columns]u16 = undefined;
+                var label_count: usize = 0;
+                for (p.keys[0..p.key_count], 0..) |id, position| {
+                    const key = &self.pool.nodes[id];
+                    if (key.relation == 0) {
+                        if (fact_index != null) return null;
+                        fact_index = position;
+                        continue;
+                    }
+                    if (key.kind != .column or key.level != 0 or key.relation >= p.source_count or
+                        !S.summaryKeyType(self.tables[p.sources[key.relation].table.?].columns[key.column].data_type)) return null;
+                    labels[label_count] = id;
+                    label_count += 1;
+                }
+                const fact_position = fact_index orelse return null;
+                if (rollup and fact_position != 1) return null;
                 const fact_key_id = p.keys[fact_position];
                 const fact_key = if (format_dates) (self.dateKeyMemoColumn(fact_key_id) orelse return null).* else self.pool.nodes[fact_key_id];
-                const label=self.pool.nodes[p.keys[dimension_position]];
-                if (!self.dimensionChain(p, join_key.column)) return null;
-                if(fact_key.kind!=.column or fact_key.level!=0 or fact_key.relation!=0 or (!format_dates and !value_module.integral(fact_key.ty)) or
-                    label.kind!=.column or label.level!=0 or label.relation==0 or label.relation>=p.source_count or
-                    !S.summaryKeyType(self.tables[p.sources[label.relation].table.?].columns[label.column].data_type)) return null;
+                if (fact_key.kind != .column or fact_key.level != 0 or fact_key.relation != 0 or
+                    (!format_dates and !value_module.integral(fact_key.ty))) return null;
                 var transitions:[config.columns]Transition=undefined;
                 if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
                 var aggregate_channels: [config.columns]u16 = undefined;
@@ -8542,7 +8607,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const input: DimensionTransitions = .{
                     .join_column = join_key.column, .fact_key_id = fact_key_id, .fact_key = fact_key,
-                    .dimension_position = dimension_position, .channels = channels, .aggregate_channels = aggregate_channels[0..p.agg_count],
+                    .fact_position = fact_position, .labels = labels[0..label_count], .channels = channels,
+                    .aggregate_channels = aggregate_channels[0..p.agg_count],
                 };
                 if (narrow) return self.dimensionGroupStates(mode, NarrowFactorAggregate, p, outer, table, &input);
                 return self.dimensionGroupStates(mode, FactorAggregate, p, outer, table, &input);
@@ -8555,7 +8621,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const channel_count = input.channels.len;
                 const join_column = input.join_column;
                 const fact_key = &input.fact_key;
-                const dimension_position = input.dimension_position;
+                const label_cells = input.labels.len;
                 const keys=table.integer_bounds[join_column];const facts=table.integer_bounds[fact_key.column];
                 if(!keys.known or !facts.known) return null;
                 const key_span128=@as(i128,keys.high)-keys.low+1;const fact_span128=@as(i128,facts.high)-facts.low+2;
@@ -8568,9 +8634,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const state_bytes=state_bytes_product[0];
                 const rounded=@addWithOverflow(state_bytes,@sizeOf(V.Cell)-1);if(rounded[1]!=0) return null;
                 const state_cells=rounded[0]/@sizeOf(V.Cell);
-                const output_width=4+@as(usize,p.agg_count)+p.width;
+                const output_width=p.key_count+2+@as(usize,p.agg_count)+p.width;
                 const output_cells=@mulWithOverflow(buckets_per_label,output_width);if(output_cells[1]!=0) return null;
-                const group_cells=@addWithOverflow(1+state_cells,output_cells[0]);if(group_cells[1]!=0) return null;
+                const record_cells = label_cells + state_cells;
+                const group_cells=@addWithOverflow(record_cells,output_cells[0]);if(group_cells[1]!=0) return null;
                 const output_refs=@mulWithOverflow(buckets_per_label,@as(usize,4));if(output_refs[1]!=0) return null;
                 const group_refs=@addWithOverflow(output_refs[0],@as(usize,5));if(group_refs[1]!=0) return null;
                 // Reserve bounded day-to-key and key-to-value dictionaries.
@@ -8587,7 +8654,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const capacity=@min(key_span,@min((available_cells-fixed_cells)/group_cells[0],(available_refs-key_span-fixed_refs)/group_refs[0]));
                 if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
-                const map=try self.dimensionMap(p,p.keys[dimension_position],join_column,keys,key_span,capacity,1+state_cells);
+                const map = try self.dimensionMap(p, input.labels, join_column, keys, key_span, capacity, record_cells);
                 const records_to=self.work.cell_low;
                 var formatted_keys: DateKeys = undefined;
                 if (format_dates) {
@@ -8608,7 +8675,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const scan: DimensionScan = .{
                     .mapping = map.mapping, .key_span = key_span, .join_low = keys.low, .fact_low = facts.low, .fact_span = fact_span, .stride = stride,
                     .join_nonnull = join_nonnull, .fact_nonnull = fact_nonnull, .channel_nonnull = nonnull[0..channel_count],
-                    .records_from = map.first_record, .records_to = records_to, .buckets = fact_span, .record_cells = 1 + state_cells,
+                    .records_from = map.first_record, .records_to = records_to, .buckets = fact_span,
+                    .label_cells = label_cells, .record_cells = record_cells,
                 };
                 if (all_nonnull) {
                     try self.scanDimensionGroups(format_dates, Aggregate, true, table, input, scan, &formatted_keys);
@@ -8620,9 +8688,9 @@ pub fn Exec(comptime config: types.Config) type {
                 var grand:[if(rollup) config.columns else 0]Aggregate=@splat(.{});
                 var grand_rows: i64 = 0;
                 // Use separate bucket tags for the two synthetic levels.
-                if (rollup) try self.appendDimensionGroup(p, &records, dimension_position, .null_value, .null_value, 0, fact_span + 1);
+                if (rollup) try self.appendDimensionGroup(p, &records, input.fact_position, .null_value, null, fact_span + 1);
                 for(self.work.refs[map.dictionary..][0..map.groups]) |record| {
-                    const partial:[*]u8=@ptrCast(&self.work.cells[record+1]);
+                    const partial:[*]u8=@ptrCast(&self.work.cells[record+label_cells]);
                     if(rollup) {
                         const subtotal=partial+fact_span*stride;
                         const subtotal_channels=factorStatesFor(Aggregate,subtotal,channel_count);
@@ -8648,26 +8716,26 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats.rollup_folded_leaves+=leaves;
                         // Stable key sorting retains the prefix order when
                         // rolled and data NULLs have equal displayed keys.
-                        try self.appendDimensionGroup(p, &records, dimension_position, self.work.cells[record], .null_value, record, fact_span);
+                        try self.appendDimensionGroup(p, &records, input.fact_position, .null_value, record, fact_span);
                     }
                     for(0..bucket_count) |index| {
                         const bucket=if (format_dates) index else if(index==0) fact_span-1 else index-1;
                         if(factorRows(partial+bucket*stride).*==0) continue;
                         const fact_value: V.Cell = if (format_dates) self.work.cells[formatted_keys.values+bucket] else
                             if (bucket == fact_span - 1) .null_value else .{ .integer = @intCast(@as(i128, facts.low) + bucket) };
-                        try self.appendDimensionGroup(p, &records, dimension_position, self.work.cells[record], fact_value, record, bucket);
+                        try self.appendDimensionGroup(p, &records, input.fact_position, fact_value, record, bucket);
                     }
                 }
                 if(records.count>1) {
-                    const scratch=try self.refs(records.count);const sorter:GroupSorter=.{.query=self,.width=2};
+                    const scratch=try self.refs(records.count);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
                     _=try sort_module.mergeSort(self.handles(records),self.work.refs[scratch..][0..records.count],&sorter);
                 }
                 var out:List=.{};
                 for(self.handles(records)) |at| {
-                    const record:u32=@intCast(self.work.cells[at+2+p.agg_count].integer);const bucket:usize=@intCast(self.work.cells[at+3+p.agg_count].integer);
+                    const record:u32=@intCast(self.work.cells[at+p.key_count+p.agg_count].integer);const bucket:usize=@intCast(self.work.cells[at+p.key_count+p.agg_count+1].integer);
                     const mask:u64=if(!rollup or bucket<fact_span) 0 else if(bucket==fact_span) 1 else 3;
                     const state: ?[*]u8 = if (rollup and mask == 3) null else
-                        @as([*]u8, @ptrCast(&self.work.cells[record + 1])) + bucket * stride;
+                        @as([*]u8, @ptrCast(&self.work.cells[record + label_cells])) + bucket * stride;
                     const channels = if (state) |bytes| factorStatesFor(Aggregate, bytes, channel_count) else grand[0..channel_count];
                     const group_rows = if (state) |bytes| factorRows(bytes).* else grand_rows;
                     var values:[config.columns]Accumulator=undefined;
@@ -10393,7 +10461,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (try self.indexAggregates(p, outer)) |rows| return self.finish(p, rows);
                 if (comptime config.summary_groups != 0 and config.relations >= 2) if (p.grouped and
-                    p.source_count >= 2 and p.source_count <= 3 and p.where == none) {
+                    p.source_count >= 2 and p.source_count <= 3) {
                     const at = self.mark();
                     const stats = self.work.stream_stats;
                     if (self.joinedSummary(p, outer)) |result| {
