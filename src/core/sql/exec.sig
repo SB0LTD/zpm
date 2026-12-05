@@ -4760,7 +4760,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// literals linked by `next` from `list_head` in `pool`, and a NULL
             /// column value keeps no row either way. `value` is the first item.
             const CompactPredicate = struct { column: u16, op: ast.Op, value: i64, nonnull: bool, presence: bool = true,
-                list_head: u16 = 0, list_count: u8 = 0, pool: ?*const Ast.Pool = null };
+                list_head: u16 = 0, list_count: u8 = 0, pool: ?*const Ast.Pool = null, membership: ?[]const u64 = null };
             /// Longer IN lists keep expression evaluation (the binder's index list capacity).
             const max_list_items = 16;
 
@@ -5560,17 +5560,100 @@ pub fn Exec(comptime config: types.Config) type {
                     else=>false,
                 };
             }
-            fn factorPredicates(self:*const Query,id:u16,table:*const S.Table,out:[]CompactPredicate,used:*usize) bool {
+            /// Compile a positive, uncorrelated integral IN into the fact
+            /// column's value domain. NULLs cannot pass a WHERE predicate.
+            fn factorMembership(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
+                if (node.negated or node.op != .eq or node.input_ctype == .indeterminate) return null;
+                const column = &self.pool.nodes[node.a];
+                if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
+                const plan_id: u16 = @intCast(node.integer);
+                const plan = &self.plans.items[plan_id];
+                if (plan.correlated or plan.decor.count != 0 or plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
+                const bounds = table.integer_bounds[column.column];
+                if (!bounds.known) return null;
+                const span = @as(i128, bounds.high) - bounds.low + 1;
+                const words = @import("std").math.cast(usize, @divTrunc(span + 63, 64)) orelse return null;
+                const bytes = @mulWithOverflow(words, @sizeOf(u64));
+                if (bytes[1] != 0) return null;
+                const rounded = @addWithOverflow(bytes[0], @sizeOf(V.Cell) - 1);
+                if (rounded[1] != 0) return null;
+                const area = try self.cells(rounded[0] / @sizeOf(V.Cell));
+                const bitmap: [*]u64 = @ptrCast(@alignCast(&self.work.cells[area]));
+                @memset(bitmap[0..words], 0);
+                const temporary = self.mark();
+                defer self.release(temporary);
+                const rows = try self.run(plan_id, null);
+                for (self.handles(rows)) |at| {
+                    try self.session.checkpoint();
+                    const cell = &self.row(at)[0];
+                    if (cell.* == .null_value) continue;
+                    if (cell.* != .integer) return null;
+                    const offset = @as(i128, cell.integer) - bounds.low;
+                    if (offset < 0 or offset >= span) continue;
+                    const index: usize = @intCast(offset);
+                    bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
+                }
+                return .{ .column = column.column, .op = .eq, .value = bounds.low,
+                    .nonnull = table.summary.columns[column.column].nonnull == table.summary.rows,
+                    .membership = bitmap[0..words] };
+            }
+
+            fn factorPredicates(self:*Query,id:u16,table:*const S.Table,out:[]CompactPredicate,used:*usize,allow_membership:bool) Error!bool {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
-                if(node.kind==.and_op) return self.factorPredicates(node.a,table,out,used) and self.factorPredicates(node.b,table,out,used);
+                if(node.kind==.and_op) return (try self.factorPredicates(node.a,table,out,used,allow_membership)) and (try self.factorPredicates(node.b,table,out,used,allow_membership));
                 if (self.factPredicateProven(id, table)) return true;
+                if (node.kind == .in_subquery) {
+                    if (!allow_membership or used.* == out.len) return false;
+                    out[used.*] = (try self.factorMembership(&node, table)) orelse return false;
+                    used.* += 1;
+                    return true;
+                }
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
                 if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
                 }
                 if(count>out.len-used.*) return false;
                 @memcpy(out[used.*..][0..count],leaf[0..count]);used.*+=count;return true;
+            }
+
+            fn hasFactMembership(self: *const Query, id: u16) bool {
+                if (id == none) return false;
+                const node = &self.pool.nodes[id];
+                return switch (node.kind) {
+                    .and_op => self.hasFactMembership(node.a) or self.hasFactMembership(node.b),
+                    .in_subquery => !node.negated and node.op == .eq and self.pool.nodes[node.a].kind == .column,
+                    else => false,
+                };
+            }
+
+            /// Filter the narrow fact projection with bounded membership sets
+            /// before the grouped join. Preserve lazy evaluation if a set
+            /// raises on a row the written plan might never reach.
+            noinline fn groupedMembership(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (outer != null or p.correlated or p.source_count < 2 or !streamEligible(p) or self.work.written_only or
+                    !self.committed_only or self.collectingPlan(p) or !self.hasFactMembership(p.where) or self.poolState() != .sublinks) return null;
+                if (self.session.control) |control| if (control.max_work != 0) return null;
+                for (self.plans.items[0..self.plans.len]) |*block| {
+                    if (block.dml != B.no_dml or block.function != none or block.locking or block.carry) return null;
+                    for (block.sources[0..block.source_count]) |*source| {
+                        if (source.sample_method != 0 or source.view != null) return null;
+                    }
+                }
+                const saved = self.mark();
+                const stream = self.work.stream_stats;
+                const read = self.work.read_stats;
+                const result = self.factorGroup(p, outer, &self.tables[p.sources[0].table.?], true) catch |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit, error.WouldBlock, error.DeadlockDetected,
+                    error.StackDepthExceeded, error.InternalError, error.SerializationFailure => return err,
+                    else => null,
+                };
+                if (result == null) {
+                    self.release(saved);
+                    self.work.stream_stats = stream;
+                    self.work.read_stats = read;
+                }
+                return result;
             }
 
             /// Dense, NULL-free, unfiltered folds keyed by one integral column:
@@ -5650,6 +5733,23 @@ pub fn Exec(comptime config: types.Config) type {
             /// refineFactorMask for scan lanes: counters go to lane statistics.
             fn laneRefineMask(table: *const S.Table, start: usize, count: usize, selected_mask: u64,
                 predicate: CompactPredicate, lane_stats: *FactLaneStats) u64 {
+                if (predicate.membership) |bitmap| {
+                    const column = S.scanColumn(table, predicate.column);
+                    const bit = @as(u64, 1) << @intCast(predicate.column);
+                    var selected = selected_mask;
+                    var matches: u64 = 0;
+                    while (selected != 0) {
+                        const index = @ctz(selected);
+                        selected &= selected - 1;
+                        const slot = start + index;
+                        if (!predicate.nonnull and table.scan_nonnull[slot] & bit == 0) continue;
+                        const offset = @as(u64, @bitCast(column.get(slot))) -% @as(u64, @bitCast(predicate.value));
+                        if (offset / 64 >= bitmap.len) continue;
+                        if (bitmap[@intCast(offset / 64)] & (@as(u64, 1) << @intCast(offset % 64)) == 0) continue;
+                        matches |= @as(u64, 1) << @intCast(index);
+                    }
+                    return matches;
+                }
                 if (@popCount(selected_mask) <= 4) {
                     lane_stats.sparse += 1;
                     return sparseComparisonMask(table, start, selected_mask, predicate);
@@ -6166,7 +6266,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// Distribute direct fact aggregates over non-throwing unique-key
             /// inner joins. All admission/proof failures retain ordinary SQL.
             /// Scratch scales with the admitted join-key domain, never fact rows.
-            noinline fn factorGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
+            noinline fn factorGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table,allow_membership:bool) Error!?List {
                 if(p.source_count<2 or p.key_count==0 or p.agg_count==0 or !self.committed_only or !table.summary.valid or
                     table.summary.rows<0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
                 // Every wide integer sum of at most 2^31-1 i64 inputs fits i128.
@@ -6191,7 +6291,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(n*@as(i128,@min(amounts.low,0)) < -9223372036854775808 or n*@as(i128,@max(amounts.high,0))>9223372036854775807) return null;
                 };
                 var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
-                if(!self.factorPredicates(p.where,table,&predicates,&predicate_count)) return null;
+                if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,allow_membership)) return null;
                 const bounds=table.integer_bounds[join_key.column];if(!bounds.known) return null;
                 const span128=@as(i128,bounds.high)-bounds.low+1;
                 const stride=factor_header+p.agg_count*@sizeOf(FactorAggregate);
@@ -8827,7 +8927,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.tryDimensionGroup(.numeric, p, outer, table)) |rows| return rows;
                         if (try self.tryDimensionGroup(.date_format, p, outer, table)) |rows| return rows;
                     }
-                   if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.factorGroup(p,outer,table)) |rows| return rows;
+                   if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.factorGroup(p,outer,table,false)) |rows| return rows;
                 }
                 const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
                 var ctx = self.context(outer);
@@ -10509,6 +10609,11 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.stream_stats = stats;
                     }
                 };
+                if (comptime config.factorized_aggregates and S.compact_enabled and config.relations >= 2) {
+                    if (!self.repeatable()) {
+                        if (try self.groupedMembership(p, outer)) |result| return result;
+                    }
+                }
                 // The driving item is one row by its primary key: the join
                 // from it is all the plan reads (the scan operators below
                 // would read the item whole).

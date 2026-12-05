@@ -509,6 +509,26 @@ fn oracles() !void {
 
 var expected_groups: [1024][5]Db.Cell = undefined;
 
+fn checkMembershipFold() !void {
+    const prefix = "SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id " ++
+        "JOIN regions r ON r.id=st.region_id WHERE s.id <> -1 AND ";
+    const suffix = " IN (SELECT CASE WHEN p.id % 29=0 THEN NULL ELSE p.id END FROM products p " ++
+        "WHERE p.category_id IN (SELECT c.id FROM categories c WHERE c.id<8)) " ++
+        "AND s.customer_id IN (SELECT cu.id FROM customers cu WHERE cu.id <= 10000) GROUP BY r.name ORDER BY r.name";
+    try exec(prefix ++ "s.product_id + 0" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.factor_plans == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
+    try exec(prefix ++ "s.product_id" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.factor_plans == 1);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..3], row.cells[0..3]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("SELECT st.region_id, COUNT(*) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id<0 " ++
+        "AND s.product_id IN (SELECT 1 / (p.id - p.id) FROM products p) GROUP BY st.region_id");
+    try check(result.row_count == 0 and db.workspace.query.stream_stats.factor_plans == 0);
+}
+
 fn checkDimensionTuples() !void {
     const cases = .{
         .{
@@ -806,6 +826,7 @@ pub fn main(init: std.process.Init) !void {
     try checkDictionaries();
     try checkScanBytes();
     try checkDimensionTuples();
+    try checkMembershipFold();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
@@ -813,6 +834,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
+    try checkMembershipFold();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
