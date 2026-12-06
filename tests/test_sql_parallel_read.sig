@@ -305,18 +305,27 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, "SELECT COUNT(*) FROM pg_class");
     try check(!context.last_result_reused);
 
-    if (workers.available) {
-        var threads: [8]workers.Thread = @splat(.{});
-        var started: usize = 0;
-        defer for (threads[0..started]) |*thread| thread.join() catch @panic("live cache reader");
-        for (&threads, 0..) |*thread, index| {
-            try thread.start(cacheReader, @ptrFromInt(index + 1));
-            started += 1;
+    // First race to publish a cold result, then exercise only hot readers.
+    for (0..2) |phase| {
+        const before_parallel = cache.stats();
+        if (workers.available) {
+            var threads: [8]workers.Thread = @splat(.{});
+            var started: usize = 0;
+            defer for (threads[0..started]) |*thread| thread.join() catch @panic("live cache reader");
+            for (&threads, 0..) |*thread, index| {
+                try thread.start(cacheReader, @ptrFromInt(index + 1));
+                started += 1;
+            }
+            for (&threads) |*thread| try thread.join();
+            started = 0;
+        } else for (0..8) |index| cacheReader(@ptrFromInt(index + 1));
+        try check(!failed.load(.acquire));
+        if (phase != 0) {
+            const after_parallel = cache.stats();
+            try check(after_parallel.hits - before_parallel.hits == 8 * 24);
+            try check(after_parallel.contention == before_parallel.contention);
         }
-        for (&threads) |*thread| try thread.join();
-        started = 0;
-    } else for (0..8) |index| cacheReader(@ptrFromInt(index + 1));
-    try check(!failed.load(.acquire));
+    }
     try cachedRead(context, result, concurrent_grouped);
     try check(context.last_result_reused);
 

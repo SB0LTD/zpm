@@ -776,7 +776,7 @@ pub fn Database(comptime config: Config) type {
             storage_spans: [4]StorageSpan,
             key_capacity: usize,
             rows_per_entry: usize,
-            busy: u8 = 0,
+            access: u32 = 0,
             victim: usize = 0,
             counters: Stats = .{},
             projected: ?Projected = null,
@@ -1070,14 +1070,32 @@ pub fn Database(comptime config: Config) type {
                 return @as(usize, @intCast(hash % groups)) * ways;
             }
 
-            fn lock(cache: *Cache) bool {
-                if (@cmpxchgStrong(u8, &cache.busy, 0, 1, .acquire, .monotonic) == null) return true;
+            const writing: u32 = 1 << 31;
+
+            fn tryRead(cache: *Cache) bool {
+                // Count readers before inspecting publication ownership.
+                // A failed admission still owns its count until it backs out.
+                const before = @atomicRmw(u32, &cache.access, .Add, 1, .acquire);
+                if (before & writing == 0) return true;
+                cache.releaseRead();
                 _ = @atomicRmw(u64, &cache.counters.contention, .Add, 1, .monotonic);
                 return false;
             }
 
-            fn unlock(cache: *Cache) void {
-                @atomicStore(u8, &cache.busy, 0, .release);
+            fn releaseRead(cache: *Cache) void {
+                _ = @atomicRmw(u32, &cache.access, .Sub, 1, .release);
+            }
+
+            fn tryPublish(cache: *Cache) bool {
+                if (@cmpxchgStrong(u32, &cache.access, 0, writing, .acquire, .monotonic) == null) return true;
+                _ = @atomicRmw(u64, &cache.counters.contention, .Add, 1, .monotonic);
+                return false;
+            }
+
+            fn finishPublication(cache: *Cache) void {
+                // Preserve any reader counts that are in the process of
+                // backing out of a concurrent admission attempt.
+                _ = @atomicRmw(u32, &cache.access, .Sub, writing, .release);
             }
 
             fn key(cache: *const Cache, index: usize) []u8 {
@@ -1094,8 +1112,8 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn get(cache: *Cache, context: *const ReadContext, hash: u64, result: *Result) Error!bool {
-                if (!cache.lock()) return false;
-                defer cache.unlock();
+                if (!cache.tryRead()) return false;
+                defer cache.releaseRead();
                 const first = cache.bucket(hash);
                 for (first..@min(first + ways, cache.entries.len)) |index| {
                     if (!cache.sameKey(index, context, hash, result)) continue;
@@ -1114,8 +1132,8 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn put(cache: *Cache, context: *const ReadContext, hash: u64, result: *const Result) Error!void {
-                if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.lock()) return;
-                defer cache.unlock();
+                if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.tryPublish()) return;
+                defer cache.finishPublication();
                 const first = cache.bucket(hash);
                 const end = @min(first + ways, cache.entries.len);
                 const csn = context.snapshot.csn;
