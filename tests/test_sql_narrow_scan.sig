@@ -642,6 +642,81 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: 
     }
 }
 
+fn checkLateDistinct(dense: bool) !void {
+    const columns = "SELECT p.id, c.name, COUNT(*), SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) " ++
+        "FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE ";
+    const tail = " GROUP BY p.id, c.name HAVING COUNT(*) >= 10 ORDER BY SUM(s.amount_cents) DESC,p.id LIMIT 5";
+    try exec(columns ++ "s.id + 0 <> -1" ++ tail);
+    try check(result.row_count == 5);
+    for (independent_groups[0..5], result.rows[0..5]) |*expected, row| @memcpy(expected[0..6], row.cells[0..6]);
+    try exec(columns ++ "s.id <> -1" ++ tail);
+    const stats = db.workspace.query.stream_stats;
+    try check(stats.late_distinct_plans == @intFromBool(dense));
+    if (dense) try check(stats.distinct_bitmap_bytes < 16_000);
+    try check(result.row_count == 5);
+    for (independent_groups[0..5], result.rows[0..5]) |*expected, *row| {
+        for (expected[0..6], row.cells[0..6]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+    const order_distinct = " GROUP BY p.id, c.name ORDER BY COUNT(DISTINCT s.customer_id) DESC,p.id LIMIT 5";
+    try exec(columns ++ "s.id <> -1" ++ order_distinct);
+    try check(result.row_count == 5 and db.workspace.query.stream_stats.late_distinct_plans == 0);
+}
+
+fn checkNarrowRangeFactor() !void {
+    const base = "SELECT c.name, COUNT(*), SUM(s.amount_cents) FROM sales s " ++
+        "JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE ";
+    const tail = " GROUP BY c.name ORDER BY c.name";
+    try exec(base ++ "s.quantity + 0 >= 4 AND s.quantity < 7" ++ tail);
+    const groups = result.row_count;
+    try check(groups != 0 and groups <= independent_groups.len);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
+    try exec(base ++ "s.id <> -1 AND s.quantity >= 4 AND s.quantity < 7" ++ tail);
+    const scan = db.workspace.query.stream_stats;
+    try check(scan.narrow_folds == 1 and scan.factor_selected_rows > 0 and scan.factor_selected_rows < table(0).scan_high);
+    try check(result.row_count == groups);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
+        for (expected[0..3], row.cells[0..3]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+
+    const grouped = "SELECT store_id, SUM(amount_cents) FROM sales WHERE ";
+    const ordered = " GROUP BY store_id ORDER BY store_id";
+    try exec(grouped ++ "id + 0 <> -1" ++ ordered);
+    const stores = result.row_count;
+    try check(stores > config.summary_groups and stores <= expected_groups.len);
+    for (expected_groups[0..stores], result.rows[0..stores]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
+    try exec(grouped ++ "id <> -2" ++ ordered);
+    try check(db.workspace.query.stream_stats.narrow_typed_group_plans == 1 and result.row_count == stores);
+    for (expected_groups[0..stores], result.rows[0..stores]) |*expected, *row| {
+        for (expected[0..2], row.cells[0..2]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+}
+
+fn checkDimensionPivot(dense: bool, comptime reverse: bool) !void {
+    const prefix = "SELECT c.name, c.id, SUM(CASE WHEN st.region_id <= 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN st.region_id = 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN st.region_id < 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(*) FROM sales s ";
+    const store = "JOIN stores st ON st.id=s.store_id ";
+    const product = "JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id ";
+    const joins = if (reverse) product ++ store else store ++ product;
+    const suffix = " AND st.region_id >= 2 GROUP BY c.name, c.id ORDER BY c.name,c.id";
+    try exec(prefix ++ joins ++ "WHERE s.id + 0 <> -1" ++ suffix);
+    try check(db.workspace.query.stream_stats.dimension_pivot_plans == 0);
+    const groups = result.row_count;
+    try check(groups != 0 and groups <= independent_groups.len);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
+    try exec(prefix ++ joins ++ "WHERE s.id <> -1" ++ suffix);
+    const stats = db.workspace.query.stream_stats;
+    if (stats.dimension_pivot_plans != @intFromBool(dense)) {
+        std.debug.print("pivot dimension dense {}, reversed {}, plans {d}\n", .{ dense, reverse, stats.dimension_pivot_plans });
+    }
+    try check(stats.dimension_pivot_plans == @intFromBool(dense));
+    try check(result.row_count == groups);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
+        for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+}
+
 /// Projected filter output of `width` columns (id, grp, val in that order,
 /// first `width`) against a loop: every cell a reader can see belongs to
 /// this statement, and each returned cell costs 16 written bytes.
@@ -915,6 +990,11 @@ pub fn main(init: std.process.Init) !void {
     try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000", false);
     try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 29", true);
     try checkIndependentDimensions(true, " AND s.customer_id BETWEEN 1200 AND 1299", true);
+    try checkIndependentDimensions(true, " AND s.quantity = 7 AND s.discount_pct = 15", false);
+    try checkDimensionPivot(true, false);
+    try checkDimensionPivot(true, true);
+    try checkNarrowRangeFactor();
+    try checkLateDistinct(true);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
@@ -926,6 +1006,8 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
     try checkIndependentDimensions(false, "", false);
+    try checkDimensionPivot(false, false);
+    try checkLateDistinct(false);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
