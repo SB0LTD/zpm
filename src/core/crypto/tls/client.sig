@@ -32,6 +32,13 @@ pub const parseRootsDer = tls.parseRootsDer;
 pub const Cert = tls.Cert;
 pub const Conn = tls.Conn;
 pub const Transport = tls.Transport;
+// The same handshake without I/O, over caller-owned buffers (SChannel-style
+// hosts): Client runs it, Session protects the records after it.
+pub const Client = tls.Client;
+pub const ClientOptions = tls.ClientOptions;
+pub const ChainCheck = tls.ChainCheck;
+pub const Progress = tls.Progress;
+pub const Session = tls.Session;
 // Windows hostname resolver; native buffered Socket/entropy also support Linux.
 // Other hosts inject a Transport. Query availability before opening by name.
 pub const native_socket_available = winsock.available;
