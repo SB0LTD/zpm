@@ -160,6 +160,7 @@ pub fn Exec(comptime config: types.Config) type {
             nonnull_dimension_group_plans: usize = 0,
             dimension_rollup_plans:usize=0,
             dimension_distinct_plans:usize=0,
+            late_distinct_plans: usize = 0,
             nested_factor_plans: usize = 0,
             nested_factor_keys: usize = 0,
             presence_rejected_blocks:usize=0,
@@ -5763,6 +5764,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// Callers prove every subset sum fits i64.
             const NarrowFold = struct {
                 key: S.ScanColumn,
+                table: *const S.Table,
+                filters: []const CompactPredicate,
+                filter_stats: [max_scan_lanes]FactLaneStats = @splat(.{}),
                 low: i64,
                 span: usize,
                 sums: [config.columns]S.ScanColumn = undefined,
@@ -5781,7 +5785,50 @@ pub fn Exec(comptime config: types.Config) type {
                 fn begin(fold: *NarrowFold, index: usize) void {
                     @memset(fold.lane(index)[0..fold.words()], 0);
                 }
+                /// Use the exact block mask and keep the measure and key in
+                /// their stored widths. Read neither column for rejected slots.
+                fn filtered(fold: *NarrowFold, index: usize, start: usize, end: usize, comptime K: type, comptime M: type) bool {
+                    const rows = fold.lane(index);
+                    const sums = rows + fold.span;
+                    const key: [*]const K = @ptrCast(@alignCast(fold.key.bytes));
+                    const measure = fold.sums[0];
+                    const values: [*]const M = @ptrCast(@alignCast(measure.bytes));
+                    const shift = @as(u64, @bitCast(fold.key.base)) -% @as(u64, @bitCast(fold.low));
+                    var stats = fold.filter_stats[index];
+                    var block = start;
+                    while (block < end) : (block += 64) {
+                        const count = @min(@as(usize, 64), end - block);
+                        var mask = liveMask(fold.table, block, count, true);
+                        for (fold.filters) |predicate| {
+                            if (mask == 0) break;
+                            mask = laneRefineMask(fold.table, block, count, mask, predicate, &stats);
+                        }
+                        stats.selected += @popCount(mask);
+                        while (mask != 0) {
+                            const slot = block + @ctz(mask);
+                            mask &= mask - 1;
+                            const bucket: usize = @intCast(if (K == i64)
+                                @as(u64, @bitCast(key[slot])) -% @as(u64, @bitCast(fold.low))
+                            else @as(u64, key[slot]) +% shift);
+                            const value = if (M == i64) values[slot] else measure.base +% @as(i64, values[slot]);
+                            rows[bucket] += 1;
+                            sums[bucket] += value;
+                        }
+                    }
+                    fold.bytes[index] += (stats.selected - fold.filter_stats[index].selected) * (@sizeOf(K) + @sizeOf(M));
+                    fold.filter_stats[index] = stats;
+                    return true;
+                }
+
                 fn range(fold: *NarrowFold, index: usize, _: usize, start: usize, end: usize) bool {
+                    if (fold.filters.len != 0) return switch (fold.key.width) {
+                        inline 1, 2, 4, 8 => |key_width| switch (fold.sums[0].width) {
+                            inline 1, 2, 4, 8 => |measure_width| fold.filtered(index, start, end,
+                                if (key_width == 8) i64 else WidthType(key_width), if (measure_width == 8) i64 else WidthType(measure_width)),
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    };
                     const state = fold.lane(index);
                     const rows = state[0..fold.span];
                     var buckets: [block_rows]u32 = undefined;
@@ -5805,8 +5852,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Runs a NarrowFold over every slot of `table` on lanes and leaves
             /// the merged counts and totals in the returned lane-0 state.
-            fn narrowFold(self: *Query, table: *const S.Table, key_column: u16, low: i64, span: usize, sum_columns: []const u16) Error![]i64 {
-                var fold: NarrowFold = .{ .key = S.scanColumn(table, key_column), .low = low, .span = span,
+            fn narrowFold(self: *Query, table: *const S.Table, key_column: u16, low: i64, span: usize, sum_columns: []const u16, filters: []const CompactPredicate) Error![]i64 {
+                var fold: NarrowFold = .{ .key = S.scanColumn(table, key_column), .table = table, .filters = filters, .low = low, .span = span,
                     .main = undefined, .shadow = undefined, .lane_bytes = 0 };
                 for (sum_columns) |column| {
                     fold.sums[fold.sum_count] = S.scanColumn(table, column);
@@ -5822,6 +5869,14 @@ pub fn Exec(comptime config: types.Config) type {
                 const lanes = try self.runLanes(NarrowFold, &fold, table.scan_high, helpers);
                 self.work.stream_stats.narrow_folds += 1;
                 for (fold.bytes[0..lanes]) |bytes_read| self.work.stream_stats.scan_bytes += bytes_read;
+                self.work.stream_stats.rows += table.scan_high;
+                if (filters.len == 0) self.work.stream_stats.factor_selected_rows += table.scan_high else {
+                    for (fold.filter_stats[0..lanes]) |stats| {
+                        self.work.stream_stats.factor_selected_rows += stats.selected;
+                        self.work.stream_stats.factor_sparse_predicates += stats.sparse;
+                        self.work.stream_stats.presence_rejected_blocks += stats.rejected;
+                    }
+                }
                 const merged = fold.main[0..fold.words()];
                 for (1..lanes) |index| for (merged, fold.lane(index)[0..fold.words()]) |*into, add| {
                     into.* += add;
@@ -6410,9 +6465,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const tickets=try self.refs(span);var groups:usize=0;
                 const key_nonnull=table.summary.columns[join_key.column].nonnull==table.summary.rows;
                 const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
-                // Dense NULL-free facts without predicates fold column at a time
-                // into narrow per-key totals before taking the channel layout.
-                var narrow = predicate_count == 0 and dense and key_nonnull;
+                // Dense nonnull facts can keep their per-key totals in i64.
+                // A single narrow sum with range filters uses a fused mask scan.
+                var narrow = dense and key_nonnull;
+                for (predicates[0..predicate_count]) |predicate| {
+                    if (predicate.membership != null or predicate.list_count != 0 or predicate.op == .eq or predicate.op == .ne) {
+                        narrow = false;
+                        break;
+                    }
+                }
                 var sum_columns: [config.columns]u16 = undefined;
                 var sum_count: usize = 0;
                 if (narrow) for (transitions[0..p.agg_count]) |transition| {
@@ -6429,10 +6490,11 @@ pub fn Exec(comptime config: types.Config) type {
                     sum_columns[sum_count] = transition.column;
                     sum_count += 1;
                 };
+                if (predicate_count != 0 and sum_count != 1) narrow = false;
                 // The narrow totals must leave the admitted group scratch intact.
                 if (narrow and (span * (1 + sum_count) * @sizeOf(i64) / @sizeOf(V.Cell) + 2) * 2 > self.work.cell_high - self.work.cell_low) narrow = false;
                 if (narrow) {
-                    const totals = try self.narrowFold(table, join_key.column, bounds.low, span, sum_columns[0..sum_count]);
+                    const totals = try self.narrowFold(table, join_key.column, bounds.low, span, sum_columns[0..sum_count], predicates[0..predicate_count]);
                     for (0..span) |key_index| {
                         const rows = totals[key_index];
                         if (rows == 0) continue;
@@ -6447,8 +6509,6 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                         }
                     }
-                    self.work.stream_stats.rows += table.scan_high;
-                    self.work.stream_stats.factor_selected_rows += table.scan_high;
                 } else {
                     var factor_scan: FactorScan = .{ .table = table, .predicates = predicates[0..predicate_count], .transitions = transitions[0..p.agg_count],
                         .key = S.scanColumn(table, join_key.column), .key_bit = @as(u64, 1) << @intCast(join_key.column),
@@ -7487,7 +7547,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// Cells are constructed only for final groups. No input-sized rows.
             noinline fn typedMultiGroup(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
                 if(!self.committed_only or !table.summary.valid or table.summary.rows<0 or table.summary.csn>self.snap.csn or
-                    table.scan_high!=table.row_high or p.where!=none or p.key_count!=1 or p.agg_count==0) return null;
+                    table.scan_high!=table.row_high or !self.factPredicateProven(p.where, table) or p.key_count!=1 or p.agg_count==0) return null;
                 if(comptime config.numeric_digits<39) return null;
                 const key=self.pool.nodes[p.keys[0]];
                 if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
@@ -8260,6 +8320,128 @@ pub fn Exec(comptime config: types.Config) type {
                 return helpers;
             }
 
+            fn distinctOutput(self: *const Query, p: *const B.Plan, id: u16) bool {
+                const node = &self.pool.nodes[id];
+                return node.column >= p.key_count and p.aggs[node.column - p.key_count].distinct;
+            }
+
+            fn lateDistinctHaving(self: *const Query, p: *const B.Plan, id: u16) bool {
+                if (id == none) return true;
+                const node = &self.pool.nodes[id];
+                if (node.kind == .and_op) return self.lateDistinctHaving(p, node.a) and self.lateDistinctHaving(p, node.b);
+                if (node.kind != .binary) return false;
+                switch (node.op) { .eq, .ne, .lt, .le, .gt, .ge => {}, else => return false }
+                for ([_]u16{ node.a, node.b }) |arg| {
+                    const term = &self.pool.nodes[arg];
+                    if (term.kind == .int_literal) continue;
+                    if (term.kind != .column or term.level != 0 or term.relation != group_relation or
+                        !value_module.integral(term.ty) or term.column >= @as(usize, p.key_count) + p.agg_count or self.distinctOutput(p, arg)) return false;
+                }
+                return true;
+            }
+
+            /// Only direct, nonthrowing projections can be filled later.
+            /// HAVING, ordering and the chosen rows must be independent of
+            /// the DISTINCT counts. The optimization budget does not limit SQL.
+            fn lateDistinctEligible(self: *const Query, p: *const B.Plan, table: *const S.Table, span: usize, join_column: u16) bool {
+                if (p.limit == 0 or p.limit > @min(span / 8, 128) or p.order_count == 0 or p.offset != 0 or
+                    p.distinct != .none or p.with_ties or !self.lateDistinctHaving(p, p.having) or
+                    table.summary.rows != @as(i64, @intCast(table.scan_high)) or
+                    table.summary.columns[join_column].nonnull != table.summary.rows) return false;
+                for (p.targets[0..p.width]) |id| {
+                    const key = self.pool.nodes[id];
+                    if (key.kind != .column or key.level != 0 or key.relation != group_relation or
+                        key.column >= @as(usize, p.key_count) + p.agg_count) return false;
+                }
+                for (p.order[0..p.order_count]) |order| {
+                    if (self.distinctOutput(p, p.targets[order.column])) return false;
+                }
+                for (p.aggs[0..p.agg_count]) |agg| {
+                    if (agg.distinct and table.summary.columns[self.pool.nodes[agg.arg].column].nonnull != table.summary.rows) return false;
+                }
+                return true;
+            }
+
+            /// The result handles are recorded in allocation order. Ranking
+            /// changes only their order, so the original group is still known.
+            fn lateDistinctOrigin(handles_in_order: []const u32, handle: u32) usize {
+                var lo: usize = 0;
+                var hi = handles_in_order.len;
+                while (lo < hi) {
+                    const middle = lo + (hi - lo) / 2;
+                    if (handles_in_order[middle] < handle) lo = middle + 1 else hi = middle;
+                }
+                return lo;
+            }
+
+            noinline fn completeLateDistinct(self: *Query, p: *const B.Plan, table: *const S.Table,
+                layout: *const DistinctLayout, scan: *const DistinctScan, map: DimensionMap, record_cells: usize,
+                key_span: usize, outputs: []const u32, origins: []const u32, chosen: List) Error!void {
+                const winners = self.handles(chosen);
+                if (winners.len == 0) return;
+                if (layout.cells > (self.work.cell_high - self.work.cell_low) / winners.len) return error.WorkspaceCapacity;
+                const bitmap = self.distinctWords(try self.cells(layout.cells * winners.len), layout.words * winners.len);
+                @memset(bitmap, 0);
+                const ranked = self.work.refs[try self.refs(map.groups)..][0..map.groups];
+                @memset(ranked, absent);
+                for (winners, 0..) |handle, rank| {
+                    const original = origins[lateDistinctOrigin(outputs, handle)];
+                    ranked[(original - map.first_record) / record_cells] = @intCast(rank);
+                }
+                const mapping = self.work.refs[map.mapping..][0..key_span];
+                for (mapping) |*record| if (record.* != absent) {
+                    record.* = ranked[(record.* - map.first_record) / record_cells];
+                };
+                var columns: [config.columns]usize = undefined;
+                var column_count: usize = 0;
+                for (p.aggs[0..p.agg_count], 0..) |agg, channel| if (agg.distinct) {
+                    columns[column_count] = channel;
+                    column_count += 1;
+                };
+                const block_rows = 256;
+                var keys: [block_rows]u32 = undefined;
+                var slots: usize = 0;
+                var work_count: usize = 0;
+                while (slots < table.scan_high) : (slots += block_rows) {
+                    const count = @min(@as(usize, block_rows), table.scan_high - slots);
+                    try self.session.checkpoints(count);
+                    scan.key.indexes(slots, @bitCast(scan.low), keys[0..count]);
+                    self.work.stream_stats.scan_bytes += @as(usize, count) * scan.key.width;
+                    for (keys[0..count], 0..) |key, position| {
+                        const rank = mapping[key];
+                        if (rank == absent) continue;
+                        const words = bitmap[@as(usize, rank) * layout.words ..][0..layout.words];
+                        for (columns[0..column_count]) |channel| {
+                            const domain = layout.domains[channel];
+                            const source = scan.columns[channel];
+                            const relative = @as(u64, @bitCast(source.get(slots + position))) -% @as(u64, @bitCast(domain.base));
+                            if (relative >= domain.span) return error.WorkspaceCapacity;
+                            words[domain.offset + @as(usize, @intCast(relative / 64))] |= @as(u64, 1) << @as(u6, @truncate(relative));
+                            self.work.stream_stats.scan_bytes += source.width;
+                        }
+                        work_count += column_count;
+                    }
+                    try self.session.checkpoints(work_count);
+                    work_count = 0;
+                }
+                for (winners, 0..) |handle, rank| {
+                    var counts: [config.columns]i64 = undefined;
+                    const words = bitmap[rank * layout.words ..][0..layout.words];
+                    for (columns[0..column_count]) |channel| {
+                        const domain = layout.domains[channel];
+                        try self.session.checkpoint();
+                        var count: i64 = 0;
+                        for (words[domain.offset..][0..domain.words]) |word| count += @popCount(word);
+                        counts[channel] = count;
+                    }
+                    for (p.targets[0..p.width], self.work.cells[handle..][0..p.width]) |id, *cell| {
+                        if (self.distinctOutput(p, id)) cell.* = .{ .integer = counts[self.pool.nodes[id].column - p.key_count] };
+                    }
+                }
+                self.work.stream_stats.distinct_bitmap_bytes += winners.len * layout.words * 8;
+                self.work.stream_stats.late_distinct_plans += 1;
+            }
+
             /// Exact distinct membership belongs to final dimension labels, not
             /// individual foreign keys: counts cannot be added across key-local
             /// distinct sets. Reuse the existing admitted bitmap domains.
@@ -8292,7 +8474,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const state_cells=(state_bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
                 const state_offset = labels.len + p.agg_count;
                 const record_base = state_offset + state_cells;
-                const record_sum=@addWithOverflow(record_base,distinct.cells);if(record_sum[1]!=0) return null;
+                const late = self.lateDistinctEligible(p, table, span, join_key.column);
+                const distinct_words = if (late) 0 else distinct.words;
+                const record_sum=@addWithOverflow(record_base,if (late) 0 else distinct.cells);if(record_sum[1]!=0) return null;
                 const record_cells=record_sum[0];const output_sum=@addWithOverflow(record_cells,@as(usize,p.width));if(output_sum[1]!=0) return null;
                 const capacity=@min(span,@min(available_cells/output_sum[0],(available_refs-span)/8));if(capacity==0) return null;
                 const cell_start=self.work.cell_low;const ref_start=self.work.ref_low;
@@ -8309,9 +8493,9 @@ pub fn Exec(comptime config: types.Config) type {
                 for (transitions[0..p.agg_count], p.aggs[0..p.agg_count], 0..) |item, agg, index| {
                     distinct_scan.columns[index] = S.scanColumn(table, item.column);
                     distinct_scan.bits[index] = if (item.kind == .count_star or nonnull[index]) 0 else @as(u64, 1) << @intCast(item.column);
-                    distinct_scan.distinct[index] = agg.distinct;
+                    distinct_scan.distinct[index] = agg.distinct and !late;
                     distinct_scan.domains[index] = distinct.domains[index];
-                    if (agg.distinct) {
+                    if (agg.distinct and !late) {
                         // Every published value inside the bitmap domain: no per-row range check.
                         const codec = table.scan_codec[item.column];
                         const domain = distinct.domains[index];
@@ -8353,8 +8537,8 @@ pub fn Exec(comptime config: types.Config) type {
                             state.count += add.count;
                             state.total += add.total;
                         }
-                        const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct.words);
-                        const more = self.distinctWords(@intCast(record + delta + record_base), distinct.words);
+                        const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct_words);
+                        const more = self.distinctWords(@intCast(record + delta + record_base), distinct_words);
                         for (seen, more) |*word, extra| word.* |= extra;
                     }
                 }
@@ -8365,14 +8549,17 @@ pub fn Exec(comptime config: types.Config) type {
                     const scratch=try self.refs(map.groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
                     _=try sort_module.mergeSort(self.work.refs[map.dictionary..][0..map.groups],self.work.refs[scratch..][0..map.groups],&sorter);
                 }
+                const rank_handles: []u32 = if (late) self.work.refs[try self.refs(map.groups)..][0..map.groups] else &.{};
+                const rank_groups: []u32 = if (late) self.work.refs[try self.refs(map.groups)..][0..map.groups] else &.{};
+                var accepted: usize = 0;
                 var out:List=.{};var groups:usize=0;
                 for(self.work.refs[map.dictionary..][0..map.groups]) |record| {
                     const bytes:[*]u8=@ptrCast(&self.work.cells[record+state_offset]);if(factorRows(bytes).*==0) continue;
                     var values:[config.columns]Accumulator=undefined;
-                    const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct.words);
+                    const seen = self.distinctWords(record + @as(u32, @intCast(record_base)), distinct_words);
                     for (factorStates(bytes, p.agg_count), transitions[0..p.agg_count], p.aggs[0..p.agg_count], distinct.domains[0..p.agg_count], values[0..p.agg_count]) |channel, item, agg, domain, *value| {
                         value.*=.{.count=channel.count,.wide=channel.total,.integer=if(item.kind==.sum_integer) @intCast(channel.total) else 0};
-                        if (agg.distinct) {
+                        if (agg.distinct and !late) {
                             // Membership is idempotent. Counting set bits here removes
                             // the duplicate branch and count update from the fact scan.
                             const words = seen[domain.offset..][0..domain.words];
@@ -8385,11 +8572,19 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                         }
                     }
+                    const before = out.count;
                     try self.projectGroup(p,record,values[0..p.agg_count],outer,&out);groups+=1;
+                    if (late and out.count != before) {
+                        rank_handles[accepted] = self.work.refs[out.start + before];
+                        rank_groups[accepted] = record;
+                        accepted += 1;
+                    }
                 }
                 const result=try self.finish(p,out);
+                if (late) try self.completeLateDistinct(p, table, &distinct, &distinct_scan, map, record_cells,
+                    span, rank_handles[0..accepted], rank_groups[0..accepted], result);
                 self.work.stream_stats.dimension_distinct_plans+=1;self.work.stream_stats.dimension_group_ids+=map.groups;
-                self.work.stream_stats.groups+=groups;self.work.stream_stats.distinct_bitmap_bytes+=map.groups*distinct.words*8;
+                self.work.stream_stats.groups+=groups;self.work.stream_stats.distinct_bitmap_bytes+=map.groups*distinct_words*8;
                 self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,self.work.cell_low-cell_start);
                 self.work.stream_stats.scratch_refs=@max(self.work.stream_stats.scratch_refs,self.work.ref_low-ref_start);
                 return result;
