@@ -12,7 +12,8 @@
 //! The guest's memory is the GPU's: the guest chooses GPU addresses in its
 //! window (WINDOW_START..WINDOW_END, as Galaxy's render node lays them out)
 //! and maps its own RAM there (`map`: guest-physical, contiguous, 64 KiB
-//! units); the host maps the very same pages for the GPU, so pushbuffers,
+//! units; `map_runs`: runs of pages anywhere, listed); the host maps the
+//! very same pages for the GPU, so pushbuffers,
 //! code and data are never copied. Each channel's finished work shows in
 //! the guest's status page (`status_page`): the GPU writes a channel's
 //! fence (u32) at status + 8 * channel when its work is done, so the guest
@@ -66,8 +67,32 @@ pub const Op = enum(u32) {
     /// (a frame drawn there and copied out, gfx_pipe's). Answer: a = a
     /// handle; `unmap` gives it back.
     map_video = 9,
+    /// a: guest-physical address of a run list (`RunList`), b: GPU
+    /// address, c: bytes (the runs' total). The guest's pages, in runs
+    /// anywhere in its RAM, mapped one after another at b: a guest whose
+    /// free memory is all in single pages still gets a buffer (`map` needs
+    /// one contiguous piece). Answer: a = a handle; `unmap` gives it back.
+    map_runs = 10,
     _,
 };
+
+/// `map_runs`'s list: pages of RUN_WORDS words (u64, little-endian). Each
+/// word but a page's last is a run of guest pages: its first page's
+/// address | (pages - 1), at most RUN_MAX_PAGES pages; a 0 word ends the
+/// page's runs. A page's last word is the next page's address (0: the list
+/// ends).
+pub const RUN_WORDS = 512;
+pub const RUN_MAX_PAGES = 4096;
+pub const RUN_PAGE: u64 = 4096;
+
+pub fn runWord(gpa: u64, pages: u64) u64 {
+    return gpa | (pages - 1);
+}
+
+/// A run word's guest-physical address and bytes.
+pub fn runOf(word: u64) struct { gpa: u64, bytes: u64 } {
+    return .{ .gpa = word & ~(RUN_PAGE - 1), .bytes = ((word & (RUN_PAGE - 1)) + 1) * RUN_PAGE };
+}
 
 /// What a channel drives (`open`'s a).
 pub const Engine = enum(u64) {
@@ -120,6 +145,14 @@ pub fn fenceOffset(chan: u32) u64 {
 /// Whether [va, va + bytes) is a mapping the guest may ask for.
 pub fn inWindow(va: u64, bytes: u64) bool {
     return va % UNIT == 0 and bytes != 0 and bytes % UNIT == 0 and va >= WINDOW_START and bytes <= WINDOW_END - va;
+}
+
+test "fwd: a run word" {
+    const w = runWord(0x1234_5000, 16);
+    try std.testing.expectEqual(@as(u64, 0x1234_500f), w);
+    try std.testing.expectEqual(@as(u64, 0x1234_5000), runOf(w).gpa);
+    try std.testing.expectEqual(@as(u64, 64 << 10), runOf(w).bytes);
+    try std.testing.expectEqual(@as(u64, RUN_MAX_PAGES * RUN_PAGE), runOf(runWord(0x8000_0000, RUN_MAX_PAGES)).bytes);
 }
 
 test "fwd: the window" {

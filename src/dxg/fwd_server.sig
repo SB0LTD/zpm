@@ -4,13 +4,17 @@
 //! The guest's GPU window is reserved on the Gpu at `hello`. A `map` maps
 //! the guest's own pages (found through `Guest`: the vhost-user memory
 //! table) at the GPU address the guest chose, so the GPU reads and writes
-//! guest RAM in place. Each channel is a dxg Channel (the 3D engine and
+//! guest RAM in place; `map_runs` maps runs of its pages from anywhere,
+//! stitched here into one contiguous view of them (a second mapping of the
+//! same pages, mremap's) that the Gpu maps as one allocation. Each channel
+//! is a dxg Channel (the 3D engine and
 //! compute) whose fences the GPU also writes to the guest's status page.
 //!
 //! Allocation-free: the tables are fixed (MAX_MAPS, fwd.MAX_CHANNELS); the
 //! rings' memory is the caller's (fwd.MAX_CHANNELS * gpu.RING_BYTES).
 
 const std = @import("std");
+const linux = std.os.linux;
 const fwd = @import("fwd.sig");
 const gpu = @import("gpu.sig");
 
@@ -37,6 +41,62 @@ pub fn videoFence(va: u64, value: u32) [8]u32 {
 
 fn hdr(sub: u32, method: u32) u32 {
     return (1 << 29) | (1 << 16) | (sub << 13) | (method >> 2);
+}
+
+const TestGuest = struct {
+    mem: []align(4096) u8,
+    fn bytes(ctx: *anyopaque, gpa: u64, len: u64) ?[]u8 {
+        const g: *TestGuest = @ptrCast(@alignCast(ctx));
+        if (len > g.mem.len or gpa > g.mem.len - len) return null;
+        return g.mem[gpa..][0..len];
+    }
+};
+
+test "fwd_server: map_runs stitches scattered guest pages into one view of the same memory" {
+    const P = fwd.RUN_PAGE;
+    // (guest RAM: shared, as QEMU's memfd is)
+    const m: isize = @bitCast(linux.mmap(null, 64 * P, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0));
+    try std.testing.expect(m >= 0);
+    const ram: [*]align(4096) u8 = @ptrFromInt(@as(usize, @intCast(m)));
+    defer _ = linux.munmap(ram, 64 * P);
+    var g = TestGuest{ .mem = ram[0 .. 64 * P] };
+    for (0..64) |k| @memset(ram[k * P ..][0..P], @intCast(k));
+    var s: Server = undefined;
+    s.guest = .{ .ctx = &g, .bytes = TestGuest.bytes };
+    s.log = null;
+    // the list at page 1, over two list pages (page 2 the second): pages
+    // 10..11, 5, then 20..32 (16 pages, 64 KiB)
+    const L0: []u8 = ram[P .. 2 * P];
+    const L1: []u8 = ram[2 * P .. 3 * P];
+    @memset(L0, 0);
+    @memset(L1, 0);
+    std.mem.writeInt(u64, L0[0..8], fwd.runWord(10 * P, 2), .little);
+    std.mem.writeInt(u64, L0[8..16], fwd.runWord(5 * P, 1), .little);
+    std.mem.writeInt(u64, L0[(fwd.RUN_WORDS - 1) * 8 ..][0..8], 2 * P, .little);
+    std.mem.writeInt(u64, L1[0..8], fwd.runWord(20 * P, 13), .little);
+    const view = s.stitch(P, 16 * P) orelse return error.NoView;
+    defer _ = linux.munmap(view.ptr, view.len);
+    const want = [_]u8{ 10, 11, 5 } ++ [_]u8{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+    for (want, 0..) |page, k| {
+        try std.testing.expectEqual(page, view[k * P]);
+        try std.testing.expectEqual(page, view[k * P + P - 1]);
+    }
+    // the same memory: a write through the view is the guest's
+    view[2 * P + 7] = 0xab;
+    try std.testing.expectEqual(@as(u8, 0xab), ram[5 * P + 7]);
+    // runs short of the bytes asked, past them, or outside the guest: none
+    try std.testing.expect(s.stitch(P, 32 * P) == null);
+    try std.testing.expect(s.stitch(P, 8 * P) == null);
+    std.mem.writeInt(u64, L1[8..16], fwd.runWord(63 * P, 2), .little);
+    try std.testing.expect(s.stitch(P, 18 * P) == null);
+    // a list that loops back on itself: none
+    std.mem.writeInt(u64, L1[8..16], 0, .little);
+    std.mem.writeInt(u64, L1[(fwd.RUN_WORDS - 1) * 8 ..][0..8], 0, .little);
+    std.mem.writeInt(u64, L0[16..24], 0, .little);
+    @memset(L1, 0);
+    std.mem.writeInt(u64, L1[0..8], fwd.runWord(20 * P, 1), .little);
+    std.mem.writeInt(u64, L1[(fwd.RUN_WORDS - 1) * 8 ..][0..8], 2 * P, .little);
+    try std.testing.expect(s.stitch(P, 64 * P) == null);
 }
 
 test "fwd_server: a video channel's fence pushbuffer" {
@@ -72,6 +132,8 @@ pub const Server = struct {
     vfence_pb: [fwd.MAX_CHANNELS]gpu.Region = [_]gpu.Region{.{}} ** fwd.MAX_CHANNELS,
     vfence: [fwd.MAX_CHANNELS]u32 = [_]u32{0} ** fwd.MAX_CHANNELS,
     maps: [MAX_MAPS]gpu.Region = [_]gpu.Region{.{}} ** MAX_MAPS,
+    /// A `map_runs` mapping's stitched view (empty: none), unmapped with it.
+    stitched: [MAX_MAPS][]align(4096) u8 = [_][]align(4096) u8{&.{}} ** MAX_MAPS,
     /// Requests served, submissions, and the last refusal (for the log).
     served: u64 = 0,
     submits: u64 = 0,
@@ -103,6 +165,7 @@ pub const Server = struct {
             .submit => s.submit(r),
             .state => s.state(r.chan),
             .map_video => s.mapVideo(r),
+            .map_runs => s.mapRuns(r),
             _ => .{ .status = @intFromEnum(fwd.Status.invalid) },
         };
     }
@@ -163,13 +226,75 @@ pub const Server = struct {
     }
 
     fn unmap(s: *Server, r: fwd.Request) fwd.Response {
-        for (&s.maps) |*m| {
+        for (&s.maps, 0..) |*m, i| {
             if (m.handle == 0 or m.va != r.a) continue;
             s.gpu.release(m.*);
             m.* = .{};
+            s.unstitch(i);
             return .{};
         }
         return fail(.invalid);
+    }
+
+    /// The guest's runs of pages (r.a: their list, fwd.RunList's) mapped one
+    /// after another at r.b, r.c bytes in all.
+    fn mapRuns(s: *Server, r: fwd.Request) fwd.Response {
+        if (!s.window or !fwd.inWindow(r.b, r.c)) return fail(.invalid);
+        const idx = for (&s.maps, 0..) |*m, i| {
+            if (m.handle == 0) break i;
+        } else return fail(.busy);
+        const view = s.stitch(r.a, r.c) orelse return fail(.invalid);
+        s.maps[idx] = s.gpu.mapSystemAt(view, r.b) catch |e| {
+            s.say("fwd: runs of {d} KiB at 0x{x}: {s}", .{ r.c >> 10, r.b, @errorName(e) });
+            _ = linux.munmap(view.ptr, view.len);
+            return fail(.refused);
+        };
+        s.stitched[idx] = view;
+        return .{ .a = s.maps[idx].handle };
+    }
+
+    /// One view of the listed runs, `bytes` in all: a reserved span of this
+    /// process's addresses, each run's pages mapped again in turn over it
+    /// (mremap of a shared mapping with old size 0 maps the same pages).
+    /// Null: the list is not the guest's, runs past `bytes` or short of it.
+    fn stitch(s: *Server, list_gpa: u64, bytes: u64) ?[]align(4096) u8 {
+        const m: isize = @bitCast(linux.mmap(null, bytes, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0));
+        if (m < 0) return null;
+        const base: [*]align(4096) u8 = @ptrFromInt(@as(usize, @intCast(m)));
+        const view = base[0..bytes];
+        var at: u64 = 0;
+        var list = list_gpa;
+        var pages_read: u64 = 0;
+        const ok = walk: while (list != 0) {
+            // (a list longer than its runs could be: a loop)
+            pages_read += 1;
+            if (list % fwd.RUN_PAGE != 0 or pages_read > bytes / fwd.RUN_PAGE + 1) break :walk false;
+            const page = s.guest.bytes(s.guest.ctx, list, fwd.RUN_PAGE) orelse break :walk false;
+            var k: usize = 0;
+            while (k < fwd.RUN_WORDS - 1) : (k += 1) {
+                const w = std.mem.readInt(u64, page[k * 8 ..][0..8], .little);
+                if (w == 0) break; // (the page's runs end)
+                const run = fwd.runOf(w);
+                if (run.bytes > bytes - at) break :walk false;
+                const src = s.guest.bytes(s.guest.ctx, run.gpa, run.bytes) orelse break :walk false;
+                const got = linux.mremap(src.ptr, 0, run.bytes, .{ .MAYMOVE = true, .FIXED = true }, base + at);
+                if (got != @intFromPtr(base + at)) break :walk false;
+                at += run.bytes;
+            }
+            list = std.mem.readInt(u64, page[(fwd.RUN_WORDS - 1) * 8 ..][0..8], .little);
+        } else at == bytes;
+        if (!ok) {
+            s.say("fwd: a run list at 0x{x} that does not make {d} KiB (made {d})", .{ list_gpa, bytes >> 10, at >> 10 });
+            _ = linux.munmap(view.ptr, view.len);
+            return null;
+        }
+        return view;
+    }
+
+    fn unstitch(s: *Server, i: usize) void {
+        const v = s.stitched[i];
+        if (v.len != 0) _ = linux.munmap(v.ptr, v.len);
+        s.stitched[i] = &.{};
     }
 
     fn openChannel(s: *Server, engine: u64) fwd.Response {
@@ -307,9 +432,10 @@ pub const Server = struct {
             s.chans[k].close();
             o.* = false;
         }
-        for (&s.maps) |*m| {
+        for (&s.maps, 0..) |*m, i| {
             if (m.handle != 0) s.gpu.release(m.*);
             m.* = .{};
+            s.unstitch(i);
         }
         if (s.status.handle != 0) s.gpu.release(s.status);
         s.status = .{};
