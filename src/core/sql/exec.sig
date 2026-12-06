@@ -6009,10 +6009,10 @@ pub fn Exec(comptime config: types.Config) type {
                         const groups = ordinals[0..count];
                         scan.key.indexes(block, @bitCast(scan.low), groups);
                         var kept: usize = 0;
-                        for (groups) |*group| {
-                            group.* = scan.ordinals[group.*];
-                            if (group.* == absent) continue;
-                            rows[group.*] += 1;
+                        for (groups) |*ordinal| {
+                            ordinal.* = scan.ordinals[ordinal.*];
+                            if (ordinal.* == absent) continue;
+                            rows[ordinal.*] += 1;
                             kept += 1;
                         }
                         stats.rows += count;
@@ -6027,9 +6027,9 @@ pub fn Exec(comptime config: types.Config) type {
                             members.indexes(block, domain.base, positions[0..count]);
                             stats.bytes += count * members.width;
                             stats.distinct += kept;
-                            for (groups, positions[0..count]) |group, position| {
-                                if (group == absent) continue;
-                                const word = @as(usize, group) * scan.compact_words + domain.offset + position / 64;
+                            for (groups, positions[0..count]) |ordinal, position| {
+                                if (ordinal == absent) continue;
+                                const word = @as(usize, ordinal) * scan.compact_words + domain.offset + position / 64;
                                 seen[word] |= @as(u64, 1) << @as(u6, @truncate(position));
                             }
                         }
@@ -6037,9 +6037,9 @@ pub fn Exec(comptime config: types.Config) type {
                             const column = scan.columns[channel];
                             const totals: [*]i128 = @ptrCast(@alignCast(base + compactTotalsAt(records) + sum * records * @sizeOf(i128)));
                             stats.bytes += count * column.width;
-                            for (groups, column.block(block, values[0..count])) |group, value| {
-                                if (group == absent) continue;
-                                totals[group] += value;
+                            for (groups, column.block(block, values[0..count])) |ordinal, value| {
+                                if (ordinal == absent) continue;
+                                totals[ordinal] += value;
                             }
                         }
                     }
