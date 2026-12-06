@@ -9,6 +9,9 @@ var result:DB.Result=.{};var wide:DB.Result=.{};
 var assertions:usize=0;
 const Item=struct{alive:bool=false,g:?i64=null,v:?i64=null};
 var items:[128]Item=@splat(.{});
+// All fixture keys are nonnegative. An absent-key list keeps scalar queries
+// on the compact scan so the test still compares it with the MVCC scan.
+const all_keys_scan = " WHERE id NOT IN (-2,-1)";
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("compact assertion {d}\n",.{assertions});return error.CompactScanFailed;}}
 fn bind(database:*DB,index:usize) !void {@memset(&buffers[index],0xa5);try database.bindMemory(&buffers[index],128,256,4096);}
 fn equal() !void {
@@ -90,7 +93,7 @@ pub fn main() !void {
     try db.statement(gap,"INSERT INTO t VALUES(126,1,1,'private')",&result,.{});
     try insert(127,.{.alive=true,.g=2,.v=17});items[127]=.{.alive=true,.g=2,.v=17};
     try model();db.abort(gap);try model();
-    try paired(&db,"SELECT COUNT(*),COUNT(label),SUM(v) FROM t WHERE id>=0",true);
+    try paired(&db,"SELECT COUNT(*),COUNT(label),SUM(v) FROM t" ++ all_keys_scan,true);
     try paired(&db,"SELECT g,AVG(v)::TEXT FROM t WHERE id>=0 GROUP BY g ORDER BY g",true);
     const writer=try db.begin();
     try db.statement(writer,"UPDATE t SET v=101 WHERE id=1",&result,.{});
@@ -123,9 +126,9 @@ pub fn main() !void {
     try larger.copyFromInto(&db);
     try paired(&larger,"SELECT g,COUNT(*),SUM(v) FROM t WHERE id>=0 GROUP BY g ORDER BY g",true);
     try larger.execute("UPDATE t SET v=17",&result);
-    try paired(&larger,"SELECT COUNT(*),SUM(v) FROM t WHERE id>=0",true);
+    try paired(&larger,"SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,true);
     try check(result.rows[0].cells[1].integer==17*result.rows[0].cells[0].integer);
-    try paired(&larger,"SELECT SUM(v),COUNT(*) FROM t WHERE id>=0",true);
+    try paired(&larger,"SELECT SUM(v),COUNT(*) FROM t" ++ all_keys_scan,true);
     try check(result.rows[0].cells[0].integer==17*result.rows[0].cells[1].integer);
     try paired(&larger,"SELECT g,SUM(v),COUNT(*) FROM t WHERE id>=0 GROUP BY g ORDER BY g",true);
     try larger.execute("UPDATE t SET g=1",&result);
@@ -142,8 +145,8 @@ pub fn main() !void {
     try check(copy.tables[0].row_high==128 and copy.tables[0].scan_high==127);
     try copy.execute("INSERT INTO t VALUES(501,1,1,'x')",&result);
     try check(copy.tables[0].row_high<128);
-    try paired(&copy,"SELECT COUNT(*),SUM(v) FROM t WHERE id>=0",true);
-    copy.publishCommit(pending);try paired(&copy,"SELECT COUNT(*),SUM(v) FROM t WHERE id>=0",true);
+    try paired(&copy,"SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,true);
+    copy.publishCommit(pending);try paired(&copy,"SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,true);
     var rng:u64=1729;
     for(0..384) |step| {
         rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;
@@ -186,11 +189,11 @@ pub fn main() !void {
     try check(invalid.tables[0].rows.len==0 and invalid.tables[0].scan_values.len==0);
     var control:sql.ExecutionControl=.{.max_work=10};db.session.control=&control;
     result.row_count=37;
-    if(db.execute("SELECT COUNT(*),SUM(v) FROM t WHERE id>=0",&result)) |_| return error.ExpectedLimit
+    if(db.execute("SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,&result)) |_| return error.ExpectedLimit
         else |err| try check(err==error.QueryWorkLimit);
     try check(result.row_count==37);db.session.control=null;
     var interrupt:sql.ExecutionControl=.{.poll=&canceled,.poll_interval=1};db.session.control=&interrupt;
-    if(db.execute("SELECT COUNT(*),SUM(v) FROM t WHERE id>=0",&result)) |_| return error.ExpectedCancel
+    if(db.execute("SELECT COUNT(*),SUM(v) FROM t" ++ all_keys_scan,&result)) |_| return error.ExpectedCancel
         else |err| try check(err==error.QueryCanceled);
     try check(result.row_count==37);db.session.control=null;
     std.debug.print("{{\"suite\":\"sql-compact-scan\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});
