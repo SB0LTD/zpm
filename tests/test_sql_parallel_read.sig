@@ -123,6 +123,19 @@ fn described(connection: *Store.Connection, err: anyerror, needle: []const u8) b
     return std.mem.indexOf(u8, report.text(.message), needle) != null;
 }
 
+const utc_block = "TZif2" ++ ("\x00" ** 31) ++ "\x00\x00\x00\x01\x00\x00\x00\x04" ++
+    ("\x00" ** 6) ++ "UTC\x00";
+const utc_file = utc_block ++ utc_block ++ "\nUTC0\n";
+var provider_utc: [utc_file.len]u8 = utc_file.*;
+
+fn systemZone(_: ?*anyopaque, name: []const u8, zone: *sql.Zone, canonical: *[64]u8) anyerror!usize {
+    if (!std.mem.eql(u8, name, "UTC")) return error.InvalidSettingValue;
+    try sql.tzif.validate(&provider_utc);
+    zone.* = .{ .kind = .tzif, .bytes = &provider_utc };
+    @memcpy(canonical[0..3], "UTC");
+    return 3;
+}
+
 fn resultCacheContracts() !void {
     const context = &contexts[0];
     const result = &results[0];
@@ -141,6 +154,19 @@ fn resultCacheContracts() !void {
     @memset(&query_bytes, ' ');
     const first_sum = result.rows[0].cells[2].integer;
     var connection: Store.Connection = .{ .store = &store, .id = 72, .read_context = context };
+    store.zone_provider = .{ .lookup = &systemZone };
+    defer store.zone_provider = null;
+    try connection.startupParameter("TimeZone", "UTC");
+    try check(connection.settings.zone.kind == .utc);
+    try check(std.mem.eql(u8, connection.settings.timeZone(), "UTC"));
+    provider_utc[utc_block.len + 44 + 3] = 1;
+    {
+        var custom: Store.Connection = .{ .store = &store, .id = 74 };
+        try custom.startupParameter("TimeZone", "UTC");
+        try check(custom.settings.zone.kind == .tzif and sql.temporal.offsetAt(&custom.settings.zone, 0) == 1);
+    }
+    provider_utc[utc_block.len + 44 + 3] = 0;
+    context.session.zone = connection.settings.zone;
     try context.prepare(db, grouped, .{ .csn = db.csn });
     try connection.execute(grouped, result);
     try check(context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
