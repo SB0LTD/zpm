@@ -6005,7 +6005,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var values: [block_rows]i64 = undefined;
                     var block = start;
                     while (block < end) : (block += block_rows) {
-                        const count = @min(block_rows, end - block);
+                        const count = @min(@as(usize, block_rows), end - block);
                         const groups = ordinals[0..count];
                         scan.key.indexes(block, @bitCast(scan.low), groups);
                         var kept: usize = 0;
@@ -6017,7 +6017,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         stats.rows += count;
                         stats.grouped += kept;
-                        stats.bytes += count * scan.key.width;
+                        stats.bytes += @as(usize, count) * scan.key.width;
                         if (kept == 0) continue;
 
                         for (scan.transitions, 0..) |_, channel| {
@@ -6025,7 +6025,7 @@ pub fn Exec(comptime config: types.Config) type {
                             const domain = scan.domains[channel];
                             const members = scan.columns[channel];
                             members.indexes(block, domain.base, positions[0..count]);
-                            stats.bytes += count * members.width;
+                            stats.bytes += @as(usize, count) * members.width;
                             stats.distinct += kept;
                             for (groups, positions[0..count]) |ordinal, position| {
                                 if (ordinal == absent) continue;
@@ -6036,7 +6036,7 @@ pub fn Exec(comptime config: types.Config) type {
                         for (scan.compact_sums[0..scan.compact_sum_count], 0..) |channel, sum| {
                             const column = scan.columns[channel];
                             const totals: [*]i128 = @ptrCast(@alignCast(base + compactTotalsAt(records) + sum * records * @sizeOf(i128)));
-                            stats.bytes += count * column.width;
+                            stats.bytes += @as(usize, count) * column.width;
                             for (groups, column.block(block, values[0..count])) |ordinal, value| {
                                 if (ordinal == absent) continue;
                                 totals[ordinal] += value;
@@ -6068,12 +6068,12 @@ pub fn Exec(comptime config: types.Config) type {
                         lane_stats.rows += count;
                         scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
                         members.indexes(block, domain.base, positions[0..count]);
-                        lane_stats.bytes += count * (@as(usize, scan.key.width) + members.width);
+                        lane_stats.bytes += @as(usize, count) * (@as(usize, scan.key.width) + members.width);
                         var columns: [n][]const i64 = undefined;
                         inline for (0..n) |k| {
                             const column = scan.columns[scan.compact_sums[k]];
                             columns[k] = column.block(block, values[k][0..count]);
-                            lane_stats.bytes += count * column.width;
+                            lane_stats.bytes += @as(usize, count) * column.width;
                         }
                         var kept: usize = 0;
                         for (keys[0..count], positions[0..count], 0..) |key, position, row_index| {
@@ -6114,12 +6114,12 @@ pub fn Exec(comptime config: types.Config) type {
                     while (block < end) : (block += block_rows) {
                         const count: usize = @min(block_rows, end - block);
                         lane_stats.rows += count;
-                        lane_stats.bytes += count * (@sizeOf(K) + @sizeOf(M));
+                        lane_stats.bytes += @as(usize, count) * (@sizeOf(K) + @sizeOf(M));
                         var columns: [n][]const i64 = undefined;
                         inline for (0..n) |k| {
                             const column = scan.columns[scan.compact_sums[k]];
                             columns[k] = column.block(block, values[k][0..count]);
-                            lane_stats.bytes += count * column.width;
+                            lane_stats.bytes += @as(usize, count) * column.width;
                         }
                         var kept: usize = 0;
                         for (keys[block..][0..count], positions[block..][0..count], 0..) |key, member, row_index| {
@@ -6191,7 +6191,7 @@ pub fn Exec(comptime config: types.Config) type {
                         lane_stats.rows += count;
                         scan.key.indexes(block, @bitCast(scan.low), keys[0..count]);
                         members.indexes(block, domain.base, positions[0..count]);
-                        lane_stats.bytes += count * (@as(usize, scan.key.width) + members.width);
+                        lane_stats.bytes += @as(usize, count) * (@as(usize, scan.key.width) + members.width);
                         var columns: [n][]const i64 = undefined;
                         inline for (0..n) |k| {
                             columns[k] = scan.columns[sums[k]].block(block, values[k][0..count]);
