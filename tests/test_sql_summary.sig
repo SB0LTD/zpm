@@ -7,7 +7,10 @@ const Item=struct {alive:bool=false,a:?i64=null,b:?i64=null,c:bool=false,d:bool=
 const Rows=[64]Item;
 const ddl="CREATE TABLE t (id INT PRIMARY KEY, a INT, b BIGINT, c TEXT, d BOOLEAN)";
 const aggregate="SELECT COUNT(*), COUNT(a), SUM(a), SUM(b)::TEXT, COUNT(c), COUNT(d) FROM t";
-const scan="SELECT COUNT(*), COUNT(a), SUM(a), SUM(b)::TEXT, COUNT(c), COUNT(d) FROM t WHERE id >= 0";
+// The redundant comparison is provable for a committed nonnegative key range.
+const proven="SELECT COUNT(*), COUNT(a), SUM(a), SUM(b)::TEXT, COUNT(c), COUNT(d) FROM t WHERE id >= 0";
+// Keep an independent scan of the same rows to cross-check the summary.
+const scan="SELECT COUNT(*), COUNT(a), SUM(a), SUM(b)::TEXT, COUNT(c), COUNT(d) FROM t WHERE id + 0 >= 0";
 var db:DB=.{};var copied:DB=.{};var producer:DB=.{};var replay:DB=.{};
 var result:DB.Result=.{};var model:Rows=@splat(.{});var assertions:usize=0;
 fn check(ok:bool) !void {assertions+=1;if(!ok){std.debug.print("summary assertion {d}\n",.{assertions});return error.SummaryContractFailed;}}
@@ -57,6 +60,7 @@ fn normal() !void {
         try insert(&db,i,item);model[i]=item;
         try read(&db,&model,true,null);
     }
+    try db.execute(proven,&result);try verify(&db,&model,true);
     try read(&db,&model,false,null);
     const before=result;
     if(db.execute("SELECT SUM(1 / (id - 7)) FROM t",&result)) |_| return error.ExpectedError
@@ -109,6 +113,8 @@ fn normal() !void {
     }
     // Model copy is independent of subsequent mutations/reclamation.
     try read(&copied,&copy_model,true,null);
+    try db.execute(proven,&result);try verify(&db,&model,true);
+    try read(&db,&model,false,null);
 }
 fn recovery() !void {
     var buffer:[65536]u8=undefined;var scratch:DB.ReplayScratch=.{};

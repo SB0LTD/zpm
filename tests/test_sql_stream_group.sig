@@ -150,7 +150,9 @@ fn large() !void {
     try check(cancel.calls == 25);
     control = .{ .max_work = 100 };
     db.session.control = &control;
-    try rejected("SELECT COUNT(*), SUM(n) FROM data WHERE id >= 0", error.QueryWorkLimit);
+    // Force a scalar scan so the budget is consumed even when the published
+    // key bounds prove that a plain comparison would accept every row.
+    try rejected("SELECT COUNT(*), SUM(n) FROM data WHERE id + 0 >= 0", error.QueryWorkLimit);
     db.session.control = null;
     // Cancel/exhaust after partial-state execution has actually begun, retaining
     // the previous result and leaving no transaction or lock ownership behind.

@@ -123,6 +123,19 @@ fn described(connection: *Store.Connection, err: anyerror, needle: []const u8) b
     return std.mem.indexOf(u8, report.text(.message), needle) != null;
 }
 
+const utc_block = "TZif2" ++ ("\x00" ** 31) ++ "\x00\x00\x00\x01\x00\x00\x00\x04" ++
+    ("\x00" ** 6) ++ "UTC\x00";
+const utc_file = utc_block ++ utc_block ++ "\nUTC0\n";
+var provider_utc: [utc_file.len]u8 = utc_file.*;
+
+fn systemZone(_: ?*anyopaque, name: []const u8, zone: *sql.Zone, canonical: *[64]u8) anyerror!usize {
+    if (!std.mem.eql(u8, name, "UTC")) return error.InvalidSettingValue;
+    try sql.tzif.validate(&provider_utc);
+    zone.* = .{ .kind = .tzif, .bytes = &provider_utc };
+    @memcpy(canonical[0..3], "UTC");
+    return 3;
+}
+
 fn resultCacheContracts() !void {
     const context = &contexts[0];
     const result = &results[0];
@@ -141,6 +154,19 @@ fn resultCacheContracts() !void {
     @memset(&query_bytes, ' ');
     const first_sum = result.rows[0].cells[2].integer;
     var connection: Store.Connection = .{ .store = &store, .id = 72, .read_context = context };
+    store.zone_provider = .{ .lookup = &systemZone };
+    defer store.zone_provider = null;
+    try connection.startupParameter("TimeZone", "UTC");
+    try check(connection.settings.zone.kind == .utc);
+    try check(std.mem.eql(u8, connection.settings.timeZone(), "UTC"));
+    provider_utc[utc_block.len + 44 + 3] = 1;
+    {
+        var custom: Store.Connection = .{ .store = &store, .id = 74 };
+        try custom.startupParameter("TimeZone", "UTC");
+        try check(custom.settings.zone.kind == .tzif and sql.temporal.offsetAt(&custom.settings.zone, 0) == 1);
+    }
+    provider_utc[utc_block.len + 44 + 3] = 0;
+    context.session.zone = connection.settings.zone;
     try context.prepare(db, grouped, .{ .csn = db.csn });
     try connection.execute(grouped, result);
     try check(context.last_result_reused and result.rows[0].cells[2].integer == first_sum);
@@ -221,7 +247,25 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, clock_query);
     try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 2000);
 
+    const threshold = "WITH totals AS (SELECT cat, SUM(amount) AS total FROM points GROUP BY cat) " ++
+        "SELECT COUNT(*), MAX(total) FROM totals WHERE total > (SELECT AVG(total) FROM totals)";
+    try cachedRead(context, result, threshold);
+    try check(!context.last_result_reused and result.row_count == 1);
+    const count_above = result.rows[0].cells[0].integer;
+    try cachedRead(&contexts[1], &results[1], threshold);
+    try check(contexts[1].last_result_reused and results[1].rows[0].cells[0].integer == count_above);
+    const nested_clock = "SELECT COUNT(*), (SELECT statement_timestamp()) FROM points";
+    context.session.statement_us = 3000;
+    try cachedRead(context, result, nested_clock);
+    context.session.statement_us = 4000;
+    try cachedRead(context, result, nested_clock);
+    try check(!context.last_result_reused and result.rows[0].cells[1].timestamptz == 4000);
+
     try db.execute("UPDATE points SET amount=0 WHERE id=0", &main_result);
+    try cachedRead(context, result, threshold);
+    try check(!context.last_result_reused and result.row_count == 1);
+    try cachedRead(context, result, threshold);
+    try check(context.last_result_reused);
     try cachedRead(context, result, grouped);
     try check(!context.last_result_reused and result.rows[0].cells[2].integer == first_sum + 23);
     try cachedRead(context, result, grouped);
@@ -261,18 +305,27 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, "SELECT COUNT(*) FROM pg_class");
     try check(!context.last_result_reused);
 
-    if (workers.available) {
-        var threads: [8]workers.Thread = @splat(.{});
-        var started: usize = 0;
-        defer for (threads[0..started]) |*thread| thread.join() catch @panic("live cache reader");
-        for (&threads, 0..) |*thread, index| {
-            try thread.start(cacheReader, @ptrFromInt(index + 1));
-            started += 1;
+    // First race to publish a cold result, then exercise only hot readers.
+    for (0..2) |phase| {
+        const before_parallel = cache.stats();
+        if (workers.available) {
+            var threads: [8]workers.Thread = @splat(.{});
+            var started: usize = 0;
+            defer for (threads[0..started]) |*thread| thread.join() catch @panic("live cache reader");
+            for (&threads, 0..) |*thread, index| {
+                try thread.start(cacheReader, @ptrFromInt(index + 1));
+                started += 1;
+            }
+            for (&threads) |*thread| try thread.join();
+            started = 0;
+        } else for (0..8) |index| cacheReader(@ptrFromInt(index + 1));
+        try check(!failed.load(.acquire));
+        if (phase != 0) {
+            const after_parallel = cache.stats();
+            try check(after_parallel.hits - before_parallel.hits == 8 * 24);
+            try check(after_parallel.contention == before_parallel.contention);
         }
-        for (&threads) |*thread| try thread.join();
-        started = 0;
-    } else for (0..8) |index| cacheReader(@ptrFromInt(index + 1));
-    try check(!failed.load(.acquire));
+    }
     try cachedRead(context, result, concurrent_grouped);
     try check(context.last_result_reused);
 

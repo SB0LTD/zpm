@@ -8,7 +8,7 @@ const Group=struct {key:?i64=null,count:i64=0,cv:i64=0,cw:i64=0,total:i64=0,wide
 const Rows=[64]Item;
 const ddl="CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT, w BIGINT, label TEXT)";
 const query="SELECT g,COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t GROUP BY g ORDER BY g NULLS FIRST";
-const scan="SELECT g,COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t WHERE id >= 0 GROUP BY g ORDER BY g NULLS FIRST";
+const scan="SELECT g,COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t WHERE id + 0 >= 0 GROUP BY g ORDER BY g NULLS FIRST";
 const filtered = "SELECT COUNT(*),COUNT(v),SUM(v),SUM(w)::TEXT,COUNT(label) FROM t WHERE g IN (-1,0,1) AND g >= 0";
 var db:DB=.{};var copy:DB=.{};var producer:DB=.{};var replay:DB=.{};
 var join_db: DB = .{};
@@ -144,7 +144,7 @@ fn normal() !void {
     try read(&copy,&copied_model,true,null);
     try db.execute("SELECT g,AVG(v),AVG(w) FROM t GROUP BY g ORDER BY g",&result);const averages=result;
     try check(db.workspace.query.stream_stats.summary_plans==1);
-    try db.execute("SELECT g,AVG(v),AVG(w) FROM t WHERE id >= 0 GROUP BY g ORDER BY g",&result);
+    try db.execute("SELECT g,AVG(v),AVG(w) FROM t WHERE id + 0 >= 0 GROUP BY g ORDER BY g",&result);
     try check(result.row_count==averages.row_count and db.workspace.query.stream_stats.summary_plans==0);
     for(0..result.row_count)|r|for(0..3)|c|try check(DB.compareCells(&averages.rows[r].cells[c],&result.rows[r].cells[c])==0);
     // Budget overflow disables only the optimization, not SQL correctness.
@@ -213,6 +213,8 @@ fn joined() !void {
     try check(result.row_count == 2 and std.mem.eql(u8, result.rows[1].cells[0].text.slice(), "east") and result.rows[1].cells[3].integer == 12);
     const before = result;
     try join_db.execute("SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id WHERE f.id>0 GROUP BY r.label ORDER BY r.label NULLS FIRST", &result);
+    try check(join_db.workspace.query.stream_stats.summary_plans == 1 and result.row_count == before.row_count);
+    try join_db.execute("SELECT r.label, COUNT(*), COUNT(f.v), SUM(f.v), SUM(f.w)::TEXT FROM facts f JOIN labels d ON f.k=d.id JOIN regions r ON d.region=r.id WHERE f.id+0>0 GROUP BY r.label ORDER BY r.label NULLS FIRST", &result);
     try check(join_db.workspace.query.stream_stats.summary_plans == 0 and result.row_count == before.row_count);
     for (0..result.row_count) |row| for (0..result.column_count) |column| {
         try check(DB.compareCells(&result.rows[row].cells[column], &before.rows[row].cells[column]) == 0);

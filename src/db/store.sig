@@ -860,7 +860,15 @@ pub fn Store(comptime Raw: type) type {
         fn resolveZone(self: *const Self, name: []const u8, zone: *Zone, spelled: *[64]u8) !usize {
             if (name.len == 0 or name.len > 64) return error.InvalidSettingValue;
             if (self.zone_provider) |provider| {
-                if (provider.lookup(provider.context, name, zone, spelled)) |length| return length else |err| {
+                if (provider.lookup(provider.context, name, zone, spelled)) |length| {
+                    // PostgreSQL JDBC requests UTC at startup. A zoneinfo file
+                    // with the same rules can use the cache's built-in UTC profile.
+                    if (comptime has_session) {
+                        if (same(spelled[0..length], "UTC") and zone.kind == .tzif and Raw.tzif.canonicalUtc(zone.bytes))
+                            zone.* = .{};
+                    }
+                    return length;
+                } else |err| {
                     // A full zone cache is a capacity error (53200), not an unknown name.
                     if (err == error.TimeZoneCapacity) return err;
                 }

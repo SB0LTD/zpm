@@ -26,7 +26,7 @@ const config: sql.Config = .{
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
 };
 const Db = sql.Database(config);
-const n: usize = 60_000;
+const n: usize = 60_003;
 const customer_count: usize = 20_000;
 const dims: usize = 24_576;
 const work_rows: usize = 32_768;
@@ -507,6 +507,141 @@ fn oracles() !void {
     try oracleTopN(false);
 }
 
+var expected_groups: [1024][5]Db.Cell = undefined;
+
+fn checkAggregateThreshold() !void {
+    const prefix = "SELECT cu.segment, COUNT(*), SUM(t.total), MAX(t.total) FROM " ++
+        "(SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s WHERE ";
+    const suffix = " GROUP BY s.customer_id) t JOIN customers cu ON cu.id=t.customer_id WHERE t.total > " ++
+        "(SELECT AVG(t2.total) FROM (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s " ++
+        "WHERE s.id <> -2 GROUP BY s.customer_id) t2) GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST";
+    try exec(prefix ++ "s.id + 0 <> -1" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.nested_factor_plans == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..4], row.cells[0..4]);
+    try exec(prefix ++ "s.id <> -1" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
+    try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("WITH t AS (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s GROUP BY s.customer_id) " ++
+        "SELECT cu.segment, COUNT(*), SUM(t.total), MAX(t.total) FROM t JOIN customers cu ON cu.id=t.customer_id " ++
+        "WHERE (SELECT AVG(t2.total) FROM t t2) < t.total GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST");
+    try check(result.row_count == rows and db.workspace.query.stream_stats.nested_factor_plans == 1);
+    try check(db.workspace.query.stream_stats.rows == @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..4], row.cells[0..4]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+}
+
+fn checkMembershipFold() !void {
+    const prefix = "SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id " ++
+        "JOIN regions r ON r.id=st.region_id WHERE s.id <> -1 AND ";
+    const suffix = " IN (SELECT CASE WHEN p.id % 29=0 THEN NULL ELSE p.id END FROM products p " ++
+        "WHERE p.category_id IN (SELECT c.id FROM categories c WHERE c.id<8)) " ++
+        "AND s.customer_id IN (SELECT cu.id FROM customers cu WHERE cu.id <= 10000) GROUP BY r.name ORDER BY r.name";
+    try exec(prefix ++ "s.product_id + 0" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.factor_plans == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
+    try exec(prefix ++ "s.product_id" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.factor_plans == 1);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == customer_count);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..3], row.cells[0..3]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("SELECT st.region_id, COUNT(*) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id<0 " ++
+        "AND s.product_id IN (SELECT 1 / (p.id - p.id) FROM products p) GROUP BY st.region_id");
+    try check(result.row_count == 0 and db.workspace.query.stream_stats.factor_plans == 0);
+}
+
+fn checkMembershipAntijoin() !void {
+    const prefix = "SELECT segment, COUNT(*) FROM customers WHERE ";
+    const separator = " IN (SELECT s.customer_id FROM sales s WHERE s.id < 25000) AND ";
+    const suffix = " NOT IN (SELECT s.customer_id FROM sales s WHERE s.id > 60000) GROUP BY segment ORDER BY segment";
+    try exec(prefix ++ "id + 0" ++ separator ++ "id + 0" ++ suffix);
+    const rows = result.row_count;
+    try check(rows == 5 and db.workspace.query.stream_stats.membership_projection_rows == 0);
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
+    try exec(prefix ++ "id" ++ separator ++ "id" ++ suffix);
+    try check(result.row_count == rows and db.workspace.query.stream_stats.membership_projection_rows == 2 * @as(usize, @intCast(table(0).summary.rows)));
+    for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+        for (expected[0..2], row.cells[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+    }
+    try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls)");
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == 0);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
+    try exec("SELECT COUNT(*) FROM customers WHERE id NOT IN (SELECT g FROM in_nulls WHERE id < 0)");
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == customer_count);
+    try check(db.workspace.query.stream_stats.membership_projection_rows == 3000);
+}
+
+fn checkDimensionTuples() !void {
+    const cases = .{
+        .{
+            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
+            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
+        },
+        .{
+            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
+            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
+        },
+        .{
+            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
+            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
+        },
+        .{
+            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
+            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id WHERE s.id + 0 <> -1 GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
+        },
+    };
+    inline for (cases, 0..) |pair, index| {
+        try exec(pair[1]);
+        try check(db.workspace.query.stream_stats.dimension_group_plans == 0 and db.workspace.query.stream_stats.dimension_distinct_plans == 0);
+        const rows = result.row_count;
+        try check(rows != 0 and rows <= expected_groups.len);
+        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected, row.cells[0..5]);
+        try exec(pair[0]);
+        const stats = db.workspace.query.stream_stats;
+        try check(if (index == 1) stats.dimension_distinct_plans == 1 else stats.dimension_group_plans == 1);
+        if (index == 3) try check(stats.projected_maps == 1 and stats.dimension_probes == 0);
+        try check(result.row_count == rows);
+        for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
+            for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+        }
+    }
+}
+
+var independent_groups: [64][8]Db.Cell = undefined;
+
+fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: bool) !void {
+    const select = "SELECT cu.segment, r.name, COUNT(*), COUNT(s.quantity), MIN(s.quantity), " ++
+        "MAX(s.discount_pct), SUM(s.amount_cents), SUM(s.quantity - s.discount_pct) " ++
+        "FROM sales s JOIN stores st ON st.id=s.store_id JOIN customers cu ON cu.id=s.customer_id " ++
+        "JOIN regions r ON r.id=st.region_id ";
+    const group = " GROUP BY cu.segment, r.name HAVING COUNT(*) > 0 ORDER BY cu.segment NULLS FIRST, r.name";
+    try exec(select ++ "WHERE s.id + 0 <> -1" ++ filter ++ group);
+    try check(db.workspace.query.stream_stats.independent_dimension_plans == 0);
+    const groups = result.row_count;
+    try check(groups != 0 and groups <= independent_groups.len);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
+    try exec(select ++ "WHERE s.id <> -1" ++ filter ++ group);
+    const stats = db.workspace.query.stream_stats;
+    if (stats.independent_dimension_plans != @intFromBool(dense) or result.row_count != groups) {
+        std.debug.print("independent dimensions dense {}, plan {d}, expected groups {d}, returned groups {d}, scanned groups {d}\n",
+            .{ dense, stats.independent_dimension_plans, groups, result.row_count, stats.groups });
+    }
+    try check(stats.independent_dimension_plans == @intFromBool(dense));
+    const vector_gate = sparse and @import("builtin").target.cpu.arch.endian() == .little;
+    try check(stats.independent_sparse_plans == @intFromBool(vector_gate));
+    if (vector_gate) try check(stats.scan_bytes < table(0).scan_high * 3);
+    try check(result.row_count == groups);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
+        for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+}
+
 /// Projected filter output of `width` columns (id, grp, val in that order,
 /// first `width`) against a loop: every cell a reader can see belongs to
 /// this statement, and each returned cell costs 16 written bytes.
@@ -653,10 +788,12 @@ fn inListCases() !void {
         if (!listed(&.{ 0, 2, 4 }, grp.get(slot))) out_count += 1;
         if (val.get(slot) > 990000) above += 1;
     }
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (1, 3, 5)", in_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (5, 3, 1, 3, 12, -4)", in_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp NOT IN (0, 2, 4)", out_count);
-    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (77)", 0);
+    // Include a second column so a single-column group synopsis cannot
+    // satisfy the query before the typed IN-list scan is exercised.
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (1, 3, 5) AND id >= 1", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (5, 3, 1, 3, 12, -4) AND id >= 1", in_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp NOT IN (0, 2, 4) AND id >= 1", out_count);
+    try countWhere("SELECT COUNT(*) FROM t_filter WHERE grp IN (77) AND id >= 1", 0);
 
     try exec("SELECT id, val FROM t_filter WHERE grp IN (1, 3, 5) AND val > 900000");
     try checkListedRows(&.{ 1, 3, 5 }, false, 900000);
@@ -688,8 +825,8 @@ fn inListCases() !void {
         if (i % 7 == 0) continue;
         if (i % 5 == 1 or i % 5 == 2) nulls_in += 1 else nulls_out += 1;
     }
-    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g IN (1, 2)", nulls_in);
-    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g NOT IN (1, 2)", nulls_out);
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g IN (1, 2) AND id >= 1", nulls_in);
+    try countWhere("SELECT COUNT(*) FROM in_nulls WHERE g NOT IN (1, 2) AND id >= 1", nulls_out);
 }
 
 /// ORDER BY val [DESC] LIMIT 10 against a loop over the live slots (ties by
@@ -743,14 +880,17 @@ pub fn main(init: std.process.Init) !void {
     try exec("CREATE TABLE stores(id INT PRIMARY KEY,region_id INT NOT NULL,name TEXT NOT NULL)");
     try exec("CREATE TABLE categories(id INT PRIMARY KEY,name TEXT NOT NULL)");
     try exec("CREATE TABLE products(id INT PRIMARY KEY,category_id INT NOT NULL,unit_price_cents INT NOT NULL)");
-    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT)");
+    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT,tier TEXT NOT NULL)");
     try exec("CREATE TABLE tags(id INT PRIMARY KEY,name TEXT NOT NULL)");
     try exec("INSERT INTO regions VALUES (1,'North'),(2,'South'),(3,'East'),(4,'West'),(5,'Central')");
     try exec("INSERT INTO stores SELECT s, s % 5 + 1, 'Store ' || s FROM generate_series(1, 200) s");
     try exec("INSERT INTO categories SELECT c, 'Category ' || lpad(c::text, 2, '0') FROM generate_series(1, 20) c");
     try exec("INSERT INTO products SELECT p, p % 20 + 1, 100 + (p * 7919) % 10000 FROM generate_series(1, 1000) p");
-    try exec("INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END FROM generate_series(1, 10000) c");
-    try exec("INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END FROM generate_series(10001, 20000) c");
+    const customer_sql = "INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END, " ++
+        "CASE WHEN c % 3 = 0 THEN 'Gold' ELSE 'Silver' END FROM generate_series({d}, {d}) c";
+    var customer_text: [512]u8 = undefined;
+    try exec(try std.fmt.bufPrint(&customer_text, customer_sql, .{ 1, 10000 }));
+    try exec(try std.fmt.bufPrint(&customer_text, customer_sql, .{ 10001, 20000 }));
     try exec("INSERT INTO tags SELECT t, 'tag-' || t FROM generate_series(1, 4000) t");
     var text: [1024]u8 = undefined;
     var low: usize = 1;
@@ -770,12 +910,25 @@ pub fn main(init: std.process.Init) !void {
     try checkCodecs();
     try checkDictionaries();
     try checkScanBytes();
+    try checkDimensionTuples();
+    try checkIndependentDimensions(true, "", false);
+    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000", false);
+    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 29", true);
+    try checkIndependentDimensions(true, " AND s.customer_id BETWEEN 1200 AND 1299", true);
+    try checkMembershipFold();
+    try checkAggregateThreshold();
+    try checkMembershipAntijoin();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
     // Holes in the fact directory: the oracles skip non-live slots too.
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
+    try checkDimensionTuples();
+    try checkIndependentDimensions(false, "", false);
+    try checkMembershipFold();
+    try checkAggregateThreshold();
+    try checkMembershipAntijoin();
     try oracles();
     try inListCases();
     try wideAfterNarrow();
