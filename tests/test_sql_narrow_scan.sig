@@ -642,6 +642,32 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: 
     }
 }
 
+fn checkDimensionPivot(dense: bool, comptime reverse: bool) !void {
+    const prefix = "SELECT c.name, c.id, SUM(CASE WHEN st.region_id <= 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN st.region_id = 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN st.region_id < 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(*) FROM sales s ";
+    const store = "JOIN stores st ON st.id=s.store_id ";
+    const product = "JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id ";
+    const joins = if (reverse) product ++ store else store ++ product;
+    const suffix = " AND st.region_id >= 2 GROUP BY c.name, c.id ORDER BY c.name,c.id";
+    try exec(prefix ++ joins ++ "WHERE s.id + 0 <> -1" ++ suffix);
+    try check(db.workspace.query.stream_stats.dimension_pivot_plans == 0);
+    const groups = result.row_count;
+    try check(groups != 0 and groups <= independent_groups.len);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
+    try exec(prefix ++ joins ++ "WHERE s.id <> -1" ++ suffix);
+    const stats = db.workspace.query.stream_stats;
+    if (stats.dimension_pivot_plans != @intFromBool(dense)) {
+        std.debug.print("pivot dimension dense {}, reversed {}, plans {d}\n", .{ dense, reverse, stats.dimension_pivot_plans });
+    }
+    try check(stats.dimension_pivot_plans == @intFromBool(dense));
+    try check(result.row_count == groups);
+    for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
+        for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
+    }
+}
+
 /// Projected filter output of `width` columns (id, grp, val in that order,
 /// first `width`) against a loop: every cell a reader can see belongs to
 /// this statement, and each returned cell costs 16 written bytes.
@@ -915,6 +941,9 @@ pub fn main(init: std.process.Init) !void {
     try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000", false);
     try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 29", true);
     try checkIndependentDimensions(true, " AND s.customer_id BETWEEN 1200 AND 1299", true);
+    try checkIndependentDimensions(true, " AND s.quantity = 7 AND s.discount_pct = 15", false);
+    try checkDimensionPivot(true, false);
+    try checkDimensionPivot(true, true);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
@@ -926,6 +955,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
     try checkIndependentDimensions(false, "", false);
+    try checkDimensionPivot(false, false);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
