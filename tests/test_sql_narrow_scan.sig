@@ -591,6 +591,10 @@ fn checkDimensionTuples() !void {
             "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
             "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
         },
+        .{
+            "SELECT c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id), SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id <> -1 GROUP BY c.name ORDER BY c.name",
+            "SELECT c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id), SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 <> -1 GROUP BY c.name ORDER BY c.name",
+        },
     };
     inline for (cases, 0..) |pair, index| {
         try exec(pair[1]);
@@ -600,7 +604,12 @@ fn checkDimensionTuples() !void {
         for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected, row.cells[0..5]);
         try exec(pair[0]);
         const stats = db.workspace.query.stream_stats;
-        try check(if (index == 1) stats.dimension_distinct_plans == 1 else stats.dimension_group_plans == 1);
+        if (index == 1 or index == 3) {
+            const sales = table(0);
+            const dense = sales.summary.rows == @as(i64, @intCast(sales.scan_high));
+            try check(stats.dimension_distinct_plans == 1);
+            try check(stats.compact_folds == @intFromBool(dense));
+        } else try check(stats.dimension_group_plans == 1);
         try check(result.row_count == rows);
         for (expected_groups[0..rows], result.rows[0..rows]) |*expected, *row| {
             for (expected, row.cells[0..5]) |*a, *b| try check(Db.compareCells(a, b) == 0);
