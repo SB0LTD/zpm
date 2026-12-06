@@ -120,6 +120,16 @@ pub fn validate(bytes: []const u8) Error!void {
     if (v.footer.len != 0) _ = try parsePosix(v.footer);
 }
 
+/// Match the system TZif representation of the built-in UTC zone.
+pub fn canonicalUtc(bytes: []const u8) bool {
+    const zone = view(bytes) catch return false;
+    if (zone.timecnt != 0 or zone.typecnt != 1 or zone.offsetOf(0) != 0 or zone.dstOf(0)) return false;
+    if (zone.footer.len != 0 and !types.same(zone.footer, "UTC0")) return false;
+    const counts = header(bytes[zone.times - 44 ..]) catch return false;
+    return counts.leapcnt == 0 and counts.charcnt == 4 and bytes[zone.infos + 5] == 0 and
+        types.same(bytes[zone.infos + 6 ..][0..4], "UTC\x00");
+}
+
 // ---- POSIX TZ strings ----------------------------------------------------
 
 pub const RuleDate = struct {
