@@ -5784,7 +5784,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var values: [block_rows]i64 = undefined;
                     var block = start;
                     while (block < end) : (block += block_rows) {
-                        const count = @min(block_rows, end - block);
+                        const count: usize = @min(block_rows, end - block);
                         // The admitted bounds prove every offset in [0, span).
                         fold.key.indexes(block, fold.low, buckets[0..count]);
                         fold.bytes[index] += @as(usize, count) * fold.key.width;
