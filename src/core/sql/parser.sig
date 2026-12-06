@@ -5856,10 +5856,10 @@ pub fn Parser(comptime config: types.Config) type {
                 // `::` binds to the constant first.
                 const after = try self.peek();
                 if (!(after.kind == .symbol and after.symbol == .cast) and self.current.integer <= 9223372036854775808) {
-                    const magnitude = self.current.integer;
-                    const value: i64 = if (magnitude == 9223372036854775808) -9223372036854775808 else -@as(i64, @intCast(magnitude));
+                    const literal = self.current;
+                    const value: i64 = if (literal.integer == 9223372036854775808) -9223372036854775808 else -@as(i64, @intCast(literal.integer));
                     try self.advance();
-                    return self.pool.add(.{ .kind = .int_literal, .integer = value });
+                    return self.pool.add(.{ .kind = .int_literal, .integer = value, .text = literal.quoted() });
                 }
             }
             const operand = try self.unary();
@@ -6909,7 +6909,7 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     // Integer literals beyond int8 are NUMERIC, as in PostgreSQL.
                     if (token.integer > 9223372036854775807) return self.pool.add(.{ .kind = .decimal_literal, .name = .{ .span = .{ .start = token.start, .len = token.len } } });
-                    return self.pool.add(.{ .kind = .int_literal, .integer = @intCast(token.integer) });
+                    return self.pool.add(.{ .kind = .int_literal, .integer = @intCast(token.integer), .text = token.quoted() });
                 },
                 .decimal => {
                     try self.advance();

@@ -739,12 +739,14 @@ pub fn Database(comptime config: Config) type {
         pub const ReadResultCache = struct {
             const Cache = @This();
             const ways = 4;
+            const Key = struct { bytes: []const u8, proven_ranges: bool = false };
 
             pub const Entry = struct {
                 valid: bool = false,
                 csn: u64 = 0,
                 hash: u64 = 0,
                 key_length: usize = 0,
+                proven_ranges: bool = false,
                 database_name: [64]u8 = undefined,
                 database_name_length: usize = 0,
                 workspace_cells: usize = 0,
@@ -1102,21 +1104,21 @@ pub fn Database(comptime config: Config) type {
                 return cache.keys[index * cache.key_capacity ..][0..cache.key_capacity];
             }
 
-            fn sameKey(cache: *const Cache, index: usize, context: *const ReadContext, hash: u64, result: *const Result) bool {
+            fn sameKey(cache: *const Cache, index: usize, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) bool {
                 const entry = &cache.entries[index];
-                return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and
+                return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and entry.proven_ranges == key_material.proven_ranges and
                     entry.workspace_cells == context.workspace.query.cells.len and
                     entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.rows.len and
                     types.same(entry.database_name[0..entry.database_name_length], context.session.database) and
-                    types.same(cache.key(index)[0..entry.key_length], context.source);
+                    types.same(cache.key(index)[0..entry.key_length], key_material.bytes);
             }
 
-            fn get(cache: *Cache, context: *const ReadContext, hash: u64, result: *Result) Error!bool {
+            fn get(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *Result) Error!bool {
                 if (!cache.tryRead()) return false;
                 defer cache.releaseRead();
                 const first = cache.bucket(hash);
                 for (first..@min(first + ways, cache.entries.len)) |index| {
-                    if (!cache.sameKey(index, context, hash, result)) continue;
+                    if (!cache.sameKey(index, context, key_material, hash, result)) continue;
                     const entry = &cache.entries[index];
                     if (entry.result.row_count > result.rows.len) return false;
                     // A hit still honors a pending cancel before exposing rows.
@@ -1131,7 +1133,7 @@ pub fn Database(comptime config: Config) type {
                 return false;
             }
 
-            fn put(cache: *Cache, context: *const ReadContext, hash: u64, result: *const Result) Error!void {
+            fn put(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) Error!void {
                 if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.tryPublish()) return;
                 defer cache.finishPublication();
                 const first = cache.bucket(hash);
@@ -1139,7 +1141,7 @@ pub fn Database(comptime config: Config) type {
                 const csn = context.snapshot.csn;
                 var reusable: ?usize = null;
                 for (first..end) |index| {
-                    if (cache.sameKey(index, context, hash, result)) return;
+                    if (cache.sameKey(index, context, key_material, hash, result)) return;
                     if (!cache.entries[index].valid or cache.entries[index].csn != csn) reusable = index;
                 }
                 const index = reusable orelse first + cache.victim % (end - first);
@@ -1147,9 +1149,10 @@ pub fn Database(comptime config: Config) type {
                 const entry = &cache.entries[index];
                 entry.valid = false;
                 try entry.result.copyFromChecked(result);
-                @memcpy(cache.key(index)[0..context.source.len], context.source);
+                @memcpy(cache.key(index)[0..key_material.bytes.len], key_material.bytes);
                 @memcpy(entry.database_name[0..context.session.database.len], context.session.database);
-                entry.key_length = context.source.len;
+                entry.key_length = key_material.bytes.len;
+                entry.proven_ranges = key_material.proven_ranges;
                 entry.database_name_length = context.session.database.len;
                 entry.workspace_cells = context.workspace.query.cells.len;
                 entry.workspace_refs = context.workspace.query.refs.len;
@@ -2483,6 +2486,104 @@ pub fn Database(comptime config: Config) type {
                 return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
             }
 
+            const CacheHole = struct {
+                start: usize,
+                end: usize,
+                literal: u16,
+                comparison: u16,
+            };
+
+            /// Use source digits only when the bound predicate is a direct
+            /// inequality on an integral, nonnull column of the driving table.
+            /// The same committed snapshot must prove it true for every row.
+            fn provenCacheHole(self: *const Context, db: *const Self, block: *const B.Plan) ?CacheHole {
+                if (block.where == ast.none or block.source_count == 0 or block.general_join or block.correlated) return null;
+                const table = &db.tables[block.sources[0].table orelse return null];
+                for (block.sources[1..block.source_count]) |source| if (source.join != .inner) return null;
+                const pool = &self.workspace.nodes;
+                const comparison = pool.nodes[block.where];
+                if (comparison.kind != .binary or comparison.op != .ne) return null;
+                const left = pool.nodes[comparison.a];
+                const right = pool.nodes[comparison.b];
+                const literal_id = if (left.kind == .int_literal and right.kind == .column) comparison.a else
+                    if (right.kind == .int_literal and left.kind == .column) comparison.b else return null;
+                const literal = pool.nodes[literal_id];
+                const first = literal.text.start;
+                const end = literal.text.end;
+                if (first >= end or end > self.source.len or !X.Query.committedPredicateProven(pool, block.where, table, self.snapshot, &self.session)) return null;
+                for (self.source[first..end]) |byte| if (byte < '0' or byte > '9') return null;
+                return .{ .start = first, .end = end, .literal = literal_id, .comparison = block.where };
+            }
+
+            /// Check that the binder has not shared these nodes with a value
+            /// expression or cloned the same source token for another use.
+            fn isolatedCacheHole(self: *const Context, db: *const Self, hole: CacheHole) bool {
+                const pool = &self.workspace.nodes;
+                for (pool.nodes[0..pool.len], 0..) |*node, index| {
+                    if (index == hole.comparison or index == hole.literal) continue;
+                    if (node.kind == .int_literal and node.text.start == hole.start and node.text.end == hole.end) return false;
+                    for ([_]u16{ node.a, node.b, node.c, node.next }) |id| {
+                        if (id == hole.literal or id == hole.comparison) return false;
+                    }
+                }
+                const plans = &self.workspace.plans;
+                for (plans.items[0..plans.len]) |*block| {
+                    if (block.where == hole.comparison and self.provenCacheHole(db, block) == null) return false;
+                    if (block.where == hole.literal) return false;
+                    for (block.sources[0..block.source_count]) |source| {
+                        for ([_]u16{ source.on, source.probe, source.index_probe, source.key }) |id| {
+                            if (id == hole.literal or id == hole.comparison) return false;
+                        }
+                    }
+                    for ([_]u16{ block.having, block.limit_expr, block.offset_expr }) |id| {
+                        if (id == hole.literal or id == hole.comparison) return false;
+                    }
+                    for (block.targets[0..block.width]) |id| if (id == hole.literal or id == hole.comparison) return false;
+                    for (block.keys[0..block.key_count]) |id| if (id == hole.literal or id == hole.comparison) return false;
+                    for (block.aggs[0..block.agg_count]) |agg| {
+                        if (agg.arg == hole.literal or agg.arg == hole.comparison or agg.filter == hole.literal or agg.filter == hole.comparison) return false;
+                    }
+                }
+                return true;
+            }
+
+            fn generalCacheKey(self: *const Context, db: *const Self, buffer: []u8) ReadResultCache.Key {
+                const original: ReadResultCache.Key = .{ .bytes = self.source };
+                if (self.source.len > buffer.len) return original;
+                // A marker cannot be confused with an original byte.
+                for (self.source) |byte| if (byte == 0) return original;
+                var holes: [8]CacheHole = undefined;
+                var count: usize = 0;
+                const plans = &self.workspace.plans;
+                for (plans.items[0..plans.len]) |*block| {
+                    const hole = self.provenCacheHole(db, block) orelse continue;
+                    if (!self.isolatedCacheHole(db, hole)) continue;
+                    var at: usize = 0;
+                    while (at < count and holes[at].start < hole.start) : (at += 1) {}
+                    if (at < count and holes[at].start == hole.start) continue;
+                    if (count == holes.len) return original;
+                    var index = count;
+                    while (index > at) : (index -= 1) holes[index] = holes[index - 1];
+                    holes[at] = hole;
+                    count += 1;
+                }
+                if (count == 0) return original;
+                var read: usize = 0;
+                var written: usize = 0;
+                for (holes[0..count]) |hole| {
+                    if (hole.start < read) return original;
+                    const bytes = self.source[read..hole.start];
+                    @memcpy(buffer[written..][0..bytes.len], bytes);
+                    written += bytes.len;
+                    buffer[written] = 0;
+                    written += 1;
+                    read = hole.end;
+                }
+                const tail = self.source[read..];
+                @memcpy(buffer[written..][0..tail.len], tail);
+                return .{ .bytes = buffer[0 .. written + tail.len], .proven_ranges = true };
+            }
+
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
                 // A bound plan can be run again without another prepare:
@@ -2498,6 +2599,8 @@ pub fn Database(comptime config: Config) type {
                 if(config.external_results and result.rows.len==0) return error.InvalidParameterValue;
                 var projected_cache: ?*ReadResultCache.Projected = null;
                 var cache_hash: ?u64 = null;
+                var normalized: [2048]u8 = undefined;
+                var general_key: ReadResultCache.Key = .{ .bytes = self.source };
                 const hit = if (cache) |candidate| cache_key: {
                     // A bound tier must stay disjoint even when this plan
                     // bypasses caching and writes its own Result.
@@ -2509,9 +2612,10 @@ pub fn Database(comptime config: Config) type {
                         .general => {
                             if (self.source.len > candidate.key_capacity or !self.cacheable(db, plan)) break :cache_key false;
                             try ReadResultCache.validateContext(&candidate.storage_spans, self, result);
-                            const hash = ReadResultCache.hashSource(self.source);
+                            general_key = self.generalCacheKey(db, &normalized);
+                            const hash = ReadResultCache.hashSource(general_key.bytes);
                             cache_hash = hash;
-                            break :cache_key try candidate.get(self, hash, result);
+                            break :cache_key try candidate.get(self, general_key, hash, result);
                         },
                         .simple => |*select| {
                             const medium = tier orelse break :cache_key false;
@@ -2562,7 +2666,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.value_heap.enabled()) try VS.ownResult(result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
-                    else try cache.?.put(self, hash, result);
+                    else try cache.?.put(self, general_key, hash, result);
                 }
             }
 
