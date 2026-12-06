@@ -8102,7 +8102,11 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Inputs have already proven unique-key, nonthrowing dependencies
             /// in source order. Mapping cells own their label and zeroed payload.
-            const DimensionBranch = struct { stage_roots: []const u8, root: usize };
+            const DimensionBranch = struct {
+                stage_roots: []const u8,
+                root: usize,
+                predicates: []const CompactPredicate,
+            };
 
             fn dimensionMap(self:*Query,p:*const B.Plan,labels:[]const u16,join_column:u16,keys:S.IntegerBounds,
                 key_span:usize,capacity:usize,record_cells:usize,branch:?DimensionBranch) Error!DimensionMap {
@@ -8124,7 +8128,14 @@ pub fn Exec(comptime config: types.Config) type {
                 var values: [config.columns]*const V.Cell = undefined;
                 for(0..key_span) |index| {
                     try self.session.checkpoint();self.work.stream_stats.dimension_group_keys+=1;
-                    fact[join_column]=.{.integer=@intCast(@as(i128,keys.low)+index)};
+                    const root_key: i64 = @intCast(@as(i128, keys.low) + index);
+                    if (branch) |selected| {
+                        const keep_key = for (selected.predicates) |item| {
+                            if (item.column == join_column and !compactValueKeeps(root_key, item)) break false;
+                        } else true;
+                        if (!keep_key) continue;
+                    }
+                    fact[join_column]=.{.integer=root_key};
                     var matched=true;
                     for(p.sources[1..p.source_count],1..) |source,stage| {
                         if (branch) |selected| if (selected.stage_roots[stage] != selected.root) continue;
@@ -9331,7 +9342,7 @@ pub fn Exec(comptime config: types.Config) type {
             noinline fn independentDimensionGroups(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
                 if (outer != null or p.correlated or p.key_count < 2 or p.source_count < 3 or p.agg_count == 0 or
                     !self.currentProjection(table) or table.summary.rows == 0 or
-                    table.summary.rows != @as(i64, @intCast(table.scan_high)) or !self.factPredicateProven(p.where, table)) return null;
+                    table.summary.rows != @as(i64, @intCast(table.scan_high))) return null;
                 if (comptime config.numeric_digits < 39) return null;
                 var roots: [2]u16 = undefined;
                 var capacities: [2]usize = undefined;
@@ -9355,6 +9366,14 @@ pub fn Exec(comptime config: types.Config) type {
                     root_count += 1;
                 }
                 if (root_count != roots.len) return null;
+                // Once each predicate is bound to a root foreign key, one
+                // rejected dictionary entry excludes all matching fact slots.
+                var predicates: [config.predicates * 2]CompactPredicate = undefined;
+                var predicate_count: usize = 0;
+                if (!try self.factorPredicates(p.where, table, &predicates, &predicate_count, false)) return null;
+                for (predicates[0..predicate_count]) |item| {
+                    if (item.column != roots[0] and item.column != roots[1]) return null;
+                }
                 var labels: [2][config.columns]u16 = undefined;
                 var widths: [2]usize = .{ 0, 0 };
                 var positions: [config.columns]usize = undefined;
@@ -9384,7 +9403,9 @@ pub fn Exec(comptime config: types.Config) type {
                     if (span128 <= 0 or span128 >= self.work.ref_high - self.work.ref_low) return null;
                     const span: usize = @intCast(span128);
                     if (capacity == 0) return List{};
-                    const branch: DimensionBranch = .{ .stage_roots = stages[0..p.source_count], .root = root };
+                    const branch: DimensionBranch = .{
+                        .stage_roots = stages[0..p.source_count], .root = root, .predicates = predicates[0..predicate_count],
+                    };
                     map.* = try self.dimensionMap(p, labels[root][0..width], column, bounds, span, @min(capacity, span), width, branch);
                     if (map.groups == 0) return List{};
                     const mapping = self.work.refs[map.mapping..][0..span];

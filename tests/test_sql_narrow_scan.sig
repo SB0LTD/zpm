@@ -615,18 +615,18 @@ fn checkDimensionTuples() !void {
 
 var independent_groups: [64][8]Db.Cell = undefined;
 
-fn checkIndependentDimensions(dense: bool) !void {
+fn checkIndependentDimensions(dense: bool, comptime filter: []const u8) !void {
     const select = "SELECT cu.segment, r.name, COUNT(*), COUNT(s.quantity), MIN(s.quantity), " ++
         "MAX(s.discount_pct), SUM(s.amount_cents), SUM(s.quantity - s.discount_pct) " ++
         "FROM sales s JOIN stores st ON st.id=s.store_id JOIN customers cu ON cu.id=s.customer_id " ++
         "JOIN regions r ON r.id=st.region_id ";
     const group = " GROUP BY cu.segment, r.name HAVING COUNT(*) > 0 ORDER BY cu.segment NULLS FIRST, r.name";
-    try exec(select ++ "WHERE s.id + 0 <> -1" ++ group);
+    try exec(select ++ "WHERE s.id + 0 <> -1" ++ filter ++ group);
     try check(db.workspace.query.stream_stats.independent_dimension_plans == 0);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
     for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected, row.cells[0..8]);
-    try exec(select ++ "WHERE s.id <> -1" ++ group);
+    try exec(select ++ "WHERE s.id <> -1" ++ filter ++ group);
     const stats = db.workspace.query.stream_stats;
     if (stats.independent_dimension_plans != @intFromBool(dense) or result.row_count != groups) {
         std.debug.print("independent dimensions dense {}, plan {d}, expected groups {d}, returned groups {d}, scanned groups {d}\n",
@@ -908,7 +908,8 @@ pub fn main(init: std.process.Init) !void {
     try checkDictionaries();
     try checkScanBytes();
     try checkDimensionTuples();
-    try checkIndependentDimensions(true);
+    try checkIndependentDimensions(true, "");
+    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000");
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
@@ -919,7 +920,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
-    try checkIndependentDimensions(false);
+    try checkIndependentDimensions(false, "");
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
