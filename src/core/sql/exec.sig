@@ -150,6 +150,7 @@ pub fn Exec(comptime config: types.Config) type {
             typed_group_channels: usize = 0,
             dimension_group_plans:usize=0,
             independent_dimension_plans: usize = 0,
+            independent_sparse_plans: usize = 0,
             dimension_group_keys:usize=0,
             dimension_group_ids:usize=0,
             dimension_group_rows:usize=0,
@@ -9212,6 +9213,47 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
 
+            const SparseDimension = struct {
+                root: usize,
+                first: u64,
+                last: u64,
+
+                /// A tight hull of the surviving dictionary offsets. Gaps
+                /// inside the hull still go through the exact dimension map.
+                fn choose(keys: [2]S.ScanColumn, lows: [2]i64, maps: [2][]const u32) ?SparseDimension {
+                    if (comptime builtin.target.cpu.arch.endian() != .little) return null;
+                    var best: ?SparseDimension = null;
+                    for (keys, lows, maps, 0..) |column, low, mapping, root| {
+                        if (column.width == 8) continue;
+                        var first: usize = 0;
+                        while (first < mapping.len and mapping[first] == absent) : (first += 1) {}
+                        if (first == mapping.len) continue;
+                        var last = mapping.len - 1;
+                        while (mapping[last] == absent) : (last -= 1) {}
+                        if (last - first >= mapping.len / 8) continue;
+                        const start = @as(i128, low) + first - column.base;
+                        const end = @as(i128, low) + last - column.base;
+                        const max_offset: u64 = switch (column.width) {
+                            1 => math.maxInt(u8),
+                            2 => math.maxInt(u16),
+                            4 => math.maxInt(u32),
+                            else => unreachable,
+                        };
+                        if (start < 0 or end > max_offset) continue;
+                        const gate: SparseDimension = .{ .root = root, .first = @intCast(start), .last = @intCast(end) };
+                        if (best == null or gate.last - gate.first < best.?.last - best.?.first) best = gate;
+                    }
+                    return best;
+                }
+            };
+
+            const SparseMeasure = struct {
+                kind: IndependentAggregate.Kind,
+                offset: usize,
+                value: usize,
+                subtract: ?usize,
+            };
+
             const IndependentFold = struct {
                 keys: [2]S.ScanColumn,
                 low: [2]i64,
@@ -9223,6 +9265,9 @@ pub fn Exec(comptime config: types.Config) type {
                 main: [*]u8,
                 shadow: [*]u8 = undefined,
                 lane_bytes: usize,
+                gate: ?SparseDimension,
+                measure_columns: []const S.ScanColumn,
+                sparse_measures: []const SparseMeasure,
                 scan_bytes: [max_scan_lanes]usize = @splat(0),
 
                 fn lane(scan: *const IndependentFold, index: usize) []i64 {
@@ -9239,7 +9284,70 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
 
+                inline fn foldSelected(scan: *const IndependentFold, comptime root: usize, stored: u64, slot: usize, totals: []i64, bytes: *usize) void {
+                    const other = 1 - root;
+                    const root_value = scan.keys[root].base +% @as(i64, @bitCast(stored));
+                    const root_index: usize = @intCast(@as(u64, @bitCast(root_value)) -% @as(u64, @bitCast(scan.low[root])));
+                    const first = scan.maps[root][root_index];
+                    if (first == absent) return;
+                    const other_value = scan.keys[other].get(slot);
+                    bytes.* += scan.keys[other].width;
+                    const other_index: usize = @intCast(@as(u64, @bitCast(other_value)) -% @as(u64, @bitCast(scan.low[other])));
+                    const second = scan.maps[other][other_index];
+                    if (second == absent) return;
+                    const group_index = if (root == 0) @as(usize, first) * scan.right_groups + second else
+                        @as(usize, second) * scan.right_groups + first;
+                    totals[group_index] += 1;
+                    var values: [config.columns]i64 = undefined;
+                    for (scan.measure_columns, values[0..scan.measure_columns.len]) |column, *value| {
+                        value.* = column.get(slot);
+                        bytes.* += column.width;
+                    }
+                    for (scan.sparse_measures) |measure| {
+                        const input = if (measure.subtract) |sub| values[measure.value] - values[sub] else values[measure.value];
+                        const total = &totals[measure.offset + group_index];
+                        total.* = IndependentAggregate.merge(measure.kind, total.*, input);
+                    }
+                }
+
+                fn sparseRange(scan: *IndependentFold, index: usize, start: usize, end: usize, comptime root: usize, comptime K: type) bool {
+                    const vector_rows = 16;
+                    const gate = scan.gate.?;
+                    const raw: [*]const K = @ptrCast(@alignCast(scan.keys[root].bytes));
+                    const low: K = @intCast(gate.first);
+                    const span: K = @intCast(gate.last - gate.first);
+                    const lower: @Vector(vector_rows, K) = @splat(low);
+                    const width: @Vector(vector_rows, K) = @splat(span);
+                    const totals = scan.lane(index);
+                    var bytes = (end - start) * @sizeOf(K);
+                    var slot = start;
+                    while (end - slot >= vector_rows) : (slot += vector_rows) {
+                        const keys: @Vector(vector_rows, K) = raw[slot..][0..vector_rows].*;
+                        const selected = keys -% lower <= width;
+                        var mask: u16 = @bitCast(selected);
+                        while (mask != 0) {
+                            const bit = @ctz(mask);
+                            mask &= mask - 1;
+                            const at = slot + bit;
+                            scan.foldSelected(root, raw[at], at, totals, &bytes);
+                        }
+                    }
+                    while (slot < end) : (slot += 1) {
+                        const key = raw[slot];
+                        if (key -% low <= span) scan.foldSelected(root, key, slot, totals, &bytes);
+                    }
+                    scan.scan_bytes[index] += bytes;
+                    return true;
+                }
+
                 fn range(scan: *IndependentFold, index: usize, _: usize, start: usize, end: usize) bool {
+                    if (scan.gate) |gate| switch (gate.root) {
+                        inline 0, 1 => |root| switch (scan.keys[root].width) {
+                            inline 1, 2, 4 => |width| return scan.sparseRange(index, start, end, root, WidthType(width)),
+                            else => unreachable,
+                        },
+                        else => unreachable,
+                    };
                     const block_rows = 256;
                     const totals = scan.lane(index);
                     var left: [block_rows]u32 = undefined;
@@ -9424,10 +9532,34 @@ pub fn Exec(comptime config: types.Config) type {
                     groups > (self.work.ref_high - self.work.ref_low) / 4) return null;
                 const bytes = groups * (@as(usize, p.agg_count) + 1) * @sizeOf(i64);
                 const at = try self.cells((bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell));
+                const keys = [2]S.ScanColumn{ S.scanColumn(table, roots[0]), S.scanColumn(table, roots[1]) };
+                const gate = SparseDimension.choose(keys, lows, indexes);
+                var measure_columns: [config.columns]S.ScanColumn = undefined;
+                var measure_count: usize = 0;
+                var sparse_measures: [config.columns]SparseMeasure = undefined;
+                var sparse_count: usize = 0;
+                if (gate != null) {
+                    var column_offsets: [config.columns]?usize = @splat(null);
+                    for (channels[0..p.agg_count], 1..) |channel, at_channel| {
+                        if (channel.kind == .count) continue;
+                        for ([_]u16{ channel.column, channel.subtract }) |column| {
+                            if (column == none or column_offsets[column] != null) continue;
+                            column_offsets[column] = measure_count;
+                            measure_columns[measure_count] = S.scanColumn(table, column);
+                            measure_count += 1;
+                        }
+                        sparse_measures[sparse_count] = .{
+                            .kind = channel.kind, .offset = at_channel * groups, .value = column_offsets[channel.column].?,
+                            .subtract = if (channel.subtract == none) null else column_offsets[channel.subtract].?,
+                        };
+                        sparse_count += 1;
+                    }
+                }
                 var scan: IndependentFold = .{
-                    .keys = .{ S.scanColumn(table, roots[0]), S.scanColumn(table, roots[1]) }, .low = lows, .maps = indexes,
+                    .keys = keys, .low = lows, .maps = indexes,
                     .groups = groups, .right_groups = maps[1].groups, .channels = channels[0..p.agg_count],
                     .table = table, .main = @ptrCast(&self.work.cells[at]), .lane_bytes = laneStride(bytes),
+                    .gate = gate, .measure_columns = measure_columns[0..measure_count], .sparse_measures = sparse_measures[0..sparse_count],
                 };
                 const helpers = self.laneHelpersFor(table.scan_high, scan.lane_bytes);
                 scan.shadow = try self.laneStates(helpers, scan.lane_bytes);
@@ -9445,7 +9577,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
-                const keys = try self.refs(groups);
+                const group_handles = try self.refs(groups);
                 var entries: usize = 0;
                 for (totals[0..groups], 0..) |rows, ordinal| {
                     if (rows == 0) continue;
@@ -9458,10 +9590,10 @@ pub fn Exec(comptime config: types.Config) type {
                         cell.* = self.work.cells[(if (root == 0) lhs else rhs) + position];
                     }
                     self.work.cells[record + p.key_count + p.agg_count] = .{ .integer = @intCast(ordinal) };
-                    self.work.refs[keys + entries] = record;
+                    self.work.refs[group_handles + entries] = record;
                     entries += 1;
                 }
-                const records = self.work.refs[keys..][0..entries];
+                const records = self.work.refs[group_handles..][0..entries];
                 const sort_scratch = try self.refs(entries);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
                 _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
@@ -9479,6 +9611,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.rows += table.scan_high;
                 self.work.stream_stats.groups += entries;
                 self.work.stream_stats.independent_dimension_plans += 1;
+                self.work.stream_stats.independent_sparse_plans += @intFromBool(gate != null);
                 return try self.finish(p, output);
             }
 

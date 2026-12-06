@@ -26,7 +26,7 @@ const config: sql.Config = .{
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
 };
 const Db = sql.Database(config);
-const n: usize = 60_000;
+const n: usize = 60_003;
 const customer_count: usize = 20_000;
 const dims: usize = 24_576;
 const work_rows: usize = 32_768;
@@ -615,7 +615,7 @@ fn checkDimensionTuples() !void {
 
 var independent_groups: [64][8]Db.Cell = undefined;
 
-fn checkIndependentDimensions(dense: bool, comptime filter: []const u8) !void {
+fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: bool) !void {
     const select = "SELECT cu.segment, r.name, COUNT(*), COUNT(s.quantity), MIN(s.quantity), " ++
         "MAX(s.discount_pct), SUM(s.amount_cents), SUM(s.quantity - s.discount_pct) " ++
         "FROM sales s JOIN stores st ON st.id=s.store_id JOIN customers cu ON cu.id=s.customer_id " ++
@@ -633,6 +633,9 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8) !void {
             .{ dense, stats.independent_dimension_plans, groups, result.row_count, stats.groups });
     }
     try check(stats.independent_dimension_plans == @intFromBool(dense));
+    const vector_gate = sparse and @import("builtin").target.cpu.arch.endian() == .little;
+    try check(stats.independent_sparse_plans == @intFromBool(vector_gate));
+    if (vector_gate) try check(stats.scan_bytes < table(0).scan_high * 3);
     try check(result.row_count == groups);
     for (independent_groups[0..groups], result.rows[0..groups]) |*expected, *row| {
         for (expected, row.cells[0..8]) |*want, *actual| try check(Db.compareCells(want, actual) == 0);
@@ -908,8 +911,10 @@ pub fn main(init: std.process.Init) !void {
     try checkDictionaries();
     try checkScanBytes();
     try checkDimensionTuples();
-    try checkIndependentDimensions(true, "");
-    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000");
+    try checkIndependentDimensions(true, "", false);
+    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 70 AND s.customer_id >= 10000", false);
+    try checkIndependentDimensions(true, " AND s.store_id BETWEEN 25 AND 29", true);
+    try checkIndependentDimensions(true, " AND s.customer_id BETWEEN 1200 AND 1299", true);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
@@ -920,7 +925,7 @@ pub fn main(init: std.process.Init) !void {
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try exec("DELETE FROM t_filter WHERE id % 13 = 0");
     try checkDimensionTuples();
-    try checkIndependentDimensions(false, "");
+    try checkIndependentDimensions(false, "", false);
     try checkMembershipFold();
     try checkAggregateThreshold();
     try checkMembershipAntijoin();
