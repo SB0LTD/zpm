@@ -1,4 +1,4 @@
-//! Linear predicates over one integral column (docs/SQL_LINEAR_PREDICATES.md).
+//! Linear predicates over one integral column (docs/SQL_FILTERED_FOLDS.md).
 //!
 //! `E op k`, where E is built from one column `c` with integer constants by
 //! +, -, *, unary - and unary +, is `s * c + o op k` for exact integers s and

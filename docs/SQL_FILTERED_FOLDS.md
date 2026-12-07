@@ -1,0 +1,81 @@
+# Filtered folds and linear predicates
+
+Exact fact summaries answer aggregates whose WHERE is proven true for every
+committed row. Several typed kernels (typed groups, dimension folds, nested
+folds) share that gate: `factPredicateProven(p.where)`. A real filter, such as
+a range on a measure, a date window or a key range, therefore used to leave
+the analytics lane for row evaluation on the statement's thread. This change
+adds two pieces for those statements.
+
+## Filtered single-table folds (`filteredFold`, exec.sig)
+
+Taken by `streamGroup` after the existing single-table kernels decline, when:
+
+- the table's compact projection is the statement's view (committed-only,
+  current summary CSN, `scan_high == row_high`), exactly as for
+  `typedMultiGroup`;
+- there is no GROUP BY, or one integral key column whose conservative bounds
+  span a dense domain within the workspace budget (one extra bucket holds NULL
+  keys);
+- every aggregate is COUNT(*), COUNT(col), or SUM/AVG of an integral column
+  (`prepareTransitions`), with the same prefix proof as `typedMultiGroup` for
+  int2/int4 SUMs;
+- the WHERE is a conjunction of compact predicates (`factorPredicates`:
+  comparisons of a column with an integer literal or parameter, IN/NOT IN
+  lists, linear forms below, and conjuncts the bounds already prove), with at
+  least one predicate left to apply.
+
+Each 64-slot block starts from its live mask and ANDs every predicate's mask
+(`predicateMask`: offset-space compares at the column's stored width, block
+presence filters, zone maps). Selected rows add into per-key buckets of
+`FactorAggregate` channels (i128 totals). HAVING, projection, ORDER BY and
+LIMIT keep the ordinary implementation, as in the other typed kernels.
+
+### Parallel scan within one query
+
+The scan runs through `runLanes`: lane 0 is the statement's thread, helpers
+come from the owner's `LaneHook` (RAMSQL's lane pool), which grants only idle
+helpers to a statement running alone; under concurrent load every statement
+keeps its own thread (docs/SQL_SCAN_LANES.md). Chunks of 16,384 slots are
+claimed from one atomic counter; each helper folds into its own copy of the
+buckets (`laneStates`, from the query arena, at most half of the remaining
+scratch), and lane 0 adds them after the scan. Lane 0 charges every scanned
+slot to the statement's work control, so cancellation and work limits apply.
+Nothing allocates; no SQL expression runs on a helper.
+
+## Linear predicates (`scan_linear.sig`)
+
+`E op k` where E is one integral column combined with integer constants by
+`+`, `-`, `*`, unary `-` and `+` (nested, at most eight levels) is
+`s * c + o op k` for exact integers s, o, so it equals one comparison of the
+column (`c op' k'`, with floor/ceil rounding and a flipped operator for
+negative s), or a predicate true or false for every non-NULL value (s = 0,
+inexact equality, targets beyond i64). NULL behaves as before.
+
+The rewrite is taken only when evaluation could never raise: over the
+column's conservative `integer_bounds` (every version ever inserted, pending
+and aborted ones included, never narrowed), every intermediate node's value
+must fit that node's type (int2, int4, int8). Otherwise the predicate keeps
+expression evaluation and its overflow errors. So `id + 0 <> $1`,
+`amount_cents - 100 > $1` or `quantity * 2 >= $1` become compact predicates,
+while `amount * 4611686018427387904 > 0` still raises.
+
+Proofs stay syntactic: `committedPredicateProven` (which lets summaries and
+proven-WHERE kernels drop a conjunct) does not use the rewrite, so a linear
+tautology such as `s.id + 0 <> $1` still scans. Teaching the prover the
+linear form is a separate decision (it changes which statements summaries
+answer).
+
+## Validation
+
+- `contract-sql-linear-predicates`: 600 random linear forms (all six
+  comparisons, positive and negative scales, NULLs) on four statement shapes
+  against a database without the compact projection; rounding at exact and
+  inexact multiples; constant forms; targets beyond i64; overflow cases that
+  must keep raising (including bounds widened by an aborted insert).
+- `contract-sql-parallel-scan`: 150,000 rows; every filtered fold (measure
+  ranges, date windows, IN lists with linear forms, nullable keys and
+  measures, empty selections, the summaries' declined tautology) against the
+  same statement spelled so only row evaluation can run it, then on a
+  helper-first serial runner, a lane-0-first runner and a real seven-helper
+  pool; again after deletes and updates.

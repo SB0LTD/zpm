@@ -1,4 +1,4 @@
-//! Linear one-column predicates (docs/SQL_LINEAR_PREDICATES.md): rewritten
+//! Linear one-column predicates (docs/SQL_FILTERED_FOLDS.md): rewritten
 //! comparisons on the compact projection versus expression evaluation over
 //! MVCC rows, including rounding, sign flips, constant forms, NULLs and the
 //! overflow cases that must keep raising.
