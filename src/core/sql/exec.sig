@@ -5900,13 +5900,21 @@ pub fn Exec(comptime config: types.Config) type {
             /// building a SQL result row for each matching dimension row.
             noinline fn projectMembership(self: *Query, plan: *const B.Plan, bitmap: []u64, origin: i64, track_nulls: bool) Error!?bool {
                 try stack_guard.check();
-                if (!partable(plan) or plan.source_count != 1 or plan.grouped or plan.correlated or plan.set_call_count != 0 or
-                    plan.order_count != 0 or plan.distinct != .none or plan.limit != 0xffffffffffffffff or
+                // DISTINCT over the one output, or GROUP BY that output
+                // alone with no aggregate (a plain EXISTS block keeps its
+                // distinct keys this way), keeps the same set of keys.
+                if (!partable(plan) or plan.source_count != 1 or plan.correlated or plan.set_call_count != 0 or
+                    plan.order_count != 0 or plan.distinct == .on or plan.limit != 0xffffffffffffffff or
                     plan.offset != 0 or plan.with_ties or plan.planned_error != null) return null;
                 const source = plan.sources[0];
                 if (source.sample_method != 0 or source.expansion) return null;
                 const table = &self.tables[source.table orelse return null];
-                const target = &self.pool.nodes[plan.targets[0]];
+                const output = &self.pool.nodes[plan.targets[0]];
+                const target = if (!plan.grouped) output else blk: {
+                    if (plan.key_count != 1 or plan.agg_count != 0 or plan.having != none or plan.grouping_sets != none or
+                        output.kind != .column or output.relation != B.group_relation or output.column != 0) return null;
+                    break :blk &self.pool.nodes[plan.keys[0]];
+                };
                 if (target.kind != .column or target.level != 0 or target.relation != 0 or
                     !keyColumn(table, target.column) or !self.currentProjection(table)) return null;
 
@@ -5953,12 +5961,41 @@ pub fn Exec(comptime config: types.Config) type {
             fn factorMembership(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
                 if (node.op != .eq or node.input_ctype == .indeterminate) return null;
                 const column = &self.pool.nodes[node.a];
-                if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
-                const nonnull = table.summary.columns[column.column].nonnull == table.summary.rows;
-                if (node.negated and !nonnull) return null;
+                if (column.kind != .column or column.level != 0 or column.relation != 0) return null;
                 const plan_id: u16 = @intCast(node.integer);
                 const plan = &self.plans.items[plan_id];
-                if (plan.correlated or plan.decor.count != 0 or plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
+                if (plan.correlated or plan.decor.count != 0) return null;
+                return self.membershipPredicate(column, plan_id, node.negated, table);
+            }
+
+            /// The outer key of a positive EXISTS that the binder
+            /// decorrelated on one `inner column = outer column` pair
+            /// (Plan.decor) and that keeps only its distinct keys: in a
+            /// WHERE conjunct it holds exactly when that fact column is IN
+            /// the block's keys (a NULL on either side matches nothing,
+            /// and FALSE and UNKNOWN both reject the row).
+            fn existsKey(self: *const Query, node: *const ast.Node) ?*const ast.Node {
+                if (node.kind != .exists_subquery or node.negated) return null;
+                const plan = &self.plans.items[@as(u16, @intCast(node.integer))];
+                if (plan.correlated or plan.decor.count != 1 or plan.decor.column != 0 or plan.decor.empty_group) return null;
+                const outer = &self.pool.nodes[plan.decor.outer[0]];
+                if (outer.kind != .column or outer.level != 1 or outer.relation != 0) return null;
+                return outer;
+            }
+
+            fn factorExists(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
+                const column = self.existsKey(node) orelse return null;
+                return self.membershipPredicate(column, @intCast(node.integer), false, table);
+            }
+
+            /// Integral membership of fact column `column` in the single
+            /// output column of uncorrelated block `plan_id`.
+            fn membershipPredicate(self: *Query, column: *const ast.Node, plan_id: u16, negated: bool, table: *const S.Table) Error!?CompactPredicate {
+                if (!value_module.integral(column.ty)) return null;
+                const nonnull = table.summary.columns[column.column].nonnull == table.summary.rows;
+                if (negated and !nonnull) return null;
+                const plan = &self.plans.items[plan_id];
+                if (plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
                 const bounds = table.integer_bounds[column.column];
                 if (!bounds.known) return null;
                 const span = @as(i128, bounds.high) - bounds.low + 1;
@@ -5973,7 +6010,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const temporary = self.mark();
                 defer self.release(temporary);
                 var has_null = false;
-                if (try self.projectMembership(plan, bitmap[0..words], bounds.low, node.negated)) |projected_null| {
+                if (try self.projectMembership(plan, bitmap[0..words], bounds.low, negated)) |projected_null| {
                     has_null = projected_null;
                 } else {
                     const rows = try self.run(plan_id, null);
@@ -5991,7 +6028,7 @@ pub fn Exec(comptime config: types.Config) type {
                         bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
                     }
                 }
-                if (node.negated) {
+                if (negated) {
                     if (has_null) {
                         @memset(bitmap[0..words], 0);
                     } else {
@@ -6015,6 +6052,12 @@ pub fn Exec(comptime config: types.Config) type {
                     used.* += 1;
                     return true;
                 }
+                if (node.kind == .exists_subquery and self.existsKey(&node) != null) {
+                    if (!allow_membership or used.* == out.len) return false;
+                    out[used.*] = (try self.factorExists(&node, table)) orelse return false;
+                    used.* += 1;
+                    return true;
+                }
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
                 if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
@@ -6029,6 +6072,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return switch (node.kind) {
                     .and_op => self.hasFactMembership(node.a) or self.hasFactMembership(node.b),
                     .in_subquery => node.op == .eq and self.pool.nodes[node.a].kind == .column,
+                    .exists_subquery => self.existsKey(node) != null,
                     else => false,
                 };
             }
