@@ -9709,10 +9709,15 @@ pub fn Exec(comptime config: types.Config) type {
 
                 var dictionary_state: [dictionary_count]u32 = @splat(0);
                 var dictionary_ready: [dictionary_count]bool = @splat(false);
-                var dictionaries: [dictionary_count]Dictionary = undefined;
+                /// Zeroed storage, not `undefined`: a Debug build fills undefined
+                /// globals with 0xaa, which moves these ~1.4 GiB out of .bss into
+                /// the executable file itself.
+                var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
+                const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
                 var summary_state: [summary_count]u32 = @splat(0);
                 var summary_ready: [summary_count]bool = @splat(false);
-                var summaries: [summary_count]Summary = undefined;
+                var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
+                const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
