@@ -10131,10 +10131,15 @@ pub fn Exec(comptime config: types.Config) type {
 
                 pub var dictionary_state: [dictionary_count]u32 = @splat(0);
                 pub var dictionary_ready: [dictionary_count]bool = @splat(false);
-                pub var dictionaries: [dictionary_count]Dictionary = undefined;
+                /// Zeroed storage, not `undefined`: a Debug build fills undefined
+                /// globals with 0xaa, which moves these ~1.4 GiB out of .bss into
+                /// the executable file itself.
+                pub var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
+                pub const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
                 pub var summary_state: [summary_count]u32 = @splat(0);
                 pub var summary_ready: [summary_count]bool = @splat(false);
-                pub var summaries: [summary_count]Summary = undefined;
+                pub var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
+                pub const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
@@ -11172,7 +11177,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const fact = factIdentity(table);
                 const scratch_mark = self.mark();
                 defer self.release(scratch_mark);
-                for (&F.summaries, &F.summary_state, 0..) |*source, *state, index| {
+                for (F.summaries, &F.summary_state, 0..) |*source, *state, index| {
                     if (source == entry or !F.pin(state)) continue;
                     defer F.unpin(state);
                     if (!F.summary_ready[index] or source.presence or source.prefix or source.third != F.no_dictionary or source.fact != fact or
@@ -11416,7 +11421,7 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn releaseClassDictionary(_: *Query, dictionary: *FactSummaries.Dictionary) void {
                 if (comptime !FactSummaries.enabled) return;
-                const index = (@intFromPtr(dictionary) - @intFromPtr(&FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
+                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
                 FactSummaries.unpin(&FactSummaries.dictionary_state[index]);
             }
 
