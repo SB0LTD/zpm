@@ -62,7 +62,25 @@ const sales_sql =
     "((i * 1226874159) % 2147483647 % 7 + 1) * (100 + (((i * 1103515245) % 2147483647 % 1000 + 1) * 7919) % 10000) * (100 - (i * 630360016) % 2147483647 % 4 * 5) / 100 " ++
     "FROM generate_series({d}::bigint, {d}) i";
 
-const Case = struct { width: usize, head: []const u8, tail: []const u8 };
+/// `head ++ tautology ++ tail`, or `sql` with every `$T` replaced.
+const Case = struct { width: usize, head: []const u8 = "", tail: []const u8 = "", sql: []const u8 = "", summarised: bool = true };
+
+fn fill(comptime case: Case, comptime tautology: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        if (case.sql.len == 0) return case.head ++ tautology ++ case.tail;
+        var out: []const u8 = "";
+        var rest: []const u8 = case.sql;
+        while (std.mem.indexOf(u8, rest, "$T")) |at| {
+            out = out ++ rest[0..at] ++ tautology;
+            rest = rest[at + 2 ..];
+        }
+        return out ++ rest;
+    }
+}
+
+const sales_join = "FROM sales s JOIN stores st ON st.id=s.store_id JOIN regions r ON r.id=st.region_id JOIN customers cu ON cu.id=s.customer_id ";
+const pivot_join = "FROM sales s JOIN days d ON d.day_key = s.day_key JOIN products p ON p.id = s.product_id JOIN categories c ON c.id = p.category_id ";
 
 const cases = [_]Case{
     // Two dimensions, every aggregate kind.
@@ -96,22 +114,65 @@ const cases = [_]Case{
     // Totals per key consumed by an outer aggregate.
     .{ .width = 3, .head = "SELECT st.region_id, COUNT(*), SUM(t.total) FROM (SELECT s.store_id, SUM(s.amount_cents) AS total FROM sales s WHERE ",
         .tail = " GROUP BY s.store_id) t JOIN stores st ON st.id=t.store_id GROUP BY st.region_id ORDER BY st.region_id" },
+    // The lattice (docs/SQL_FACT_SUMMARIES.md, "Lattice").
+    // CASE pivots over a dimension's class columns with a dimension filter
+    // and DISTINCT counts per group (presence per summary cell).
+    .{ .width = 8, .sql = "SELECT c.name, " ++
+        "SUM(CASE WHEN d.qtr = 1 THEN s.amount_cents ELSE 0 END), SUM(CASE WHEN d.qtr = 2 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN d.qtr = 3 THEN s.amount_cents ELSE 0 END), SUM(CASE WHEN d.qtr = 4 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(*) " ++ pivot_join ++
+        "WHERE $T AND d.yr = 2026 GROUP BY c.name ORDER BY c.name" },
+    .{ .width = 5, .sql = "SELECT c.name, SUM(CASE WHEN d.mon <= 6 THEN s.amount_cents ELSE 0 END), " ++
+        "SUM(CASE WHEN d.mon > 6 THEN s.amount_cents ELSE 0 END), SUM(CASE WHEN d.yr <> 2025 THEN s.amount_cents ELSE 0 END), SUM(s.amount_cents) " ++
+        pivot_join ++ "WHERE $T AND d.mon >= 3 AND d.mon < 11 GROUP BY c.name ORDER BY c.name" },
+    // Membership by a range on another column: per-key minimum and maximum.
+    .{ .width = 2, .sql = "SELECT p.brand, COUNT(*) FROM products p " ++
+        "WHERE p.id IN (SELECT s.product_id FROM sales s WHERE $T AND s.day_key <= 20250115) " ++
+        "AND p.id NOT IN (SELECT s.product_id FROM sales s WHERE $T AND s.day_key >= 20251225) GROUP BY p.brand ORDER BY p.brand" },
+    .{ .width = 2, .sql = "SELECT p.launch_year, COUNT(*) FROM products p " ++
+        "WHERE p.id IN (SELECT s.product_id FROM sales s WHERE $T AND s.day_key > 20251220 AND s.day_key >= 20251110) " ++
+        "AND p.id NOT IN (SELECT s.product_id FROM sales s WHERE $T AND s.day_key < 20250104) GROUP BY p.launch_year ORDER BY p.launch_year" },
+    .{ .width = 2, .sql = "SELECT p.launch_year, COUNT(*) FROM products p " ++
+        "WHERE p.id IN (SELECT s.product_id FROM sales s WHERE $T AND s.day_key = 20251228 AND s.day_key > 20240101) GROUP BY p.launch_year ORDER BY p.launch_year" },
+    // A finer summary, then coarser ones rolled up from it.
+    .{ .width = 5, .sql = "SELECT cu.tier, cu.segment, r.name, COUNT(*), SUM(s.amount_cents) " ++ sales_join ++
+        "WHERE $T GROUP BY cu.tier, cu.segment, r.name ORDER BY cu.tier, cu.segment, r.name" },
+    .{ .width = 4, .sql = "SELECT cu.segment, r.name, COUNT(*), SUM(s.amount_cents) " ++ sales_join ++
+        "WHERE $T GROUP BY cu.segment, r.name ORDER BY cu.segment, r.name" },
+    // Totals by class labels, by one dimension and overall (union roll-up).
+    .{ .width = 4, .sql = "SELECT x.a, x.b, x.n, x.t FROM (" ++
+        "SELECT r.name AS a, cu.segment AS b, COUNT(*) AS n, SUM(s.amount_cents) AS t " ++ sales_join ++ "WHERE $T GROUP BY r.name, cu.segment " ++
+        "UNION ALL SELECT r.name, 'ALL', COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id = s.store_id " ++
+        "JOIN regions r ON r.id = st.region_id WHERE $T GROUP BY r.name " ++
+        "UNION ALL SELECT 'ALL', 'ALL', COUNT(*), SUM(s.amount_cents) FROM sales s WHERE $T) x ORDER BY x.a, x.b" },
+    .{ .width = 5, .sql = "SELECT cu.signup_year, st.size_class, COUNT(*), SUM(s.amount_cents), MAX(s.quantity) " ++ sales_join ++
+        "WHERE $T GROUP BY cu.signup_year, st.size_class ORDER BY cu.signup_year, st.size_class" },
 };
 
 var text: [2048]u8 = undefined;
+/// The first case of the lattice shapes.
+const first_lattice_case = 11;
+/// Summaries derived from finer ones, over every run.
+var rollups: usize = 0;
+/// Dimension maps evaluated per class representative, over every run.
+var class_maps: usize = 0;
+/// Cases answered from a summary in the last `compare`, by index.
+var used_cases: [cases.len]bool = undefined;
 
 /// Runs every case; returns how many were answered from a summary.
 fn compare() !usize {
     var summarised: usize = 0;
     inline for (cases, 0..) |case, index| {
-        try exec(case.head ++ "s.id + 0 <> -1" ++ case.tail);
+        try exec(comptime fill(case, "s.id + 0 <> -1"));
         try check(db.workspace.query.stream_stats.fact_summary_plans == 0);
         const rows = result.row_count;
         try check(rows <= expected.len);
         for (expected[0..rows], result.rows[0..rows]) |*want, row| @memcpy(want[0..case.width], row.cells[0..case.width]);
         var used = false;
         for (0..2) |_| {
-            try exec(case.head ++ "s.id <> -1" ++ case.tail);
+            try exec(comptime fill(case, "s.id <> -1"));
+            rollups += db.workspace.query.stream_stats.fact_summary_rollups;
+            class_maps += db.workspace.query.stream_stats.fact_class_maps;
             if (db.workspace.query.stream_stats.fact_summary_plans != 0) used = true;
             if (result.row_count != rows) std.debug.print("fact summaries case {d}: {d} rows, expected {d}\n", .{ index, result.row_count, rows });
             try check(result.row_count == rows);
@@ -122,6 +183,7 @@ fn compare() !usize {
                 }
             }
         }
+        used_cases[index] = used;
         if (used) summarised += 1;
     }
     return summarised;
@@ -150,6 +212,8 @@ pub fn main(init: std.process.Init) !void {
     try exec("INSERT INTO regions VALUES (1,'North'),(2,'South'),(3,'East'),(4,'West'),(5,'Central')");
     try exec("INSERT INTO stores SELECT s, s % 5 + 1, CASE WHEN s % 3 = 0 THEN 'L' ELSE 'M' END FROM generate_series(1, 200) s");
     try exec("INSERT INTO categories SELECT c, 'Category ' || lpad(c::text, 2, '0') FROM generate_series(1, 20) c");
+    try exec("CREATE TABLE days(day_key INT PRIMARY KEY,yr INT NOT NULL,qtr INT NOT NULL,mon INT NOT NULL)");
+    try exec("INSERT INTO days SELECT d, CASE WHEN d % 100 < 15 THEN 2025 ELSE 2026 END, (d / 100 % 100 - 1) / 3 + 1, d / 100 % 100 FROM generate_series(20250101, 20251228) d");
     try exec("INSERT INTO products SELECT p, p % 20 + 1, 'Brand ' || (p % 37), 2015 + p % 9 FROM generate_series(1, 1000) p");
     const customer_sql = "INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END, " ++
         "CASE WHEN c % 3 = 0 THEN 'Gold' ELSE 'Silver' END, 2015 + c % 11 FROM generate_series({d}, {d}) c";
@@ -162,18 +226,22 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const first = try compare();
-    if (first < 10) std.debug.print("fact summaries: {d} of {d} cases summarised\n", .{ first, cases.len });
-    try check(first >= 10);
+    for (used_cases, 0..) |used, index| if (!used) std.debug.print("fact summaries: case {d} scanned\n", .{index});
+    try check(first >= cases.len - 1);
+    // Every lattice shape is answered from a summary, one by roll-up.
+    for (used_cases[first_lattice_case..]) |used| try check(used);
+    try check(rollups != 0 and class_maps != 0);
     // Committed fact changes: appended rows and changed measures.
     try exec(try std.fmt.bufPrint(&text, sales_sql, .{ n + 1, n + 900 }));
     const appended = try compare();
-    try check(appended >= 10);
+    try check(appended >= cases.len - 1);
     try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17 WHERE id % 501 = 3");
     _ = try compare();
     // Dimension changes move keys between classes and groups.
     try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
     try exec("UPDATE stores SET region_id = region_id % 5 + 1 WHERE id % 3 = 0");
     try exec("UPDATE products SET category_id = category_id % 20 + 1 WHERE id % 7 = 0");
+    try exec("UPDATE days SET qtr = qtr % 4 + 1, yr = 4051 - yr WHERE day_key % 9 = 0");
     _ = try compare();
     try exec("DELETE FROM customers WHERE id % 53 = 0");
     _ = try compare();
