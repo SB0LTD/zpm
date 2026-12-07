@@ -226,6 +226,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("mysql", "src/db/mysql.sig");
     _ = try ctx.addModule("tds", "src/db/tds.sig");
     _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
+    _ = try ctx.addModule("pg_client", "src/db/pg_client.sig");
+    const test_pg_client = try ctx.addStep("test-pg-client", "Execute the PostgreSQL frontend contract against a scripted backend", &noopStep);
+    try ctx.addDependency(test_all, test_pg_client);
+    _ = try addContract(ctx, test_pg_client, "contract-pg-client", "tests/test_pg_client.sig", &.{importEntry("pg_client", "src/db/pg_client.sig")});
     _ = try ctx.addCompileStep(.{
         .source_path = "tools/tcp_loopback_probe.sig",
         .output_name = "tcp-loopback-probe",
