@@ -167,6 +167,8 @@ pub fn Exec(comptime config: types.Config) type {
             nested_factor_plans: usize = 0,
             nested_factor_keys: usize = 0,
             presence_rejected_blocks:usize=0,
+            /// Filtered single-table folds (filteredFold).
+            filtered_fold_plans:usize=0,
             gathered_rows: usize = 0,
             distinct_bitmap_bytes: usize = 0,
             groups: usize = 0,
@@ -7696,6 +7698,121 @@ pub fn Exec(comptime config: types.Config) type {
                 return try self.finish(p,out);
             }
 
+            /// Filtered single-table folds (docs/SQL_FILTERED_FOLDS.md): one
+            /// optional integral key over a dense domain, COUNT/SUM/AVG of
+            /// integral columns, and a WHERE of compact predicates the
+            /// summaries cannot prove. Blocks are filtered by predicate masks
+            /// (zone maps and presence filters skip whole blocks), and the
+            /// scan is split across idle helper lanes, each folding into
+            /// private buckets that are added after the scan.
+            noinline fn filteredFold(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
+                if(!self.committed_only or !table.summary.valid or table.summary.rows<0 or table.summary.csn>self.snap.csn or
+                    table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.columns) return null;
+                if(comptime config.numeric_digits<39) return null;
+                var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
+                if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,false) or predicate_count==0) return null;
+                for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
+                var transitions:[config.columns]Transition=undefined;
+                if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
+                // Canonical checked-i64 SUM: every accumulation prefix of every
+                // row subset fits (the same proof as typedMultiGroup).
+                for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer and table.summary.columns[item.column].nonnull!=0) {
+                    const amounts=table.integer_bounds[item.column];if(!amounts.known) return null;
+                    const rows=@as(i128,table.summary.rows);
+                    if(rows*@as(i128,@min(amounts.low,0)) < -9223372036854775808 or rows*@as(i128,@max(amounts.high,0))>9223372036854775807) return null;
+                };
+                var key_column:u16=0;var low:i64=0;var span:usize=0;
+                if(p.key_count==1) {
+                    const key=self.pool.nodes[p.keys[0]];
+                    if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
+                    const bounds=table.integer_bounds[key.column];if(!bounds.known) return null;
+                    const span128=@as(i128,bounds.high)-bounds.low+1;
+                    if(span128<=0 or span128>0x7fffffff) return null;
+                    key_column=key.column;low=bounds.low;span=@intCast(span128);
+                }
+                const size=span+1; // the last bucket holds NULL keys (or the only group)
+                const stride=factor_header+p.agg_count*@sizeOf(FactorAggregate);
+                const per_bucket=(stride+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell)+1+p.agg_count+p.width;
+                const budget=@min((self.work.cell_high-self.work.cell_low)/per_bucket,(self.work.ref_high-self.work.ref_low)/2);
+                if(size>=budget) return null;
+                const bytes=size*stride;
+                const at=try self.cells((bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell));
+                const partial:[*]u8=@ptrCast(&self.work.cells[at]);@memset(partial[0..bytes],0);
+                var nonnull:[config.columns]bool=undefined;
+                for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
+                const Fold=struct {
+                    table:*const S.Table,predicates:[]const CompactPredicate,transitions:[]const Transition,nonnull:[]const bool,
+                    keyed:bool,key_column:u16,key_nonnull:bool,low:i64,span:usize,dense:bool,
+                    main:[*]u8,shadow:[*]u8,stride:usize,bytes:usize,
+                    fn lane(fold:*const @This(),index:usize) [*]u8 {return if(index==0) fold.main else fold.shadow+(index-1)*laneStride(fold.bytes);}
+                    pub fn begin(fold:*@This(),index:usize) void {@memset(fold.lane(index)[0..fold.bytes],0);}
+                    pub fn range(fold:*@This(),index:usize,_:usize,start:usize,end:usize) bool {
+                        const buckets=fold.lane(index);const t=fold.table;
+                        var keys:[64]i64=undefined;var block=start;
+                        while(block<end):(block+=64) {
+                            const count=@min(@as(usize,64),end-block);
+                            var mask=liveMask(t,block,count,fold.dense);
+                            for(fold.predicates) |predicate| {
+                                if(mask==0) break;
+                                mask&=predicateMask(t,block,count,predicate,null);
+                            }
+                            if(mask==0) continue;
+                            const key_values:[]const i64=if(fold.keyed) S.scanColumn(t,fold.key_column).block(block,keys[0..count]) else keys[0..0];
+                            while(mask!=0) {
+                                const bit=@ctz(mask);mask&=mask-1;const slot=block+bit;
+                                const flags=t.scan_nonnull[slot];
+                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and flags&(@as(u64,1)<<@intCast(fold.key_column))==0)) fold.span
+                                    else @intCast(@as(u64,@bitCast(key_values[bit]))-%@as(u64,@bitCast(fold.low)));
+                                const state=buckets+bucket*fold.stride;factorRows(state).*+=1;
+                                for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
+                                    if(item.kind==.count_star) {channel.count+=1;continue;}
+                                    if(!present and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
+                                    channel.count+=1;
+                                    if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=S.scanValue(t,item.column,slot);
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                };
+                const helpers=self.laneHelpersFor(table.scan_high,laneStride(bytes));
+                var fold:Fold=.{.table=table,.predicates=predicates[0..predicate_count],.transitions=transitions[0..p.agg_count],.nonnull=nonnull[0..p.agg_count],
+                    .keyed=p.key_count==1,.key_column=key_column,.key_nonnull=p.key_count==0 or table.summary.columns[key_column].nonnull==table.summary.rows,
+                    .low=low,.span=span,.dense=table.summary.rows==@as(i64,@intCast(table.scan_high)),
+                    .main=partial,.shadow=try self.laneStates(helpers,laneStride(bytes)),.stride=stride,.bytes=bytes};
+                const lanes=try self.runLanes(Fold,&fold,table.scan_high,helpers);
+                for(1..lanes) |index| {
+                    const from=fold.lane(index);
+                    for(0..size) |bucket| {
+                        const into=partial+bucket*stride;const source=from+bucket*stride;
+                        factorRows(into).*+=factorRows(source).*;
+                        for(factorStates(into,p.agg_count),factorStates(source,p.agg_count)) |*channel,add| {channel.count+=add.count;channel.total+=add.total;}
+                    }
+                }
+                self.work.stream_stats.rows+=table.scan_high;self.work.stream_stats.compact_rows+=table.scan_high;
+                var out:List=.{};var groups:usize=0;
+                // Canonical group order is NULL, then increasing keys; a query
+                // without GROUP BY has exactly one group.
+                for(0..size) |index| {
+                    const bucket=if(index==0) span else index-1;const state=partial+bucket*stride;
+                    if(p.key_count==1 and factorRows(state).*==0) continue;
+                    if(p.key_count==0 and bucket!=span) continue;
+                    try self.session.checkpoint();const group_at=try self.cells(p.key_count+p.agg_count);
+                    if(p.key_count==1) self.work.cells[group_at]=if(bucket==span) .null_value else .{.integer=@intCast(@as(i128,low)+bucket)};
+                    var values:[config.columns]Accumulator=undefined;
+                    for(transitions[0..p.agg_count],factorStates(state,p.agg_count),values[0..p.agg_count]) |item,channel,*value| {
+                        value.*=.{.count=channel.count,.wide=channel.total};
+                        if(item.kind==.sum_integer) value.integer=@intCast(channel.total);
+                    }
+                    try self.projectGroup(p,group_at,values[0..p.agg_count],outer,&out);groups+=1;
+                }
+                self.work.stream_stats.filtered_fold_plans+=1;
+                self.work.stream_stats.groups+=groups;
+                self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,(bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell)+groups*(p.key_count+p.agg_count+p.width));
+                self.work.stream_stats.scratch_refs=@max(self.work.stream_stats.scratch_refs,groups*2);
+                return try self.finish(p,out);
+            }
+
             const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize,first_record:usize};
 
             const LaneTruth = enum { yes, no, unknown, unsupported };
@@ -11427,6 +11544,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.compactGroup(p, outer, table)) |rows| return rows;
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
+                    if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.filteredFold(p,outer,table)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);

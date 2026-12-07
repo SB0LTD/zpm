@@ -265,6 +265,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
     _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-parallel-scan", "tests/test_sql_parallel_scan.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     // Integration (bench/integration): the planner lane's stored-order filter
     // scan keeps its order when the scan lane splits it across lanes.
     _ = try addContract(ctx, test_parallel, "contract-sql-integration-order", "tests/test_sql_integration_order.sig", &.{
