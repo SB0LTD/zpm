@@ -238,6 +238,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// Grouped ORDER BY ... LIMIT blocks kept in a heap, and the groups offered to it.
             top_group_plans: usize = 0,
             top_group_offers: usize = 0,
+            /// Groups a full grouped heap dropped on their ORDER BY columns alone.
+            top_group_late: usize = 0,
             /// Joined top-N rows rejected on their ORDER BY columns alone.
             late_rejected_rows: usize = 0,
             /// Fact rows of a joined top-N that skipped their dimension probes.
@@ -4586,6 +4588,11 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.projectGroupMask(p,at,states,outer,out,0);
             }
             fn projectGroupMask(self:*Query,p:*const B.Plan,at:u32,states:[]const Accumulator,outer:?*const E.Context,out:*List,mask:u64) Error!void {
+                // Late materialisation: a group that cannot enter a full heap
+                // finishes only the aggregates its ORDER BY columns read.
+                if (out.heap_spare != absent) if (self.topGroupRows(p)) |wanted| {
+                    if (out.count == wanted and self.topGroupLate(p) and !try self.groupBeats(p, at, states, out)) return;
+                };
                 for (p.aggs[0..p.agg_count], states, 0..) |*agg, *acc, index| {
                     self.work.cells[at + p.key_count + index] = if(p.aggregate_required[index]) try self.finishAggregate(agg, acc) else .null_value;
                 }
@@ -4613,6 +4620,58 @@ pub fn Exec(comptime config: types.Config) type {
                 // rows (completeLateDistinct), which needs stable handles.
                 for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return null;
                 return @intCast(wanted);
+            }
+
+            /// Whether a grouped heap may judge a group on its ORDER BY
+            /// columns alone: no HAVING, every output column a group key, an
+            /// aggregate or a constant, and every aggregate one whose finish
+            /// cannot fail, so a group dropped early raises nothing a full
+            /// projection would have raised.
+            fn topGroupLate(self: *const Query, p: *const B.Plan) bool {
+                if (p.having != none) return false;
+                for (p.targets[0..p.width], p.required[0..p.width]) |id, required| {
+                    if (!required) continue;
+                    const node = self.pool.nodes[id];
+                    switch (node.kind) {
+                        .column => if (node.level != 0 or node.relation != group_relation or node.column >= @as(usize, p.key_count) + p.agg_count) return false,
+                        .null_literal, .bool_literal, .int_literal => {},
+                        else => return false,
+                    }
+                }
+                for (p.order[0..p.order_count]) |key| if (!p.required[key.column] or self.pool.nodes[p.targets[key.column]].kind != .column) return false;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| if (p.aggregate_required[index] and !finishInfallible(agg)) return false;
+                return true;
+            }
+
+            /// Aggregates whose finishAggregate returns a value for every
+            /// state (no numeric parse, division or capacity check).
+            fn finishInfallible(agg: *const B.Agg) bool {
+                if (ast.collectingAggregate(agg.kind)) return false;
+                return switch (agg.kind) {
+                    .count, .count_star, .regr_count, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor, .min, .max, .any_value => true,
+                    .sum => value_module.integral(agg.arg_ty) and agg.arg_ty != .mysql_bigint_unsigned and (agg.ty == .int8 or config.numeric_digits >= 39),
+                    else => false,
+                };
+            }
+
+            /// Writes group `record`'s ORDER BY columns and key cells into
+            /// the spare row of full heap `out` (finishing only the
+            /// aggregates they name) and says whether it beats the root.
+            fn groupBeats(self: *Query, p: *const B.Plan, record: u32, states: []const Accumulator, out: *const List) Error!bool {
+                const candidate = out.heap_spare;
+                for (p.order[0..p.order_count]) |key| {
+                    const column = self.pool.nodes[p.targets[key.column]].column;
+                    if (column >= p.key_count) {
+                        const index = column - p.key_count;
+                        self.work.cells[record + column] = try self.finishAggregate(&p.aggs[index], &states[index]);
+                    }
+                    self.work.cells[candidate + key.column] = self.work.cells[record + column];
+                }
+                for (0..p.key_count) |column| self.work.cells[candidate + p.width + column] = self.work.cells[record + column];
+                const sorter = self.topGroupSorter(p);
+                if (try top_n.beats(self.work.refs[out.start..][0..out.count], out.count, candidate, &sorter)) return true;
+                self.work.stream_stats.top_group_late += 1;
+                return false;
             }
 
             const TopGroupSorter = top_n.TieBroken(RowSorter, V.Cell, V.compare);
@@ -15674,11 +15733,30 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
 
+        /// Integer top-K entries for OFFSET + LIMIT past the inline capacity,
+        /// taken from the free workspace cells (the caller restores
+        /// cell_low): empty when they do not fit or the workspace is inline.
+        fn integerTopKSpill(work: *Work, limit: u64) []IntegerEntry {
+            if (comptime !config.external_workspace) return &.{};
+            const free = work.cell_high -| work.cell_low;
+            const wanted: usize = @intCast(@min(limit, @as(u64, free)) + 1);
+            const bytes = wanted * @sizeOf(IntegerEntry);
+            const needed = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+            if (limit >= free or needed > free) return &.{};
+            const base: [*]IntegerEntry = @ptrCast(@alignCast(&work.cells[work.cell_low]));
+            work.cell_low += needed;
+            return base[0..wanted];
+        }
+
         /// A NOT NULL integer sort key after the first, read in place.
         const LaterKey = struct { column: S.ScanColumn, descending: bool, nulls_first: bool };
 
-        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
-            var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
+        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
+            spill: []IntegerEntry) Error!usize {
+            var inline_entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
+            // Past the inline capacity the caller lends workspace storage.
+            const entries: []IntegerEntry = if (query.limit <= integer_topk_capacity) inline_entries[0..] else spill;
+            if (query.limit > integer_topk_capacity and spill.len < query.limit + 1) return error.InternalError;
             var keys: [config.columns]IntegerOrder = undefined;
             const current = committed_only and table.summary.valid and table.summary.csn <= snap.csn;
             for (query.order[0..query.order_count], 0..) |key, column| {
@@ -15692,7 +15770,7 @@ pub fn Exec(comptime config: types.Config) type {
             if (count == 0) return 0;
             var used: usize = 0;
             var spare: u32 = @intCast(count);
-            const sorter: IntegerSorter = .{ .entries = &entries, .count = query.order_count, .session = ctx.session };
+            const sorter: IntegerSorter = .{ .entries = entries, .count = query.order_count, .session = ctx.session };
             const projected_values: S.ScanColumn = if (projected) S.scanColumn(table, keys[0].column) else undefined;
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
             var predicate_count: usize = 0;
@@ -15705,10 +15783,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const descending = keys[0].descending;
                 const nulls_first = keys[0].nulls_first;
                 switch (projected_values.width) {
-                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
-                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
-                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
-                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
                 }
             }
             // The projected scan ran above; the row loop serves the version path.
@@ -16591,12 +16669,15 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comptime observing) observation.operation = .compact_filter;
                     found=count;slot_rows=use_slots;break :scan;
                   };
-                  if (top_k and query.limit <= integer_topk_capacity and integerOrder(pool, query)) {
+                  const spill_mark = work.cell_low;
+                  defer work.cell_low = spill_mark;
+                  const spill: []IntegerEntry = if (top_k and query.limit > integer_topk_capacity) integerTopKSpill(work, query.limit) else &.{};
+                  if (top_k and (query.limit <= integer_topk_capacity or spill.len != 0) and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
                     found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only, session))
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true)
+                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true, spill)
                     else
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false);
+                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false, spill);
                   } else {
                     var physical = S.PhysicalScan.init(table, synchronize_scan);
                     ranges: while (physical.next(table, table.row_high)) |range| {

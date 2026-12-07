@@ -86,6 +86,9 @@ const cases = [_]Case{
     // Small dense domains and a date-like key.
     .{ .kind = .groups, .columns = 2, .query = "SELECT s.discount_pct, SUM(s.amount_cents) FROM sales s GROUP BY s.discount_pct ORDER BY 2 DESC" },
     .{ .kind = .groups, .columns = 2, .query = "SELECT s.day_key, COUNT(*) FROM sales s WHERE s.id <> -1 GROUP BY s.day_key ORDER BY 2 DESC" },
+    // Late groups: only the ORDER BY aggregates finish for losing groups.
+    .{ .kind = .groups, .columns = 4, .query = "SELECT s.customer_id, COUNT(*), MAX(s.label), SUM(s.quantity) AS q FROM sales s GROUP BY s.customer_id ORDER BY q DESC, 2" },
+    .{ .kind = .groups, .columns = 4, .query = "SELECT cu.segment, s.customer_id, MIN(s.amount_cents), COUNT(*) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, s.customer_id ORDER BY 4, 3 DESC" },
     // Joined rows: text dimension columns materialised for the survivors.
     .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.amount_cents, st.size_class, p.brand, cu.segment" ++ join ++ " ORDER BY s.amount_cents DESC, s.id" },
     .{ .kind = .rows, .columns = 5, .query = "SELECT s.id, s.quantity, st.size_class, p.brand, cu.tier" ++ join ++ " ORDER BY s.quantity DESC" },
@@ -109,12 +112,15 @@ const pages = [_]Page{
     .{ .limit = 1, .offset = 0 },   .{ .limit = 10, .offset = 0 },  .{ .limit = 20, .offset = 7 },
     .{ .limit = 10, .offset = 500 }, .{ .limit = 64, .offset = 1 },  .{ .limit = 3, .offset = 4090 },
     .{ .limit = 0, .offset = 2 },   .{ .limit = 300, .offset = 4000 }, .{ .limit = 50, .offset = 7000 },
+    .{ .limit = 50, .offset = 5000 },
 };
 
 var text: [2048]u8 = undefined;
 var heaps: usize = 0;
 var late: usize = 0;
 var projected: usize = 0;
+var grouped_late: usize = 0;
+var spilled: usize = 0;
 
 fn compare() !void {
     for (cases, 0..) |case, index| {
@@ -130,6 +136,8 @@ fn compare() !void {
             if (case.kind == .groups and page.limit + page.offset > 4096) try check(stats.top_group_plans == 0);
             if (stats.late_rejected_rows != 0 or stats.late_probe_skips != 0) late += 1;
             if (db.workspace.query.read_stats.projected_topk_scans != 0) projected += 1;
+            if (stats.top_group_late != 0) grouped_late += 1;
+            if (page.limit != 0 and page.limit + page.offset > 256 and db.workspace.query.read_stats.projected_topk_scans != 0) spilled += 1;
             const first = @min(page.offset, rows);
             const count = @min(page.limit, rows - first);
             if (result.row_count != count) std.debug.print("top-n case {d} limit {d} offset {d}: {d} rows, expected {d}\n", .{ index, page.limit, page.offset, result.row_count, count });
@@ -192,15 +200,18 @@ pub fn main(init: std.process.Init) !void {
     try compare();
     try rejects("SELECT s.store_id, COUNT(*) FROM sales s GROUP BY s.store_id HAVING 1 / (s.store_id - 177) >= 0 ORDER BY 2 DESC LIMIT 3", error.DivisionByZero);
     try rejects("SELECT s.store_id, 10 / (s.store_id - 3) FROM sales s GROUP BY s.store_id ORDER BY s.store_id DESC LIMIT 2", error.DivisionByZero);
+    try rejects("SELECT s.store_id, COUNT(*), 10 / (s.store_id - 3) FROM sales s GROUP BY s.store_id ORDER BY 2 DESC LIMIT 2", error.DivisionByZero);
     // Committed changes: appended rows, changed measures and keys, holes.
     try exec(try std.fmt.bufPrint(&text, sales_sql, .{ n + 1, n + 900 }));
     try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17, bonus = NULL WHERE id % 501 = 3");
     try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     try compare();
-    if (heaps < 100 or late < 8 or projected < 8) std.debug.print("top-n: {d} grouped heaps, {d} late joined pages, {d} projected scans\n", .{ heaps, late, projected });
+    if (heaps < 100 or late < 8 or projected < 8 or grouped_late < 8 or spilled < 8) std.debug.print("top-n: {d} grouped heaps, {d} late joined pages, {d} projected scans, {d} late grouped pages, {d} spilled scans\n", .{ heaps, late, projected, grouped_late, spilled });
     try check(heaps >= 100);
     try check(late >= 8);
     try check(projected >= 8);
-    std.debug.print("{{\"suite\":\"sql-top-n\",\"pass\":true,\"assertions\":{d},\"grouped_heaps\":{d},\"late_pages\":{d},\"projected_scans\":{d}}}\n", .{ assertions, heaps, late, projected });
+    try check(grouped_late >= 8);
+    try check(spilled >= 8);
+    std.debug.print("{{\"suite\":\"sql-top-n\",\"pass\":true,\"assertions\":{d},\"grouped_heaps\":{d},\"late_pages\":{d},\"projected_scans\":{d},\"late_grouped\":{d}}}\n", .{ assertions, heaps, late, projected, grouped_late });
 }
