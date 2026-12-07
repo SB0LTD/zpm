@@ -356,6 +356,15 @@ fn resultCacheContracts() !void {
     const full_count = result.rows[0].cells[0].integer;
     try cachedRead(context, result, prefix ++ "-1234");
     try check(context.last_result_reused and result.rows[0].cells[0].integer == full_count);
+    const before_cached_bind = context.prepare_count;
+    try context.prepareCached(db, prefix ++ "-9", .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.describeResult(result);
+    try check(context.prepare_count == before_cached_bind and result.column_count == 1 and result.row_count == 0);
+    try context.runCached(result, &cache);
+    try check(context.last_result_reused and context.prepare_count == before_cached_bind);
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == full_count);
+    try context.prepareCached(db, prefix ++ "-2147483648", .{ .csn = db.csn }, &cache, result.rows.len);
+    try check(context.prepare_count == before_cached_bind + 1);
     try cachedRead(context, result, "SELECT COUNT(*) + 12 FROM points WHERE id <> -1234");
     try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 2);
     try cachedRead(context, result, prefix ++ "1");
@@ -363,7 +372,10 @@ fn resultCacheContracts() !void {
     try cachedRead(context, result, prefix ++ "-12");
     try check(result.rows[0].cells[0].integer == full_count);
     try db.execute("INSERT INTO points(id,cat,amount) VALUES(-12,0,0)", &main_result);
-    try cachedRead(context, result, prefix ++ "-12");
+    const before_new_snapshot = context.prepare_count;
+    try context.prepareCached(db, prefix ++ "-12", .{ .csn = db.csn }, &cache, result.rows.len);
+    try check(context.prepare_count == before_new_snapshot + 1);
+    try context.runCached(result, &cache);
     try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count);
     try cachedRead(context, result, prefix ++ "-1234");
     try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 1);
@@ -387,6 +399,11 @@ fn resultCacheContracts() !void {
     try check(!context.last_result_reused);
     try cachedRead(context, result, varying_threshold ++ "-999" ++ second ++ "-1000" ++ threshold_tail);
     try check(context.last_result_reused);
+    const before_nested_bind = context.prepare_count;
+    try context.prepareCached(db, varying_threshold ++ "-33" ++ second ++ "-456" ++ threshold_tail,
+        .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.runCached(result, &cache);
+    try check(context.last_result_reused and context.prepare_count == before_nested_bind);
 
 }
 

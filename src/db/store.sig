@@ -1604,6 +1604,17 @@ pub fn Store(comptime Raw: type) type {
                 return session;
             }
 
+            pub fn prepareDetachedRead(self: *const Connection, context: *Raw.ReadContext,
+                source: []const u8, snapshot: Raw.Snapshot, result_rows: usize) !void {
+                if (comptime has_read_cache and @hasDecl(Raw.ReadContext, "prepareCached")) {
+                    if (!self.in_transaction and self.detachedCacheProfile()) {
+                        if (self.store.read_result_cache) |cache|
+                            return context.prepareCached(&self.store.database, source, snapshot, cache, result_rows);
+                    }
+                }
+                try context.prepare(&self.store.database, source, snapshot);
+            }
+
             fn detachedCacheProfile(self: *const Connection) bool {
                 const settings = &self.engine_session.values;
                 if (self.dialect != .postgres or self.lazy_block or
@@ -1807,6 +1818,7 @@ pub fn Store(comptime Raw: type) type {
                     .simple => |select| if (select.table) |table| self.lazyTable(table),
                     .primary_key => |key| if (key.select.table) |table| self.lazyTable(table),
                     .general => {},
+                    else => return, // Proven result tickets are autocommit-only.
                 };
                 for (context.workspace.plans.items[0..context.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| if (item.table) |table| self.lazyTable(table);
