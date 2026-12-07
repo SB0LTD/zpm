@@ -3834,6 +3834,20 @@ pub fn Storage(comptime config: types.Config) type {
             }
         }
 
+        /// The position of `key` among a valid rollup's groups. Readers use
+        /// it as an exact, stable code for a committed column value.
+        pub fn rollupGroupIndex(rollup: *const Rollup, key: *const V.Cell) ?usize {
+            if (comptime config.summary_groups == 0) return null;
+            const hash: usize = if (key.* == .null_value) 0x9e3779b9 else V.hash(key);
+            const mask = rollup.buckets.len - 1;
+            var bucket = hash & mask;
+            while (rollup.buckets[bucket] != 0) : (bucket = (bucket + 1) & mask) {
+                const at = rollup.buckets[bucket] - 1;
+                if (V.compare(&rollup.groups[at].key, key) == 0) return at;
+            }
+            return null;
+        }
+
         pub fn indexKey(table: *Table, version: u32) void {
             var row_scratch: VersionRowScratch = undefined;
             for (versionValues(table, version, &row_scratch), table.integer_bounds[0..table.column_count]) |*cell, *bounds| {
