@@ -17,9 +17,9 @@ Taken by `streamGroup` after the existing single-table kernels decline, when:
 - there is no GROUP BY, or one integral key column whose conservative bounds
   span a dense domain within the workspace budget (one extra bucket holds NULL
   keys);
-- every aggregate is COUNT(*), COUNT(col), or SUM/AVG of an integral column
-  (`prepareTransitions`), with the same prefix proof as `typedMultiGroup` for
-  int2/int4 SUMs;
+- every aggregate is COUNT(*), COUNT(col), or SUM/AVG/MIN/MAX of an
+  integral column of the table (`foldItems`; no FILTER or DISTINCT), with the
+  same prefix proof as `typedMultiGroup` for int2/int4 SUMs;
 - the WHERE is a conjunction of compact predicates (`factorPredicates`:
   comparisons of a column with an integer literal or parameter, IN/NOT IN
   lists, linear forms below, and conjuncts the bounds already prove), with at
@@ -28,7 +28,8 @@ Taken by `streamGroup` after the existing single-table kernels decline, when:
 Each 64-slot block starts from its live mask and ANDs every predicate's mask
 (`predicateMask`: offset-space compares at the column's stored width, block
 presence filters, zone maps). Selected rows add into per-key buckets of
-`FactorAggregate` channels (i128 totals). HAVING, projection, ORDER BY and
+`FactorAggregate` channels (i128 totals; MIN/MAX keep the extreme in the
+total once the channel's count is non-zero, and lanes merge extremes). HAVING, projection, ORDER BY and
 LIMIT keep the ordinary implementation, as in the other typed kernels.
 
 ### Parallel scan within one query

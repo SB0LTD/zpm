@@ -146,6 +146,13 @@ fn round(seed: u64) !void {
         try pair("SELECT cust, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY cust ORDER BY 3 DESC, 1 LIMIT 20",
             try std.fmt.bufPrint(&a, "day >= {d} AND store IN (1,2,3,5,8,13,21) AND qty * 2 > {d}", .{ day, @mod(span, 12) }),
             try std.fmt.bufPrint(&b, "day + 0 * qty >= {d} AND store + 0 * qty IN (1,2,3,5,8,13,21) AND qty * 2 + 0 * day > {d}", .{ day, @mod(span, 12) }));
+        // MIN/MAX of measures and nullable columns; an id window (zone maps).
+        try pair("SELECT store, COUNT(*), MIN(amount), MAX(cost), MIN(note), MAX(note), MAX(qty) FROM sales WHERE {s} GROUP BY store ORDER BY store",
+            try std.fmt.bufPrint(&a, "amount BETWEEN {d} AND {d}", .{ low, high }),
+            try std.fmt.bufPrint(&b, "amount + 0 * qty BETWEEN {d} AND {d}", .{ low, high }));
+        try pair("SELECT COUNT(*), SUM(amount), MAX(cost), MIN(amount), MIN(note) FROM sales WHERE {s}",
+            try std.fmt.bufPrint(&a, "id BETWEEN {d} AND {d}", .{ low, low + 20_000 }),
+            try std.fmt.bufPrint(&b, "id + 0 * qty BETWEEN {d} AND {d}", .{ low, low + 20_000 }));
         // Nullable key and measures.
         try pair("SELECT note, COUNT(*), COUNT(note), SUM(note), SUM(amount) FROM sales WHERE {s} GROUP BY note ORDER BY note",
             try std.fmt.bufPrint(&a, "amount > {d}", .{low}),
@@ -155,6 +162,8 @@ fn round(seed: u64) !void {
     try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store ORDER BY store", "id + 0 <> -5", "id + 0 * qty <> -5");
     try pair("SELECT COUNT(*), SUM(amount), AVG(qty) FROM sales WHERE {s}", "amount < -1", "amount + 0 * qty < -1");
     try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store", "amount < -1", "amount + 0 * qty < -1");
+    try pair("SELECT MIN(amount), MAX(note), COUNT(note) FROM sales WHERE {s}", "amount < -1", "amount + 0 * qty < -1");
+    try pair("SELECT note, MIN(amount), MAX(amount) FROM sales WHERE {s} GROUP BY note ORDER BY note", "note >= 3 AND amount > 100", "note + 0 * qty >= 3 AND amount + 0 * qty > 100");
 }
 
 pub fn main(init: std.process.Init) !void {

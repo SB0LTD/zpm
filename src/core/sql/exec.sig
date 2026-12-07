@@ -7835,8 +7835,8 @@ pub fn Exec(comptime config: types.Config) type {
                 var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
                 if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,false) or predicate_count==0) return null;
                 for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
-                var transitions:[config.columns]Transition=undefined;
-                if(!self.prepareTransitions(p,transitions[0..p.agg_count])) return null;
+                var transitions:[config.columns]FoldItem=undefined;
+                if(!self.foldItems(p,transitions[0..p.agg_count])) return null;
                 // Canonical checked-i64 SUM: every accumulation prefix of every
                 // row subset fits (the same proof as typedMultiGroup).
                 for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer and table.summary.columns[item.column].nonnull!=0) {
@@ -7864,7 +7864,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var nonnull:[config.columns]bool=undefined;
                 for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
                 const Fold=struct {
-                    table:*const S.Table,predicates:[]const CompactPredicate,transitions:[]const Transition,nonnull:[]const bool,
+                    table:*const S.Table,predicates:[]const CompactPredicate,transitions:[]const FoldItem,nonnull:[]const bool,
                     keyed:bool,key_column:u16,key_nonnull:bool,low:i64,span:usize,dense:bool,
                     main:[*]u8,shadow:[*]u8,stride:usize,bytes:usize,
                     fn lane(fold:*const @This(),index:usize) [*]u8 {return if(index==0) fold.main else fold.shadow+(index-1)*laneStride(fold.bytes);}
@@ -7890,8 +7890,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
                                     if(item.kind==.count_star) {channel.count+=1;continue;}
                                     if(!present and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
-                                    channel.count+=1;
-                                    if(item.kind==.sum_integer or item.kind==.sum_wide) channel.total+=S.scanValue(t,item.column,slot);
+                                    foldValue(item.kind,channel,S.scanValue(t,item.column,slot));
                                 }
                             }
                         }
@@ -7909,7 +7908,7 @@ pub fn Exec(comptime config: types.Config) type {
                     for(0..size) |bucket| {
                         const into=partial+bucket*stride;const source=from+bucket*stride;
                         factorRows(into).*+=factorRows(source).*;
-                        for(factorStates(into,p.agg_count),factorStates(source,p.agg_count)) |*channel,add| {channel.count+=add.count;channel.total+=add.total;}
+                        for(transitions[0..p.agg_count],factorStates(into,p.agg_count),factorStates(source,p.agg_count)) |item,*channel,add| foldMerge(item.kind,channel,add);
                     }
                 }
                 self.work.stream_stats.rows+=table.scan_high;self.work.stream_stats.compact_rows+=table.scan_high;
@@ -7926,6 +7925,7 @@ pub fn Exec(comptime config: types.Config) type {
                     for(transitions[0..p.agg_count],factorStates(state,p.agg_count),values[0..p.agg_count]) |item,channel,*value| {
                         value.*=.{.count=channel.count,.wide=channel.total};
                         if(item.kind==.sum_integer) value.integer=@intCast(channel.total);
+                        if(item.kind==.min or item.kind==.max) value.value=if(channel.count==0) .null_value else .{.integer=@intCast(channel.total)};
                     }
                     try self.projectGroup(p,group_at,values[0..p.agg_count],outer,&out);groups+=1;
                 }
@@ -7934,6 +7934,45 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,(bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell)+groups*(p.key_count+p.agg_count+p.width));
                 self.work.stream_stats.scratch_refs=@max(self.work.stream_stats.scratch_refs,groups*2);
                 return try self.finish(p,out);
+            }
+
+            /// filteredFold's aggregates: COUNT(*), COUNT, SUM/AVG and MIN/MAX
+            /// of one integral column of the scanned table.
+            const FoldItem=struct {kind:enum {count_star,count,sum_integer,sum_wide,min,max},column:u16=0};
+            fn foldItems(self:*const Query,p:*const B.Plan,output:[]FoldItem) bool {
+                for(p.aggs[0..p.agg_count],output,0..) |agg,*item,index| {
+                    if(!p.aggregate_required[index] or agg.filter!=none or agg.distinct) return false;
+                    if(agg.kind==.count_star) {item.*=.{.kind=.count_star};continue;}
+                    const integral=value_module.integral(agg.arg_ty);
+                    if(agg.kind!=.count and !(integral and (agg.kind==.sum or agg.kind==.avg or agg.kind==.min or agg.kind==.max))) return false;
+                    const node=&self.pool.nodes[agg.arg];
+                    if(node.kind!=.column or node.level!=0 or node.relation!=0) return false;
+                    item.*=.{.column=node.column,.kind=switch(agg.kind) {
+                        .count=>.count,.min=>.min,.max=>.max,
+                        else=>if(agg.kind==.sum and agg.ty==.int8) .sum_integer else .sum_wide,
+                    }};
+                }
+                return true;
+            }
+            /// One non-NULL value into a channel; MIN/MAX keep the extreme in
+            /// `total` (meaningful once `count` is non-zero).
+            inline fn foldValue(kind:@FieldType(FoldItem,"kind"),channel:*FactorAggregate,value:i64) void {
+                switch(kind) {
+                    .count_star,.count=>{},
+                    .sum_integer,.sum_wide=>channel.total+=value,
+                    .min=>channel.total=if(channel.count==0) value else @min(channel.total,value),
+                    .max=>channel.total=if(channel.count==0) value else @max(channel.total,value),
+                }
+                channel.count+=1;
+            }
+            inline fn foldMerge(kind:@FieldType(FoldItem,"kind"),into:*FactorAggregate,add:FactorAggregate) void {
+                if(add.count==0) return;
+                switch(kind) {
+                    .min=>into.total=if(into.count==0) add.total else @min(into.total,add.total),
+                    .max=>into.total=if(into.count==0) add.total else @max(into.total,add.total),
+                    else=>into.total+=add.total,
+                }
+                into.count+=add.count;
             }
 
             const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize,first_record:usize};
