@@ -3797,10 +3797,15 @@ pub fn Storage(comptime config: types.Config) type {
         /// The executor's fact-summary maintenance (docs/SQL_FACT_SUMMARIES.md),
         /// installed when it first builds a summary. Publication and replay
         /// call it for every row change, before the table summary moves.
-        pub var fact_observer: ?*const fn (table: *const Table, change: FactChange) void = null;
+        /// Held as the function's address (0: none): the native SB0
+        /// backend has no atomics on optional pointers.
+        pub const FactObserver = *const fn (table: *const Table, change: FactChange) void;
+        pub var fact_observer: usize = 0;
 
         fn observeFact(table: *const Table, removed: ?u32, added: ?u32, csn: u64) void {
-            const observer = @atomicLoad(?*const fn (table: *const Table, change: FactChange) void, &fact_observer, .acquire) orelse return;
+            const address = @atomicLoad(usize, &fact_observer, .acquire);
+            if (address == 0) return;
+            const observer: FactObserver = @ptrFromInt(address);
             var removed_scratch: VersionRowScratch = undefined;
             var added_scratch: VersionRowScratch = undefined;
             observer(table, .{

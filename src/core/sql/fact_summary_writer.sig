@@ -41,7 +41,7 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
         /// Called by every summary builder: a table with no summary needs
         /// no maintenance, so installation waits for the first build.
         pub fn install() void {
-            if (@atomicLoad(?Observer, &S.fact_observer, .acquire) == null) @atomicStore(?Observer, &S.fact_observer, &observe, .release);
+            if (@atomicLoad(usize, &S.fact_observer, .acquire) == 0) @atomicStore(usize, &S.fact_observer, @intFromPtr(@as(Observer, &observe)), .release);
         }
 
         fn observe(table: *const S.Table, change: S.FactChange) void {
