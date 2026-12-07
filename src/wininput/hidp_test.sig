@@ -111,6 +111,42 @@ test "hidp: buttons and values from a Windows report" {
     try t.expectEqual(hidp.STATUS_USAGE_NOT_FOUND, hidp.getUsageValue(&d, .input, 1, 0, 0x36, &v, &report));
 }
 
+test "hidp: specific caps and data lists" {
+    const d = try pad();
+    var vc: [8]hidp.ValueCaps = undefined;
+    var m: u16 = 8;
+    try t.expectEqual(hidp.STATUS_SUCCESS, hidp.getSpecificValueCaps(&d, .input, .{ .page = 1, .usage = 0x35 }, &vc, &m));
+    try t.expectEqual(@as(u16, 1), m);
+    try t.expectEqual(@as(u16, 0x35), vc[0].range.usage_min);
+    try t.expectEqual(@as(u16, 16), vc[0].range.data_index_min);
+    var bc: [2]hidp.ButtonCaps = undefined;
+    var k: u16 = 2;
+    try t.expectEqual(hidp.STATUS_SUCCESS, hidp.getSpecificButtonCaps(&d, .input, .{ .usage = 7 }, &bc, &k));
+    try t.expectEqual(@as(u16, 1), k);
+    k = 2;
+    try t.expectEqual(hidp.STATUS_USAGE_NOT_FOUND, hidp.getSpecificButtonCaps(&d, .input, .{ .usage = 13 }, &bc, &k));
+
+    try t.expectEqual(@as(u32, 19), hidp.maxDataListLength(&d, .input));
+    // buttons 1 and 12, hat 2, X 0, Y 255, Z 128, Rz 1, Rx 200, Ry 3
+    const report = [_]u8{ 0, 0x01, 0x28, 0x00, 0xFF, 0x80, 0x01, 200, 3 };
+    var data: [32]hidp.Data = undefined;
+    var n: u32 = 32;
+    try t.expectEqual(hidp.STATUS_SUCCESS, hidp.getData(&d, .input, &data, &n, &report));
+    // two buttons (indices 0 and 11), then the hat and six axes
+    try t.expectEqual(@as(u32, 9), n);
+    try t.expectEqual(@as(u16, 0), data[0].index);
+    try t.expectEqual(@as(u16, 11), data[1].index);
+    try t.expectEqual(@as(u32, 1), data[1].value);
+    try t.expectEqual(@as(u16, 12), data[2].index);
+    try t.expectEqual(@as(u32, 2), data[2].value);
+    try t.expectEqual(@as(u16, 14), data[4].index);
+    try t.expectEqual(@as(u32, 255), data[4].value);
+    var few: [3]hidp.Data = undefined;
+    var f: u32 = 3;
+    try t.expectEqual(hidp.STATUS_BUFFER_TOO_SMALL, hidp.getData(&d, .input, &few, &f, &report));
+    try t.expectEqual(@as(u32, 3), f);
+}
+
 test "hidp: an output report made" {
     const d = try pad();
     var out: [3]u8 = .{ 9, 9, 9 };

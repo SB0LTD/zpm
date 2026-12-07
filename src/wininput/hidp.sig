@@ -397,6 +397,106 @@ pub fn setUsageValue(d: *const hid.Descriptor, kind: hid.Kind, page: u16, link: 
     return STATUS_SUCCESS;
 }
 
+/// What the "specific" caps calls filter on (0: any).
+pub const Filter = struct { page: u16 = 0, link: u16 = 0, usage: u16 = 0 };
+
+fn passes(e: *const Entry, f: Filter) bool {
+    if (f.page != 0 and e.page() != f.page) return false;
+    if (f.link != 0 and e.field.collection != f.link) return false;
+    if (f.usage != 0 and !e.has(f.usage)) return false;
+    return true;
+}
+
+/// HidP_GetSpecificButtonCaps / HidP_GetSpecificValueCaps.
+pub fn getSpecificButtonCaps(d: *const hid.Descriptor, kind: hid.Kind, f: Filter, out: []ButtonCaps, n: *u16) u32 {
+    var w: u16 = 0;
+    var it = entries(d, kind);
+    while (it.next()) |e| {
+        if (!e.button or !passes(&e, f)) continue;
+        if (w < n.* and w < out.len) out[w] = .{ .head = head(d, &e), .report_count = e.field.count, .range = range(&e) };
+        w += 1;
+    }
+    const room = n.*;
+    n.* = @min(w, room);
+    if (w == 0) return STATUS_USAGE_NOT_FOUND;
+    return if (w > room) STATUS_BUFFER_TOO_SMALL else STATUS_SUCCESS;
+}
+
+pub fn getSpecificValueCaps(d: *const hid.Descriptor, kind: hid.Kind, f: Filter, out: []ValueCaps, n: *u16) u32 {
+    // (the full list, then the ones that pass, in order)
+    var all: [hid.MAX_FIELDS]ValueCaps = undefined;
+    var m: u16 = all.len;
+    _ = getValueCaps(d, kind, &all, &m);
+    var w: u16 = 0;
+    var it = entries(d, kind);
+    var k: u16 = 0;
+    while (it.next()) |e| {
+        if (e.button) continue;
+        defer k += 1;
+        if (k >= m or !passes(&e, f)) continue;
+        if (w < n.* and w < out.len) out[w] = all[k];
+        w += 1;
+    }
+    const room = n.*;
+    n.* = @min(w, room);
+    if (w == 0) return STATUS_USAGE_NOT_FOUND;
+    return if (w > room) STATUS_BUFFER_TOO_SMALL else STATUS_SUCCESS;
+}
+
+/// HIDP_DATA: a data index and a button's on (1) or a value's raw bits.
+pub const Data = extern struct { index: u16, reserved: u16 = 0, value: u32 };
+
+/// HidP_MaxDataListLength: every data index of the kind.
+pub fn maxDataListLength(d: *const hid.Descriptor, kind: hid.Kind) u32 {
+    var n: u32 = 0;
+    var it = entries(d, kind);
+    while (it.next()) |e| n += e.index_n;
+    return n;
+}
+
+/// HidP_GetData: the buttons that are on and every value, by data index.
+pub fn getData(d: *const hid.Descriptor, kind: hid.Kind, out: []Data, n: *u32, report: []const u8) u32 {
+    const b = switch (body(d, kind, report)) {
+        .ok => |v| v,
+        .err => |e| return e,
+    };
+    var w: u32 = 0;
+    var it = entries(d, kind);
+    while (it.next()) |e| {
+        const f = e.field;
+        if (d.uses_ids and f.report_id != b.id) continue;
+        if (!e.button) {
+            // (a value: its own element, the first of an array)
+            const el: u16 = if (e.single) e.sub else 0;
+            if (w < n.* and w < out.len) out[w] = .{ .index = e.index, .value = hid.readBits(b.bytes, f.bit + @as(u32, el) * f.size, f.size) };
+            w += 1;
+            continue;
+        }
+        var i: u16 = 0;
+        while (i < f.count) : (i += 1) {
+            var u: u16 = 0;
+            if (f.isVariable()) {
+                if (e.single and i != e.sub) continue;
+                if (f.value(b.bytes, i) == 0) continue;
+                u = f.usageAt(i);
+            } else {
+                const v = f.value(b.bytes, i);
+                if (v < f.logical_min or v > f.logical_max) continue;
+                const k: u16 = @intCast(v - f.logical_min);
+                if (!f.is_range and k >= f.usage_n) continue;
+                u = f.usageAt(k);
+                if (u == 0 or (e.single and k != e.sub)) continue;
+            }
+            if (!e.has(u)) continue;
+            if (w < n.* and w < out.len) out[w] = .{ .index = e.index + (u - e.usageMin()), .value = 1 };
+            w += 1;
+        }
+    }
+    const room = n.*;
+    n.* = @min(w, room);
+    return if (w > room) STATUS_BUFFER_TOO_SMALL else STATUS_SUCCESS;
+}
+
 test {
     _ = @import("hidp_test.sig");
 }
