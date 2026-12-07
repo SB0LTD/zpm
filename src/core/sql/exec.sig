@@ -14740,7 +14740,7 @@ pub fn Exec(comptime config: types.Config) type {
         /// root before any rank is built.
         fn projectedTopK(comptime T: type, ctx: *E.Context, table: *const S.Table, column: S.ScanColumn, descending: bool, nulls_first: bool,
             count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats,
-            predicates: []const Query.CompactPredicate) Error!void {
+            predicates: []const Query.CompactPredicate, rest: []const LaterKey) Error!void {
             const stored: [*]const T = @ptrCast(@alignCast(column.bytes));
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
             stats.scan_bytes += table.row_high * @sizeOf(T);
@@ -14757,11 +14757,14 @@ pub fn Exec(comptime config: types.Config) type {
                         const Lane = if (T == u64) i64 else T;
                         const keys: @Vector(64, Lane) = @bitCast(@as(@Vector(64, T), stored[block..][0..64].*));
                         const worst: @Vector(64, Lane) = @splat(@as(Lane, @bitCast(root)));
-                        const beats: @Vector(64, bool) = if (descending) keys > worst else keys < worst;
+                        // With later keys a tie on the first one may still win.
+                        const beats: @Vector(64, bool) = if (rest.len == 0)
+                            (if (descending) keys > worst else keys < worst)
+                        else if (descending) keys >= worst else keys <= worst;
                         better = @bitCast(beats);
                         if (comptime builtin.cpu.arch.endian() == .big) better = @bitReverse(better);
                     } else for (stored[block..][0..block_count], 0..) |value, bit| {
-                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending))) << @intCast(bit);
+                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending) or (rest.len != 0 and value == root))) << @intCast(bit);
                     }
                     live &= better;
                 }
@@ -14773,7 +14776,7 @@ pub fn Exec(comptime config: types.Config) type {
                     live &= live - 1;
                     const value = stored[slot];
                     const full = used.* == count;
-                    if (full and !topKBeats(T, value, root, descending)) continue;
+                    if (full and !topKBeats(T, value, root, descending) and (rest.len == 0 or value != root)) continue;
                     const decoded: i64 = if (T == u64) @bitCast(value) else column.base +% @as(i64, @intCast(value));
                     var rank = @as(u64, @bitCast(decoded)) ^ 0x8000000000000000;
                     if (descending) rank = ~rank;
@@ -14782,12 +14785,23 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.version = @intCast(slot);
                     entry.ordinal = @intCast(slot + 1);
                     entry.keys[0] = .{ .rank = rank, .null_rank = nulls_first };
+                    for (rest, 1..) |later, position| {
+                        var later_rank = @as(u64, @bitCast(later.column.get(slot))) ^ 0x8000000000000000;
+                        if (later.descending) later_rank = ~later_rank;
+                        entry.keys[position] = .{ .rank = later_rank, .null_rank = later.nulls_first };
+                    }
+                    // A first-key tie with the root: decided on the later
+                    // keys, a full tie by slot order (this slot is later).
+                    if (full and rest.len != 0 and try sorter.order(candidate, indices[0]) >= 0) continue;
                     const removed = try sort_module.offerTopKSlot(indices[0..count], used, candidate, sorter);
                     if (full) spare.* = removed;
                     if (used.* == count) root = stored[entries[indices[0]].version];
                 }
             }
         }
+
+        /// A NOT NULL integer sort key after the first, read in place.
+        const LaterKey = struct { column: S.ScanColumn, descending: bool, nulls_first: bool };
 
         noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
             var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
@@ -14809,15 +14823,18 @@ pub fn Exec(comptime config: types.Config) type {
             var predicates: [config.predicates]Query.CompactPredicate = undefined;
             var predicate_count: usize = 0;
             if (projected and !Query.compactPredicates(ctx.pool, query.where, table, &predicates, &predicate_count, ctx.session)) return error.InternalError;
+            var later: [config.columns]LaterKey = undefined;
+            const later_count: usize = if (projected) query.order_count - 1 else 0;
+            for (keys[1..][0..later_count], later[0..later_count]) |key, *item| item.* = .{ .column = S.scanColumn(table, key.column), .descending = key.descending, .nulls_first = key.nulls_first };
             if (projected) {
                 stats.projected_topk_scans += 1;
                 const descending = keys[0].descending;
                 const nulls_first = keys[0].nulls_first;
                 switch (projected_values.width) {
-                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
-                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
-                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
-                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
                 }
             }
             // The projected scan ran above; the row loop serves the version path.
@@ -14906,9 +14923,12 @@ pub fn Exec(comptime config: types.Config) type {
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or
                 table.summary.csn > snap.csn or table.scan_high != table.row_high or
                 table.truncate_csn > snap.csn or snap.own(table.pending_truncate.owner) or
-                query.order_count != 1 or !topKFilterable(pool, table, query.where, session)) return false;
-            const column = pool.nodes[query.order[0].expr].column;
-            return table.columns[column].not_null or table.summary.columns[column].nonnull == table.summary.rows;
+                query.order_count == 0 or query.order_count > config.columns or !topKFilterable(pool, table, query.where, session)) return false;
+            for (query.order[0..query.order_count]) |key| {
+                const column = pool.nodes[key.expr].column;
+                if (!table.columns[column].not_null and table.summary.columns[column].nonnull != table.summary.rows) return false;
+            }
+            return true;
         }
 
         const KeyInterval = struct { low: i128, high: i128, exact: bool = true };

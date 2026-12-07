@@ -100,6 +100,8 @@ const cases = [_]Case{
     .{ .kind = .rows, .columns = 10, .query = "SELECT * FROM sales s WHERE s.discount_pct IN (0, 10) AND s.quantity >= 3 ORDER BY s.amount_cents" },
     .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.quantity FROM sales s WHERE s.store_id < 50 AND s.id <> 7 ORDER BY s.quantity DESC" },
     .{ .kind = .rows, .columns = 2, .query = "SELECT s.id, s.amount_cents FROM sales s WHERE s.bonus > 5 ORDER BY s.amount_cents DESC" },
+    .{ .kind = .rows, .columns = 4, .query = "SELECT s.id, s.quantity, s.discount_pct, s.store_id FROM sales s WHERE s.id <> -1 ORDER BY s.quantity DESC, s.discount_pct, s.store_id DESC" },
+    .{ .kind = .rows, .columns = 3, .query = "SELECT s.id, s.discount_pct, s.quantity FROM sales s WHERE s.store_id >= 20 ORDER BY s.discount_pct, s.quantity" },
 };
 
 const Page = struct { limit: usize, offset: usize };
