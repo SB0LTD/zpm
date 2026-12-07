@@ -152,6 +152,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-factor-join", "tests/test_sql_factor_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-factor-cte", "tests/test_sql_factor_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-block-presence", "tests/test_sql_block_presence.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-zone-maps", "tests/test_sql_zone_maps.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-linear-predicates", "tests/test_sql_linear_predicates.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-dense", "tests/test_sql_wide_dense.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-typed-multi-group", "tests/test_sql_typed_multi_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dimension-group-ids", "tests/test_sql_dimension_group_ids.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -267,6 +269,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _=try addContract(ctx,test_parallel,"contract-parallel-read","tests/test_sql_parallel_read.sig",&.{
         importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
     _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-parallel-scan", "tests/test_sql_parallel_scan.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     // Integration (bench/integration): the planner lane's stored-order filter
     // scan keeps its order when the scan lane splits it across lanes.
