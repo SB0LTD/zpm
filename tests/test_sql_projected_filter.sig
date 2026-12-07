@@ -78,7 +78,7 @@ pub fn main() !void {
     try same("SELECT id,g FROM data ORDER BY g ASC LIMIT 5",5);
     try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==0);
     try same("SELECT id FROM data ORDER BY g ASC,n DESC LIMIT 5",5);
-    try check(db.workspace.query.read_stats.projected_topk_scans==0);
+    try check(db.workspace.query.read_stats.projected_topk_scans==1);
     try both("DELETE FROM data WHERE id=15");
     try same(top,7);
     try check(db.workspace.query.read_stats.projected_topk_scans==1 and result.rows[0].cells[0].integer==31);
