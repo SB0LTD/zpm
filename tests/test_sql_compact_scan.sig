@@ -62,7 +62,7 @@ fn model() !void {
     // A linear form of one column is the column comparison it equals
     // (docs/SQL_FILTERED_FOLDS.md); other computed predicates keep evaluation.
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0>=0",true);
-    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0*g>=0",false);
+    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0*(g/1)>=0",false);
 }
 fn insert(id:usize,item:Item) !void {
     var a:[32]u8=undefined;var b:[32]u8=undefined;var text:[256]u8=undefined;
