@@ -25,6 +25,7 @@ const regex_eval = @import("regex_eval.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
+const join_radix = @import("join_radix.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -38,6 +39,7 @@ pub fn Exec(comptime config: types.Config) type {
     const Io = value_module.Io(config);
     const JH = join_hash;
     const JHP = join_hash.Probes(config);
+    const JR = join_radix.Radix(config);
     return struct {
         pub const work_rows = types.workRows(config);
         pub const work_cells = work_rows * 2 * config.columns;
@@ -246,6 +248,14 @@ pub fn Exec(comptime config: types.Config) type {
             /// fit (planner lane).
             partition_joins: usize = 0,
             partition_passes: usize = 0,
+            /// Grouped blocks joined over the committed projections
+            /// (join_radix.sig): inner/LEFT joins, semi/anti joins, their
+            /// partitions and the rows hashed and probed.
+            radix_joins: usize = 0,
+            radix_semi_joins: usize = 0,
+            radix_partitions: usize = 0,
+            radix_build_rows: usize = 0,
+            radix_probe_rows: usize = 0,
             sorted_in_lists: usize = 0,
             /// Correlated blocks answered from their key memo, and their
             /// runs with a memo open.
@@ -2440,6 +2450,111 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 self.work.stream_stats.fold_groups += 1;
                 return self.finish(p, try self.groupsRows(p, &groups, outer));
+            }
+
+            // ---- radix joins over the projections (join_radix.sig) ------
+
+            /// A grouped block joining two large base tables on equality
+            /// keys (or one with a subquery's table: EXISTS, NOT EXISTS, IN,
+            /// NOT IN), answered over their committed projections with the
+            /// aggregates folded during the probe. Null when the block is
+            /// not of that shape or its state does not fit: the written
+            /// join runs. Decides no error the written join would not.
+            noinline fn radixJoin(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (outer != null or !p.grouped or self.work.written_only or !self.committed_only or self.collectingPlan(p)) return null;
+                if (comptime config.numeric_digits < 39) return null;
+                if (self.session.control) |control| if (control.max_work != 0) return null;
+                var shape = (if (p.source_count == 2) JR.joinShape(self.pool, self.tables, self.session, p) else JR.semiShape(self.pool, self.plans, self.tables, self.session, p)) orelse return null;
+                for (shape.sides) |side| if (!self.currentProjection(side.table)) return null;
+                const at = self.mark();
+                const stats = self.work.stream_stats;
+                const work = self.work;
+                // The join's state takes half of the free cells, from the
+                // top; the groups' rows are kept below it.
+                const taken = (work.cell_high - work.cell_low) / 2;
+                const high = work.cell_high;
+                work.cell_high -= taken;
+                defer work.cell_high = high;
+                const region: [*]u8 = @ptrCast(&work.cells[work.cell_high]);
+                var arena: JR.Arena = .{ .bytes = region[0 .. taken * @sizeOf(V.Cell)] };
+                var joined: JR.Stats = .{};
+                var groups = JR.groupTable(&shape, &arena) catch return null;
+                JR.run(&shape, &arena, &groups, self.session, &joined) catch |err| switch (err) {
+                    error.Declined => return null,
+                    else => |other| return @as(Error, @errorCast(other)),
+                };
+                const rows = self.radixGroups(p, &shape, &groups, outer) catch |err| switch (err) {
+                    error.Declined, error.WorkspaceCapacity => {
+                        self.release(at);
+                        self.work.stream_stats = stats;
+                        return null;
+                    },
+                    else => |other| return @as(Error, @errorCast(other)),
+                };
+                const counters = &self.work.stream_stats;
+                if (p.source_count == 2) counters.radix_joins += 1 else counters.radix_semi_joins += 1;
+                counters.radix_partitions += joined.partitions;
+                counters.radix_build_rows += joined.build_rows;
+                counters.radix_probe_rows += joined.probe_rows;
+                counters.groups += groups.used;
+                return rows;
+            }
+
+            /// The groups of a radix join as the grouping operators leave
+            /// them: sorted by key, each through HAVING and the select list.
+            fn radixGroups(self: *Query, p: *const B.Plan, shape: *const JR.Shape, groups: *const JR.Groups, outer: ?*const E.Context) join_radix.Error!List {
+                const width = p.key_count + p.agg_count;
+                // Aggregates without GROUP BY yield their row over no input.
+                const scalar = p.key_count == 0;
+                const count: usize = if (scalar) 1 else groups.used;
+                const rows_at = try self.cells(@max(count * width, 1));
+                const tickets = try self.refs(count);
+                const indexes = try self.refs(count);
+                var found: usize = 0;
+                if (scalar) {
+                    self.work.refs[tickets] = rows_at;
+                    self.work.refs[indexes] = if (groups.used != 0) 0 else absent;
+                    found = 1;
+                } else for (0..groups.capacity) |index| {
+                    if (!groups.inUse(index)) continue;
+                    const row_at = rows_at + found * width;
+                    for (0..p.key_count) |key| {
+                        self.work.cells[row_at + key] = if (groups.isNull(index, key)) .null_value else .{ .integer = groups.value(index, key) };
+                    }
+                    self.work.refs[tickets + found] = @intCast(row_at);
+                    self.work.refs[indexes + found] = @intCast(index);
+                    found += 1;
+                }
+                if (found > 1) {
+                    const scratch = try self.refs(found);
+                    const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..found], self.work.refs[scratch..][0..found], &sorter);
+                }
+                var out: List = .{};
+                var states: [config.columns]Accumulator = undefined;
+                for (self.work.refs[tickets..][0..found]) |ticket| {
+                    const index = self.work.refs[indexes + (ticket - rows_at) / @max(width, 1)];
+                    for (shape.aggs[0..shape.agg_count], 0..) |agg, i| {
+                        states[i] = .{};
+                        if (index == absent) continue;
+                        const state = &groups.statesOf(index)[i];
+                        states[i].count = state.count;
+                        switch (agg.kind) {
+                            .count_star, .count => {},
+                            .sum_integer => {
+                                // The written SUM checks every partial sum.
+                                if (!state.partialsFit()) return error.Declined;
+                                states[i].integer = @intCast(state.total());
+                                states[i].wide = state.total();
+                            },
+                            .sum_wide => states[i].wide = state.total(),
+                            .min => states[i].value = if (state.count != 0) .{ .integer = state.low } else .null_value,
+                            .max => states[i].value = if (state.count != 0) .{ .integer = state.high } else .null_value,
+                        }
+                    }
+                    try self.projectGroup(p, ticket, states[0..shape.agg_count], outer, &out);
+                }
+                return try self.finish(p, out);
             }
 
             // ---- hash joins and subquery memos (PERF-01/02) --------------
@@ -13080,6 +13195,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);self.work.stream_stats=stats;
                     }
                 };
+                if (comptime S.compact_enabled) if (try self.radixJoin(p, outer)) |rows| return rows;
                 // A grouped join on the first table's primary key folds its
                 // rows into their groups while the second table is read
                 // (planner lane). It decides no error: the written join
