@@ -188,6 +188,11 @@ pub fn Exec(comptime config: types.Config) type {
             filtered_fold_plans:usize=0,
             /// Dimension kernels over a selected-rows view (selectedDimensionGroups).
             selected_dimension_plans:usize=0,
+            /// Star joins (starGroup): plans, dimension rows that entered a
+            /// map, and fact rows folded.
+            star_plans: usize = 0,
+            star_dimension_rows: usize = 0,
+            star_selected_rows: usize = 0,
             gathered_rows: usize = 0,
             distinct_bitmap_bytes: usize = 0,
             groups: usize = 0,
@@ -5923,11 +5928,38 @@ pub fn Exec(comptime config: types.Config) type {
                 defer self.release(temporary);
                 var predicates: [config.predicates]CompactPredicate = undefined;
                 var used: usize = 0;
-                if (!try self.factorPredicates(plan.where, table, &predicates, &used, true)) return null;
+                var tests: [star_conjuncts]StarTest = undefined;
+                var test_count: usize = 0;
+                var generic: [star_conjuncts]u16 = undefined;
+                var generic_count: usize = 0;
+                if (!try self.factorPredicates(plan.where, table, &predicates, &used, true)) {
+                    used = 0;
+                    var conjuncts: [star_conjuncts * 2]u16 = undefined;
+                    var conjunct_count: usize = 0;
+                    if (!self.starConjuncts(plan.where, &conjuncts, &conjunct_count)) return null;
+                    for (conjuncts[0..conjunct_count]) |id| {
+                        const before = used;
+                        if (try self.factorPredicates(id, table, &predicates, &used, true)) continue;
+                        used = before;
+                        if (try self.starTest(table, 0, id)) |test_| {
+                            if (test_count == tests.len) return null;
+                            tests[test_count] = test_;
+                            test_count += 1;
+                            continue;
+                        }
+                        if ((self.starRelations(id) orelse return null) != 1 or generic_count == generic.len) return null;
+                        generic[generic_count] = id;
+                        generic_count += 1;
+                    }
+                }
                 const keys = S.scanColumn(table, target.column);
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
                 const nonnull = table.summary.columns[target.column].nonnull == table.summary.rows;
-                if (dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
+                const tested = test_count != 0 or generic_count != 0;
+                if (!tested and dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
+                var ctx = self.context(null);
+                ctx.row = null;
+                var scratch: S.VersionRowScratch = undefined;
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
                 var has_null = false;
@@ -5944,6 +5976,45 @@ pub fn Exec(comptime config: types.Config) type {
                         const keys_present = nonnullMask(table, start, count, target.column);
                         has_null = has_null or (track_nulls and mask & ~keys_present != 0);
                         mask &= keys_present;
+                    }
+                    if (tested) {
+                        var rest = mask;
+                        rows: while (rest != 0) {
+                            const bit = @ctz(rest);
+                            rest &= rest - 1;
+                            const slot = start + bit;
+                            var row_cells: ?[*]const V.Cell = null;
+                            for (tests[0..test_count]) |*test_| {
+                                if (self.starPasses(test_, table, slot)) |passes| {
+                                    if (passes) continue;
+                                } else {
+                                    if (row_cells == null) {
+                                        const version = S.visibleAt(table, slot, self.snap) orelse return null;
+                                        row_cells = S.borrowVersionRow(table, version, &scratch);
+                                        ctx.tuple[0] = row_cells;
+                                    }
+                                    const passes = (try E.truth(&ctx, test_.conjunct)) == true;
+                                    if (table.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) != 0) {
+                                        self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
+                                    }
+                                    if (passes) continue;
+                                }
+                                mask &= ~(@as(u64, 1) << @intCast(bit));
+                                continue :rows;
+                            }
+                            if (generic_count == 0) continue;
+                            if (row_cells == null) {
+                                const version = S.visibleAt(table, slot, self.snap) orelse return null;
+                                row_cells = S.borrowVersionRow(table, version, &scratch);
+                                ctx.tuple[0] = row_cells;
+                            }
+                            for (generic[0..generic_count]) |id| {
+                                if ((try E.truth(&ctx, id)) != true) {
+                                    mask &= ~(@as(u64, 1) << @intCast(bit));
+                                    continue :rows;
+                                }
+                            }
+                        }
                     }
                     while (mask != 0) {
                         const index = @as(u64, @bitCast(keys.get(start + @ctz(mask)))) -% base;
@@ -8050,9 +8121,13 @@ pub fn Exec(comptime config: types.Config) type {
                     const key=self.pool.nodes[p.keys[0]];
                     if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
                     const bounds=table.integer_bounds[key.column];if(!bounds.known) return null;
-                    const span128=@as(i128,bounds.high)-bounds.low+1;
+                    // Rows outside the WHERE's range on the key never reach a bucket.
+                    var key_low=bounds.low;var key_high=bounds.high;
+                    starNarrow(predicates[0..predicate_count],key.column,&key_low,&key_high);
+                    if(key_high<key_low) key_high=key_low;
+                    const span128=@as(i128,key_high)-key_low+1;
                     if(span128<=0 or span128>0x7fffffff) return null;
-                    key_column=key.column;low=bounds.low;span=@intCast(span128);
+                    key_column=key.column;low=key_low;span=@intCast(span128);
                 }
                 const size=span+1; // the last bucket holds NULL keys (or the only group)
                 const stride=factor_header+p.agg_count*@sizeOf(FactorAggregate);
@@ -8267,6 +8342,836 @@ pub fn Exec(comptime config: types.Config) type {
                     else=>into.total+=add.total,
                 }
                 into.count+=add.count;
+            }
+
+            // ---- star joins (docs/SQL_STAR_GROUPS.md) ------------------------
+
+            /// A grouped block over one fact table and inner primary-key joins
+            /// to dimension tables, each probed from the fact table or from an
+            /// earlier dimension (snowflake chains). Every WHERE conjunct reads
+            /// the fact table alone or one dimension alone. Each dimension is
+            /// read once into a map over its key range: absent when the row is
+            /// missing or a conjunct of its chain rejects it, otherwise the
+            /// class of the slot_group-key values its chain contributes. One compact
+            /// scan of the fact table then folds every selected row into a
+            /// dense slot_group array addressed by the classes of its root
+            /// dimensions and the offsets of its fact slot_group keys.
+            const star_max = 8;
+            const star_conjuncts = 16;
+            const star_labels = 8;
+            const StarDimension = struct {
+                table: *const S.Table,
+                pk: u16,
+                parent: u16,
+                parent_column: u16,
+                conjuncts: [star_conjuncts]u16 = undefined,
+                conjunct_count: usize = 0,
+                /// This dimension's own slot_group-key columns, in record order.
+                labels: [star_labels]u16 = undefined,
+                label_count: usize = 0,
+                /// Child dimensions (snowflake), in record order after labels.
+                children: [star_max]u16 = undefined,
+                child_count: usize = 0,
+                low: i64 = 0,
+                span: usize = 0,
+                /// refs[map + key - low]: 0 absent, else class + 1.
+                map: u32 = 0,
+                /// refs[dictionary + class]: the record (label cells, then
+                /// child classes as integers) of a class.
+                dictionary: u32 = 0,
+                classes: usize = 0,
+                fn width(dimension: *const StarDimension) usize {
+                    return dimension.label_count + dimension.child_count;
+                }
+            };
+            const StarKey = struct { relation: u16, column: u16, low: i64 = 0, span: usize = 1 };
+
+            /// The relations an expression reads (bit r for relation r), or
+            /// null when it reads anything but level-0 columns and constants.
+            fn starRelations(self: *const Query, id: u16) ?u64 {
+                if (id == none) return 0;
+                const n = self.pool.nodes[id];
+                return switch (n.kind) {
+                    .column => if (n.level == 0 and n.relation < star_max) @as(u64, 1) << @intCast(n.relation) else null,
+                    .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => 0,
+                    .binary, .and_op, .or_op, .like => blk: {
+                        if (n.kind == .like and n.c != none) break :blk null;
+                        const a = self.starRelations(n.a) orelse break :blk null;
+                        const b = self.starRelations(n.b) orelse break :blk null;
+                        break :blk a | b;
+                    },
+                    .not_op, .test_op, .cast => self.starRelations(n.a),
+                    .in_list => blk: {
+                        var mask = self.starRelations(n.a) orelse break :blk null;
+                        var item = n.b;
+                        while (item != none) : (item = self.pool.nodes[item].next) mask |= self.starRelations(item) orelse break :blk null;
+                        break :blk mask;
+                    },
+                    else => null,
+                };
+            }
+
+            fn starConjuncts(self: *const Query, id: u16, out: []u16, used: *usize) bool {
+                if (id == none) return true;
+                const n = self.pool.nodes[id];
+                if (n.kind == .and_op) return self.starConjuncts(n.a, out, used) and self.starConjuncts(n.b, out, used);
+                if (used.* == out.len) return false;
+                out[used.*] = id;
+                used.* += 1;
+                return true;
+            }
+
+            /// Narrows [low, low + span) of a fact column to its range predicates.
+            fn starNarrow(predicates: []const CompactPredicate, column: u16, low: *i64, high: *i64) void {
+                for (predicates) |predicate| {
+                    if (predicate.column != column or predicate.membership != null or predicate.list_count != 0) continue;
+                    switch (predicate.op) {
+                        .eq => {
+                            low.* = @max(low.*, predicate.value);
+                            high.* = @min(high.*, predicate.value);
+                        },
+                        .ge => low.* = @max(low.*, predicate.value),
+                        .gt => low.* = @max(low.*, predicate.value +| 1),
+                        .le => high.* = @min(high.*, predicate.value),
+                        .lt => high.* = @min(high.*, predicate.value -| 1),
+                        else => {},
+                    }
+                }
+            }
+
+            /// Reads dimension `index` into its map. Children are read first.
+            /// A dimension conjunct read from the committed projection: an
+            /// integral column against constants, or any conjunct of one
+            /// dictionary-coded text column, evaluated once per code.
+            const StarTest = struct {
+                kind: enum { compare, list, code },
+                column: u16,
+                op: ast.Op = .eq,
+                value: i64 = 0,
+                conjunct: u16 = none,
+                list: u16 = none,
+                /// refs[memo + code]: 0 unknown, 1 false or NULL, 2 true.
+                memo: u32 = 0,
+                codes: S.TextCodes = undefined,
+            };
+            /// The one column of relation `relation` an expression reads, or
+            /// null when it reads none or several.
+            fn starColumn(self: *const Query, id: u16, relation: u16, found: *?u16) bool {
+                if (id == none) return true;
+                const n = self.pool.nodes[id];
+                switch (n.kind) {
+                    .column => {
+                        if (n.level != 0 or n.relation != relation) return false;
+                        if (found.*) |column| return column == n.column;
+                        found.* = n.column;
+                        return true;
+                    },
+                    .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
+                    .binary, .and_op, .or_op, .like => return self.starColumn(n.a, relation, found) and self.starColumn(n.b, relation, found),
+                    .not_op, .test_op, .cast => return self.starColumn(n.a, relation, found),
+                    .in_list => {
+                        if (!self.starColumn(n.a, relation, found)) return false;
+                        var item = n.b;
+                        while (item != none) : (item = self.pool.nodes[item].next) if (!self.starColumn(item, relation, found)) return false;
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+            fn starTest(self: *Query, t: *const S.Table, relation: u16, id: u16) Error!?StarTest {
+                const n = self.pool.nodes[id];
+                if (n.kind == .binary) switch (n.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => {
+                        var a = self.pool.nodes[n.a];
+                        var b = self.pool.nodes[n.b];
+                        var op = n.op;
+                        if (b.kind == .column) {
+                            const swap = a;
+                            a = b;
+                            b = swap;
+                            op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
+                        }
+                        if (a.kind == .column and a.level == 0 and a.relation == relation and keyColumn(t, a.column)) {
+                            if (integerOperand(&b, self.session)) |value| return .{ .kind = .compare, .column = a.column, .op = op, .value = value };
+                        }
+                    },
+                    else => {},
+                };
+                if (n.kind == .in_list) {
+                    const a = self.pool.nodes[n.a];
+                    if (a.kind == .column and a.level == 0 and a.relation == relation and keyColumn(t, a.column)) {
+                        var item = n.b;
+                        var all = true;
+                        while (item != none) : (item = self.pool.nodes[item].next) {
+                            if (integerOperand(&self.pool.nodes[item], self.session) == null) {
+                                all = false;
+                                break;
+                            }
+                        }
+                        if (all) return .{ .kind = .list, .column = a.column, .op = if (n.negated) .ne else .eq, .list = n.b };
+                    }
+                }
+                var found: ?u16 = null;
+                if (!self.starColumn(id, relation, &found)) return null;
+                const column = found orelse return null;
+                const codes = S.textCodes(t, column) orelse return null;
+                const memo = try self.refs(@max(codes.count, 1));
+                @memset(self.work.refs[memo..][0..@max(codes.count, 1)], 0);
+                return .{ .kind = .code, .column = column, .conjunct = id, .memo = memo, .codes = codes };
+            }
+            fn starPasses(self: *const Query, test_: *const StarTest, t: *const S.Table, slot: usize) ?bool {
+                if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) == 0) return if (test_.kind == .code) null else false;
+                switch (test_.kind) {
+                    .compare => {
+                        const value = S.scanValue(t, test_.column, slot);
+                        return switch (test_.op) {
+                            .eq => value == test_.value, .ne => value != test_.value, .lt => value < test_.value,
+                            .le => value <= test_.value, .gt => value > test_.value, else => value >= test_.value,
+                        };
+                    },
+                    .list => {
+                        const value = S.scanValue(t, test_.column, slot);
+                        var item = test_.list;
+                        while (item != none) : (item = self.pool.nodes[item].next) {
+                            if (integerOperand(&self.pool.nodes[item], self.session).? == value) return test_.op == .eq;
+                        }
+                        return test_.op != .eq;
+                    },
+                    .code => {
+                        const known = self.work.refs[test_.memo + test_.codes.codes[slot]];
+                        return if (known == 0) null else known == 2;
+                    },
+                }
+            }
+
+            fn starMap(self: *Query, dims: []StarDimension, index: usize, outer: ?*const E.Context) Error!bool {
+                const dimension = &dims[index];
+                const t = dimension.table;
+                const bounds = t.integer_bounds[dimension.pk];
+                if (!bounds.known) return false;
+                const span128 = @as(i128, bounds.high) - bounds.low + 1;
+                if (span128 <= 0 or span128 > 1 << 24) return false;
+                dimension.low = bounds.low;
+                dimension.span = @intCast(span128);
+                dimension.map = try self.refs(dimension.span);
+                @memset(self.work.refs[dimension.map..][0..dimension.span], 0);
+                const width = dimension.width();
+                const capacity = @max(@as(usize, 1), @as(usize, @intCast(@max(t.summary.rows, 1))));
+                var slots: usize = 2;
+                while (slots < capacity * 2) slots *= 2;
+                var buckets: u32 = 0;
+                if (width != 0) {
+                    dimension.dictionary = try self.refs(capacity);
+                    buckets = try self.refs(slots);
+                    @memset(self.work.refs[buckets..][0..slots], absent);
+                }
+                dimension.classes = 0;
+                var ctx = self.context(outer);
+                ctx.row = null;
+                var scratch: S.VersionRowScratch = undefined;
+                var record: [star_labels + star_max]V.Cell = undefined;
+                const keys = S.scanColumn(t, dimension.pk);
+                const dense = t.summary.rows == @as(i64, @intCast(t.scan_high));
+                var tests: [star_conjuncts]StarTest = undefined;
+                var test_count: usize = 0;
+                var generic: [star_conjuncts]u16 = undefined;
+                var generic_count: usize = 0;
+                for (dimension.conjuncts[0..dimension.conjunct_count]) |conjunct| {
+                    if (try self.starTest(t, @intCast(index), conjunct)) |test_| {
+                        tests[test_count] = test_;
+                        test_count += 1;
+                    } else {
+                        generic[generic_count] = conjunct;
+                        generic_count += 1;
+                    }
+                }
+                var block: usize = 0;
+                while (block < t.scan_high) : (block += 64) {
+                    const count = @min(@as(usize, 64), t.scan_high - block);
+                    try self.session.checkpoints(count);
+                    var live = liveMask(t, block, count, dense);
+                    rows: while (live != 0) {
+                        const slot = block + @ctz(live);
+                        live &= live - 1;
+                        if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(dimension.pk)) == 0) continue;
+                        const offset: usize = @intCast(@as(i128, keys.get(slot)) - dimension.low);
+                        var row_cells: ?[*]const V.Cell = null;
+                        for (tests[0..test_count]) |*test_| {
+                            if (self.starPasses(test_, t, slot)) |passes| {
+                                if (!passes) continue :rows;
+                                continue;
+                            }
+                            // A text code seen for the first time, or NULL.
+                            if (row_cells == null) {
+                                const version = S.visibleAt(t, slot, self.snap) orelse continue :rows;
+                                row_cells = S.borrowVersionRow(t, version, &scratch);
+                                ctx.tuple[index] = row_cells;
+                            }
+                            const passes = (try E.truth(&ctx, test_.conjunct)) == true;
+                            if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(test_.column)) != 0) {
+                                self.work.refs[test_.memo + test_.codes.codes[slot]] = if (passes) 2 else 1;
+                            }
+                            if (!passes) continue :rows;
+                        }
+                        if (row_cells == null and (generic_count != 0 or dimension.label_count != 0)) {
+                            const version = S.visibleAt(t, slot, self.snap) orelse continue;
+                            row_cells = S.borrowVersionRow(t, version, &scratch);
+                            ctx.tuple[index] = row_cells;
+                        }
+                        for (generic[0..generic_count]) |conjunct| {
+                            if ((try E.truth(&ctx, conjunct)) != true) continue :rows;
+                        }
+                        for (dimension.labels[0..dimension.label_count], 0..) |column, position| record[position] = row_cells.?[column];
+                        for (dimension.children[0..dimension.child_count], 0..) |child_index, position| {
+                            const child = &dims[child_index];
+                            const column = child.parent_column;
+                            if (t.scan_nonnull[slot] & (@as(u64, 1) << @intCast(column)) == 0) continue :rows;
+                            const at = @as(i128, S.scanValue(t, column, slot)) - child.low;
+                            if (at < 0 or at >= child.span) continue :rows;
+                            const class = self.work.refs[child.map + @as(usize, @intCast(at))];
+                            if (class == 0) continue :rows;
+                            record[dimension.label_count + position] = .{ .integer = class - 1 };
+                        }
+                        self.work.stream_stats.star_dimension_rows += 1;
+                        if (width == 0) {
+                            self.work.refs[dimension.map + offset] = 1;
+                            dimension.classes = 1;
+                            continue;
+                        }
+                        var hash: usize = 2166136261;
+                        for (record[0..width]) |*cell| hash = (hash ^ (if (cell.* == .null_value) @as(usize, 0x9e3779b9) else V.hash(cell))) *% 16777619;
+                        var bucket = hash & (slots - 1);
+                        const class: u32 = while (true) : (bucket = (bucket + 1) & (slots - 1)) {
+                            const found = self.work.refs[buckets + bucket];
+                            if (found == absent) {
+                                const at = try self.cells(width);
+                                @memcpy(self.work.cells[at..][0..width], record[0..width]);
+                                const class: u32 = @intCast(dimension.classes);
+                                self.work.refs[dimension.dictionary + class] = at;
+                                self.work.refs[buckets + bucket] = class;
+                                dimension.classes += 1;
+                                break class;
+                            }
+                            const at = self.work.refs[dimension.dictionary + found];
+                            var equal = true;
+                            for (record[0..width], 0..) |*cell, position| {
+                                if (V.compare(cell, &self.work.cells[at + position]) != 0) {
+                                    equal = false;
+                                    break;
+                                }
+                            }
+                            if (equal) break found;
+                        };
+                        self.work.refs[dimension.map + offset] = class + 1;
+                    }
+                }
+                return true;
+            }
+
+            /// The record of dimension `target`'s class within the class of
+            /// its chain's root.
+            fn starRecord(self: *const Query, dims: []const StarDimension, target: usize, root_class: u32) u32 {
+                var path: [star_max]u16 = undefined;
+                var depth: usize = 0;
+                var at = target;
+                while (dims[at].parent != 0) : (at = dims[at].parent) {
+                    path[depth] = @intCast(at);
+                    depth += 1;
+                }
+                var class = root_class;
+                var dimension = at;
+                while (depth != 0) {
+                    depth -= 1;
+                    const child: u16 = path[depth];
+                    const parent = &dims[dimension];
+                    const record = self.work.refs[parent.dictionary + class];
+                    const position = for (parent.children[0..parent.child_count], 0..) |candidate, index| {
+                        if (candidate == child) break index;
+                    } else unreachable;
+                    class = @intCast(self.work.cells[record + parent.label_count + position].integer);
+                    dimension = child;
+                }
+                return self.work.refs[dims[dimension].dictionary + class];
+            }
+
+            /// starGroup's aggregates beyond filteredFold's: the argument may be
+            /// `CASE WHEN <fact predicates> THEN x [ELSE 0] END`, and COUNT
+            /// may be DISTINCT over one integral fact column (a bitmap per
+            /// group over the column's range).
+            const StarExtra = struct { condition_head: u8 = 0, condition_count: u8 = 0, else_zero: bool = false,
+                distinct: bool = false, low: i64 = 0, span: usize = 0, words: usize = 0, bitmap: [*]u64 = undefined,
+                /// The argument is an integral constant (`THEN 1`), which a fold program cannot hold.
+                constant: bool = false, value: i64 = 0 };
+            fn starItems(self: *Query, p: *const B.Plan, table: *const S.Table, output: []FoldItem, extras: []StarExtra, programs: *FoldPrograms,
+                conditions: []CompactPredicate, condition_count: *usize, predicates: []const CompactPredicate) bool {
+                for (p.aggs[0..p.agg_count], output, extras, 0..) |agg, *item, *extra, index| {
+                    extra.* = .{};
+                    if (!p.aggregate_required[index] or agg.filter != none) return false;
+                    if (agg.kind == .count_star) {
+                        item.* = .{ .kind = .count_star };
+                        continue;
+                    }
+                    const integral = value_module.integral(agg.arg_ty);
+                    if (agg.kind != .count and !(integral and (agg.kind == .sum or agg.kind == .avg or agg.kind == .min or agg.kind == .max))) return false;
+                    var argument = agg.arg;
+                    const node = self.pool.nodes[argument];
+                    if (node.kind == .case_expr) {
+                        if (agg.distinct or node.a != none or node.b == none or self.pool.nodes[node.b].next != none) return false;
+                        if (node.c != none) {
+                            const otherwise = integerOperand(&self.pool.nodes[node.c], self.session) orelse return false;
+                            if (otherwise != 0) return false;
+                            extra.else_zero = true;
+                        }
+                        const arm = self.pool.nodes[node.b];
+                        var leaf: [2]CompactPredicate = undefined;
+                        var used: usize = 0;
+                        if (!compactPredicates(self.pool, arm.a, table, &leaf, &used, self.session) or used == 0 or condition_count.* + used > conditions.len) return false;
+                        @memcpy(conditions[condition_count.*..][0..used], leaf[0..used]);
+                        extra.condition_head = @intCast(condition_count.*);
+                        extra.condition_count = @intCast(used);
+                        condition_count.* += used;
+                        argument = arm.b;
+                    }
+                    item.* = .{ .kind = switch (agg.kind) {
+                        .count => .count, .min => .min, .max => .max,
+                        else => if (agg.kind == .sum and agg.ty == .int8) .sum_integer else .sum_wide,
+                    } };
+                    const value = self.pool.nodes[argument];
+                    if (integerOperand(&value, self.session)) |constant| {
+                        if (agg.distinct) return false;
+                        extra.constant = true;
+                        extra.value = constant;
+                    } else if (value.kind == .column and value.level == 0 and value.relation == 0) {
+                        item.column = value.column;
+                    } else {
+                        if (!integral) return false;
+                        item.program = programs.add(self.foldSource(table), argument) orelse return false;
+                    }
+                    if (agg.distinct) {
+                        if (agg.kind != .count or item.program != FoldItem.no_program) return false;
+                        const bounds = table.integer_bounds[item.column];
+                        if (!bounds.known) return false;
+                        var low = bounds.low;
+                        var high = bounds.high;
+                        starNarrow(predicates, item.column, &low, &high);
+                        if (high < low) high = low;
+                        const span = @as(i128, high) - low + 1;
+                        if (span > 1 << 24) return false;
+                        extra.distinct = true;
+                        extra.low = low;
+                        extra.span = @intCast(span);
+                        extra.words = (extra.span + 63) / 64;
+                    }
+                }
+                return true;
+            }
+
+            noinline fn starGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                if (comptime config.numeric_digits < 39) return null;
+                if (p.correlated or p.source_count < 2 or p.source_count > star_max or p.key_count == 0 or p.agg_count == 0 or p.agg_count > config.columns or
+                    p.grouping_sets != none or p.rollup or !self.currentProjection(table)) return null;
+                var dims: [star_max]StarDimension = undefined;
+                for (1..p.source_count) |index| {
+                    const source = p.sources[index];
+                    if (source.join != .inner or source.lateral or source.table == null or source.probe == none) return null;
+                    const dimension = &self.tables[source.table.?];
+                    const pk = dimension.primary_column orelse return null;
+                    if (!keyColumn(dimension, pk) or !self.currentProjection(dimension) or !self.onIsProbe(source, pk, index)) return null;
+                    const probe = self.pool.nodes[source.probe];
+                    if (probe.kind != .column or probe.level != 0 or probe.relation >= index) return null;
+                    const parent_table = if (probe.relation == 0) table else dims[probe.relation].table;
+                    if (!keyColumn(parent_table, probe.column)) return null;
+                    dims[index] = .{ .table = dimension, .pk = @intCast(pk), .parent = probe.relation, .parent_column = probe.column };
+                    if (probe.relation != 0) {
+                        const parent = &dims[probe.relation];
+                        parent.children[parent.child_count] = @intCast(index);
+                        parent.child_count += 1;
+                    }
+                }
+                // WHERE: fact conjuncts become compact predicates; the others
+                // belong to the one dimension they read.
+                var conjuncts: [star_conjuncts * 2]u16 = undefined;
+                var conjunct_count: usize = 0;
+                if (!self.starConjuncts(p.where, &conjuncts, &conjunct_count)) return null;
+                var predicates: [config.predicates * 2]CompactPredicate = undefined;
+                var predicate_count: usize = 0;
+                var programs: FoldPrograms = .{};
+                for (conjuncts[0..conjunct_count]) |id| {
+                    const relations = self.starRelations(id) orelse return null;
+                    if (relations & 1 != 0) {
+                        if (relations != 1) return null;
+                        if (!try self.foldConjuncts(id, table, &predicates, &predicate_count, &programs)) return null;
+                        continue;
+                    }
+                    if (relations == 0 or @popCount(relations) != 1) return null;
+                    const relation = @ctz(relations);
+                    if (relation >= p.source_count) return null;
+                    const dimension = &dims[relation];
+                    if (dimension.conjunct_count == star_conjuncts) return null;
+                    dimension.conjuncts[dimension.conjunct_count] = id;
+                    dimension.conjunct_count += 1;
+                }
+                for (predicates[0..predicate_count]) |predicate| if (predicate.membership != null) return null;
+                // Group keys: fact columns or dimension columns.
+                var keys: [config.columns]StarKey = undefined;
+                for (p.keys[0..p.key_count], 0..) |id, position| {
+                    const key = self.pool.nodes[id];
+                    if (key.kind != .column or key.level != 0 or key.relation >= p.source_count) return null;
+                    keys[position] = .{ .relation = key.relation, .column = key.column };
+                    if (key.relation == 0) {
+                        if (!value_module.integral(key.ty) or table.summary.columns[key.column].nonnull != table.summary.rows) return null;
+                        const bounds = table.integer_bounds[key.column];
+                        if (!bounds.known) return null;
+                        var low = bounds.low;
+                        var high = bounds.high;
+                        starNarrow(predicates[0..predicate_count], key.column, &low, &high);
+                        if (high < low) {
+                            low = bounds.low;
+                            high = low;
+                        }
+                        const span = @as(i128, high) - low + 1;
+                        if (span > 1 << 22) return null;
+                        keys[position].low = low;
+                        keys[position].span = @intCast(span);
+                        continue;
+                    }
+                    const dimension = &dims[key.relation];
+                    if (dimension.label_count == star_labels) return null;
+                    dimension.labels[dimension.label_count] = key.column;
+                    dimension.label_count += 1;
+                }
+                var items: [config.columns]FoldItem = undefined;
+                var extras: [config.columns]StarExtra = undefined;
+                var conditions: [16]CompactPredicate = undefined;
+                var condition_count: usize = 0;
+                if (!self.starItems(p, table, items[0..p.agg_count], extras[0..p.agg_count], &programs, &conditions, &condition_count,
+                    predicates[0..predicate_count])) return null;
+                for (items[0..p.agg_count]) |item| if (item.kind == .sum_integer) {
+                    var amounts: [2]i128 = undefined;
+                    if (item.program != FoldItem.no_program) {
+                        amounts = .{ programs.items[item.program].low, programs.items[item.program].high };
+                    } else {
+                        if (table.summary.columns[item.column].nonnull == 0) continue;
+                        const known = table.integer_bounds[item.column];
+                        if (!known.known) return null;
+                        amounts = .{ known.low, known.high };
+                    }
+                    const rows = @as(i128, table.summary.rows);
+                    if (rows * @min(amounts[0], 0) < -9223372036854775808 or rows * @max(amounts[1], 0) > 9223372036854775807) return null;
+                };
+                const cell_start = self.work.cell_low;
+                const ref_start = self.work.ref_low;
+                // Dimension maps, children before their parents.
+                var index = p.source_count - 1;
+                while (index >= 1) : (index -= 1) {
+                    if (!try self.starMap(dims[0..p.source_count], index, outer)) return null;
+                    // No dimension row qualifies: no slot_group does.
+                    if (dims[index].classes == 0) return try self.finish(p, .{});
+                }
+                // Group addressing: root classes, then fact key offsets.
+                var roots: [star_max]u16 = undefined;
+                var root_count: usize = 0;
+                var groups: usize = 1;
+                var qualifying: [star_max]usize = undefined;
+                for (1..p.source_count) |dimension_index| {
+                    const dimension = &dims[dimension_index];
+                    if (dimension.parent != 0) continue;
+                    // The fact's foreign key must lie between the least and the
+                    // greatest qualifying dimension key: a vector test on the
+                    // compact column before any row probes a map.
+                    const map = self.work.refs[dimension.map..][0..dimension.span];
+                    var first: usize = map.len;
+                    var last: usize = 0;
+                    var count: usize = 0;
+                    for (map, 0..) |class, offset| if (class != 0) {
+                        first = @min(first, offset);
+                        last = offset;
+                        count += 1;
+                    };
+                    if (count != 0 and (first != 0 or last + 1 != map.len) and predicate_count + 2 <= predicates.len) {
+                        const nonnull_key = table.summary.columns[dimension.parent_column].nonnull == table.summary.rows;
+                        predicates[predicate_count] = .{ .column = dimension.parent_column, .op = .ge, .value = dimension.low + @as(i64, @intCast(first)), .nonnull = nonnull_key };
+                        predicates[predicate_count + 1] = .{ .column = dimension.parent_column, .op = .le, .value = dimension.low + @as(i64, @intCast(last)), .nonnull = nonnull_key };
+                        predicate_count += 2;
+                    }
+                    // Most selective dimension first: later maps see fewer rows.
+                    var at = root_count;
+                    while (at > 0 and qualifying[at - 1] * dimension.span > count * dims[roots[at - 1]].span) : (at -= 1) {
+                        roots[at] = roots[at - 1];
+                        qualifying[at] = qualifying[at - 1];
+                    }
+                    roots[at] = @intCast(dimension_index);
+                    qualifying[at] = count;
+                    root_count += 1;
+                    groups *|= dimension.classes;
+                }
+                for (keys[0..p.key_count]) |key| if (key.relation == 0) {
+                    groups *|= key.span;
+                };
+                const stride = factor_header + p.agg_count * @sizeOf(FactorAggregate);
+                const bytes = groups *| stride;
+                if (groups > 1 << 22 or bytes / @sizeOf(V.Cell) + 16 >= (self.work.cell_high - self.work.cell_low) / 2) return null;
+                const partial_at = try self.cells((bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell));
+                const partial: [*]u8 = @ptrCast(&self.work.cells[partial_at]);
+                @memset(partial[0..bytes], 0);
+                for (extras[0..p.agg_count]) |*extra| if (extra.distinct) {
+                    const words = groups *| extra.words;
+                    if (words > 1 << 21) return null;
+                    const at = try self.cells((words * 8 + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell));
+                    extra.bitmap = @ptrCast(@alignCast(&self.work.cells[at]));
+                    @memset(extra.bitmap[0..words], 0);
+                    self.work.stream_stats.distinct_bitmap_bytes += words * 8;
+                };
+                var nonnull: [config.columns]bool = undefined;
+                for (items[0..p.agg_count], 0..) |item, position| nonnull[position] = item.kind == .count_star or (item.program == FoldItem.no_program and
+                    table.summary.columns[item.column].nonnull == table.summary.rows);
+                var maps: [star_max][*]const u32 = undefined;
+                var root_columns: [star_max]u16 = undefined;
+                var root_lows: [star_max]i64 = undefined;
+                var root_spans: [star_max]usize = undefined;
+                var root_classes: [star_max]usize = undefined;
+                for (roots[0..root_count], 0..) |root, position| {
+                    const dimension = &dims[root];
+                    maps[position] = self.work.refs[dimension.map..].ptr;
+                    root_columns[position] = dimension.parent_column;
+                    root_lows[position] = dimension.low;
+                    root_spans[position] = dimension.span;
+                    root_classes[position] = dimension.classes;
+                }
+                var fact_columns: [config.columns]u16 = undefined;
+                var fact_lows: [config.columns]i64 = undefined;
+                var fact_spans: [config.columns]usize = undefined;
+                var fact_count: usize = 0;
+                for (keys[0..p.key_count]) |key| if (key.relation == 0) {
+                    fact_columns[fact_count] = key.column;
+                    fact_lows[fact_count] = key.low;
+                    fact_spans[fact_count] = key.span;
+                    fact_count += 1;
+                };
+                const Scan = struct {
+                    table: *const S.Table, predicates: []const CompactPredicate, items: []const FoldItem, nonnull: []const bool,
+                    programs: *const FoldPrograms, dense: bool, extras: []const StarExtra, conditions: []const CompactPredicate,
+                    maps: []const [*]const u32, root_columns: []const u16, root_lows: []const i64, root_spans: []const usize, root_classes: []const usize,
+                    fact_columns: []const u16, fact_lows: []const i64, fact_spans: []const usize,
+                    main: [*]u8, shadow: [*]u8, stride: usize, bytes: usize, selected: [64]usize = @splat(0),
+                    fn lane(scan: *const @This(), at: usize) [*]u8 {
+                        return if (at == 0) scan.main else scan.shadow + (at - 1) * laneStride(scan.bytes);
+                    }
+                    pub fn begin(scan: *@This(), at: usize) void {
+                        @memset(scan.lane(at)[0..scan.bytes], 0);
+                    }
+                    pub fn range(scan: *@This(), at: usize, _: usize, start: usize, end: usize) bool {
+                        const states = scan.lane(at);
+                        const t = scan.table;
+                        var block = start;
+                        var selected: usize = 0;
+                        while (block < end) : (block += 64) {
+                            const count = @min(@as(usize, 64), end - block);
+                            var mask = liveMask(t, block, count, scan.dense);
+                            for (scan.predicates) |predicate| {
+                                if (mask == 0) break;
+                                mask &= predicateMask(t, block, count, predicate, null);
+                            }
+                            if (mask == 0) continue;
+                            var group_of: [64]u32 = @splat(0);
+                            var offsets: [64]u32 = undefined;
+                            for (scan.root_columns, scan.maps, scan.root_lows, scan.root_spans, scan.root_classes) |column, map, low, span, classes| {
+                                S.scanColumn(t, column).indexes(block, low, offsets[0..count]);
+                                const bit_column = @as(u64, 1) << @intCast(column);
+                                var rest = mask;
+                                while (rest != 0) {
+                                    const bit = @ctz(rest);
+                                    rest &= rest - 1;
+                                    const offset = offsets[bit];
+                                    const class = if (offset < span and t.scan_nonnull[block + bit] & bit_column != 0) map[offset] else 0;
+                                    if (class == 0) {
+                                        mask &= ~(@as(u64, 1) << @intCast(bit));
+                                        continue;
+                                    }
+                                    group_of[bit] = group_of[bit] * @as(u32, @intCast(classes)) + (class - 1);
+                                }
+                                if (mask == 0) break;
+                            }
+                            if (mask == 0) continue;
+                            for (scan.fact_columns, scan.fact_lows, scan.fact_spans) |column, low, span| {
+                                S.scanColumn(t, column).indexes(block, low, offsets[0..count]);
+                                var rest = mask;
+                                while (rest != 0) {
+                                    const bit = @ctz(rest);
+                                    rest &= rest - 1;
+                                    group_of[bit] = group_of[bit] * @as(u32, @intCast(span)) + offsets[bit];
+                                }
+                            }
+                            var values: [FoldPrograms.capacity][scan_expr.block]i64 = undefined;
+                            var valid: [FoldPrograms.capacity]u64 = undefined;
+                            if (scan.programs.count != 0) {
+                                scan.programs.evaluate(t, block, count, &values, &valid);
+                                for (scan.programs.comparisons[0..scan.programs.comparison_count]) |comparison| {
+                                    mask &= valid[comparison.program] & compareBlock(&values[comparison.program], count, comparison.op, comparison.value);
+                                }
+                            }
+                            var hits: [config.columns]u64 = undefined;
+                            for (scan.extras, 0..) |extra, position| {
+                                if (extra.condition_count == 0) continue;
+                                var hit = mask;
+                                for (scan.conditions[extra.condition_head..][0..extra.condition_count]) |condition| hit &= predicateMask(t, block, count, condition, null);
+                                hits[position] = hit;
+                            }
+                            while (mask != 0) {
+                                const bit = @ctz(mask);
+                                mask &= mask - 1;
+                                const slot = block + bit;
+                                selected += 1;
+                                const flags = t.scan_nonnull[slot];
+                                const state = states + @as(usize, group_of[bit]) * scan.stride;
+                                factorRows(state).* += 1;
+                                for (scan.items, factorStates(state, scan.items.len), scan.nonnull, scan.extras, 0..) |item, *channel, present, extra, position| {
+                                    if (item.kind == .count_star) {
+                                        channel.count += 1;
+                                        continue;
+                                    }
+                                    if (extra.condition_count != 0 and (hits[position] >> @intCast(bit)) & 1 == 0) {
+                                        if (extra.else_zero) foldValue(item.kind, channel, 0);
+                                        continue;
+                                    }
+                                    if (extra.constant) {
+                                        foldValue(item.kind, channel, extra.value);
+                                        continue;
+                                    }
+                                    if (extra.distinct) {
+                                        if (!present and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
+                                        const offset: usize = @intCast(@as(i128, S.scanValue(t, item.column, slot)) - extra.low);
+                                        const at_bit = @as(usize, group_of[bit]) * extra.words * 64 + offset;
+                                        _ = @atomicRmw(u64, &extra.bitmap[at_bit / 64], .Or, @as(u64, 1) << @intCast(at_bit % 64), .monotonic);
+                                        continue;
+                                    }
+                                    if (item.program != FoldItem.no_program) {
+                                        if ((valid[item.program] >> @intCast(bit)) & 1 == 0) continue;
+                                        foldValue(item.kind, channel, values[item.program][bit]);
+                                        continue;
+                                    }
+                                    if (!present and flags & (@as(u64, 1) << @intCast(item.column)) == 0) continue;
+                                    foldValue(item.kind, channel, S.scanValue(t, item.column, slot));
+                                }
+                            }
+                        }
+                        scan.selected[@min(at, 63)] += selected;
+                        return true;
+                    }
+                };
+                const helpers = self.laneHelpersFor(table.scan_high, laneStride(bytes));
+                var scan: Scan = .{
+                    .table = table, .predicates = predicates[0..predicate_count], .items = items[0..p.agg_count], .nonnull = nonnull[0..p.agg_count],
+                    .programs = &programs, .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)),
+                    .extras = extras[0..p.agg_count], .conditions = conditions[0..condition_count],
+                    .maps = maps[0..root_count], .root_columns = root_columns[0..root_count], .root_lows = root_lows[0..root_count],
+                    .root_spans = root_spans[0..root_count], .root_classes = root_classes[0..root_count],
+                    .fact_columns = fact_columns[0..fact_count], .fact_lows = fact_lows[0..fact_count], .fact_spans = fact_spans[0..fact_count],
+                    .main = partial, .shadow = try self.laneStates(helpers, laneStride(bytes)), .stride = stride, .bytes = bytes,
+                };
+                const lanes = try self.runLanes(Scan, &scan, table.scan_high, helpers);
+                for (1..lanes) |lane_index| {
+                    const from = scan.lane(lane_index);
+                    for (0..groups) |slot_group| {
+                        const source = from + slot_group * stride;
+                        if (factorRows(source).* == 0) continue;
+                        const into = partial + slot_group * stride;
+                        factorRows(into).* += factorRows(source).*;
+                        for (items[0..p.agg_count], factorStates(into, p.agg_count), factorStates(source, p.agg_count)) |item, *channel, add| foldMerge(item.kind, channel, add);
+                    }
+                }
+                for (scan.selected) |count| self.work.stream_stats.star_selected_rows += count;
+                self.work.stream_stats.rows += table.scan_high;
+                self.work.stream_stats.compact_rows += table.scan_high;
+                // Group records: keys, aggregate slots, then the slot_group's index.
+                const record_width = p.key_count + p.agg_count + 1;
+                var tickets_count: usize = 0;
+                var occupied: usize = 0;
+                for (0..groups) |slot_group| {
+                    if (factorRows(partial + slot_group * stride).* != 0) occupied += 1;
+                }
+                const tickets = try self.refs(@max(occupied, 1));
+                var digits: [star_max + config.columns]usize = undefined;
+                for (0..groups) |slot_group| {
+                    if (factorRows(partial + slot_group * stride).* == 0) continue;
+                    try self.session.checkpoint();
+                    // Decompose: the last component varies fastest.
+                    var rest = slot_group;
+                    var component = root_count + fact_count;
+                    while (component > 0) {
+                        component -= 1;
+                        const radix = if (component < root_count) root_classes[component] else fact_spans[component - root_count];
+                        digits[component] = rest % radix;
+                        rest /= radix;
+                    }
+                    const at = try self.cells(record_width);
+                    var fact_position: usize = 0;
+                    for (keys[0..p.key_count], 0..) |key, position| {
+                        if (key.relation == 0) {
+                            self.work.cells[at + position] = .{ .integer = key.low + @as(i64, @intCast(digits[root_count + fact_position])) };
+                            fact_position += 1;
+                            continue;
+                        }
+                        var root = key.relation;
+                        while (dims[root].parent != 0) root = dims[root].parent;
+                        const root_position = for (roots[0..root_count], 0..) |candidate, candidate_index| {
+                            if (candidate == root) break candidate_index;
+                        } else unreachable;
+                        const record = self.starRecord(dims[0..p.source_count], key.relation, @intCast(digits[root_position]));
+                        const dimension = &dims[key.relation];
+                        const label_position = for (dimension.labels[0..dimension.label_count], 0..) |column, candidate| {
+                            if (column == key.column) break candidate;
+                        } else unreachable;
+                        self.work.cells[at + position] = self.work.cells[record + label_position];
+                    }
+                    self.work.cells[at + record_width - 1] = .{ .integer = @intCast(slot_group) };
+                    self.work.refs[tickets + tickets_count] = at;
+                    tickets_count += 1;
+                }
+                if (tickets_count != 0 and self.topGroupRows(p) == null) {
+                    const scratch = try self.refs(tickets_count);
+                    const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..tickets_count], self.work.refs[scratch..][0..tickets_count], &sorter);
+                }
+                var out: List = .{};
+                for (self.work.refs[tickets..][0..tickets_count]) |at| {
+                    const slot_group: usize = @intCast(self.work.cells[at + record_width - 1].integer);
+                    const state = partial + slot_group * stride;
+                    var values: [config.columns]Accumulator = undefined;
+                    for (items[0..p.agg_count], factorStates(state, p.agg_count), values[0..p.agg_count], extras[0..p.agg_count]) |item, channel, *value, extra| {
+                        value.* = .{ .count = channel.count, .wide = channel.total };
+                        if (extra.distinct) {
+                            var distinct: i64 = 0;
+                            for (extra.bitmap[slot_group * extra.words ..][0..extra.words]) |word| distinct += @popCount(word);
+                            value.count = distinct;
+                            continue;
+                        }
+                        if (item.kind == .sum_integer) value.integer = @intCast(channel.total);
+                        if (item.kind == .min or item.kind == .max) value.value = if (channel.count == 0) .null_value else .{ .integer = @intCast(channel.total) };
+                    }
+                    try self.projectGroup(p, at, values[0..p.agg_count], outer, &out);
+                }
+                self.work.stream_stats.star_plans += 1;
+                self.work.stream_stats.groups += tickets_count;
+                self.work.stream_stats.scratch_cells = @max(self.work.stream_stats.scratch_cells, self.work.cell_low - cell_start);
+                self.work.stream_stats.scratch_refs = @max(self.work.stream_stats.scratch_refs, self.work.ref_low - ref_start);
+                return try self.finish(p, out);
+            }
+
+            fn tryStarGroup(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                const at = self.mark();
+                const stats = self.work.stream_stats;
+                const result = self.starGroup(p, outer, table) catch |err| {
+                    if (err != error.WorkspaceCapacity) return err;
+                    self.release(at);
+                    self.work.stream_stats = stats;
+                    return null;
+                };
+                if (result == null) {
+                    self.release(at);
+                    self.work.stream_stats = stats;
+                }
+                return result;
             }
 
             /// A selected-rows view of the fact table: no fact summary may
@@ -12485,6 +13390,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // selected-rows view marks each slot of the table and no
                     // summary may describe it (selectedPartial).
                     if(comptime (config.dimension_distinct_groups or config.dimension_group_ids) and S.compact_enabled) if(try self.selectedDimensionGroups(p,outer,table)) |rows| return rows;
+                    if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.tryStarGroup(p,outer,table)) |rows| return rows;
                 }
                 const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
                 var ctx = self.context(outer);
