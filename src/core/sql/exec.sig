@@ -8090,6 +8090,44 @@ pub fn Exec(comptime config: types.Config) type {
             /// (zone maps and presence filters skip whole blocks), and the
             /// scan is split across idle helper lanes, each folding into
             /// private buckets that are added after the scan.
+            /// `HAVING <aggregate> <op> <integer>` over an integral fold
+            /// channel, tested on the raw channel before a group is built.
+            /// A group it rejects is one the full HAVING rejects too; a group
+            /// it keeps still goes through the full HAVING.
+            const FoldHaving=struct {
+                aggregate:usize,op:ast.Op,value:i64,kind:@FieldType(FoldItem,"kind"),
+                fn passes(test_:@This(),channel:FactorAggregate) bool {
+                    const value:i128=switch(test_.kind) {
+                        .count_star,.count=>channel.count,
+                        else=>if(channel.count==0) return false else channel.total,
+                    };
+                    return switch(test_.op) {
+                        .eq=>value==test_.value,.ne=>value!=test_.value,.lt=>value<test_.value,
+                        .le=>value<=test_.value,.gt=>value>test_.value,else=>value>=test_.value,
+                    };
+                }
+            };
+            fn foldHaving(self:*const Query,p:*const B.Plan,items:[]const FoldItem) ?FoldHaving {
+                if(p.having==none) return null;
+                const n=self.pool.nodes[p.having];
+                if(n.kind!=.binary) return null;
+                var op=n.op;
+                switch(op) {.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return null}
+                var a=self.pool.nodes[n.a];var b=self.pool.nodes[n.b];
+                if(b.kind==.column) {
+                    const swap=a;a=b;b=swap;
+                    op=switch(op) {.lt=>.gt,.le=>.ge,.gt=>.lt,.ge=>.le,else=>op};
+                }
+                if(a.kind!=.column or a.level!=0 or a.relation!=group_relation or a.column<p.key_count) return null;
+                const index=a.column-p.key_count;
+                if(index>=items.len) return null;
+                // The binder casts the constant to the aggregate's type; an
+                // integer cast to an integral or NUMERIC type keeps its value.
+                while(b.kind==.cast and (value_module.integral(b.ty) or b.ty==.numeric)) b=self.pool.nodes[b.a];
+                const value=integerOperand(&b,self.session) orelse return null;
+                return .{.aggregate=index,.op=op,.value=value,.kind=items[index].kind};
+            }
+
             noinline fn filteredFold(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
                 if(!self.committed_only or !table.summary.valid or table.summary.rows<0 or table.summary.csn>self.snap.csn or
                     table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.columns) return null;
@@ -8205,12 +8243,14 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 self.work.stream_stats.rows+=table.scan_high;self.work.stream_stats.compact_rows+=table.scan_high;
                 var out:List=.{};var groups:usize=0;
+                const having=self.foldHaving(p,transitions[0..p.agg_count]);
                 // Canonical group order is NULL, then increasing keys; a query
                 // without GROUP BY has exactly one group.
                 for(0..size) |index| {
                     const bucket=if(index==0) span else index-1;const state=partial+bucket*stride;
                     if(p.key_count==1 and factorRows(state).*==0) continue;
                     if(p.key_count==0 and bucket!=span) continue;
+                    if(having) |test_| if(!test_.passes(factorStates(state,p.agg_count)[test_.aggregate])) continue;
                     try self.session.checkpoint();const group_at=try self.cells(p.key_count+p.agg_count);
                     if(p.key_count==1) self.work.cells[group_at]=if(bucket==span) .null_value else .{.integer=@intCast(@as(i128,low)+bucket)};
                     var values:[config.columns]Accumulator=undefined;

@@ -159,9 +159,45 @@ fn shapes(comptime facts: []const u8, r: std.Random, dense: bool) !void {
         "{s} GROUP BY st.region_id ORDER BY 1", "st.region_id", .{ customer, price + 300 }, false);
 }
 
+/// filteredFold's HAVING pre-check (`<aggregate> <op> <integer>` on the raw
+/// fold channel) against the same HAVING written so only the full
+/// evaluation can answer it.
+fn havings(comptime facts: []const u8, r: std.Random) !void {
+    const low = r.intRangeAtMost(i64, 1, 15_000);
+    const threshold = r.intRangeAtMost(i64, -2000, 60_000);
+    const forms = [_][2][]const u8{
+        .{ "SUM(s.amount_cents) > {d}", "SUM(s.amount_cents) + 0 > {d}" },
+        .{ "{d} >= SUM(s.amount_cents)", "SUM(s.amount_cents) + 0 <= {d}" },
+        .{ "COUNT(*) <> {d}", "COUNT(*) + 0 <> {d}" },
+        .{ "COUNT(s.amount_cents) = {d}", "COUNT(s.amount_cents) + 0 = {d}" },
+        .{ "MIN(s.quantity) < {d}", "MIN(s.quantity) + 0 < {d}" },
+        .{ "MAX(s.amount_cents) >= {d}", "MAX(s.amount_cents) + 0 >= {d}" },
+        .{ "SUM(s.quantity) <= {d}", "SUM(s.quantity) + 0 <= {d}" },
+    };
+    var fast_having: [96]u8 = undefined;
+    var oracle_having: [96]u8 = undefined;
+    inline for (forms, 0..) |form, index| {
+        const value = switch (index) {
+            2, 3 => @mod(threshold, 5),
+            4 => @mod(threshold, 4),
+            6 => @mod(threshold, 30),
+            else => threshold,
+        };
+        const fast_test = try std.fmt.bufPrint(&fast_having, form[0], .{value});
+        const oracle_test = try std.fmt.bufPrint(&oracle_having, form[1], .{value});
+        const shape = "SELECT s.customer_id, SUM(s.amount_cents), COUNT(*), MIN(s.quantity), MAX(s.amount_cents) FROM " ++ facts ++
+            " s WHERE s.customer_id BETWEEN {d} AND {d} AND s.discount_pct <> 5 GROUP BY s.customer_id HAVING {s} ORDER BY 1";
+        try compare(try std.fmt.bufPrint(&fast_text, shape, .{ low, low + 3000, fast_test }),
+            try std.fmt.bufPrint(&oracle_text, shape, .{ low, low + 3000, oracle_test }), false);
+    }
+}
+
 fn round(comptime facts: []const u8, seed: u64, dense: bool) !void {
     var rng = std.Random.DefaultPrng.init(seed);
-    for (0..3) |_| try shapes(facts, rng.random(), dense);
+    for (0..3) |_| {
+        try shapes(facts, rng.random(), dense);
+        try havings(facts, rng.random());
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
