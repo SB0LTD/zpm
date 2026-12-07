@@ -44,6 +44,30 @@ scratch), and lane 0 adds them after the scan. Lane 0 charges every scanned
 slot to the statement's work control, so cancellation and work limits apply.
 Nothing allocates; no SQL expression runs on a helper.
 
+## Dimension kernels under a filter (`selectedDimensionGroups`, exec.sig)
+
+The dimension kernels (`dimensionDistinctGroup`, independent dimensions,
+`dimensionGroup` numeric and date keys) require a WHERE proven true for every
+committed row. When the WHERE is instead a conjunction of compact predicates of
+the fact table (`factorPredicates`, linear forms included), `streamGroup` first
+marks the selected slots in a private live map (workspace bytes, one per slot;
+zone maps and presence filters skip blocks), then runs those kernels on a view
+of the fact table:
+
+- the view is a copy of the table descriptor in the workspace; it shares the
+  committed projection and replaces `scan_live` with the selected map;
+- its summary counts the selected rows, and a column counts as NULL-free only
+  if it is NULL-free in the whole table (otherwise -1, "some"), so the dense
+  and NULL-free shortcuts never apply to a selection they do not describe;
+- `factPredicateProven` is true for the view only, while it runs;
+- fact summaries, fact dictionaries and presence records decline any view
+  (`selectedPartial`), because they describe every row of the table. When the
+  bounds prove every conjunct (`s.id + 0 <> $1`), the view is the table's
+  projection unchanged, still without summaries: proofs stay syntactic.
+
+The kernels' own lane split, merge and output are unchanged. Snapshots that
+are not the committed projection's decline as before.
+
 ## Linear predicates (`scan_linear.sig`)
 
 `E op k` where E is one integral column combined with integer constants by
@@ -69,12 +93,19 @@ answer).
 
 ## Validation
 
+- `contract-sql-filtered-dimensions`: DISTINCT, label-and-fact-key, date-key,
+  two-dimension and HAVING/LIMIT shapes under tautologies, measure ranges,
+  key ranges with linear forms and empty selections, against row evaluation
+  on four lane runners; before and after whole-table fact summaries exist,
+  on NULL-bearing facts, and after deletes and updates.
+
 - `contract-sql-linear-predicates`: 600 random linear forms (all six
   comparisons, positive and negative scales, NULLs) on four statement shapes
   against a database without the compact projection; rounding at exact and
   inexact multiples; constant forms; targets beyond i64; overflow cases that
   must keep raising (including bounds widened by an aborted insert).
-- `contract-sql-parallel-scan`: 150,000 rows; every filtered fold (measure
+- `contract-sql-parallel-scan`: 150,000 rows; every filtered fold (MIN/MAX
+  included; measure
   ranges, date windows, IN lists with linear forms, nullable keys and
   measures, empty selections, the summaries' declined tautology) against the
   same statement spelled so only row evaluation can run it, then on a
