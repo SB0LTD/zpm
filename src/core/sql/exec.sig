@@ -185,6 +185,8 @@ pub fn Exec(comptime config: types.Config) type {
             presence_rejected_blocks:usize=0,
             /// Filtered single-table folds (filteredFold).
             filtered_fold_plans:usize=0,
+            /// Dimension kernels over a selected-rows view (selectedDimensionGroups).
+            selected_dimension_plans:usize=0,
             gathered_rows: usize = 0,
             distinct_bitmap_bytes: usize = 0,
             groups: usize = 0,
@@ -615,6 +617,9 @@ pub fn Exec(comptime config: types.Config) type {
             session: *const value_module.Session,
             work: *Work,
             committed_only: bool = false,
+            /// A fact table view whose live slots are the rows selected by
+            /// the WHERE (selectedDimensionGroups): proven for that view.
+            selected_view: ?*const S.Table = null,
             hook: E.Hook = undefined,
             /// Correlated subqueries may keep a per-statement hash memo of
             /// their table (PERF-02): only for a query statement, whose rows
@@ -5097,7 +5102,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// Pending writes, older snapshots and possibly raising expressions
             /// retain the original predicate and its three-valued semantics.
             fn factPredicateProven(self: *const Query, id: u16, table: *const S.Table) bool {
-                if (id == none) return true;
+                if (id == none or self.selected_view == table) return true;
                 return self.committed_only and committedPredicateProven(self.pool, id, table, self.snap, self.session);
             }
 
@@ -8057,6 +8062,87 @@ pub fn Exec(comptime config: types.Config) type {
                 into.count+=add.count;
             }
 
+            /// A selected-rows view of the fact table: no fact summary may
+            /// describe it (summaries describe every row of the table).
+            fn selectedPartial(self: *const Query, table: *const S.Table) bool {
+                return self.selected_view == table and !self.ownTable(table);
+            }
+            fn ownTable(self: *const Query, table: *const S.Table) bool {
+                for (self.tables) |*candidate| if (candidate == table) return true;
+                return false;
+            }
+            /// Dimension kernels for a WHERE they cannot prove
+            /// (docs/SQL_FILTERED_FOLDS.md): when every conjunct is a compact
+            /// predicate of the fact table, the selected slots are marked once
+            /// in a private live map, and the dimension kernels run on a view
+            /// of the fact table whose live slots are exactly those rows. The
+            /// view shares the committed projection; its summary counts only
+            /// the selected rows and keeps no column totals, so no kernel can
+            /// answer from whole-table metadata. When the bounds prove every
+            /// conjunct the view is the table's projection as it is.
+            noinline fn selectedDimensionGroups(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
+                if(outer!=null or p.correlated or p.source_count<2 or p.key_count==0 or p.agg_count==0 or !self.committed_only or
+                    !table.summary.valid or table.summary.rows<=0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
+                if(self.factPredicateProven(p.where,table)) return null;
+                var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
+                // No predicate left: the bounds prove every conjunct.
+                if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,false)) return null;
+                for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
+                const at=self.mark();const stats=self.work.stream_stats;
+                // The kernels always see a view, even of every live row: its
+                // address differs from the table's, so no fact summary of the
+                // table answers for it (proofs stay syntactic).
+                const view_cells=(@sizeOf(S.Table)+@alignOf(S.Table)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                const live_cells=if(predicate_count==0) 0 else (table.scan_live.len+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells) return null;
+                const view_address=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(view_cells)]),@alignOf(S.Table));
+                const view:*S.Table=@ptrFromInt(view_address);
+                view.*=table.*;
+                if(predicate_count==0) return self.selectedKernels(p,outer,view,at,stats);
+                const live:[*]u8=@ptrCast(&self.work.cells[try self.cells(live_cells)]);
+                @memset(live[0..table.scan_live.len],0);
+                const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
+                var selected:usize=0;var block:usize=0;
+                while(block<table.scan_high):(block+=64) {
+                    const count=@min(@as(usize,64),table.scan_high-block);
+                    try self.session.checkpoints(count);
+                    var mask=liveMask(table,block,count,dense);
+                    for(predicates[0..predicate_count]) |predicate| {
+                        if(mask==0) break;
+                        mask&=predicateMask(table,block,count,predicate,&self.work.stream_stats.presence_rejected_blocks);
+                    }
+                    selected+=@popCount(mask);
+                    while(mask!=0) {const bit=@ctz(mask);mask&=mask-1;live[block+bit]=1;}
+                }
+                if(selected!=@as(usize,@intCast(table.summary.rows))) {
+                    view.scan_live=live[0..table.scan_live.len];
+                    view.summary.rows=@intCast(selected);
+                    // Whole-table NULL counts only say whether a column has no
+                    // NULLs; -1 marks "some" (neither none nor all selected).
+                    for(&view.summary.columns,table.summary.columns) |*column,full|
+                        column.*=.{.nonnull=if(full.nonnull==table.summary.rows) view.summary.rows else if(full.nonnull==0) 0 else -1};
+                }
+                return self.selectedKernels(p,outer,view,at,stats);
+            }
+            fn selectedKernels(self:*Query,p:*const B.Plan,outer:?*const E.Context,chosen:*const S.Table,at:Mark,stats:StreamStats) Error!?List {
+                self.selected_view=chosen;
+                defer self.selected_view=null;
+                const kernels_at=self.mark();const kernel_stats=self.work.stream_stats;
+                if(comptime config.dimension_distinct_groups) {
+                    if(self.dimensionDistinctGroup(p,outer,chosen)) |result| {if(result) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}} else |err| {
+                        if(err!=error.WorkspaceCapacity) return err;
+                        self.release(kernels_at);self.work.stream_stats=kernel_stats;
+                    }
+                }
+                if(comptime config.dimension_group_ids) {
+                    if (comptime config.relations >= 3) if (try self.tryIndependentDimensionGroups(p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;};
+                    if (try self.tryDimensionGroup(.numeric, p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}
+                    if (try self.tryDimensionGroup(.date_format, p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}
+                }
+                self.release(at);self.work.stream_stats=stats;
+                return null;
+            }
+
             const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize,first_record:usize};
 
             const LaneTruth = enum { yes, no, unknown, unsupported };
@@ -10223,7 +10309,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn factDictionary(self: *Query, table: *const S.Table, column: u16, low: i64, span: usize,
                 dimension: ?*const S.Table, classes: bool, mask: u16) Error!?usize {
                 const F = FactSummaries;
-                if (span == 0 or span > F.max_span) return null;
+                if (span == 0 or span > F.max_span or self.selectedPartial(table)) return null;
                 if (dimension) |source| if (!source.summary.valid or source.summary.csn > self.snap.csn) return null;
                 const fact = factIdentity(table);
                 const origin = if (dimension) |source| factIdentity(source) else 0;
@@ -10514,6 +10600,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// A pinned summary of `table` over two pinned dictionaries, or null.
             fn factSummary(self: *Query, table: *const S.Table, chosen: [2]usize, third: ?usize, channels: []const IndependentAggregate, prefix: bool) Error!?usize {
                 const F = FactSummaries;
+                if (self.selectedPartial(table)) return null;
                 const fact = factIdentity(table);
                 const csn = table.summary.csn;
                 const first = &F.dictionaries[chosen[0]];
@@ -10715,6 +10802,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// each cell of two (`second` innermost), or null.
             fn factPresence(self: *Query, table: *const S.Table, first: usize, second: ?usize, column: u16, base: i64, span: usize) Error!?usize {
                 const F = FactSummaries;
+                if (self.selectedPartial(table)) return null;
                 const fact = factIdentity(table);
                 const csn = table.summary.csn;
                 const dictionary = &F.dictionaries[first];
@@ -12173,6 +12261,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const compact_scan = complete_filter.len == 0 and S.hasCompactScan(table);
                 const outer_stream = outerStream(p);
                 if (compact_scan and !outer_stream) {
+                    if(comptime (config.dimension_distinct_groups or config.dimension_group_ids) and S.compact_enabled) if(try self.selectedDimensionGroups(p,outer,table)) |rows| return rows;
                     if(comptime config.dimension_distinct_groups and S.compact_enabled) {
                         const at=self.mark();const stats=self.work.stream_stats;
                         if(self.dimensionDistinctGroup(p,outer,table)) |result| {if(result) |rows| return rows;} else |err| {
