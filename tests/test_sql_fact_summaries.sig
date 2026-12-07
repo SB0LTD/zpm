@@ -12,7 +12,13 @@
 //! - committed inserts and updates of the fact, and updates of a dimension,
 //!   replace the summaries and dictionaries they invalidate: answers still
 //!   equal the ordinary ones;
-//! - holes in the fact directory decline every summary and stay exact.
+//! - holes in the fact directory decline every summary and stay exact;
+//! - writers keep summaries current: interleaved committed inserts, updates
+//!   and deletes of the fact leave every shape summarised and exact, and
+//!   appends rebuild nothing (StreamStats.fact_summary_builds);
+//! - a snapshot older than the last commit declines the summaries and reads
+//!   its own snapshot, a transaction reads its own uncommitted rows, and a
+//!   rolled-back transaction leaves the summaries current.
 const std = @import("std");
 const sql = @import("sql");
 
@@ -23,7 +29,7 @@ const config: sql.Config = .{
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
     .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
-    .fact_summaries = 12, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
+    .fact_summaries = 32, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
 };
 const Db = sql.Database(config);
 const n: usize = 60_003;
@@ -37,6 +43,8 @@ var workspace: [96 << 20]u8 align(64) = undefined;
 var storage: [256 << 20]u8 align(64) = undefined;
 var assertions: usize = 0;
 var expected: [4096][8]Db.Cell = undefined;
+/// Summaries and dictionaries readers built since the last reset.
+var builds: usize = 0;
 
 fn check(ok: bool) !void {
     assertions += 1;
@@ -51,6 +59,16 @@ fn exec(source: []const u8) !void {
     db.workspace.query.stream_stats = .{};
     db.execute(source, &result) catch |err| {
         std.debug.print("fact summaries execution {s}: {s}\n", .{ @errorName(err), source });
+        return err;
+    };
+    builds += db.workspace.query.stream_stats.fact_summary_builds;
+}
+
+fn statement(slot: u16, source: []const u8) !void {
+    db.workspace.query.read_stats = .{};
+    db.workspace.query.stream_stats = .{};
+    db.statement(slot, source, &result, .{}) catch |err| {
+        std.debug.print("fact summaries statement {s}: {s}\n", .{ @errorName(err), source });
         return err;
     };
 }
@@ -127,10 +145,144 @@ fn compare() !usize {
     return summarised;
 }
 
+const store_case = cases[4];
+const store_query = store_case.head ++ "s.id <> -1" ++ store_case.tail;
+const store_plain = store_case.head ++ "s.id + 0 <> -1" ++ store_case.tail;
+var store_rows: [3][256][3]Db.Cell = undefined;
+
+/// Keeps the result's rows in buffer `kept`.
+fn storeRows(kept: usize) !usize {
+    try check(result.row_count <= store_rows[kept].len);
+    for (store_rows[kept][0..result.row_count], result.rows[0..result.row_count]) |*row, *cells| @memcpy(row, cells.cells[0..3]);
+    return result.row_count;
+}
+
+fn sameStoreRows(kept: usize, count: usize) !void {
+    try check(result.row_count == count);
+    for (store_rows[kept][0..count], result.rows[0..count]) |*row, *cells| {
+        for (row, cells.cells[0..3]) |*value, *cell| try check(Db.compareCells(value, cell) == 0);
+    }
+}
+
+var next_id: usize = n + 901;
+
+/// Appends `count` fact rows with fresh ids, as the generator makes them.
+fn append(count: usize) !void {
+    try exec(try std.fmt.bufPrint(&text, sales_sql, .{ next_id, next_id + count - 1 }));
+    next_id += count;
+}
+
+/// Commits interleaved with reads, old snapshots and rollbacks.
+fn mixedWrites() !void {
+    // Warm every shape on the current state.
+    _ = try compare();
+    // Every shape's entries fit at once: rereading builds nothing.
+    builds = 0;
+    _ = try compare();
+    try check(builds == 0);
+    // Appends: every summary takes the rows at publication, none rebuilds.
+    for (0..4) |round| {
+        try append(3 + round * 5);
+        builds = 0;
+        const summarised = try compare();
+        if (builds != 0) std.debug.print("fact summaries: {d} builds after an append\n", .{builds});
+        try check(summarised >= 10 and builds == 0);
+    }
+    // Measures, keys and extremes change; deltas, dropped extreme planes
+    // and dropped presence entries all stay exact.
+    const changes = [_][]const u8{
+        "UPDATE sales SET amount_cents = amount_cents + 3 WHERE id % 97 = 1",
+        "UPDATE sales SET store_id = store_id % 200 + 1, customer_id = customer_id % 20000 + 1 WHERE id % 89 = 2",
+        "UPDATE sales SET quantity = 1, discount_pct = 15 WHERE id % 83 = 4",
+        "UPDATE sales SET product_id = 1000 - product_id + 1 WHERE id % 79 = 6",
+        "INSERT INTO sales VALUES (900001, 7, 9, 11, 20250105, 2, 5, 123456)",
+        "UPDATE sales SET amount_cents = amount_cents - 1 WHERE id = 900001",
+        // A key without a dimension row: not counted, nothing rebuilt.
+        "INSERT INTO sales VALUES (900002, 7, 9, 19999, 20250105, 3, 0, 777)",
+    };
+    for (changes) |source| {
+        try exec(source);
+        const summarised = try compare();
+        try check(summarised >= 10);
+    }
+    // Several commits between reads.
+    for (0..3) |round| {
+        try append(2);
+        try exec(if (round % 2 == 0) "UPDATE sales SET amount_cents = amount_cents + 1 WHERE id % 61 = 1" else "UPDATE sales SET quantity = quantity + 1 WHERE id % 67 = 2");
+        try append(1);
+    }
+    try check(try compare() >= 10);
+
+    // An old snapshot reads its own snapshot while writers commit.
+    try exec(store_query);
+    try check(db.workspace.query.stream_stats.fact_summary_plans != 0);
+    const reader = try db.begin();
+    defer db.abort(reader);
+    try statement(reader, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    try statement(reader, store_query);
+    const before = try storeRows(0);
+    try append(40);
+    try exec("UPDATE sales SET amount_cents = amount_cents + 1000 WHERE id % 13 = 0");
+    try statement(reader, store_query);
+    try check(db.workspace.query.stream_stats.fact_summary_plans == 0);
+    try sameStoreRows(0, before);
+    try statement(reader, store_plain);
+    try sameStoreRows(0, before);
+    // New readers see the commits from the maintained summaries.
+    builds = 0;
+    try exec(store_query);
+    try check(db.workspace.query.stream_stats.fact_summary_plans != 0 and builds == 0);
+    try check(result.row_count == before);
+    var changed = false;
+    for (store_rows[0][0..before], result.rows[0..before]) |*row, *cells| {
+        if (Db.compareCells(&row[2], &cells.cells[2]) != 0) changed = true;
+    }
+    try check(changed);
+    _ = try compare();
+    try statement(reader, store_query);
+    try sameStoreRows(0, before);
+
+    // A writing transaction reads its own rows; its rollback publishes
+    // nothing and leaves the summaries current. (Rolled-back inserts would
+    // leave directory holes, which decline summaries until they are reused.)
+    try exec(store_query);
+    const committed = try storeRows(1);
+    const writer = try db.begin();
+    try statement(writer, "UPDATE sales SET amount_cents = 0 WHERE id % 7 = 0");
+    try statement(writer, "UPDATE sales SET store_id = store_id % 200 + 1, quantity = 1 WHERE id % 11 = 0");
+    try statement(writer, store_plain);
+    const own = try storeRows(2);
+    try statement(writer, store_query);
+    try check(db.workspace.query.stream_stats.fact_summary_plans == 0);
+    try sameStoreRows(2, own);
+    db.abort(writer);
+    builds = 0;
+    try exec(store_query);
+    try check(db.workspace.query.stream_stats.fact_summary_plans != 0 and builds == 0);
+    try sameStoreRows(1, committed);
+    builds = 0;
+    const summarised = try compare();
+    try check(summarised >= 10 and builds == 0);
+}
+
+/// Appends until every free directory slot is reused.
+fn refill() !void {
+    const table = &db.tables[0];
+    const free = table.rows.len - table.row_used;
+    try check(free > 0);
+    var left = free;
+    while (left != 0) {
+        const count = @min(left, 4000);
+        try append(count);
+        left -= count;
+    }
+    try check(table.row_used == table.rows.len and table.row_free == 0 and table.summary.rows == @as(i64, @intCast(table.scan_high)));
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
     var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = dims, .versions = dims * 2 });
-    budgets[0] = .{ .rows = n + 4096, .versions = n + 16384 };
+    budgets[0] = .{ .rows = n + 4096, .versions = n + 65536 };
     const refs = try Db.queryReferenceCount(work_rows);
     const bytes = try Db.backingBytesFor(budgets, refs);
     if (bytes > storage.len) {
@@ -170,6 +322,7 @@ pub fn main(init: std.process.Init) !void {
     try check(appended >= 10);
     try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17 WHERE id % 501 = 3");
     _ = try compare();
+    try mixedWrites();
     // Dimension changes move keys between classes and groups.
     try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
     try exec("UPDATE stores SET region_id = region_id % 5 + 1 WHERE id % 3 = 0");
@@ -180,5 +333,15 @@ pub fn main(init: std.process.Init) !void {
     // Holes in the fact directory.
     try exec("DELETE FROM sales WHERE id % 211 = 5");
     _ = try compare();
+    // Reclaiming the deleted rows and refilling every hole makes the
+    // directory dense again: the summaries writers kept through the deletes
+    // answer again, exactly.
+    try exec("VACUUM sales");
+    try refill();
+    builds = 0;
+    const refilled = try compare();
+    // Deletes drop presence entries and extremes they hit; counts and sums
+    // took the deletes and need no rebuild.
+    try check(refilled >= 10 and builds < refilled);
     std.debug.print("{{\"suite\":\"sql-fact-summaries\",\"pass\":true,\"assertions\":{d},\"summarised\":{d}}}\n", .{ assertions, first });
 }

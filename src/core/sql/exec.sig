@@ -155,6 +155,8 @@ pub fn Exec(comptime config: types.Config) type {
             independent_dimension_plans: usize = 0,
             fact_summary_plans: usize = 0,
             fact_summary_cells: usize = 0,
+            /// Summaries and dictionaries built by readers (not kept current by writers).
+            fact_summary_builds: usize = 0,
             independent_sparse_plans: usize = 0,
             dimension_pivot_plans: usize = 0,
             dimension_group_keys:usize=0,
@@ -9857,8 +9859,8 @@ pub fn Exec(comptime config: types.Config) type {
             };
 
             /// Exact summaries of a committed fact projection, built by the
-            /// first reader that needs one and retained until the table's
-            /// commit sequence moves. A dictionary assigns each fact key a
+            /// first reader that needs one and kept current by every later
+            /// commit (fact_summary_writer.sig). A dictionary assigns each fact key a
             /// dense ordinal: its dimension row, or the class of dimension
             /// rows that agree on every low-cardinality column. A summary
             /// holds one cell of row count, sums and extremes per ordinal
@@ -9883,7 +9885,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const full_mask: u16 = 0xffff;
                 /// Class dictionaries this small are used whole.
                 const keep_classes = 16;
-                const no_dictionary: usize = math.maxInt(usize);
+                pub const no_dictionary: usize = math.maxInt(usize);
 
                 /// The class code restricted to the columns in `mask`.
                 fn maskedClass(digits: *const [max_class_columns]u8, count: usize, mask: u16) u64 {
@@ -9894,7 +9896,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return key;
                 }
 
-                const Dictionary = struct {
+                pub const Dictionary = struct {
                     fact: usize,
                     column: u16,
                     low: i64,
@@ -9912,7 +9914,7 @@ pub fn Exec(comptime config: types.Config) type {
                     count: usize,
                     bytes: [dictionary_bytes]u8 align(64),
 
-                    fn ordinals(self: *Dictionary) []u32 {
+                    pub fn ordinals(self: *Dictionary) []u32 {
                         const words: [*]u32 = @ptrCast(@alignCast(&self.bytes));
                         return words[0..self.span];
                     }
@@ -9938,7 +9940,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
 
-                const Summary = struct {
+                pub const Summary = struct {
                     fact: usize,
                     csn: u64,
                     rows: i64,
@@ -9965,23 +9967,23 @@ pub fn Exec(comptime config: types.Config) type {
                     max: [config.columns]u8,
                     bytes: [summary_bytes]u8 align(64),
 
-                    fn bits(self: *Summary, ordinal: usize) []u64 {
+                    pub fn bits(self: *Summary, ordinal: usize) []u64 {
                         const row_words = (self.presence_span + 63) / 64;
                         const words: [*]u64 = @ptrCast(@alignCast(&self.bytes));
                         return words[ordinal * row_words ..][0..row_words];
                     }
-                    fn plane(self: *Summary, number: usize) []i64 {
+                    pub fn plane(self: *Summary, number: usize) []i64 {
                         const words: [*]i64 = @ptrCast(@alignCast(&self.bytes));
                         return words[number * self.cells ..][0..self.cells];
                     }
                 };
 
-                var dictionary_state: [dictionary_count]u32 = @splat(0);
-                var dictionary_ready: [dictionary_count]bool = @splat(false);
-                var dictionaries: [dictionary_count]Dictionary = undefined;
-                var summary_state: [summary_count]u32 = @splat(0);
-                var summary_ready: [summary_count]bool = @splat(false);
-                var summaries: [summary_count]Summary = undefined;
+                pub var dictionary_state: [dictionary_count]u32 = @splat(0);
+                pub var dictionary_ready: [dictionary_count]bool = @splat(false);
+                pub var dictionaries: [dictionary_count]Dictionary = undefined;
+                pub var summary_state: [summary_count]u32 = @splat(0);
+                pub var summary_ready: [summary_count]bool = @splat(false);
+                pub var summaries: [summary_count]Summary = undefined;
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
@@ -9989,31 +9991,35 @@ pub fn Exec(comptime config: types.Config) type {
                 /// work or waiting for it.
                 var building: u32 = 0;
 
+                /// Writers keep built summaries current (fact_summary_writer.sig).
+                const maintenance = @import("fact_summary_writer.sig").Writer(@This(), S, V, factIdentity, absent, none);
+
                 fn beginBuild() bool {
+                    maintenance.install();
                     return @cmpxchgStrong(u32, &building, 0, 1, .acq_rel, .acquire) == null;
                 }
                 fn endBuild() void {
                     @atomicStore(u32, &building, 0, .release);
                 }
 
-                fn pin(state: *u32) bool {
+                pub fn pin(state: *u32) bool {
                     var seen = @atomicLoad(u32, state, .acquire);
                     while (seen & writer == 0) {
                         seen = @cmpxchgWeak(u32, state, seen, seen + 1, .acq_rel, .acquire) orelse return true;
                     }
                     return false;
                 }
-                fn unpin(state: *u32) void {
+                pub fn unpin(state: *u32) void {
                     _ = @atomicRmw(u32, state, .Sub, 1, .release);
                 }
-                fn lock(state: *u32) bool {
+                pub fn lock(state: *u32) bool {
                     return @cmpxchgStrong(u32, state, 0, writer, .acq_rel, .acquire) == null;
                 }
                 /// The builder keeps the entry as its first reader.
                 fn publish(state: *u32) void {
                     @atomicStore(u32, state, 1, .release);
                 }
-                fn abandon(state: *u32) void {
+                pub fn abandon(state: *u32) void {
                     @atomicStore(u32, state, 0, .release);
                 }
                 fn victim(states: []u32, ready: []const bool) ?usize {
@@ -10060,6 +10066,7 @@ pub fn Exec(comptime config: types.Config) type {
                 defer if (parent) |held| F.unpin(&F.dictionary_state[held]);
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = F.victim(&F.dictionary_state, &F.dictionary_ready) orelse return null;
                 const state = &F.dictionary_state[index];
                 F.dictionary_ready[index] = false;
@@ -10355,6 +10362,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = if (upgrade) |held| (if (F.lock(&F.summary_state[held])) held else return null) else
                     F.victim(&F.summary_state, &F.summary_ready) orelse return null;
                 const state = &F.summary_state[index];
@@ -10539,6 +10547,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = F.victim(&F.summary_state, &F.summary_ready) orelse return null;
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];

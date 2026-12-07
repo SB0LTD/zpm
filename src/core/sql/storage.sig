@@ -3783,8 +3783,39 @@ pub fn Storage(comptime config: types.Config) type {
             removeAt(table, table.row_index[0..], position, rowHome);
         }
 
+        /// A published change of one row: the committed values it removes
+        /// and adds, with the table summary's commit sequence and row count
+        /// before the change (`valid` false: the summary is being rebuilt).
+        pub const FactChange = struct {
+            removed: ?[]const V.Cell,
+            added: ?[]const V.Cell,
+            valid: bool,
+            prior_csn: u64,
+            prior_rows: i64,
+            csn: u64,
+        };
+        /// The executor's fact-summary maintenance (docs/SQL_FACT_SUMMARIES.md),
+        /// installed when it first builds a summary. Publication and replay
+        /// call it for every row change, before the table summary moves.
+        pub var fact_observer: ?*const fn (table: *const Table, change: FactChange) void = null;
+
+        fn observeFact(table: *const Table, removed: ?u32, added: ?u32, csn: u64) void {
+            const observer = @atomicLoad(?*const fn (table: *const Table, change: FactChange) void, &fact_observer, .acquire) orelse return;
+            var removed_scratch: VersionRowScratch = undefined;
+            var added_scratch: VersionRowScratch = undefined;
+            observer(table, .{
+                .removed = if (removed) |version| versionValues(table, version, &removed_scratch) else null,
+                .added = if (added) |version| versionValues(table, version, &added_scratch) else null,
+                .valid = table.summary.valid,
+                .prior_csn = table.summary.csn,
+                .prior_rows = table.summary.rows,
+                .csn = csn,
+            });
+        }
+
         /// Called only at durable publication or validated change-record replay.
         pub fn summarize(table: *Table, version: u32, add: bool, csn: u64) void {
+            observeFact(table, if (add) null else version, if (add) version else null, csn);
             changeSummary(table, version, add, csn);
             if (table.summary.valid and table.summary.rows == 0) {
                 resetRollups(table);
@@ -3794,6 +3825,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn summarizeUpdate(table: *Table, old: u32, new: u32, csn: u64) void {
             // An update does not empty/reinitialize the table's summaries.
+            observeFact(table, old, new, csn);
             changeSummary(table, old, false, csn);
             changeSummary(table, new, true, csn);
         }
