@@ -27,6 +27,7 @@ const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
 const join_radix = @import("join_radix.sig");
 const scan_linear = @import("scan_linear.sig");
+const lattice = @import("fact_lattice.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -157,6 +158,10 @@ pub fn Exec(comptime config: types.Config) type {
             fact_summary_cells: usize = 0,
             /// Summaries and dictionaries built by readers (not kept current by writers).
             fact_summary_builds: usize = 0,
+            /// Summaries derived from finer ones without a fact scan.
+            fact_summary_rollups: usize = 0,
+            /// Dimension maps evaluated once per class representative.
+            fact_class_maps: usize = 0,
             independent_sparse_plans: usize = 0,
             dimension_pivot_plans: usize = 0,
             dimension_group_keys:usize=0,
@@ -5767,6 +5772,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const keys = S.scanColumn(table, target.column);
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
                 const nonnull = table.summary.columns[target.column].nonnull == table.summary.rows;
+                if (dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
                 var has_null = false;
@@ -8505,10 +8511,16 @@ pub fn Exec(comptime config: types.Config) type {
                 var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
                 var tuple_rows: TupleRows = undefined;
                 var values: [config.columns]*const V.Cell = undefined;
-                for(0..key_span) |index| {
+                // With a proven class dictionary only class representatives
+                // are evaluated; spreadClasses maps the other keys after.
+                const class_dictionary = try self.dimensionClassDictionary(p, labels, join_column, keys.low, key_span, branch);
+                defer if (class_dictionary) |held| self.releaseClassDictionary(held);
+                for(0..if (class_dictionary) |held| held.count else key_span) |pass| {
+                    const index: usize = if (class_dictionary) |held| @intCast(@as(u64, @bitCast(held.representatives()[pass])) -% @as(u64, @bitCast(keys.low))) else pass;
                     try self.session.checkpoint();self.work.stream_stats.dimension_group_keys+=1;
                     const root_key: i64 = @intCast(@as(i128, keys.low) + index);
-                    if (branch) |selected| {
+                    if (class_dictionary == null and branch != null) {
+                        const selected = branch.?;
                         const keep_key = for (selected.predicates) |item| {
                             if (item.column == join_column and !compactValueKeeps(root_key, item)) break false;
                         } else true;
@@ -8573,6 +8585,10 @@ pub fn Exec(comptime config: types.Config) type {
                         if (equal) {self.work.refs[mapping+index]=found;break;}
                         bucket=(bucket+1)&(slots-1);
                     }
+                }
+                if (class_dictionary) |held| {
+                    try self.spreadClasses(held, keys.low, self.work.refs[mapping..][0..key_span], join_column, branch.?.predicates);
+                    self.work.stream_stats.fact_class_maps += 1;
                 }
                 return .{.mapping=mapping,.dictionary=dictionary,.groups=group_ids,.first_record=first_record};
             }
@@ -9961,6 +9977,8 @@ pub fn Exec(comptime config: types.Config) type {
                     presence_column: u16,
                     presence_base: i64,
                     presence_span: usize,
+                    /// Fact rows no cell counts (a key without an ordinal).
+                    dropped: i64,
                     /// Plane number of each column's sum, minimum and maximum; 0: not held.
                     sum: [config.columns]u8,
                     min: [config.columns]u8,
@@ -9971,6 +9989,18 @@ pub fn Exec(comptime config: types.Config) type {
                         const row_words = (self.presence_span + 63) / 64;
                         const words: [*]u64 = @ptrCast(@alignCast(&self.bytes));
                         return words[ordinal * row_words ..][0..row_words];
+                    }
+                    /// The cell layout every fold reads (fact_lattice.sig).
+                    fn shape(self: *const Summary) lattice.Shape {
+                        return .{ .counts = .{ self.counts[0], self.counts[1], self.depth } };
+                    }
+                    /// Every presence row, `presenceWords` per cell.
+                    fn presenceRows(self: *Summary) []const u64 {
+                        const words: [*]u64 = @ptrCast(@alignCast(&self.bytes));
+                        return words[0 .. self.counts[0] * self.counts[1] * self.presenceWords()];
+                    }
+                    fn presenceWords(self: *const Summary) usize {
+                        return (self.presence_span + 63) / 64;
                     }
                     pub fn plane(self: *Summary, number: usize) []i64 {
                         const words: [*]i64 = @ptrCast(@alignCast(&self.bytes));
@@ -9990,6 +10020,25 @@ pub fn Exec(comptime config: types.Config) type {
                 /// build keeps its ordinary scan instead of repeating the
                 /// work or waiting for it.
                 var building: u32 = 0;
+                /// Signatures of dictionaries whose build failed for good
+                /// (too many classes, no room): not attempted again while
+                /// their inputs are unchanged. A collision only costs a scan.
+                var declined: [16]u64 = @splat(0);
+                var declined_clock: usize = 0;
+
+                fn declinedHas(signature: u64) bool {
+                    for (&declined) |*held| if (@atomicLoad(u64, held, .monotonic) == signature) return true;
+                    return false;
+                }
+                fn decline(signature: u64) void {
+                    const at = @atomicRmw(usize, &declined_clock, .Add, 1, .monotonic) % declined.len;
+                    @atomicStore(u64, &declined[at], signature, .monotonic);
+                }
+                fn signatureOf(parts: []const u64) u64 {
+                    var hash: u64 = 0xcbf29ce484222325;
+                    for (parts) |part| hash = (hash ^ part) *% 0x100000001b3;
+                    return hash | 1;
+                }
 
                 /// Writers keep built summaries current (fact_summary_writer.sig).
                 const maintenance = @import("fact_summary_writer.sig").Writer(@This(), S, V, factIdentity, absent, none);
@@ -10061,6 +10110,8 @@ pub fn Exec(comptime config: types.Config) type {
                         entry.mask == mask) return index;
                     F.unpin(state);
                 }
+                const signature = F.signatureOf(&.{ fact, column, @bitCast(low), span, origin, csn, @intFromBool(classes), mask });
+                if (F.declinedHas(signature)) return null;
                 var parent: ?usize = null;
                 if (mask != F.full_mask) parent = (try self.factDictionary(table, column, low, span, dimension, classes, F.full_mask)) orelse return null;
                 defer if (parent) |held| F.unpin(&F.dictionary_state[held]);
@@ -10088,6 +10139,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return err;
                 };
                 if (!built or (dimension != null and dimension.?.summary.csn != csn) or (dimension == null and classes and table.summary.csn != csn)) {
+                    if (!built) F.decline(signature);
                     F.abandon(state);
                     return null;
                 }
@@ -10376,7 +10428,8 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.third = innermost;
                 entry.third_generation = innermost_generation;
                 entry.depth = depth;
-                const built = self.buildFactSummary(entry, table, chosen, channels, extend) catch |err| {
+                const attempt = if (extend) self.buildFactSummary(entry, table, chosen, channels, true) else self.deriveFactSummary(entry, table, chosen, channels);
+                const built = attempt catch |err| {
                     F.abandon(state);
                     return err;
                 };
@@ -10462,6 +10515,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var deep: [block_rows]u32 = undefined;
                 var input: [block_rows]i64 = undefined;
                 var block: usize = 0;
+                var kept: i64 = 0;
                 while (block < table.scan_high) : (block += block_rows) {
                     const count = @min(@as(usize, block_rows), table.scan_high - block);
                     try self.session.checkpoints(count);
@@ -10486,6 +10540,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         target.* = @intCast((@as(usize, a) * width + b) * depth + code);
                         counts[target.*] += 1;
+                        kept += 1;
                     }
                     for (0..table.column_count) |column| {
                         if (entry.sum[column] == 0 and entry.min[column] == 0 and entry.max[column] == 0) continue;
@@ -10510,6 +10565,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
+                entry.dropped = @as(i64, @intCast(table.scan_high)) - kept;
                 if (entry.prefix) {
                     for (0..table.column_count) |column| if (entry.min[column] != 0 or entry.max[column] != 0) return false;
                     for (0..planes) |number| {
@@ -10529,19 +10585,25 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             /// A pinned record of which values of `column` the committed
-            /// fact holds for each ordinal of a pinned dictionary, or null.
-            fn factPresence(self: *Query, table: *const S.Table, first: usize, column: u16, base: i64, span: usize) Error!?usize {
+            /// fact holds for each ordinal of a pinned dictionary, or for
+            /// each cell of two (`second` innermost), or null.
+            fn factPresence(self: *Query, table: *const S.Table, first: usize, second: ?usize, column: u16, base: i64, span: usize) Error!?usize {
                 const F = FactSummaries;
                 const fact = factIdentity(table);
                 const csn = table.summary.csn;
                 const dictionary = &F.dictionaries[first];
+                const inner = second orelse first;
+                const inner_generation = F.dictionaries[inner].generation;
+                const width = if (second) |held| F.dictionaries[held].count else 1;
                 const row_words = (span + 63) / 64;
-                if (span == 0 or dictionary.count == 0 or row_words > F.summary_bytes / @sizeOf(u64) / dictionary.count) return null;
+                if (span == 0 or dictionary.count == 0 or width == 0 or dictionary.count > F.summary_bytes / @sizeOf(u64) / width or
+                    row_words > F.summary_bytes / @sizeOf(u64) / (dictionary.count * width)) return null;
                 for (&F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
                         entry.dictionaries[0] == first and entry.generations[0] == dictionary.generation and
+                        entry.dictionaries[1] == inner and entry.generations[1] == inner_generation and entry.counts[1] == width and
                         entry.presence_column == column and entry.presence_base == base and entry.presence_span == span) return index;
                     F.unpin(state);
                 }
@@ -10558,9 +10620,10 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.fact = fact;
                 entry.csn = csn;
                 entry.rows = table.summary.rows;
-                entry.dictionaries = .{ first, first };
-                entry.generations = .{ dictionary.generation, dictionary.generation };
-                entry.counts = .{ dictionary.count, 1 };
+                entry.dictionaries = .{ first, inner };
+                entry.generations = .{ dictionary.generation, inner_generation };
+                entry.counts = .{ dictionary.count, width };
+                entry.dropped = 0;
                 entry.cells = 0;
                 entry.planes = 0;
                 entry.prefix = false;
@@ -10568,7 +10631,7 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.presence_column = column;
                 entry.presence_base = base;
                 entry.presence_span = span;
-                const built = self.buildFactPresence(entry, table, dictionary) catch |err| {
+                const built = self.buildFactPresence(entry, table, dictionary, if (second) |held| &F.dictionaries[held] else null) catch |err| {
                     F.abandon(state);
                     return err;
                 };
@@ -10581,27 +10644,39 @@ pub fn Exec(comptime config: types.Config) type {
                 return index;
             }
 
-            fn buildFactPresence(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, dictionary: *FactSummaries.Dictionary) Error!bool {
+            fn buildFactPresence(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, dictionary: *FactSummaries.Dictionary,
+                second: ?*FactSummaries.Dictionary) Error!bool {
                 const row_words = (entry.presence_span + 63) / 64;
                 const words: [*]u64 = @ptrCast(@alignCast(&entry.bytes));
-                const all = words[0 .. dictionary.count * row_words];
+                const width = entry.counts[1];
+                const all = words[0 .. dictionary.count * width * row_words];
                 @memset(all, 0);
                 const keys = S.scanColumn(table, dictionary.column);
                 const source = S.scanColumn(table, entry.presence_column);
                 const ordinals = dictionary.ordinals();
+                const inner_ordinals: []const u32 = if (second) |inner| inner.ordinals() else &.{};
                 const base: u64 = @bitCast(entry.presence_base);
                 const block_rows = 256;
                 var offsets: [block_rows]u32 = undefined;
+                var inner_offsets: [block_rows]u32 = @splat(0);
                 var input: [block_rows]i64 = undefined;
                 var block: usize = 0;
                 while (block < table.scan_high) : (block += block_rows) {
                     const count = @min(@as(usize, block_rows), table.scan_high - block);
                     try self.session.checkpoints(count);
                     keys.indexes(block, dictionary.low, offsets[0..count]);
-                    for (offsets[0..count], source.block(block, input[0..count])) |offset, value| {
+                    if (second) |inner| S.scanColumn(table, inner.column).indexes(block, inner.low, inner_offsets[0..count]);
+                    for (offsets[0..count], inner_offsets[0..count], source.block(block, input[0..count])) |offset, inner_offset, value| {
                         if (offset >= ordinals.len) return false;
-                        const ordinal = ordinals[offset];
-                        if (ordinal == absent) continue;
+                        const outer_ordinal = ordinals[offset];
+                        if (outer_ordinal == absent) continue;
+                        var ordinal: usize = outer_ordinal;
+                        if (second != null) {
+                            if (inner_offset >= inner_ordinals.len) return false;
+                            const inner_ordinal = inner_ordinals[inner_offset];
+                            if (inner_ordinal == absent) continue;
+                            ordinal = ordinal * width + inner_ordinal;
+                        }
                         const relative = @as(u64, @bitCast(value)) -% base;
                         if (relative >= entry.presence_span) return false;
                         all[@as(usize, ordinal) * row_words + @as(usize, @intCast(relative / 64))] |= @as(u64, 1) << @as(u6, @truncate(relative));
@@ -10643,7 +10718,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (!agg.distinct) continue;
                     const domain = layout.domains[index];
                     if (domain.words != (domain.span + 63) / 64) return false;
-                    presences[presence_count] = (try self.factPresence(table, first, item.column, domain.base, domain.span)) orelse return false;
+                    presences[presence_count] = (try self.factPresence(table, first, null, item.column, domain.base, domain.span)) orelse return false;
                     presence_domains[presence_count] = domain;
                     presence_count += 1;
                 };
@@ -10691,7 +10766,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const domain = layout.domains[channel];
                     const input = &self.pool.nodes[p.aggs[channel].arg];
                     if (domain.words != (domain.span + 63) / 64 or table.summary.columns[input.column].nonnull != table.summary.rows) return false;
-                    presences[presence_count] = (try self.factPresence(table, first, input.column, domain.base, domain.span)) orelse return false;
+                    presences[presence_count] = (try self.factPresence(table, first, null, input.column, domain.base, domain.span)) orelse return false;
                     presence_count += 1;
                 }
                 const outer = &F.dictionaries[first];
@@ -10894,21 +10969,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const held = (try self.factSummary(table, .{ first, second }, null, channels, false)) orelse return false;
                 defer F.unpin(&F.summary_state[held]);
                 const entry = &F.summaries[held];
-                const outer = &F.dictionaries[first];
-                const inner = &F.dictionaries[second];
                 const scratch_mark = self.mark();
                 defer self.release(scratch_mark);
-                const inner_groups = self.work.refs[try self.refs(inner.count)..][0..inner.count];
-                for (inner_groups, inner.representatives()[0..inner.count]) |*slot_group, key| {
-                    slot_group.* = maps[1][@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(lows[1])))];
-                }
-                const Plane = struct { kind: IndependentAggregate.Kind, out: []i64, value: []const i64, subtract: ?[]const i64 };
-                var folded: [config.columns]Plane = undefined;
-                var folded_count: usize = 0;
+                const outer_groups = try self.ordinalGroups(&F.dictionaries[first], lows[0], maps[0]);
+                const inner_groups = try self.ordinalGroups(&F.dictionaries[second], lows[1], maps[1]);
+                var measures: [config.columns]lattice.Measure = undefined;
+                var measure_count: usize = 0;
                 for (channels, 1..) |channel, at| {
                     if (channel.kind == .count) continue;
-                    folded[folded_count] = .{
-                        .kind = channel.kind,
+                    measures[measure_count] = .{
+                        .kind = switch (channel.kind) { .sum => .sum, .min => .min, .max => .max, .count => unreachable },
                         .out = totals[at * groups ..][0..groups],
                         .value = entry.plane(switch (channel.kind) {
                             .sum => entry.sum[channel.column],
@@ -10918,30 +10988,368 @@ pub fn Exec(comptime config: types.Config) type {
                         }),
                         .subtract = if (channel.subtract == none) null else entry.plane(entry.sum[channel.subtract]),
                     };
-                    folded_count += 1;
+                    measure_count += 1;
                 }
-                const counts = entry.plane(0);
-                for (outer.representatives()[0..outer.count], 0..) |key, ordinal| {
-                    try self.session.checkpoint();
-                    const slot_group = maps[0][@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(lows[0])))];
-                    if (slot_group == absent) continue;
-                    const base = @as(usize, slot_group) * right_groups;
-                    const fact_row = ordinal * inner.count;
-                    for (inner_groups, 0..) |inner_group, offset| {
-                        const cell = fact_row + offset;
-                        const rows = counts[cell];
-                        if (rows == 0 or inner_group == absent) continue;
-                        const target = base + inner_group;
-                        totals[target] += rows;
-                        for (folded[0..folded_count]) |item| {
-                            const value = if (item.subtract) |other| item.value[cell] - other[cell] else item.value[cell];
-                            item.out[target] = IndependentAggregate.merge(item.kind, item.out[target], value);
+                try self.session.checkpoint();
+                _ = lattice.fold(entry.shape(), entry.plane(0), .{
+                    .{ .groups = outer_groups, .stride = right_groups }, .{ .groups = inner_groups, .stride = 1 }, .{},
+                }, totals[0..groups], measures[0..measure_count]);
+                self.work.stream_stats.fact_summary_plans += 1;
+                self.work.stream_stats.fact_summary_cells += entry.cells;
+                return true;
+            }
+
+            // The summary lattice (docs/SQL_FACT_SUMMARIES.md, "Lattice"):
+            // coarser summaries rolled up from finer ones, and the consumers
+            // that fold any class-column grouping, CASE pivot or membership
+            // through fact_lattice.sig.
+
+            /// `entry` rolled up from a finer ready summary when one
+            /// coarsens to it, else built from the fact projection.
+            fn deriveFactSummary(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, chosen: [2]usize,
+                channels: []const IndependentAggregate) Error!bool {
+                if (try self.rollUpFactSummary(entry, table, chosen, channels)) {
+                    self.work.stream_stats.fact_summary_rollups += 1;
+                    return true;
+                }
+                return self.buildFactSummary(entry, table, chosen, channels, false);
+            }
+
+            /// Writes each `source` ordinal's `target` ordinal into `map`.
+            /// False unless every key of a source ordinal has that target
+            /// ordinal and every key without a source ordinal has none: a
+            /// target cell then counts exactly the rows of its source cells.
+            /// A unit target takes every ordinal to 0.
+            fn factCoarsens(self: *Query, source: *FactSummaries.Dictionary, target: *FactSummaries.Dictionary, map: []u32) Error!bool {
+                if (target.column == none) {
+                    @memset(map, 0);
+                    return target.count == 1;
+                }
+                if (source.column != target.column or source.low != target.low or source.span != target.span) return false;
+                const low: u64 = @bitCast(source.low);
+                const target_ordinals = target.ordinals();
+                for (map, source.representatives()[0..source.count]) |*into, key| into.* = target_ordinals[@intCast(@as(u64, @bitCast(key)) -% low)];
+                for (source.ordinals(), target_ordinals, 0..) |from, to, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (from == absent) {
+                        if (to != absent) return false;
+                    } else if (map[from] != to) return false;
+                }
+                return true;
+            }
+
+            /// Fills `entry` (locked by the caller, its dictionaries pinned)
+            /// by folding the smallest finer ready summary of the same
+            /// committed fact through `factCoarsens` maps. No fact row is read.
+            fn rollUpFactSummary(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, chosen: [2]usize,
+                channels: []const IndependentAggregate) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (entry.prefix or entry.third != F.no_dictionary) return false;
+                const targets = [2]*F.Dictionary{ &F.dictionaries[chosen[0]], &F.dictionaries[chosen[1]] };
+                const cell_count = targets[0].count * targets[1].count;
+                const fact = factIdentity(table);
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                for (&F.summaries, &F.summary_state, 0..) |*source, *state, index| {
+                    if (source == entry or !F.pin(state)) continue;
+                    defer F.unpin(state);
+                    if (!F.summary_ready[index] or source.presence or source.prefix or source.third != F.no_dictionary or source.fact != fact or
+                        source.csn != table.summary.csn or source.rows != table.summary.rows or source.cells <= cell_count or
+                        !factSummaryCovers(source, channels)) continue;
+                    var held: [2]usize = undefined;
+                    var pinned: usize = 0;
+                    defer for (held[0..pinned]) |dictionary| F.unpin(&F.dictionary_state[dictionary]);
+                    const current = for (source.dictionaries, source.generations, source.counts) |dictionary, generation, count| {
+                        if (!F.pin(&F.dictionary_state[dictionary])) break false;
+                        held[pinned] = dictionary;
+                        pinned += 1;
+                        if (!F.dictionary_ready[dictionary] or F.dictionaries[dictionary].generation != generation or
+                            F.dictionaries[dictionary].count != count) break false;
+                    } else true;
+                    if (!current) continue;
+                    // A unit target counts rows the source may have dropped.
+                    const widens = for (targets, held) |target, dictionary| {
+                        if (target.column == none and F.dictionaries[dictionary].column != none) break true;
+                    } else false;
+                    if (widens and source.dropped != 0) continue;
+                    var maps: [2][]u32 = undefined;
+                    const coarsens = for (&maps, held, targets) |*map, dictionary, target| {
+                        const source_dictionary = &F.dictionaries[dictionary];
+                        map.* = self.work.refs[try self.refs(source_dictionary.count)..][0..source_dictionary.count];
+                        if (!try self.factCoarsens(source_dictionary, target, map.*)) break false;
+                    } else true;
+                    if (!coarsens) continue;
+                    entry.fact = fact;
+                    entry.csn = source.csn;
+                    entry.rows = source.rows;
+                    entry.dictionaries = chosen;
+                    entry.generations = .{ targets[0].generation, targets[1].generation };
+                    entry.counts = .{ targets[0].count, targets[1].count };
+                    entry.depth = 1;
+                    entry.cells = cell_count;
+                    entry.planes = source.planes;
+                    entry.sum = source.sum;
+                    entry.min = source.min;
+                    entry.max = source.max;
+                    var measures: [3 * config.columns]lattice.Measure = undefined;
+                    var measure_count: usize = 0;
+                    @memset(entry.plane(0), 0);
+                    for (0..config.columns) |column| {
+                        for ([_]lattice.Kind{ .sum, .min, .max }, [_]u8{ entry.sum[column], entry.min[column], entry.max[column] }) |kind, number| {
+                            if (number == 0) continue;
+                            @memset(entry.plane(number), lattice.identity(kind));
+                            measures[measure_count] = .{ .kind = kind, .value = source.plane(number), .out = entry.plane(number) };
+                            measure_count += 1;
                         }
                     }
+                    try self.session.checkpoint();
+                    const folded = lattice.fold(source.shape(), source.plane(0), .{
+                        .{ .groups = maps[0], .stride = targets[1].count }, .{ .groups = maps[1], .stride = 1 }, .{},
+                    }, entry.plane(0), measures[0..measure_count]);
+                    entry.dropped = entry.rows - folded;
+                    return true;
+                }
+                return false;
+            }
+
+            /// Each ordinal's group in a query's map over the dictionary's keys.
+            fn ordinalGroups(self: *Query, dictionary: *FactSummaries.Dictionary, low: i64, mapping: []const u32) Error![]u32 {
+                const groups = self.work.refs[try self.refs(dictionary.count)..][0..dictionary.count];
+                for (groups, dictionary.representatives()[0..dictionary.count]) |*slot_group, key| {
+                    slot_group.* = mapping[@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(low)))];
+                }
+                return groups;
+            }
+
+            /// The keys of `key_column` with a fact row that passes range
+            /// filters on one other column, from per-key minimum and maximum
+            /// planes: a key holds a value <= `to` iff its minimum does, and
+            /// one >= `from` iff its maximum does. A range bounded on both
+            /// sides inside the column's values is declined. False leaves
+            /// `bitmap` untouched.
+            fn membershipSummary(self: *Query, table: *const S.Table, key_column: u16, predicates: []const CompactPredicate,
+                bitmap: []u64, origin: i64) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (table.scan_high < F.minimum_rows or !self.currentProjection(table) or
+                    table.summary.rows != @as(i64, @intCast(table.scan_high))) return false;
+                const keys = table.integer_bounds[key_column];
+                if (!keys.known) return false;
+                const span128 = @as(i128, keys.high) - keys.low + 1;
+                if (span128 <= 0 or span128 > F.max_span) return false;
+                const span: usize = @intCast(span128);
+                var column: u16 = none;
+                var low: i64 = 0;
+                var high: i64 = 0;
+                var from: i128 = 0;
+                var to: i128 = 0;
+                for (predicates) |predicate| {
+                    if (predicate.membership != null or predicate.list_count != 0 or predicate.column == key_column) return false;
+                    if (column == none) {
+                        column = predicate.column;
+                        if (!keyColumn(table, column) or table.summary.columns[column].nonnull != table.summary.rows) return false;
+                        const bounds = table.integer_bounds[column];
+                        if (!bounds.known) return false;
+                        low = bounds.low;
+                        high = bounds.high;
+                        from = low;
+                        to = high;
+                    } else if (predicate.column != column) return false;
+                    switch (predicate.op) {
+                        .eq => {
+                            from = @max(from, predicate.value);
+                            to = @min(to, predicate.value);
+                        },
+                        .lt => to = @min(to, @as(i128, predicate.value) - 1),
+                        .le => to = @min(to, predicate.value),
+                        .gt => from = @max(from, @as(i128, predicate.value) + 1),
+                        .ge => from = @max(from, predicate.value),
+                        else => return false,
+                    }
+                }
+                // No row passes: the membership is empty.
+                if (from > to) return true;
+                const need_min = column != none and to < high;
+                const need_max = column != none and from > low;
+                if (need_min and need_max) return false;
+                var channels: [2]IndependentAggregate = undefined;
+                var channel_count: usize = 0;
+                if (column != none) {
+                    channels = .{ .{ .kind = .min, .column = column }, .{ .kind = .max, .column = column } };
+                    channel_count = 2;
+                }
+                const first = (try self.factDictionary(table, key_column, keys.low, span, null, false, F.full_mask)) orelse return false;
+                defer F.unpin(&F.dictionary_state[first]);
+                const unit = (try self.factDictionary(table, none, 0, 1, null, false, F.full_mask)) orelse return false;
+                defer F.unpin(&F.dictionary_state[unit]);
+                const held = (try self.factSummary(table, .{ first, unit }, null, channels[0..channel_count], false)) orelse return false;
+                defer F.unpin(&F.summary_state[held]);
+                const entry = &F.summaries[held];
+                const counts = entry.plane(0);
+                const minimum = if (need_min) entry.plane(entry.min[column]) else counts;
+                const maximum = if (need_max) entry.plane(entry.max[column]) else counts;
+                const base: u64 = @bitCast(origin);
+                for (counts[0..span], 0..) |rows, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (rows == 0 or (need_min and minimum[offset] > to) or (need_max and maximum[offset] < from)) continue;
+                    const index = @as(u64, @bitCast(keys.low +% @as(i64, @intCast(offset)))) -% base;
+                    if (index / 64 >= bitmap.len) continue;
+                    bitmap[@intCast(index / 64)] |= @as(u64, 1) << @intCast(index % 64);
                 }
                 self.work.stream_stats.fact_summary_plans += 1;
                 self.work.stream_stats.fact_summary_cells += entry.cells;
                 return true;
+            }
+
+            /// PivotFold's group rows from a summary over both roots'
+            /// dictionaries, with DISTINCT presence per cell. False leaves
+            /// `out` untouched for the scan.
+            fn foldPivotSummary(self: *Query, table: *const S.Table, plan: *const PivotPlan, axis: usize, roots: [2]u16,
+                dimensions: [2]*const S.Table, lows: [2]i64, indexes: [2][]const u32, out: lattice.PivotRows) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (table.scan_high < F.minimum_rows) return false;
+                var chosen: [2]usize = undefined;
+                var pinned: usize = 0;
+                defer for (chosen[0..pinned]) |index| F.unpin(&F.dictionary_state[index]);
+                for (&chosen, roots, lows, indexes, dimensions) |*into, root, low, mapping, dimension| {
+                    into.* = (try self.chooseFactDictionary(table, root, low, mapping, dimension)) orelse return false;
+                    pinned += 1;
+                }
+                const channels = [_]IndependentAggregate{.{ .kind = .sum, .column = plan.amount }};
+                const held = (try self.factSummary(table, chosen, null, &channels, false)) orelse return false;
+                defer F.unpin(&F.summary_state[held]);
+                var presence: ?usize = null;
+                defer if (presence) |index| F.unpin(&F.summary_state[index]);
+                if (plan.member != none) {
+                    if (plan.members.words != (plan.members.span + 63) / 64 or out.row_words != out.sum_words + plan.members.words) return false;
+                    presence = (try self.factPresence(table, chosen[0], chosen[1], plan.member, plan.members.base, plan.members.span)) orelse return false;
+                }
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                var groups: [2][]u32 = undefined;
+                for (&groups, chosen, lows, indexes) |*into, index, low, mapping| into.* = try self.ordinalGroups(&F.dictionaries[index], low, mapping);
+                const entry = &F.summaries[held];
+                try self.session.checkpoint();
+                _ = lattice.foldPivot(entry.shape(), entry.plane(0), entry.plane(entry.sum[plan.amount]), 1 - axis, groups[1 - axis], groups[axis], out,
+                    if (presence) |index| F.summaries[index].presenceRows() else null, plan.members.words);
+                self.work.stream_stats.fact_summary_plans += 1;
+                self.work.stream_stats.fact_summary_cells += entry.cells;
+                return true;
+            }
+
+            /// The class dictionary of a branch's root dimension, pinned,
+            /// when the branch's labels, filters and later probes read only
+            /// class columns of that dimension and columns of the rows they
+            /// lead to (`classDependent`): every key of a class then maps
+            /// alike, so the map is evaluated once per class representative.
+            fn dimensionClasses(self: *Query, p: *const B.Plan, labels: []const u16, join_column: u16, low: i64, key_span: usize,
+                branch: DimensionBranch) Error!?usize {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return null;
+                if (!self.committed_only or key_span > F.max_span or key_span < 256) return null;
+                const fact = &self.tables[p.sources[0].table orelse return null];
+                if (fact.scan_high < F.minimum_rows or !self.currentProjection(fact)) return null;
+                var first_stage: usize = 0;
+                for (p.sources[1..p.source_count], 1..) |source, stage| {
+                    if (branch.stage_roots[stage] != branch.root) continue;
+                    // Each stage's row is the one its probe's key finds.
+                    const stage_table = &self.tables[source.table orelse return null];
+                    if (source.join != .inner or source.probe == none or
+                        !self.onIsProbe(source, stage_table.primary_column orelse return null, stage)) return null;
+                    const probe = &self.pool.nodes[source.probe];
+                    if (probe.relation != 0) continue;
+                    if (first_stage != 0 or probe.column != join_column) return null;
+                    first_stage = stage;
+                }
+                if (first_stage == 0) return null;
+                const dimension = &self.tables[p.sources[first_stage].table orelse return null];
+                const index = (try self.factDictionary(fact, join_column, low, key_span, dimension, true, F.full_mask)) orelse return null;
+                const dictionary = &F.dictionaries[index];
+                const proven = proof: {
+                    if (dictionary.count * 4 > key_span) break :proof false;
+                    for (labels) |id| if (!self.classDependent(id, dictionary, first_stage, branch, 0)) break :proof false;
+                    for (branch.dimension_filters) |id| if (!self.classDependent(id, dictionary, first_stage, branch, 0)) break :proof false;
+                    for (p.sources[1..p.source_count], 1..) |source, stage| {
+                        if (stage == first_stage or branch.stage_roots[stage] != branch.root) continue;
+                        if (!self.classDependent(source.probe, dictionary, first_stage, branch, 0)) break :proof false;
+                    }
+                    break :proof true;
+                };
+                if (!proven) {
+                    F.unpin(&F.dictionary_state[index]);
+                    return null;
+                }
+                return index;
+            }
+
+            /// `dimensionClasses` as the pinned dictionary itself.
+            fn dimensionClassDictionary(self: *Query, p: *const B.Plan, labels: []const u16, join_column: u16, low: i64, key_span: usize,
+                branch: ?DimensionBranch) Error!?*FactSummaries.Dictionary {
+                if (comptime !FactSummaries.enabled) return null;
+                const selected = branch orelse return null;
+                const index = (try self.dimensionClasses(p, labels, join_column, low, key_span, selected)) orelse return null;
+                return &FactSummaries.dictionaries[index];
+            }
+
+            fn releaseClassDictionary(_: *Query, dictionary: *FactSummaries.Dictionary) void {
+                if (comptime !FactSummaries.enabled) return;
+                const index = (@intFromPtr(dictionary) - @intFromPtr(&FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
+                FactSummaries.unpin(&FactSummaries.dictionary_state[index]);
+            }
+
+            /// A syntactic proof that `id` reads nothing a class of
+            /// `dictionary` leaves free: columns of the first stage must be
+            /// class columns, columns of later stages of the branch follow
+            /// from them by key lookups, and every operator is a pure
+            /// function of its operands.
+            fn classDependent(self: *const Query, id: u16, dictionary: *const FactSummaries.Dictionary, first_stage: usize,
+                branch: DimensionBranch, depth: usize) bool {
+                if (id == none) return true;
+                if (depth > 48) return false;
+                const node = &self.pool.nodes[id];
+                switch (node.kind) {
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param => {},
+                    .column => {
+                        if (node.level != 0 or node.relation == 0 or node.relation >= branch.stage_roots.len or
+                            branch.stage_roots[node.relation] != branch.root) return false;
+                        if (node.relation == first_stage) {
+                            const held = for (dictionary.class_columns[0..dictionary.class_count]) |column| {
+                                if (column == node.column) break true;
+                            } else false;
+                            if (!held) return false;
+                        }
+                    },
+                    .unary, .binary, .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like, .case_expr, .when_arm,
+                    .coalesce, .nullif, .cast => {},
+                    else => return false,
+                }
+                return self.classDependent(node.a, dictionary, first_stage, branch, depth + 1) and
+                    self.classDependent(node.b, dictionary, first_stage, branch, depth + 1) and
+                    self.classDependent(node.c, dictionary, first_stage, branch, depth + 1) and
+                    (depth == 0 or self.classDependent(node.next, dictionary, first_stage, branch, depth + 1));
+            }
+
+            /// Copies each class representative's map entry to every key of
+            /// its class, applying the branch's own key filters per key.
+            fn spreadClasses(self: *Query, dictionary: *FactSummaries.Dictionary, low: i64, mapping: []u32, join_column: u16,
+                predicates: []const CompactPredicate) Error!void {
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                const by_class = try self.ordinalGroups(dictionary, low, mapping);
+                for (mapping, dictionary.ordinals(), 0..) |*entry, ordinal, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (ordinal == absent) {
+                        entry.* = absent;
+                        continue;
+                    }
+                    const key: i64 = low +% @as(i64, @intCast(offset));
+                    const kept_key = for (predicates) |item| {
+                        if (item.column == join_column and !compactValueKeeps(key, item)) break false;
+                    } else true;
+                    entry.* = if (kept_key) by_class[ordinal] else absent;
+                }
             }
 
             const IndependentFold = struct {
@@ -11326,7 +11734,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// DISTINCT membership belongs to the final output group, so a
             /// customer present under several axis keys is counted once.
             noinline fn runDimensionPivot(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table,
-                axis: usize, plan: *const PivotPlan, roots: [2]u16, maps: [2]DimensionMap, indexes: [2][]const u32, lows: [2]i64) Error!?List {
+                axis: usize, plan: *const PivotPlan, roots: [2]u16, maps: [2]DimensionMap, indexes: [2][]const u32, lows: [2]i64,
+                dimensions: [2]*const S.Table) Error!?List {
                 const group_root = 1 - axis;
                 const groups = maps[group_root].groups;
                 const sum_words = plan.condition_count + 2;
@@ -11342,10 +11751,12 @@ pub fn Exec(comptime config: types.Config) type {
                     .group_low = lows[group_root], .axis_low = lows[axis], .groups = indexes[group_root], .masks = indexes[axis],
                     .group_count = groups, .sum_words = sum_words, .row_words = row_words, .lane_bytes = laneStride(bytes), .main = @ptrCast(&self.work.cells[state]),
                 };
-                const helpers = self.laneHelpersFor(table.scan_high, scan.lane_bytes);
-                scan.shadow = try self.laneStates(helpers, scan.lane_bytes);
                 scan.begin(0);
-                const lanes = try self.runLanes(PivotFold, &scan, table.scan_high, helpers);
+                const summarized = try self.foldPivotSummary(table, plan, axis, roots, dimensions, lows, indexes,
+                    .{ .words = scan.lane(0), .row_words = row_words, .sum_words = sum_words });
+                const helpers = if (summarized) 0 else self.laneHelpersFor(table.scan_high, scan.lane_bytes);
+                scan.shadow = try self.laneStates(helpers, scan.lane_bytes);
+                const lanes = if (summarized) 1 else try self.runLanes(PivotFold, &scan, table.scan_high, helpers);
                 for (scan.scan_bytes[0..lanes]) |read| self.work.stream_stats.scan_bytes += read;
                 const totals = scan.lane(0);
                 const group_size = @as(usize, p.key_count) + p.agg_count;
@@ -11506,7 +11917,7 @@ pub fn Exec(comptime config: types.Config) type {
                     index.* = mapping;
                     low.* = bounds.low;
                 }
-                if (pivot_axis) |axis| return self.runDimensionPivot(p, outer, table, axis, &pivot, roots, maps, indexes, lows);
+                if (pivot_axis) |axis| return self.runDimensionPivot(p, outer, table, axis, &pivot, roots, maps, indexes, lows, root_dimensions);
                 const product = @mulWithOverflow(maps[0].groups, maps[1].groups);
                 if (product[1] != 0) return null;
                 const groups = product[0];
