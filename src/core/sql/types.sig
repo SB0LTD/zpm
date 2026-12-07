@@ -44,6 +44,11 @@ pub const Config = struct {
     /// Optional conservative 256-bit presence summary per 64-row scan block
     /// and column. Borrowed external backing; exact comparisons remain required.
     block_presence_filters: bool = false,
+    /// With block_presence_filters: the value hull [low, high] of every
+    /// 1,024-slot zone per projected column, so comparisons skip (or accept
+    /// without reading) whole zones. Borrowed external backing; hulls never
+    /// narrow until the projection is rebuilt (docs/SQL_ZONE_MAPS.md).
+    block_zone_maps: bool = true,
     /// Opt-in exact aggregate-before-unique-key-join execution. Unsupported
     /// expressions, visibility or caller-workspace budgets retain ordinary SQL.
     factorized_aggregates: bool = false,

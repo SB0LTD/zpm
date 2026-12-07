@@ -4992,6 +4992,10 @@ pub fn Exec(comptime config: types.Config) type {
                 return mask;
             }
 
+            fn zoneCompare(comptime op: ast.Op) S.ZoneCompare {
+                return switch (op) { .eq => .eq, .ne => .ne, .lt => .lt, .le => .le, .gt => .gt, .ge => .ge, else => unreachable };
+            }
+
             fn nonnullMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
                 var mask: u64 = 0;
                 const bit = @as(u64, 1) << @intCast(column);
@@ -5004,9 +5008,12 @@ pub fn Exec(comptime config: types.Config) type {
                     if(rejected) |value| value.*+=1;
                     return 0;
                 };
+                const zone = S.zoneOutcome(table, predicate.column, start, count, comptime zoneCompare(op), predicate.value);
+                if (zone == .none) return 0;
                 const column = S.scanColumn(table, predicate.column);
                 const valid: u64 = if (predicate.nonnull) (if (count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(count)) - 1)
                     else nonnullMask(table, start, count, predicate.column);
+                if (zone == .all) return valid;
                 const t = offsetTest(column, op, predicate.value);
                 return valid & switch (t.outcome) {
                     .none => 0,

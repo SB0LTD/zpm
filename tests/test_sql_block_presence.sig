@@ -55,7 +55,7 @@ fn reject(source:[]const u8,wanted:sql.Error) !void {
 pub fn main() !void {
     @memset(std.mem.asBytes(&memory),0xa5);try fast.bindMemory(&memory[0],1100,2200,8192);try slow.bindMemory(&memory[1],1100,2200,8192);
     const extra=try Fast.backingBytes(1100,2200,8192);const base=try Slow.backingBytes(1100,2200,8192);const words=((1100+63)/64)*6*4;
-    try check(extra>=base+words*8*2 and extra<base+words*8*2+16);
+    const zones=try Fast.zoneWords(1100);try check(extra>=base+(words+zones)*8*2 and extra<base+(words+zones)*8*2+32);
     try execute("CREATE TABLE facts(id INT PRIMARY KEY,k BIGINT,g INT,v INT,d DATE,t TEXT)");try execute("CREATE TABLE dims(id INT PRIMARY KEY)");try execute("INSERT INTO dims VALUES(0),(1),(2)");
     var text:[1024]u8=undefined;
     for(0..1025) |i| {
