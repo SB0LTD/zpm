@@ -165,6 +165,13 @@ const cases = [_]Case{
         "UNION ALL SELECT 'ALL', 'ALL', COUNT(*), SUM(s.amount_cents) FROM sales s WHERE $T) x ORDER BY x.a, x.b" },
     .{ .width = 5, .sql = "SELECT cu.signup_year, st.size_class, COUNT(*), SUM(s.amount_cents), MAX(s.quantity) " ++ sales_join ++
         "WHERE $T GROUP BY cu.signup_year, st.size_class ORDER BY cu.signup_year, st.size_class" },
+    // Key ranges that the selected-rows dimension kernels could also take
+    // (dbMeter BI q12/p12 and p01): summaries must answer them first.
+    .{ .width = 3, .sql = "SELECT p.category_id, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN products p ON p.id = s.product_id " ++
+        "WHERE s.day_key < 20250701 AND $T GROUP BY p.category_id ORDER BY p.category_id" },
+    .{ .width = 5, .sql = "SELECT r.name, d.yr, d.qtr, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN days d ON d.day_key = s.day_key " ++
+        "JOIN stores st ON st.id = s.store_id JOIN regions r ON r.id = st.region_id " ++
+        "WHERE s.day_key BETWEEN 20250301 AND 20250930 AND $T GROUP BY r.name, d.yr, d.qtr ORDER BY r.name, d.yr, d.qtr" },
 };
 
 var text: [2048]u8 = undefined;

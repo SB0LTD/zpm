@@ -12364,7 +12364,6 @@ pub fn Exec(comptime config: types.Config) type {
                 const compact_scan = complete_filter.len == 0 and S.hasCompactScan(table);
                 const outer_stream = outerStream(p);
                 if (compact_scan and !outer_stream) {
-                    if(comptime (config.dimension_distinct_groups or config.dimension_group_ids) and S.compact_enabled) if(try self.selectedDimensionGroups(p,outer,table)) |rows| return rows;
                     if(comptime config.dimension_distinct_groups and S.compact_enabled) {
                         const at=self.mark();const stats=self.work.stream_stats;
                         if(self.dimensionDistinctGroup(p,outer,table)) |result| {if(result) |rows| return rows;} else |err| {
@@ -12378,6 +12377,10 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.tryDimensionGroup(.date_format, p, outer, table)) |rows| return rows;
                     }
                    if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.factorGroup(p,outer,table,false)) |rows| return rows;
+                    // After every kernel that may answer from fact summaries: a
+                    // selected-rows view marks each slot of the table and no
+                    // summary may describe it (selectedPartial).
+                    if(comptime (config.dimension_distinct_groups or config.dimension_group_ids) and S.compact_enabled) if(try self.selectedDimensionGroups(p,outer,table)) |rows| return rows;
                 }
                 const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
                 var ctx = self.context(outer);

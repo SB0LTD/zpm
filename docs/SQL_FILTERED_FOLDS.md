@@ -49,10 +49,13 @@ Nothing allocates; no SQL expression runs on a helper.
 The dimension kernels (`dimensionDistinctGroup`, independent dimensions,
 `dimensionGroup` numeric and date keys) require a WHERE proven true for every
 committed row. When the WHERE is instead a conjunction of compact predicates of
-the fact table (`factorPredicates`, linear forms included), `streamGroup` first
-marks the selected slots in a private live map (workspace bytes, one per slot;
-zone maps and presence filters skip blocks), then runs those kernels on a view
-of the fact table:
+the fact table (`factorPredicates`, linear forms included), and no earlier
+kernel answered (the dimension kernels on the table itself and `factorGroup`,
+which may fold fact summaries: a prefix summary answers a key range in
+microseconds, while a view must mark every slot and may use no summary),
+`streamGroup` marks the selected slots in a private live map (workspace bytes,
+one per slot; zone maps and presence filters skip blocks), then runs those
+kernels on a view of the fact table:
 
 - the view is a copy of the table descriptor in the workspace; it shares the
   committed projection and replaces `scan_live` with the selected map;
