@@ -5571,7 +5571,7 @@ pub fn Exec(comptime config: types.Config) type {
                 scan: while(cursor.next<cursor.high or cursor.prefix_mask!=0) {
                     var current:usize=undefined;
                     if(comptime S.compact_enabled) {
-                      if(cursor.prefix!=null or cursor.complete_filter.len!=0) {
+                      if(cursor.prefix!=null or cursor.complete_filter.len!=0 or (cursor.top!=null and cursor.top.?.block)) {
                         while(cursor.prefix_mask==0 and cursor.next<cursor.high) {
                             const start=cursor.next;const count=@min(@as(usize,64),cursor.high-start);
                             try self.session.checkpoints(count);
@@ -5590,6 +5590,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 self.work.stream_stats.presence_rejected_blocks += lane_stats.rejected;
                             }
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
+                            if(cursor.top) |top| if(top.block) {mask=self.topBlockMask(table,start,mask,top);};
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
                                 const before=@popCount(mask);try self.session.checkpoints(before);
@@ -12111,7 +12112,53 @@ pub fn Exec(comptime config: types.Config) type {
                 candidate: *const u32,
                 ordinal: *const i64,
                 sorter: *const JoinedTopSorter,
+                /// The first ORDER BY key is a NOT NULL integer column of the
+                /// current compact fact projection: whole 64-row blocks are
+                /// compared with the heap root before rows are gathered.
+                block: bool = false,
+                column: u16 = 0,
+                target: u16 = 0,
+                descending: bool = false,
+                /// The only key: a row equal to the root loses (scan order).
+                strict: bool = false,
             };
+
+            /// The rows of `mask` (64 slots from `start`) whose first ORDER BY
+            /// key is not worse than the heap root's, the root's ties kept
+            /// unless that key decides alone.
+            fn topBlockMask(self: *Query, table: *const S.Table, start: usize, mask: u64, top: *const TopGate) u64 {
+                if (mask == 0 or top.kept.* < top.heap.len) return mask;
+                const root = self.work.cells[top.heap[0] + top.target];
+                if (root != .integer) return mask;
+                const worst = root.integer;
+                const column = S.scanColumn(table, top.column);
+                var kept = mask;
+                var bits = mask;
+                while (bits != 0) {
+                    const bit = @ctz(bits);
+                    bits &= bits - 1;
+                    const value = column.get(start + bit);
+                    const stays = if (top.descending)
+                        (if (top.strict) value > worst else value >= worst)
+                    else if (top.strict) value < worst else value <= worst;
+                    if (!stays) kept &= ~(@as(u64, 1) << @intCast(bit));
+                }
+                self.work.stream_stats.late_probe_skips += @popCount(mask) - @popCount(kept);
+                return kept;
+            }
+
+            /// Whether the joined top-N may compare blocks (TopGate.block).
+            fn topBlockEligible(self: *const Query, p: *const B.Plan, cursor: *const StreamCursor, gate: *TopGate) void {
+                if (comptime !S.compact_enabled) return;
+                if (cursor.columns == null or p.order_count == 0) return;
+                const key = p.order[0];
+                const node = self.pool.nodes[p.targets[key.column]];
+                const table = &self.tables[p.sources[0].table.?];
+                if (!value_module.integral(node.ty) or table.columns[node.column].data_type == .date or
+                    table.summary.columns[node.column].nonnull != table.summary.rows) return;
+                gate.* = .{ .heap = gate.heap, .kept = gate.kept, .candidate = gate.candidate, .ordinal = gate.ordinal, .sorter = gate.sorter,
+                    .block = true, .column = node.column, .target = key.column, .descending = key.descending, .strict = p.order_count == 1 };
+            }
 
             /// Every ORDER BY column is a column of the fact row: inner and
             /// outer joins only drop or extend a row, so a row that loses on
@@ -12162,10 +12209,13 @@ pub fn Exec(comptime config: types.Config) type {
                 const heap = self.work.refs[heap_start..][0..capacity];
                 var kept: usize = 0;
                 var ordinal: i64 = 0;
-                const gate: TopGate = .{ .heap = heap, .kept = &kept, .candidate = &candidate, .ordinal = &ordinal, .sorter = &sorter };
+                var gate: TopGate = .{ .heap = heap, .kept = &kept, .candidate = &candidate, .ordinal = &ordinal, .sorter = &sorter };
                 const saved_top = cursor.top;
                 defer cursor.top = saved_top;
-                if (self.topGateEligible(p)) cursor.top = &gate;
+                if (self.topGateEligible(p)) {
+                    self.topBlockEligible(p, cursor, &gate);
+                    cursor.top = &gate;
+                }
                 while (try self.nextStreamTuple(p, ctx, cursor, true, true)) {
                     self.work.cells[candidate + p.width] = .{ .integer = ordinal };
                     ordinal += 1;
