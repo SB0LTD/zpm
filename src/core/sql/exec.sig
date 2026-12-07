@@ -14843,6 +14843,15 @@ pub fn Exec(comptime config: types.Config) type {
             return if (descending) value > root else value < root;
         }
 
+        /// Whether `entry` (NOT NULL keys, a later slot) beats heap root
+        /// `worst` on its first `width` keys; a full tie loses on slot order.
+        fn laterBeats(entry: *const IntegerEntry, worst: *const IntegerEntry, width: usize) bool {
+            for (entry.keys[0..width], worst.keys[0..width]) |a, b| {
+                if (a.rank != b.rank) return a.rank < b.rank;
+            }
+            return false;
+        }
+
         /// The projected integer top-K over a committed, current, NOT NULL key:
         /// the key column is read in place at its stored width, and once the
         /// heap is full a 64-slot block keeps only the slots that beat its
@@ -14901,7 +14910,9 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     // A first-key tie with the root: decided on the later
                     // keys, a full tie by slot order (this slot is later).
-                    if (full and rest.len != 0 and try sorter.order(candidate, indices[0]) >= 0) continue;
+                    // Compared inline like the scalar executor's rejection,
+                    // so work accounting matches it (no sorter checkpoint).
+                    if (full and rest.len != 0 and !laterBeats(entry, &entries[indices[0]], rest.len + 1)) continue;
                     const removed = try sort_module.offerTopKSlot(indices[0..count], used, candidate, sorter);
                     if (full) spare.* = removed;
                     if (used.* == count) root = stored[entries[indices[0]].version];
