@@ -1547,6 +1547,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         importEntry("nvidia", "src/nvidia/nvidia.sig"),
         importEntry("adreno", "src/adreno/adreno.sig"),
     });
+    // ── wininput: Windows' input models (raw input; the game controllers'
+    //    XInput and HID) that a user32, xinput and hid.dll answer from ──
+    const test_wininput = try ctx.addStep("test-wininput", "Windows input models: raw input, XInput and HID layouts and rules", &noopStep);
+    try ctx.addDependency(test_all, test_wininput);
+    _ = try addTest(ctx, test_wininput, "test-wininput-module", "src/wininput/wininput.sig", &.{});
     // ── hlsl: the HLSL compiler (HLSL to DXBC, as d3dcompiler_47 does), its
     //    own tests, and the oracle comparison with Microsoft's compiler
     //    (Windows hosts only: skipped elsewhere) ──
