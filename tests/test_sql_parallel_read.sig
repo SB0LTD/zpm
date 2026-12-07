@@ -347,6 +347,64 @@ fn resultCacheContracts() !void {
     try check(!context.last_result_reused and result.rows[0].cells[0].integer == 17);
     const stats = cache.stats();
     try check(stats.hits == 1 and stats.misses == 3 and stats.publications == 3 and stats.contention == 0);
+
+    // Only the outside-hull WHERE argument may share a cache key. The
+    // projection literal and any argument that filters rows are observable.
+    const prefix = "SELECT COUNT(*) + 10 FROM points WHERE id <> ";
+    try cachedRead(context, result, prefix ++ "-12");
+    try check(!context.last_result_reused);
+    const full_count = result.rows[0].cells[0].integer;
+    try cachedRead(context, result, prefix ++ "-1234");
+    try check(context.last_result_reused and result.rows[0].cells[0].integer == full_count);
+    const before_cached_bind = context.prepare_count;
+    try context.prepareCached(db, prefix ++ "-9", .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.describeResult(result);
+    try check(context.prepare_count == before_cached_bind and result.column_count == 1 and result.row_count == 0);
+    try context.runCached(result, &cache);
+    try check(context.last_result_reused and context.prepare_count == before_cached_bind);
+    try check(result.row_count == 1 and result.rows[0].cells[0].integer == full_count);
+    try context.prepareCached(db, prefix ++ "-2147483648", .{ .csn = db.csn }, &cache, result.rows.len);
+    try check(context.prepare_count == before_cached_bind + 1);
+    try cachedRead(context, result, "SELECT COUNT(*) + 12 FROM points WHERE id <> -1234");
+    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 2);
+    try cachedRead(context, result, prefix ++ "1");
+    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count - 1);
+    try cachedRead(context, result, prefix ++ "-12");
+    try check(result.rows[0].cells[0].integer == full_count);
+    try db.execute("INSERT INTO points(id,cat,amount) VALUES(-12,0,0)", &main_result);
+    const before_new_snapshot = context.prepare_count;
+    try context.prepareCached(db, prefix ++ "-12", .{ .csn = db.csn }, &cache, result.rows.len);
+    try check(context.prepare_count == before_new_snapshot + 1);
+    try context.runCached(result, &cache);
+    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count);
+    try cachedRead(context, result, prefix ++ "-1234");
+    try check(!context.last_result_reused and result.rows[0].cells[0].integer == full_count + 1);
+    try cachedRead(context, result, prefix ++ "-12345");
+    try check(context.last_result_reused and result.rows[0].cells[0].integer == full_count + 1);
+    try db.execute("DELETE FROM points WHERE id=-12", &main_result);
+
+    const joined = "SELECT COUNT(*), SUM(sub.total) FROM (SELECT d.cat, s.cat AS id, SUM(s.amount) AS total " ++
+        "FROM points s JOIN points d ON d.id=s.cat WHERE s.id <> ";
+    const joined_tail = " GROUP BY d.cat, s.cat) sub";
+    try cachedRead(context, result, joined ++ "-90" ++ joined_tail);
+    try check(!context.last_result_reused);
+    try cachedRead(context, result, joined ++ "-999" ++ joined_tail);
+    try check(context.last_result_reused);
+
+    const varying_threshold = "SELECT COUNT(*) FROM (SELECT cat, SUM(amount) AS total FROM points WHERE id <> ";
+    const second = " GROUP BY cat) t WHERE t.total > (SELECT AVG(x.total) FROM (" ++
+        "SELECT cat, SUM(amount) AS total FROM points WHERE id <> ";
+    const threshold_tail = " GROUP BY cat) x)";
+    try cachedRead(context, result, varying_threshold ++ "-90" ++ second ++ "-91" ++ threshold_tail);
+    try check(!context.last_result_reused);
+    try cachedRead(context, result, varying_threshold ++ "-999" ++ second ++ "-1000" ++ threshold_tail);
+    try check(context.last_result_reused);
+    const before_nested_bind = context.prepare_count;
+    try context.prepareCached(db, varying_threshold ++ "-33" ++ second ++ "-456" ++ threshold_tail,
+        .{ .csn = db.csn }, &cache, result.rows.len);
+    try context.runCached(result, &cache);
+    try check(context.last_result_reused and context.prepare_count == before_nested_bind);
+
 }
 
 fn storageOwnershipContracts() !void {

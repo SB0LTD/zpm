@@ -687,6 +687,7 @@ pub const Node = struct {
     next: u16 = none,
     name: Ident = .{},
     qualifier: Ident = .{},
+    /// Text payload, or the source digits of a parsed integer literal.
     text: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
     integer: i64 = 0,
     boolean: bool = false,

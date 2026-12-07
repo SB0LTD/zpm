@@ -4865,13 +4865,20 @@ pub fn Exec(comptime config: types.Config) type {
             /// retain the original predicate and its three-valued semantics.
             fn factPredicateProven(self: *const Query, id: u16, table: *const S.Table) bool {
                 if (id == none) return true;
-                if (!self.committed_only or !table.summary.valid or table.summary.csn > self.snap.csn) return false;
-                const node = &self.pool.nodes[id];
-                if (node.kind == .and_op) return self.factPredicateProven(node.a, table) and self.factPredicateProven(node.b, table);
+                return self.committed_only and committedPredicateProven(self.pool, id, table, self.snap, self.session);
+            }
+
+            pub fn committedPredicateProven(pool: *const Ast.Pool, id: u16, table: *const S.Table,
+                snapshot: storage.Snapshot, session: *const value_module.Session) bool {
+                if (id == none) return true;
+                if (!table.summary.valid or table.summary.csn > snapshot.csn) return false;
+                const node = &pool.nodes[id];
+                if (node.kind == .and_op) return committedPredicateProven(pool, node.a, table, snapshot, session) and
+                    committedPredicateProven(pool, node.b, table, snapshot, session);
                 if (node.kind != .binary) return false;
                 var leaf: [1]CompactPredicate = undefined;
                 var count: usize = 0;
-                if (!compactPredicates(self.pool, id, table, &leaf, &count, self.session) or !leaf[0].nonnull) return false;
+                if (!compactPredicates(pool, id, table, &leaf, &count, session) or !leaf[0].nonnull) return false;
                 const predicate = leaf[0];
                 const bounds = table.integer_bounds[predicate.column];
                 if (!bounds.known) return false;

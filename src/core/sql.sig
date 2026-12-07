@@ -710,6 +710,15 @@ pub fn Database(comptime config: Config) type {
                 if (self == source) return;
                 if (source.row_count > self.rows.len) return error.RowCapacity;
                 if (source.values.used != 0 and source.values.used > self.values.bytes.len) return error.WorkspaceCapacity;
+                self.copyHeader(source);
+                for (0..source.row_count) |row| {
+                    const output = self.rows[row].cells[0..source.column_count];
+                    const input = source.rows[row].cells[0..source.column_count];
+                    if (source.values.used != 0) try self.copyCells(output, input) else @memcpy(output, input);
+                }
+            }
+
+            fn copyHeader(self: *Result, source: *const Result) void {
                 self.values.used = 0;
                 self.column_count = source.column_count;
                 self.row_count = source.row_count;
@@ -724,11 +733,6 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(self.column_names[0..source.column_count], source.column_names[0..source.column_count]);
                 @memcpy(self.column_types[0..source.column_count], source.column_types[0..source.column_count]);
                 @memcpy(self.column_typmods[0..source.column_count], source.column_typmods[0..source.column_count]);
-                for (0..source.row_count) |row| {
-                    const output = self.rows[row].cells[0..source.column_count];
-                    const input = source.rows[row].cells[0..source.column_count];
-                    if (source.values.used != 0) try self.copyCells(output, input) else @memcpy(output, input);
-                }
             }
         };
 
@@ -739,12 +743,37 @@ pub fn Database(comptime config: Config) type {
         pub const ReadResultCache = struct {
             const Cache = @This();
             const ways = 4;
+            const Literal = struct {
+                at: usize,
+                min: i64,
+                max: i64,
+                negative: bool,
+            };
+            const Key = struct {
+                bytes: []const u8,
+                proven_ranges: bool = false,
+                literals: [8]Literal = undefined,
+                literal_count: usize = 0,
+            };
+            const Hot = struct {
+                sequence: u64 = 0,
+                index: usize = undefined,
+                profile: ReadContext.BindingProfile = undefined,
+                literals: [8]Literal = undefined,
+                literal_count: usize = undefined,
+            };
+            const Ticket = struct {
+                cache: *Cache,
+                hot: usize,
+                sequence: u64,
+            };
 
             pub const Entry = struct {
                 valid: bool = false,
                 csn: u64 = 0,
                 hash: u64 = 0,
                 key_length: usize = 0,
+                proven_ranges: bool = false,
                 database_name: [64]u8 = undefined,
                 database_name_length: usize = 0,
                 workspace_cells: usize = 0,
@@ -780,6 +809,8 @@ pub fn Database(comptime config: Config) type {
             victim: usize = 0,
             counters: Stats = .{},
             projected: ?Projected = null,
+            hot: [8]Hot = @splat(.{}),
+            publication: u64 = 0,
 
             // Medium results hold only their integral values. Each stripe
             // has independent ownership while hashing or copying a result.
@@ -1102,21 +1133,87 @@ pub fn Database(comptime config: Config) type {
                 return cache.keys[index * cache.key_capacity ..][0..cache.key_capacity];
             }
 
-            fn sameKey(cache: *const Cache, index: usize, context: *const ReadContext, hash: u64, result: *const Result) bool {
+            fn sameKey(cache: *const Cache, index: usize, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) bool {
                 const entry = &cache.entries[index];
-                return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and
+                return entry.valid and entry.csn == context.snapshot.csn and entry.hash == hash and entry.proven_ranges == key_material.proven_ranges and
                     entry.workspace_cells == context.workspace.query.cells.len and
                     entry.workspace_refs == context.workspace.query.refs.len and entry.output_rows == result.rows.len and
                     types.same(entry.database_name[0..entry.database_name_length], context.session.database) and
-                    types.same(cache.key(index)[0..entry.key_length], context.source);
+                    types.same(cache.key(index)[0..entry.key_length], key_material.bytes);
             }
 
-            fn get(cache: *Cache, context: *const ReadContext, hash: u64, result: *Result) Error!bool {
+            fn matchesTemplate(template: []const u8, literals: []const Literal, source: []const u8) bool {
+                var at: usize = 0;
+                var last: usize = 0;
+                for (literals) |literal| {
+                    const segment = template[last..literal.at];
+                    if (segment.len >= source.len - at or !types.same(segment, source[at..][0..segment.len])) return false;
+                    at += segment.len;
+                    const first = at;
+                    var magnitude: i64 = 0;
+                    while (at < source.len and source[at] >= '0' and source[at] <= '9') : (at += 1) {
+                        magnitude = magnitude * 10 + source[at] - '0';
+                        if (magnitude > std.math.maxInt(i32) or at - first >= 10) return false;
+                    }
+                    if (at == first or (at - first > 1 and source[first] == '0')) return false;
+                    const value = if (literal.negative) -magnitude else magnitude;
+                    if (value >= literal.min and value <= literal.max) return false;
+                    last = literal.at + 1;
+                }
+                return types.same(template[last..], source[at..]);
+            }
+
+            fn findProven(cache: *Cache, context: *const ReadContext, source: []const u8, snapshot: Snapshot, rows: usize) ?Ticket {
+                const profile = context.bindingProfile() orelse return null;
+                const source_span = StorageSpan.of(source) catch return null;
+                for (cache.storage_spans) |part| if (ReadContext.overlaps(source_span, part)) return null;
+                if (!cache.tryRead()) return null;
+                defer cache.releaseRead();
+                for (&cache.hot, 0..) |*hot, index| {
+                    if (hot.sequence == 0) continue;
+                    const entry = &cache.entries[hot.index];
+                    if (!entry.valid or entry.csn != snapshot.csn or entry.output_rows != rows or
+                        entry.workspace_cells != context.workspace.query.cells.len or entry.workspace_refs != context.workspace.query.refs.len or
+                        !types.same(entry.database_name[0..entry.database_name_length], context.session.database) or
+                        !std.meta.eql(profile, hot.profile)) continue;
+                    if (matchesTemplate(cache.key(hot.index)[0..entry.key_length], hot.literals[0..hot.literal_count], source))
+                        return .{ .cache = cache, .hot = index, .sequence = hot.sequence };
+                }
+                return null;
+            }
+
+            fn copyProven(ticket: Ticket, context: *ReadContext, result: *Result, comptime describe_only: bool) Error!bool {
+                const cache = ticket.cache;
+                if (!context.cacheableProfile(cache.database) or context.database != cache.database) return false;
+                const profile = context.bindingProfile() orelse return false;
+                try validateContext(&cache.storage_spans, context, result);
+                if (cache.projected) |*tier| try validateContext(&tier.spans, context, result);
+                if (!cache.tryRead()) return false;
+                defer cache.releaseRead();
+                const hot = &cache.hot[ticket.hot];
+                if (hot.sequence != ticket.sequence or !std.meta.eql(profile, hot.profile)) return false;
+                const entry = &cache.entries[hot.index];
+                if (!entry.valid or entry.csn != context.snapshot.csn or entry.output_rows != result.rows.len or
+                    entry.workspace_cells != context.workspace.query.cells.len or entry.workspace_refs != context.workspace.query.refs.len or
+                    !types.same(entry.database_name[0..entry.database_name_length], context.session.database)) return false;
+                try context.session.checkpoint();
+                if (describe_only) {
+                    result.copyHeader(&entry.result);
+                    result.row_count = 0;
+                    result.affected_rows = 0;
+                } else {
+                    try result.copyFromChecked(&entry.result);
+                    _ = @atomicRmw(u64, &cache.counters.hits, .Add, 1, .monotonic);
+                }
+                return true;
+            }
+
+            fn get(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *Result) Error!bool {
                 if (!cache.tryRead()) return false;
                 defer cache.releaseRead();
                 const first = cache.bucket(hash);
                 for (first..@min(first + ways, cache.entries.len)) |index| {
-                    if (!cache.sameKey(index, context, hash, result)) continue;
+                    if (!cache.sameKey(index, context, key_material, hash, result)) continue;
                     const entry = &cache.entries[index];
                     if (entry.result.row_count > result.rows.len) return false;
                     // A hit still honors a pending cancel before exposing rows.
@@ -1131,7 +1228,7 @@ pub fn Database(comptime config: Config) type {
                 return false;
             }
 
-            fn put(cache: *Cache, context: *const ReadContext, hash: u64, result: *const Result) Error!void {
+            fn put(cache: *Cache, context: *const ReadContext, key_material: Key, hash: u64, result: *const Result) Error!void {
                 if (result.command != .select or result.values.used != 0 or result.row_count > cache.rows_per_entry or !cache.tryPublish()) return;
                 defer cache.finishPublication();
                 const first = cache.bucket(hash);
@@ -1139,7 +1236,7 @@ pub fn Database(comptime config: Config) type {
                 const csn = context.snapshot.csn;
                 var reusable: ?usize = null;
                 for (first..end) |index| {
-                    if (cache.sameKey(index, context, hash, result)) return;
+                    if (cache.sameKey(index, context, key_material, hash, result)) return;
                     if (!cache.entries[index].valid or cache.entries[index].csn != csn) reusable = index;
                 }
                 const index = reusable orelse first + cache.victim % (end - first);
@@ -1147,9 +1244,25 @@ pub fn Database(comptime config: Config) type {
                 const entry = &cache.entries[index];
                 entry.valid = false;
                 try entry.result.copyFromChecked(result);
-                @memcpy(cache.key(index)[0..context.source.len], context.source);
+                for (&cache.hot) |*hot| {
+                    if (hot.sequence != 0 and hot.index == index) hot.sequence = 0;
+                }
+                if (key_material.literal_count != 0) {
+                    if (context.retained) |*retained| {
+                        cache.publication +%= 1;
+                        if (cache.publication == 0) cache.publication = 1;
+                        const hot = &cache.hot[(cache.publication - 1) % cache.hot.len];
+                        hot.sequence = cache.publication;
+                        hot.index = index;
+                        hot.profile = retained.profile;
+                        hot.literal_count = key_material.literal_count;
+                        @memcpy(hot.literals[0..hot.literal_count], key_material.literals[0..hot.literal_count]);
+                    }
+                }
+                @memcpy(cache.key(index)[0..key_material.bytes.len], key_material.bytes);
                 @memcpy(entry.database_name[0..context.session.database.len], context.session.database);
-                entry.key_length = context.source.len;
+                entry.key_length = key_material.bytes.len;
+                entry.proven_ranges = key_material.proven_ranges;
                 entry.database_name_length = context.session.database.len;
                 entry.workspace_cells = context.workspace.query.cells.len;
                 entry.workspace_refs = context.workspace.query.refs.len;
@@ -1704,7 +1817,7 @@ pub fn Database(comptime config: Config) type {
                 prepared_csn: u64,
                 snapshot: Snapshot,
             };
-            const Plan=union(enum){simple:B.Select,general:u16,primary_key:PrimaryKeyPlan};
+            const Plan=union(enum){simple:B.Select,general:u16,primary_key:PrimaryKeyPlan,cached:ReadResultCache.Ticket};
             pub const primary_key_source_capacity = 256;
             /// The retained plan's projected columns and result metadata are
             /// independent of the AST workspace and own their template bytes.
@@ -1991,6 +2104,35 @@ pub fn Database(comptime config: Config) type {
             pub fn prepare(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot) Error!void {
                 return self.prepareMode(db,source,snapshot,false,null);
             }
+            /// A bounded cache probe before binding. The entry's exact text
+            /// template, integer ranges, snapshot and binding profile were
+            /// recorded after an ordinary successful execution. A ticket is
+            /// checked anew before results are exposed.
+            pub fn prepareCached(self: *Context, db: *const Self, source: []const u8, snapshot: Snapshot,
+                cache: *ReadResultCache, result_rows: usize) Error!void {
+                if (cache.database == db and source.len <= cache.key_capacity and snapshot.epoch == 0 and
+                    snapshot.csn == db.csn and !db.detachedReadsBlocked() and self.cacheableSession()) {
+                    if (cache.findProven(self, source, snapshot, result_rows)) |ticket| {
+                        try self.validate(db, source, null);
+                        self.database = db;
+                        self.source = source;
+                        self.effective = source;
+                        self.snapshot = snapshot;
+                        self.statementStarts();
+                        self.last_result_reused = false;
+                        self.preparation_error = null;
+                        self.prepared = null;
+                        self.session.checkpoint() catch |err| {
+                            self.preparation_error = err;
+                            return self.failed(err, 0);
+                        };
+                        self.prepared = .{ .cached = ticket };
+                        return;
+                    }
+                }
+                try self.prepare(db, source, snapshot);
+            }
+
             /// Metadata binding is separate from executable preparation. It
             /// never leaves a metadata-only plan available to run().
             pub fn describe(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,result:*Result) Error!void {
@@ -2483,6 +2625,125 @@ pub fn Database(comptime config: Config) type {
                 return self.runWithCache(result, cache) catch |err| self.failed(err, result.rows.len);
             }
 
+            const CacheHole = struct {
+                start: usize,
+                end: usize,
+                literal: u16,
+                comparison: u16,
+                fast: ReadResultCache.Literal,
+                fast_eligible: bool,
+            };
+
+            /// Use source digits only when the bound predicate is a direct
+            /// inequality on an integral, nonnull column of the driving table.
+            /// The same committed snapshot must prove it true for every row.
+            fn provenCacheHole(self: *const Context, db: *const Self, block: *const B.Plan) ?CacheHole {
+                if (block.where == ast.none or block.source_count == 0 or block.general_join or block.correlated) return null;
+                const table = &db.tables[block.sources[0].table orelse return null];
+                for (block.sources[1..block.source_count]) |source| if (source.join != .inner) return null;
+                const pool = &self.workspace.nodes;
+                const comparison = pool.nodes[block.where];
+                if (comparison.kind != .binary or comparison.op != .ne) return null;
+                const left = pool.nodes[comparison.a];
+                const right = pool.nodes[comparison.b];
+                const literal_id = if (left.kind == .int_literal and right.kind == .column) comparison.a else
+                    if (right.kind == .int_literal and left.kind == .column) comparison.b else return null;
+                const literal = pool.nodes[literal_id];
+                const first = literal.text.start;
+                const end = literal.text.end;
+                if (first >= end or end > self.source.len or !X.Query.committedPredicateProven(pool, block.where, table, self.snapshot, &self.session)) return null;
+                for (self.source[first..end]) |byte| if (byte < '0' or byte > '9') return null;
+                const column = if (literal_id == comparison.a) right else left;
+                const bounds = table.integer_bounds[column.column];
+                const negative = first != 0 and self.source[first - 1] == '-';
+                const magnitude = std.fmt.parseInt(u31, self.source[first..end], 10) catch 0;
+                const parsed_value = if (negative) -@as(i64, magnitude) else @as(i64, magnitude);
+                return .{ .start = first, .end = end, .literal = literal_id, .comparison = block.where,
+                    .fast = .{ .at = 0, .min = bounds.low, .max = bounds.high, .negative = negative },
+                    .fast_eligible = parsed_value == literal.integer and (negative == (literal.integer < 0)) and
+                        literal.integer >= -std.math.maxInt(i32) and literal.integer <= std.math.maxInt(i32) and
+                        (end - first == 1 or self.source[first] != '0') };
+            }
+
+            /// Check that the binder has not shared these nodes with a value
+            /// expression or cloned the same source token for another use.
+            fn isolatedCacheHole(self: *const Context, db: *const Self, hole: *CacheHole) bool {
+                const pool = &self.workspace.nodes;
+                for (pool.nodes[0..pool.len], 0..) |*node, index| {
+                    if (index == hole.comparison or index == hole.literal) continue;
+                    if (node.kind == .int_literal and node.text.start == hole.start and node.text.end == hole.end) return false;
+                    for ([_]u16{ node.a, node.b, node.c, node.next }) |id| {
+                        if (id == hole.literal or id == hole.comparison) return false;
+                    }
+                }
+                const plans = &self.workspace.plans;
+                var owner_seen = false;
+                for (plans.items[0..plans.len]) |*block| {
+                    if (block.where == hole.comparison) {
+                        if (self.provenCacheHole(db, block) == null) return false;
+                        if (owner_seen) hole.fast_eligible = false;
+                        owner_seen = true;
+                    }
+                    if (block.where == hole.literal) return false;
+                    for (block.sources[0..block.source_count]) |source| {
+                        for ([_]u16{ source.on, source.probe, source.index_probe, source.key }) |id| {
+                            if (id == hole.literal or id == hole.comparison) return false;
+                        }
+                    }
+                    for ([_]u16{ block.having, block.limit_expr, block.offset_expr }) |id| {
+                        if (id == hole.literal or id == hole.comparison) return false;
+                    }
+                    for (block.targets[0..block.width]) |id| if (id == hole.literal or id == hole.comparison) return false;
+                    for (block.keys[0..block.key_count]) |id| if (id == hole.literal or id == hole.comparison) return false;
+                    for (block.aggs[0..block.agg_count]) |agg| {
+                        if (agg.arg == hole.literal or agg.arg == hole.comparison or agg.filter == hole.literal or agg.filter == hole.comparison) return false;
+                    }
+                }
+                return true;
+            }
+
+            fn generalCacheKey(self: *const Context, db: *const Self, buffer: []u8) ReadResultCache.Key {
+                const original: ReadResultCache.Key = .{ .bytes = self.source };
+                if (self.source.len > buffer.len) return original;
+                // A marker cannot be confused with an original byte.
+                for (self.source) |byte| if (byte == 0) return original;
+                var holes: [8]CacheHole = undefined;
+                var count: usize = 0;
+                const plans = &self.workspace.plans;
+                for (plans.items[0..plans.len]) |*block| {
+                    var hole = self.provenCacheHole(db, block) orelse continue;
+                    if (!self.isolatedCacheHole(db, &hole)) continue;
+                    var at: usize = 0;
+                    while (at < count and holes[at].start < hole.start) : (at += 1) {}
+                    if (at < count and holes[at].start == hole.start) continue;
+                    if (count == holes.len) return original;
+                    var index = count;
+                    while (index > at) : (index -= 1) holes[index] = holes[index - 1];
+                    holes[at] = hole;
+                    count += 1;
+                }
+                if (count == 0) return original;
+                var key: ReadResultCache.Key = .{ .bytes = undefined, .proven_ranges = true, .literal_count = count };
+                var read: usize = 0;
+                var written: usize = 0;
+                for (holes[0..count], 0..) |hole, index| {
+                    if (hole.start < read) return original;
+                    const bytes = self.source[read..hole.start];
+                    @memcpy(buffer[written..][0..bytes.len], bytes);
+                    written += bytes.len;
+                    buffer[written] = 0;
+                    key.literals[index] = hole.fast;
+                    key.literals[index].at = written;
+                    if (!hole.fast_eligible) key.literal_count = 0;
+                    written += 1;
+                    read = hole.end;
+                }
+                const tail = self.source[read..];
+                @memcpy(buffer[written..][0..tail.len], tail);
+                key.bytes = buffer[0 .. written + tail.len];
+                return key;
+            }
+
             fn runWithCache(self: *Context, result: *Result, cache: ?*ReadResultCache) Error!void {
                 self.last_result_reused = false;
                 // A bound plan can be run again without another prepare:
@@ -2494,10 +2755,22 @@ pub fn Database(comptime config: Config) type {
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
-                const plan=self.prepared orelse return error.InvalidParameterValue;
+                var plan=self.prepared orelse return error.InvalidParameterValue;
                 if(config.external_results and result.rows.len==0) return error.InvalidParameterValue;
+                if (plan == .cached) {
+                    if (try ReadResultCache.copyProven(plan.cached, self, result, false)) {
+                        self.last_result_reused = true;
+                        self.workspace.query.read_stats = .{};
+                        self.workspace.query.stream_stats = .{};
+                        return;
+                    }
+                    try self.prepare(db, self.source, self.snapshot);
+                    plan = self.prepared orelse return error.InvalidParameterValue;
+                }
                 var projected_cache: ?*ReadResultCache.Projected = null;
                 var cache_hash: ?u64 = null;
+                var normalized: [2048]u8 = undefined;
+                var general_key: ReadResultCache.Key = .{ .bytes = self.source };
                 const hit = if (cache) |candidate| cache_key: {
                     // A bound tier must stay disjoint even when this plan
                     // bypasses caching and writes its own Result.
@@ -2509,9 +2782,10 @@ pub fn Database(comptime config: Config) type {
                         .general => {
                             if (self.source.len > candidate.key_capacity or !self.cacheable(db, plan)) break :cache_key false;
                             try ReadResultCache.validateContext(&candidate.storage_spans, self, result);
-                            const hash = ReadResultCache.hashSource(self.source);
+                            general_key = self.generalCacheKey(db, &normalized);
+                            const hash = ReadResultCache.hashSource(general_key.bytes);
                             cache_hash = hash;
-                            break :cache_key try candidate.get(self, hash, result);
+                            break :cache_key try candidate.get(self, general_key, hash, result);
                         },
                         .simple => |*select| {
                             const medium = tier orelse break :cache_key false;
@@ -2523,7 +2797,7 @@ pub fn Database(comptime config: Config) type {
                             projected_cache = medium;
                             break :cache_key try medium.get(self, hash, select, result);
                         },
-                        .primary_key => break :cache_key false,
+                        .primary_key, .cached => break :cache_key false,
                     }
                 } else false;
                 if (hit) {
@@ -2554,6 +2828,7 @@ pub fn Database(comptime config: Config) type {
                     .general=>|root| try X.runQuery(&db.tables,self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
+                    .cached => unreachable,
                 }
                 result.recordIdentities();
                 try db.enumResult(result);
@@ -2562,7 +2837,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.value_heap.enabled()) try VS.ownResult(result);
                 if (cache_hash) |hash| {
                     if (projected_cache) |tier| tier.put(self, hash, result)
-                    else try cache.?.put(self, hash, result);
+                    else try cache.?.put(self, general_key, hash, result);
                 }
             }
 
@@ -2582,10 +2857,13 @@ pub fn Database(comptime config: Config) type {
             }
 
             fn cacheableProfile(self: *const Context, db: *const Self) bool {
+                return self.snapshot.epoch == 0 and self.snapshot.csn == db.csn and
+                    self.effective.ptr == self.source.ptr and self.cacheableSession();
+            }
+
+            fn cacheableSession(self: *const Context) bool {
                 const session = &self.session;
-                return self.dialect == .postgres and self.snapshot.epoch == 0 and
-                    self.snapshot.csn == db.csn and self.effective.ptr == self.source.ptr and
-                    session.role == CO.bootstrap_role and session.session_role == CO.bootstrap_role and
+                return self.dialect == .postgres and session.role == CO.bootstrap_role and session.session_role == CO.bootstrap_role and
                     session.zone.kind == .utc and !session.xml_document and session.resolver.lookup == null and session.params == null and
                     session.engine == null and session.routines == null and session.routine_frame == null and
                     (session.control == null or session.control.?.max_work == 0);
@@ -2671,8 +2949,14 @@ pub fn Database(comptime config: Config) type {
                 const db=self.database orelse return error.InvalidParameterValue;
                 try self.validate(db,self.source,result);
                 if(self.preparation_error) |err| return err;
-                const plan=self.prepared orelse return error.InvalidParameterValue;
+                var plan=self.prepared orelse return error.InvalidParameterValue;
+                if (plan == .cached) {
+                    if (try ReadResultCache.copyProven(plan.cached, self, result, true)) return;
+                    try self.prepare(db, self.source, self.snapshot);
+                    plan = self.prepared orelse return error.InvalidParameterValue;
+                }
                 switch(plan) {
+                    .cached => unreachable,
                     .simple=>|*select| X.writeHeader(select,result),
                     .primary_key=>|*key| {
                         if (!self.primaryKeyCurrent(db, self.snapshot, key)) return error.InvalidParameterValue;
@@ -2723,6 +3007,7 @@ pub fn Database(comptime config: Config) type {
                     .simple=>|select| if(select.table) |table| locks.markShadowShare(table,slot),
                     .primary_key=>|key| if(key.select.table) |table| locks.markShadowShare(table,slot),
                     .general=>{},
+                    .cached=>return,
                 };
                 for(self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for(block.sources[0..block.source_count]) |*item| if(item.table) |table| locks.markShadowShare(table,slot);
@@ -2732,6 +3017,7 @@ pub fn Database(comptime config: Config) type {
             /// Typed datetime conversions use the frozen zone. Named-zone
             /// input parsing can call the embedding's mutable resolver.
             pub fn needsZoneResolver(self:*const Context) bool {
+                if (self.prepared) |plan| if (plan == .cached) return false;
                 const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                 for (nodes) |node| switch (node.kind) {
                     .at_zone => return true,
