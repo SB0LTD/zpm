@@ -59,6 +59,17 @@ pub const Config = struct {
     /// Optional exact committed GROUP BY synopses per supported column. This
     /// budgets metadata groups, not SQL results: overflow retains scan paths.
     summary_groups: usize = 0,
+    /// Exact summaries of committed fact tables that readers build on first
+    /// use and keep until the table's commit sequence moves
+    /// (docs/SQL_FACT_SUMMARIES.md): how many summaries, and how many key
+    /// dictionaries, stay in static storage. 0 compiles the feature out.
+    /// Needs `summary_groups`, compact integral scans and at most 64 columns.
+    fact_summaries: usize = 0,
+    /// Static bytes of each retained summary and of each key dictionary.
+    fact_summary_bytes: usize = 32 << 20,
+    fact_dictionary_bytes: usize = 12 << 20,
+    /// The fewest fact rows worth summarising.
+    fact_summary_rows: usize = 65536,
     /// Speculative ordered hash probes on a proven dense integer primary-key
     /// domain. Budget exhaustion restarts the ordinary scan; 0 disables it.
     ordered_probe_rows: usize = 8192,

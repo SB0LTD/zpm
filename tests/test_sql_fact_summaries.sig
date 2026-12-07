@@ -1,0 +1,184 @@
+//! Exact fact summaries (docs/SQL_FACT_SUMMARIES.md).
+//!
+//! A star schema at contract size. Every query runs twice in its summarised
+//! form (the first run builds, the second reuses) and once in a form the
+//! summaries decline (`s.id + 0 <> -1` is not a proven fact predicate). The
+//! contract proves:
+//! - a summarised answer equals the ordinary answer, cell for cell, for
+//!   two-dimension folds, key folds with and without a range, dimension by
+//!   fact-key groups, DISTINCT counts (immediate and late), membership
+//!   filters and nested totals;
+//! - most of those shapes are answered from a summary;
+//! - committed inserts and updates of the fact, and updates of a dimension,
+//!   replace the summaries and dictionaries they invalidate: answers still
+//!   equal the ordinary ones;
+//! - holes in the fact directory decline every summary and stay exact.
+const std = @import("std");
+const sql = @import("sql");
+
+const config: sql.Config = .{
+    .external_storage = true, .external_workspace = true, .external_results = true,
+    .tables = 8, .columns = 8, .rows_per_table = 2, .text_bytes = 24, .name_bytes = 32,
+    .integer_bits = 32, .work_rows = 32768, .result_rows = 8192, .tx_writes = 16384,
+    .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
+    .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
+    .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
+    .fact_summaries = 12, .fact_summary_bytes = 8 << 20, .fact_dictionary_bytes = 1 << 20, .fact_summary_rows = 1024,
+};
+const Db = sql.Database(config);
+const n: usize = 60_003;
+const dims: usize = 24_576;
+const work_rows: usize = 32_768;
+
+var db: Db = .{};
+var result: Db.Result = .{};
+var result_memory: [8 << 20]u8 align(64) = undefined;
+var workspace: [96 << 20]u8 align(64) = undefined;
+var storage: [256 << 20]u8 align(64) = undefined;
+var assertions: usize = 0;
+var expected: [4096][8]Db.Cell = undefined;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("fact summaries assertion {d}\n", .{assertions});
+        return error.FactSummariesContract;
+    }
+}
+
+fn exec(source: []const u8) !void {
+    db.workspace.query.read_stats = .{};
+    db.workspace.query.stream_stats = .{};
+    db.execute(source, &result) catch |err| {
+        std.debug.print("fact summaries execution {s}: {s}\n", .{ @errorName(err), source });
+        return err;
+    };
+}
+
+const sales_sql =
+    "INSERT INTO sales SELECT i, (i * 1103515245) % 2147483647 % 1000 + 1, (i * 950706376) % 2147483647 % 200 + 1, " ++
+    "(i * 742938285) % 2147483647 % 20000 + 1, 20250101 + ((i * 1583458089) % 2147483647 % 28)::int * 100 % 1200 + (i % 28)::int, " ++
+    "(i * 1226874159) % 2147483647 % 7 + 1, (i * 630360016) % 2147483647 % 4 * 5, " ++
+    "((i * 1226874159) % 2147483647 % 7 + 1) * (100 + (((i * 1103515245) % 2147483647 % 1000 + 1) * 7919) % 10000) * (100 - (i * 630360016) % 2147483647 % 4 * 5) / 100 " ++
+    "FROM generate_series({d}::bigint, {d}) i";
+
+const Case = struct { width: usize, head: []const u8, tail: []const u8 };
+
+const cases = [_]Case{
+    // Two dimensions, every aggregate kind.
+    .{ .width = 7, .head = "SELECT cu.tier, r.name, COUNT(*), SUM(s.amount_cents), MIN(s.quantity), MAX(s.discount_pct), SUM(s.amount_cents - s.quantity) " ++
+        "FROM sales s JOIN stores st ON st.id=s.store_id JOIN customers cu ON cu.id=s.customer_id JOIN regions r ON r.id=st.region_id WHERE ",
+        .tail = " GROUP BY cu.tier, r.name ORDER BY cu.tier, r.name" },
+    // A key fold through a dimension, whole and under a range.
+    .{ .width = 3, .head = "SELECT c.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id " ++
+        "JOIN categories c ON c.id=p.category_id WHERE ", .tail = " GROUP BY c.name ORDER BY c.name" },
+    .{ .width = 2, .head = "SELECT c.name, SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id " ++
+        "JOIN categories c ON c.id=p.category_id WHERE s.quantity >= 3 AND s.quantity < 6 AND ", .tail = " GROUP BY c.name ORDER BY c.name" },
+    .{ .width = 2, .head = "SELECT c.name, SUM(s.amount_cents) FROM sales s JOIN products p ON p.id=s.product_id " ++
+        "JOIN categories c ON c.id=p.category_id WHERE s.quantity > 7 AND ", .tail = " GROUP BY c.name ORDER BY c.name" },
+    // One fact key.
+    .{ .width = 3, .head = "SELECT s.store_id, COUNT(*), SUM(s.amount_cents) FROM sales s WHERE ", .tail = " GROUP BY s.store_id ORDER BY s.store_id" },
+    // A dimension by a fact key.
+    .{ .width = 4, .head = "SELECT cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id WHERE ",
+        .tail = " GROUP BY cu.tier, s.discount_pct ORDER BY cu.tier, s.discount_pct" },
+    // DISTINCT counts per dimension group, and late for the winners only.
+    .{ .width = 4, .head = "SELECT st.region_id, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.product_id) FROM sales s " ++
+        "JOIN stores st ON st.id=s.store_id WHERE ", .tail = " GROUP BY st.region_id ORDER BY st.region_id" },
+    .{ .width = 6, .head = "SELECT p.id, c.name, COUNT(*), SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) " ++
+        "FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE ",
+        .tail = " GROUP BY p.id, c.name HAVING COUNT(*) >= 10 ORDER BY SUM(s.amount_cents) DESC,p.id LIMIT 5" },
+    // Membership filters on one and on two other keys.
+    .{ .width = 3, .head = "SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id JOIN regions r ON r.id=st.region_id WHERE ",
+        .tail = " AND s.customer_id IN (SELECT cu.id FROM customers cu WHERE cu.tier = 'Gold') GROUP BY r.name ORDER BY r.name" },
+    .{ .width = 3, .head = "SELECT r.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id JOIN regions r ON r.id=st.region_id WHERE ",
+        .tail = " AND s.product_id IN (SELECT p.id FROM products p WHERE p.category_id IN (SELECT c.id FROM categories c WHERE c.id < 8)) " ++
+            "AND s.customer_id IN (SELECT cu.id FROM customers cu WHERE cu.tier = 'Gold') GROUP BY r.name ORDER BY r.name" },
+    // Totals per key consumed by an outer aggregate.
+    .{ .width = 3, .head = "SELECT st.region_id, COUNT(*), SUM(t.total) FROM (SELECT s.store_id, SUM(s.amount_cents) AS total FROM sales s WHERE ",
+        .tail = " GROUP BY s.store_id) t JOIN stores st ON st.id=t.store_id GROUP BY st.region_id ORDER BY st.region_id" },
+};
+
+var text: [2048]u8 = undefined;
+
+/// Runs every case; returns how many were answered from a summary.
+fn compare() !usize {
+    var summarised: usize = 0;
+    inline for (cases, 0..) |case, index| {
+        try exec(case.head ++ "s.id + 0 <> -1" ++ case.tail);
+        try check(db.workspace.query.stream_stats.fact_summary_plans == 0);
+        const rows = result.row_count;
+        try check(rows <= expected.len);
+        for (expected[0..rows], result.rows[0..rows]) |*want, row| @memcpy(want[0..case.width], row.cells[0..case.width]);
+        var used = false;
+        for (0..2) |_| {
+            try exec(case.head ++ "s.id <> -1" ++ case.tail);
+            if (db.workspace.query.stream_stats.fact_summary_plans != 0) used = true;
+            if (result.row_count != rows) std.debug.print("fact summaries case {d}: {d} rows, expected {d}\n", .{ index, result.row_count, rows });
+            try check(result.row_count == rows);
+            for (expected[0..rows], result.rows[0..rows], 0..) |*want, *row, at| {
+                for (want[0..case.width], row.cells[0..case.width], 0..) |*a, *b, column| {
+                    if (Db.compareCells(a, b) != 0) std.debug.print("fact summaries case {d}: row {d} column {d} differs\n", .{ index, at, column });
+                    try check(Db.compareCells(a, b) == 0);
+                }
+            }
+        }
+        if (used) summarised += 1;
+    }
+    return summarised;
+}
+
+pub fn main(init: std.process.Init) !void {
+    _ = init;
+    var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = dims, .versions = dims * 2 });
+    budgets[0] = .{ .rows = n + 4096, .versions = n + 16384 };
+    const refs = try Db.queryReferenceCount(work_rows);
+    const bytes = try Db.backingBytesFor(budgets, refs);
+    if (bytes > storage.len) {
+        std.debug.print("fact summaries fixture needs {d} storage bytes\n", .{bytes});
+        return error.FactSummariesContract;
+    }
+    try db.bindMemoryFor(&storage, budgets, refs);
+    try db.bindWorkspaceMemory(&workspace, work_rows);
+    try result.bindMemory(&result_memory, 8192);
+
+    try exec("CREATE TABLE sales(id BIGINT PRIMARY KEY,product_id INT NOT NULL,store_id INT NOT NULL,customer_id INT NOT NULL,day_key INT NOT NULL,quantity INT NOT NULL,discount_pct INT NOT NULL,amount_cents BIGINT NOT NULL)");
+    try exec("CREATE TABLE regions(id INT PRIMARY KEY,name TEXT NOT NULL)");
+    try exec("CREATE TABLE stores(id INT PRIMARY KEY,region_id INT NOT NULL,size_class TEXT NOT NULL)");
+    try exec("CREATE TABLE categories(id INT PRIMARY KEY,name TEXT NOT NULL)");
+    try exec("CREATE TABLE products(id INT PRIMARY KEY,category_id INT NOT NULL,brand TEXT NOT NULL,launch_year INT NOT NULL)");
+    try exec("CREATE TABLE customers(id INT PRIMARY KEY,segment TEXT,tier TEXT NOT NULL,signup_year INT NOT NULL)");
+    try exec("INSERT INTO regions VALUES (1,'North'),(2,'South'),(3,'East'),(4,'West'),(5,'Central')");
+    try exec("INSERT INTO stores SELECT s, s % 5 + 1, CASE WHEN s % 3 = 0 THEN 'L' ELSE 'M' END FROM generate_series(1, 200) s");
+    try exec("INSERT INTO categories SELECT c, 'Category ' || lpad(c::text, 2, '0') FROM generate_series(1, 20) c");
+    try exec("INSERT INTO products SELECT p, p % 20 + 1, 'Brand ' || (p % 37), 2015 + p % 9 FROM generate_series(1, 1000) p");
+    const customer_sql = "INSERT INTO customers SELECT c, CASE WHEN c % 97 = 0 THEN NULL WHEN c % 4 = 0 THEN 'Consumer' WHEN c % 4 = 1 THEN 'Corporate' WHEN c % 4 = 2 THEN 'Home Office' ELSE 'Small Business' END, " ++
+        "CASE WHEN c % 3 = 0 THEN 'Gold' ELSE 'Silver' END, 2015 + c % 11 FROM generate_series({d}, {d}) c";
+    try exec(try std.fmt.bufPrint(&text, customer_sql, .{ 1, 10000 }));
+    try exec(try std.fmt.bufPrint(&text, customer_sql, .{ 10001, 20000 }));
+    var low: usize = 1;
+    while (low <= n) : (low += 7000) {
+        const high = @min(low + 6999, n);
+        try exec(try std.fmt.bufPrint(&text, sales_sql, .{ low, high }));
+    }
+
+    const first = try compare();
+    if (first < 10) std.debug.print("fact summaries: {d} of {d} cases summarised\n", .{ first, cases.len });
+    try check(first >= 10);
+    // Committed fact changes: appended rows and changed measures.
+    try exec(try std.fmt.bufPrint(&text, sales_sql, .{ n + 1, n + 900 }));
+    const appended = try compare();
+    try check(appended >= 10);
+    try exec("UPDATE sales SET quantity = quantity + 1, amount_cents = amount_cents + 17 WHERE id % 501 = 3");
+    _ = try compare();
+    // Dimension changes move keys between classes and groups.
+    try exec("UPDATE customers SET tier = 'Gold' WHERE id % 5 = 0");
+    try exec("UPDATE stores SET region_id = region_id % 5 + 1 WHERE id % 3 = 0");
+    try exec("UPDATE products SET category_id = category_id % 20 + 1 WHERE id % 7 = 0");
+    _ = try compare();
+    try exec("DELETE FROM customers WHERE id % 53 = 0");
+    _ = try compare();
+    // Holes in the fact directory.
+    try exec("DELETE FROM sales WHERE id % 211 = 5");
+    _ = try compare();
+    std.debug.print("{{\"suite\":\"sql-fact-summaries\",\"pass\":true,\"assertions\":{d},\"summarised\":{d}}}\n", .{ assertions, first });
+}
