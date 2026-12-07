@@ -25,6 +25,7 @@ const regex_eval = @import("regex_eval.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
+const scan_linear = @import("scan_linear.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -4854,11 +4855,38 @@ pub fn Exec(comptime config: types.Config) type {
                     op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
                 }
                 // Computed, volatile, nullable literal and correlated inputs
-                // retain expression evaluation and its normal error behavior.
-                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
+                // retain expression evaluation and its normal error behavior,
+                // except exact linear forms of one column (scan_linear.sig).
+                if (a.kind != .column) return linearPredicate(pool, node, table, out, used, session);
+                if (a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
                 const literal = integerOperand(b, session) orelse return false;
                 out[used.*] = .{ .column = a.column, .op = op, .value = literal,
                     .nonnull = table.summary.columns[a.column].nonnull == table.summary.rows };
+                used.* += 1;
+                return true;
+            }
+
+            /// `s * column + o op k` (one column, integer constants) as the
+            /// column comparison it equals, when no row can make it raise.
+            fn linearPredicate(pool: *const Ast.Pool, node: *const ast.Node, table: *const S.Table, out: []CompactPredicate, used: *usize,
+                session: ?*const value_module.Session) bool {
+                const Source = struct {
+                    nodes: []const ast.Node, table: *const S.Table, session: ?*const value_module.Session,
+                    pub fn constant(source: @This(), item: *const ast.Node) ?i64 { return integerOperand(item, source.session); }
+                    pub fn bounds(source: @This(), column: u16) ?[2]i64 {
+                        if (column >= source.table.column_count) return null;
+                        const known = source.table.integer_bounds[column];
+                        return if (known.known) .{ known.low, known.high } else null;
+                    }
+                };
+                const source: Source = .{ .nodes = pool.nodes[0..], .table = table, .session = session };
+                const left_operand = integerOperand(&pool.nodes[node.a], session);
+                const expression = if (left_operand == null) node.a else node.b;
+                const k = left_operand orelse (integerOperand(&pool.nodes[node.b], session) orelse return false);
+                const op = if (left_operand == null) node.op else switch (node.op) { .lt => ast.Op.gt, .le => .ge, .gt => .lt, .ge => .le, else => node.op };
+                const r = scan_linear.rewrite(source, expression, op, k) orelse return false;
+                out[used.*] = .{ .column = r.column, .op = r.op, .value = r.value,
+                    .nonnull = table.summary.columns[r.column].nonnull == table.summary.rows };
                 used.* += 1;
                 return true;
             }
@@ -4882,6 +4910,8 @@ pub fn Exec(comptime config: types.Config) type {
                 if (node.kind != .binary) return false;
                 var leaf: [1]CompactPredicate = undefined;
                 var count: usize = 0;
+                // Proofs stay syntactic: a linear form still scans.
+                if (pool.nodes[node.a].kind != .column and pool.nodes[node.b].kind != .column) return false;
                 if (!compactPredicates(pool, id, table, &leaf, &count, session) or !leaf[0].nonnull) return false;
                 const predicate = leaf[0];
                 const bounds = table.integer_bounds[predicate.column];
