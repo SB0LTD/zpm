@@ -2,7 +2,7 @@
 //! single-table fold must return exactly what row evaluation returns, and the
 //! same rows whether it runs on one thread, on helper lanes run serially in
 //! either order, or on a real pool. Oracles spell each WHERE so no compact
-//! predicate can be formed (`col + 0 * other`), which keeps row evaluation.
+//! predicate can be formed (`col + 0 * (other / 1)`), which keeps row evaluation.
 const std = @import("std");
 const sql = @import("sql");
 const lanes_module = @import("lane_pool");
@@ -137,33 +137,33 @@ fn round(seed: u64) !void {
         // Raw measure range, grouped by a 300-key store column.
         try pair("SELECT store, COUNT(*), SUM(amount), SUM(qty), AVG(qty), COUNT(note) FROM sales WHERE {s} GROUP BY store ORDER BY store",
             try std.fmt.bufPrint(&a, "amount BETWEEN {d} AND {d}", .{ low, high }),
-            try std.fmt.bufPrint(&b, "amount + 0 * qty BETWEEN {d} AND {d}", .{ low, high }));
+            try std.fmt.bufPrint(&b, "amount + 0 * (qty / 1) BETWEEN {d} AND {d}", .{ low, high }));
         // Date range on the date-ordered column (zone maps), no GROUP BY.
         try pair("SELECT COUNT(*), SUM(amount), SUM(cost), AVG(amount) FROM sales WHERE {s}",
             try std.fmt.bufPrint(&a, "day >= {d} AND day < {d}", .{ day, day + span }),
-            try std.fmt.bufPrint(&b, "day + 0 * qty >= {d} AND day + 0 * qty < {d}", .{ day, day + span }));
+            try std.fmt.bufPrint(&b, "day + 0 * (qty / 1) >= {d} AND day + 0 * (qty / 1) < {d}", .{ day, day + span }));
         // Several conjuncts, a linear form and an IN list; 5,000 customer keys.
         try pair("SELECT cust, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY cust ORDER BY 3 DESC, 1 LIMIT 20",
             try std.fmt.bufPrint(&a, "day >= {d} AND store IN (1,2,3,5,8,13,21) AND qty * 2 > {d}", .{ day, @mod(span, 12) }),
-            try std.fmt.bufPrint(&b, "day + 0 * qty >= {d} AND store + 0 * qty IN (1,2,3,5,8,13,21) AND qty * 2 + 0 * day > {d}", .{ day, @mod(span, 12) }));
+            try std.fmt.bufPrint(&b, "day + 0 * (qty / 1) >= {d} AND store + 0 * (qty / 1) IN (1,2,3,5,8,13,21) AND qty * 2 + 0 * (day / 1) > {d}", .{ day, @mod(span, 12) }));
         // MIN/MAX of measures and nullable columns; an id window (zone maps).
         try pair("SELECT store, COUNT(*), MIN(amount), MAX(cost), MIN(note), MAX(note), MAX(qty) FROM sales WHERE {s} GROUP BY store ORDER BY store",
             try std.fmt.bufPrint(&a, "amount BETWEEN {d} AND {d}", .{ low, high }),
-            try std.fmt.bufPrint(&b, "amount + 0 * qty BETWEEN {d} AND {d}", .{ low, high }));
+            try std.fmt.bufPrint(&b, "amount + 0 * (qty / 1) BETWEEN {d} AND {d}", .{ low, high }));
         try pair("SELECT COUNT(*), SUM(amount), MAX(cost), MIN(amount), MIN(note) FROM sales WHERE {s}",
             try std.fmt.bufPrint(&a, "id BETWEEN {d} AND {d}", .{ low, low + 20_000 }),
-            try std.fmt.bufPrint(&b, "id + 0 * qty BETWEEN {d} AND {d}", .{ low, low + 20_000 }));
+            try std.fmt.bufPrint(&b, "id + 0 * (qty / 1) BETWEEN {d} AND {d}", .{ low, low + 20_000 }));
         // Nullable key and measures.
         try pair("SELECT note, COUNT(*), COUNT(note), SUM(note), SUM(amount) FROM sales WHERE {s} GROUP BY note ORDER BY note",
             try std.fmt.bufPrint(&a, "amount > {d}", .{low}),
-            try std.fmt.bufPrint(&b, "amount + 0 * qty > {d}", .{low}));
+            try std.fmt.bufPrint(&b, "amount + 0 * (qty / 1) > {d}", .{low}));
     }
     // The summaries' declined tautology, and an empty selection.
-    try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store ORDER BY store", "id + 0 <> -5", "id + 0 * qty <> -5");
-    try pair("SELECT COUNT(*), SUM(amount), AVG(qty) FROM sales WHERE {s}", "amount < -1", "amount + 0 * qty < -1");
-    try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store", "amount < -1", "amount + 0 * qty < -1");
-    try pair("SELECT MIN(amount), MAX(note), COUNT(note) FROM sales WHERE {s}", "amount < -1", "amount + 0 * qty < -1");
-    try pair("SELECT note, MIN(amount), MAX(amount) FROM sales WHERE {s} GROUP BY note ORDER BY note", "note >= 3 AND amount > 100", "note + 0 * qty >= 3 AND amount + 0 * qty > 100");
+    try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store ORDER BY store", "id + 0 <> -5", "id + 0 * (qty / 1) <> -5");
+    try pair("SELECT COUNT(*), SUM(amount), AVG(qty) FROM sales WHERE {s}", "amount < -1", "amount + 0 * (qty / 1) < -1");
+    try pair("SELECT store, COUNT(*), SUM(amount) FROM sales WHERE {s} GROUP BY store", "amount < -1", "amount + 0 * (qty / 1) < -1");
+    try pair("SELECT MIN(amount), MAX(note), COUNT(note) FROM sales WHERE {s}", "amount < -1", "amount + 0 * (qty / 1) < -1");
+    try pair("SELECT note, MIN(amount), MAX(amount) FROM sales WHERE {s} GROUP BY note ORDER BY note", "note >= 3 AND amount > 100", "note + 0 * (qty / 1) >= 3 AND amount + 0 * (qty / 1) > 100");
 }
 
 pub fn main(init: std.process.Init) !void {

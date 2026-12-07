@@ -515,7 +515,7 @@ fn checkAggregateThreshold() !void {
     const suffix = " GROUP BY s.customer_id) t JOIN customers cu ON cu.id=t.customer_id WHERE t.total > " ++
         "(SELECT AVG(t2.total) FROM (SELECT s.customer_id, SUM(s.amount_cents) AS total FROM sales s " ++
         "WHERE s.id <> -2 GROUP BY s.customer_id) t2) GROUP BY cu.segment ORDER BY cu.segment NULLS FIRST";
-    try exec(prefix ++ "s.id + 0 * s.id <> -1" ++ suffix);
+    try exec(prefix ++ "s.id + 0 * (s.id / 1) <> -1" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.nested_factor_plans == 0);
     for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..4], row.cells[0..4]);
@@ -541,7 +541,7 @@ fn checkMembershipFold() !void {
     const suffix = " IN (SELECT CASE WHEN p.id % 29=0 THEN NULL ELSE p.id END FROM products p " ++
         "WHERE p.category_id IN (SELECT c.id FROM categories c WHERE c.id<8)) " ++
         "AND s.customer_id IN (SELECT cu.id FROM customers cu WHERE cu.id <= 10000) GROUP BY r.name ORDER BY r.name";
-    try exec(prefix ++ "s.product_id + 0 * s.product_id" ++ suffix);
+    try exec(prefix ++ "s.product_id + 0 * (s.product_id / 1)" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.factor_plans == 0);
     for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
@@ -560,7 +560,7 @@ fn checkMembershipAntijoin() !void {
     const prefix = "SELECT segment, COUNT(*) FROM customers WHERE ";
     const separator = " IN (SELECT s.customer_id FROM sales s WHERE s.id < 25000) AND ";
     const suffix = " NOT IN (SELECT s.customer_id FROM sales s WHERE s.id > 60000) GROUP BY segment ORDER BY segment";
-    try exec(prefix ++ "id + 0 * id" ++ separator ++ "id + 0 * id" ++ suffix);
+    try exec(prefix ++ "id + 0 * (id / 1)" ++ separator ++ "id + 0 * (id / 1)" ++ suffix);
     const rows = result.row_count;
     try check(rows == 5 and db.workspace.query.stream_stats.membership_projection_rows == 0);
     for (expected_groups[0..rows], result.rows[0..rows]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
@@ -581,19 +581,19 @@ fn checkDimensionTuples() !void {
     const cases = .{
         .{
             "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
-            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 * s.id <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
+            "SELECT st.region_id, s.discount_pct, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 * (s.id / 1) <> -1 GROUP BY st.region_id, s.discount_pct, st.name ORDER BY st.region_id, s.discount_pct, st.name",
         },
         .{
             "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
-            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 * s.id <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
+            "SELECT p.category_id, c.name, COUNT(*), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE s.id + 0 * (s.id / 1) <> -1 GROUP BY p.category_id, c.name ORDER BY p.category_id, c.name",
         },
         .{
             "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
-            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 * s.id <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
+            "SELECT st.region_id, CASE WHEN s.discount_pct=0 THEN 'none' WHEN s.discount_pct<=10 THEN 'low' ELSE 'high' END AS band, st.name, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN stores st ON st.id=s.store_id WHERE s.id + 0 * (s.id / 1) <> -1 GROUP BY st.region_id, band, st.name ORDER BY st.region_id, band, st.name",
         },
         .{
             "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
-            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id WHERE s.id + 0 * s.id <> -1 GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
+            "SELECT cu.segment, cu.tier, s.discount_pct, COUNT(*), SUM(s.amount_cents) FROM sales s JOIN customers cu ON cu.id=s.customer_id WHERE s.id + 0 * (s.id / 1) <> -1 GROUP BY cu.segment, cu.tier, s.discount_pct ORDER BY cu.segment NULLS FIRST, cu.tier, s.discount_pct",
         },
     };
     inline for (cases, 0..) |pair, index| {
@@ -621,7 +621,7 @@ fn checkIndependentDimensions(dense: bool, comptime filter: []const u8, sparse: 
         "FROM sales s JOIN stores st ON st.id=s.store_id JOIN customers cu ON cu.id=s.customer_id " ++
         "JOIN regions r ON r.id=st.region_id ";
     const group = " GROUP BY cu.segment, r.name HAVING COUNT(*) > 0 ORDER BY cu.segment NULLS FIRST, r.name";
-    try exec(select ++ "WHERE s.id + 0 * s.id <> -1" ++ filter ++ group);
+    try exec(select ++ "WHERE s.id + 0 * (s.id / 1) <> -1" ++ filter ++ group);
     try check(db.workspace.query.stream_stats.independent_dimension_plans == 0);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
@@ -646,7 +646,7 @@ fn checkLateDistinct(dense: bool) !void {
     const columns = "SELECT p.id, c.name, COUNT(*), SUM(s.amount_cents), COUNT(DISTINCT s.customer_id), COUNT(DISTINCT s.store_id) " ++
         "FROM sales s JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE ";
     const tail = " GROUP BY p.id, c.name HAVING COUNT(*) >= 10 ORDER BY SUM(s.amount_cents) DESC,p.id LIMIT 5";
-    try exec(columns ++ "s.id + 0 * s.id <> -1" ++ tail);
+    try exec(columns ++ "s.id + 0 * (s.id / 1) <> -1" ++ tail);
     try check(result.row_count == 5);
     for (independent_groups[0..5], result.rows[0..5]) |*expected, row| @memcpy(expected[0..6], row.cells[0..6]);
     try exec(columns ++ "s.id <> -1" ++ tail);
@@ -666,7 +666,7 @@ fn checkNarrowRangeFactor() !void {
     const base = "SELECT c.name, COUNT(*), SUM(s.amount_cents) FROM sales s " ++
         "JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id WHERE ";
     const tail = " GROUP BY c.name ORDER BY c.name";
-    try exec(base ++ "s.quantity + 0 * s.quantity >= 4 AND s.quantity < 7" ++ tail);
+    try exec(base ++ "s.quantity + 0 * (s.quantity / 1) >= 4 AND s.quantity < 7" ++ tail);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);
     for (independent_groups[0..groups], result.rows[0..groups]) |*expected, row| @memcpy(expected[0..3], row.cells[0..3]);
@@ -680,7 +680,7 @@ fn checkNarrowRangeFactor() !void {
 
     const grouped = "SELECT store_id, SUM(amount_cents) FROM sales WHERE ";
     const ordered = " GROUP BY store_id ORDER BY store_id";
-    try exec(grouped ++ "id + 0 * id <> -1" ++ ordered);
+    try exec(grouped ++ "id + 0 * (id / 1) <> -1" ++ ordered);
     const stores = result.row_count;
     try check(stores > config.summary_groups and stores <= expected_groups.len);
     for (expected_groups[0..stores], result.rows[0..stores]) |*expected, row| @memcpy(expected[0..2], row.cells[0..2]);
@@ -700,7 +700,7 @@ fn checkDimensionPivot(dense: bool, comptime reverse: bool) !void {
     const product = "JOIN products p ON p.id=s.product_id JOIN categories c ON c.id=p.category_id ";
     const joins = if (reverse) product ++ store else store ++ product;
     const suffix = " AND st.region_id >= 2 GROUP BY c.name, c.id ORDER BY c.name,c.id";
-    try exec(prefix ++ joins ++ "WHERE s.id + 0 * s.id <> -1" ++ suffix);
+    try exec(prefix ++ joins ++ "WHERE s.id + 0 * (s.id / 1) <> -1" ++ suffix);
     try check(db.workspace.query.stream_stats.dimension_pivot_plans == 0);
     const groups = result.row_count;
     try check(groups != 0 and groups <= independent_groups.len);

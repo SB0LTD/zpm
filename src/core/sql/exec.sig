@@ -26,6 +26,7 @@ const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
 const scan_linear = @import("scan_linear.sig");
+const scan_expr = @import("scan_expr.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -7715,16 +7716,26 @@ pub fn Exec(comptime config: types.Config) type {
                     table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.columns) return null;
                 if(comptime config.numeric_digits<39) return null;
                 var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
-                if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,false) or predicate_count==0) return null;
+                var programs:FoldPrograms=.{};
+                if(!try self.foldConjuncts(p.where,table,&predicates,&predicate_count,&programs)) return null;
                 for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
                 var transitions:[config.columns]FoldItem=undefined;
-                if(!self.foldItems(p,transitions[0..p.agg_count])) return null;
+                if(!self.foldItems(p,table,transitions[0..p.agg_count],&programs)) return null;
+                // Without a filter or an expression, the proven-WHERE kernels apply.
+                if(predicate_count==0 and programs.count==0) return null;
                 // Canonical checked-i64 SUM: every accumulation prefix of every
                 // row subset fits (the same proof as typedMultiGroup).
-                for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer and table.summary.columns[item.column].nonnull!=0) {
-                    const amounts=table.integer_bounds[item.column];if(!amounts.known) return null;
+                for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer) {
+                    var amounts:[2]i128=undefined;
+                    if(item.program!=FoldItem.no_program) {
+                        amounts=.{programs.items[item.program].low,programs.items[item.program].high};
+                    } else {
+                        if(table.summary.columns[item.column].nonnull==0) continue;
+                        const known=table.integer_bounds[item.column];if(!known.known) return null;
+                        amounts=.{known.low,known.high};
+                    }
                     const rows=@as(i128,table.summary.rows);
-                    if(rows*@as(i128,@min(amounts.low,0)) < -9223372036854775808 or rows*@as(i128,@max(amounts.high,0))>9223372036854775807) return null;
+                    if(rows*@min(amounts[0],0) < -9223372036854775808 or rows*@max(amounts[1],0)>9223372036854775807) return null;
                 };
                 var key_column:u16=0;var low:i64=0;var span:usize=0;
                 if(p.key_count==1) {
@@ -7744,9 +7755,11 @@ pub fn Exec(comptime config: types.Config) type {
                 const at=try self.cells((bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell));
                 const partial:[*]u8=@ptrCast(&self.work.cells[at]);@memset(partial[0..bytes],0);
                 var nonnull:[config.columns]bool=undefined;
-                for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or table.summary.columns[item.column].nonnull==table.summary.rows;
+                for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or (item.program==FoldItem.no_program and
+                    table.summary.columns[item.column].nonnull==table.summary.rows);
                 const Fold=struct {
                     table:*const S.Table,predicates:[]const CompactPredicate,transitions:[]const FoldItem,nonnull:[]const bool,
+                    programs:*const FoldPrograms,
                     keyed:bool,key_column:u16,key_nonnull:bool,low:i64,span:usize,dense:bool,
                     main:[*]u8,shadow:[*]u8,stride:usize,bytes:usize,
                     fn lane(fold:*const @This(),index:usize) [*]u8 {return if(index==0) fold.main else fold.shadow+(index-1)*laneStride(fold.bytes);}
@@ -7762,6 +7775,15 @@ pub fn Exec(comptime config: types.Config) type {
                                 mask&=predicateMask(t,block,count,predicate,null);
                             }
                             if(mask==0) continue;
+                            // Expression values and their non-NULL rows, then
+                            // the expression comparisons.
+                            var values:[FoldPrograms.capacity][scan_expr.block]i64=undefined;
+                            var valid:[FoldPrograms.capacity]u64=undefined;
+                            fold.programs.evaluate(t,block,count,&values,&valid);
+                            for(fold.programs.comparisons[0..fold.programs.comparison_count]) |comparison| {
+                                mask&=valid[comparison.program]&compareBlock(&values[comparison.program],count,comparison.op,comparison.value);
+                            }
+                            if(mask==0) continue;
                             const key_values:[]const i64=if(fold.keyed) S.scanColumn(t,fold.key_column).block(block,keys[0..count]) else keys[0..0];
                             while(mask!=0) {
                                 const bit=@ctz(mask);mask&=mask-1;const slot=block+bit;
@@ -7771,6 +7793,11 @@ pub fn Exec(comptime config: types.Config) type {
                                 const state=buckets+bucket*fold.stride;factorRows(state).*+=1;
                                 for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
                                     if(item.kind==.count_star) {channel.count+=1;continue;}
+                                    if(item.program!=FoldItem.no_program) {
+                                        if((valid[item.program]>>@intCast(bit))&1==0) continue;
+                                        foldValue(item.kind,channel,values[item.program][bit]);
+                                        continue;
+                                    }
                                     if(!present and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
                                     foldValue(item.kind,channel,S.scanValue(t,item.column,slot));
                                 }
@@ -7780,7 +7807,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
                 const helpers=self.laneHelpersFor(table.scan_high,laneStride(bytes));
-                var fold:Fold=.{.table=table,.predicates=predicates[0..predicate_count],.transitions=transitions[0..p.agg_count],.nonnull=nonnull[0..p.agg_count],
+                var fold:Fold=.{.table=table,.predicates=predicates[0..predicate_count],.transitions=transitions[0..p.agg_count],.nonnull=nonnull[0..p.agg_count],.programs=&programs,
                     .keyed=p.key_count==1,.key_column=key_column,.key_nonnull=p.key_count==0 or table.summary.columns[key_column].nonnull==table.summary.rows,
                     .low=low,.span=span,.dense=table.summary.rows==@as(i64,@intCast(table.scan_high)),
                     .main=partial,.shadow=try self.laneStates(helpers,laneStride(bytes)),.stride=stride,.bytes=bytes};
@@ -7820,21 +7847,98 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// filteredFold's aggregates: COUNT(*), COUNT, SUM/AVG and MIN/MAX
             /// of one integral column of the scanned table.
-            const FoldItem=struct {kind:enum {count_star,count,sum_integer,sum_wide,min,max},column:u16=0};
-            fn foldItems(self:*const Query,p:*const B.Plan,output:[]FoldItem) bool {
+            /// The argument is a column, or `program` indexes a FoldPrograms
+            /// expression of integral columns (scan_expr.sig).
+            const FoldItem=struct {
+                kind:enum {count_star,count,sum_integer,sum_wide,min,max},column:u16=0,program:u8=no_program,
+                const no_program:u8=0xff;
+            };
+            fn foldItems(self:*const Query,p:*const B.Plan,table:*const S.Table,output:[]FoldItem,programs:*FoldPrograms) bool {
                 for(p.aggs[0..p.agg_count],output,0..) |agg,*item,index| {
                     if(!p.aggregate_required[index] or agg.filter!=none or agg.distinct) return false;
                     if(agg.kind==.count_star) {item.*=.{.kind=.count_star};continue;}
                     const integral=value_module.integral(agg.arg_ty);
                     if(agg.kind!=.count and !(integral and (agg.kind==.sum or agg.kind==.avg or agg.kind==.min or agg.kind==.max))) return false;
                     const node=&self.pool.nodes[agg.arg];
-                    if(node.kind!=.column or node.level!=0 or node.relation!=0) return false;
-                    item.*=.{.column=node.column,.kind=switch(agg.kind) {
+                    item.*=.{.kind=switch(agg.kind) {
                         .count=>.count,.min=>.min,.max=>.max,
                         else=>if(agg.kind==.sum and agg.ty==.int8) .sum_integer else .sum_wide,
                     }};
+                    if(node.kind==.column and node.level==0 and node.relation==0) {item.column=node.column;continue;}
+                    if(!integral) return false;
+                    item.program=programs.add(self.foldSource(table),agg.arg) orelse return false;
                 }
                 return true;
+            }
+            /// Expressions of a filtered fold: aggregate arguments and
+            /// `expression op constant` conjuncts, evaluated per 64-row block.
+            const FoldPrograms=struct {
+                const capacity=8;
+                items:[capacity]scan_expr.Program=undefined,count:u8=0,
+                comparisons:[capacity]struct {program:u8,op:ast.Op,value:i64}=undefined,comparison_count:u8=0,
+                fn add(programs:*FoldPrograms,source:anytype,expression:u16) ?u8 {
+                    if(programs.count==capacity) return null;
+                    const program=scan_expr.compile(source,expression) orelse return null;
+                    // The same expression in several aggregates is evaluated once.
+                    for(programs.items[0..programs.count],0..) |*known,index| if(known.same(&program)) return @intCast(index);
+                    programs.items[programs.count]=program;
+                    programs.count+=1;
+                    return programs.count-1;
+                }
+                fn evaluate(programs:*const FoldPrograms,t:*const S.Table,start:usize,count:usize,
+                    values:*[capacity][scan_expr.block]i64,valid:*[capacity]u64) void {
+                    for(programs.items[0..programs.count],0..) |*program,index| {
+                        var inputs:[scan_expr.max_columns][scan_expr.block]i64=undefined;
+                        var need:u64=0;
+                        for(program.columns[0..program.column_count],0..) |column,slot| {
+                            S.scanColumn(t,column).decode(start,inputs[slot][0..count]);
+                            need|=@as(u64,1)<<@intCast(column);
+                        }
+                        program.eval(&inputs,count,&values[index]);
+                        var rows:u64=0;
+                        for(t.scan_nonnull[start..][0..count],0..) |flags,position| rows|=@as(u64,@intFromBool(flags&need==need))<<@intCast(position);
+                        valid[index]=rows;
+                    }
+                }
+            };
+            fn foldSource(self:*const Query,table:*const S.Table) LinearSource {
+                return .{.nodes=self.pool.nodes[0..],.table=table,.session=self.session};
+            }
+            const LinearSource=struct {
+                nodes:[]const ast.Node,table:*const S.Table,session:?*const value_module.Session,
+                pub fn constant(source:@This(),item:*const ast.Node) ?i64 {return integerOperand(item,source.session);}
+                pub fn bounds(source:@This(),column:u16) ?[2]i64 {
+                    if(column>=source.table.column_count) return null;
+                    const known=source.table.integer_bounds[column];
+                    return if(known.known) .{known.low,known.high} else null;
+                }
+            };
+            /// The WHERE as compact predicates plus expression comparisons.
+            fn foldConjuncts(self:*Query,id:u16,table:*const S.Table,out:[]CompactPredicate,used:*usize,programs:*FoldPrograms) Error!bool {
+                if(id==none) return true;
+                const node=&self.pool.nodes[id];
+                if(node.kind==.and_op) return (try self.foldConjuncts(node.a,table,out,used,programs)) and (try self.foldConjuncts(node.b,table,out,used,programs));
+                const before=used.*;
+                if(try self.factorPredicates(id,table,out,used,false)) return true;
+                used.*=before;
+                if(node.kind!=.binary or programs.comparison_count==FoldPrograms.capacity) return false;
+                switch(node.op) {.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return false}
+                const left=integerOperand(&self.pool.nodes[node.a],self.session);
+                const right=integerOperand(&self.pool.nodes[node.b],self.session);
+                if((left==null)==(right==null)) return false;
+                const op:ast.Op=if(left==null) node.op else switch(node.op) {.lt=>.gt,.le=>.ge,.gt=>.lt,.ge=>.le,else=>node.op};
+                const program=programs.add(self.foldSource(table),if(left==null) node.a else node.b) orelse return false;
+                programs.comparisons[programs.comparison_count]=.{.program=program,.op=op,.value=left orelse right.?};
+                programs.comparison_count+=1;
+                return true;
+            }
+            fn compareBlock(values:*const [scan_expr.block]i64,count:usize,op:ast.Op,k:i64) u64 {
+                var mask:u64=0;
+                for(values[0..count],0..) |value,position| {
+                    const holds=switch(op) {.eq=>value==k,.ne=>value!=k,.lt=>value<k,.le=>value<=k,.gt=>value>k,else=>value>=k};
+                    mask|=@as(u64,@intFromBool(holds))<<@intCast(position);
+                }
+                return mask;
             }
             /// One non-NULL value into a channel; MIN/MAX keep the extreme in
             /// `total` (meaningful once `count` is non-zero).

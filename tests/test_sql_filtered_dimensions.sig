@@ -1,7 +1,7 @@
 //! Dimension kernels under a WHERE they cannot prove
 //! (docs/SQL_FILTERED_FOLDS.md, selectedDimensionGroups): every statement
 //! whose WHERE is compact predicates of the fact table must return exactly
-//! what row evaluation returns (the same WHERE spelled `col + 0 * other`),
+//! what row evaluation returns (the same WHERE spelled `col + 0 * (other / 1)`),
 //! on one thread and on every lane runner, before and after fact summaries
 //! of the whole table exist, and after deletes and updates.
 const std = @import("std");
@@ -147,23 +147,23 @@ fn round(comptime facts: []const u8, seed: u64, dense: bool) !void {
     var a: [512]u8 = undefined;
     var b: [512]u8 = undefined;
     // The summaries' declined tautology selects every live row.
-    try shapes(facts, .{ .compact = "s.id + 0 <> -7", .evaluated = "s.id + 0 * s.id <> -7", .expect = true }, dense);
+    try shapes(facts, .{ .compact = "s.id + 0 <> -7", .evaluated = "s.id + 0 * (s.id / 1) <> -7", .expect = true }, dense);
     for (0..3) |_| {
         const low = r.intRangeAtMost(i64, -300, 15_000);
         const day = r.intRangeAtMost(i64, 0, 600);
         try shapes(facts, .{
             .compact = try std.fmt.bufPrint(&a, "s.amount_cents BETWEEN {d} AND {d}", .{ low, low + 4000 }),
-            .evaluated = try std.fmt.bufPrint(&b, "s.amount_cents + 0 * s.id BETWEEN {d} AND {d}", .{ low, low + 4000 }),
+            .evaluated = try std.fmt.bufPrint(&b, "s.amount_cents + 0 * (s.id / 1) BETWEEN {d} AND {d}", .{ low, low + 4000 }),
             .expect = true,
         }, dense);
         try shapes(facts, .{
             .compact = try std.fmt.bufPrint(&a, "s.customer_id BETWEEN {d} AND {d} AND s.quantity * 2 > 5 AND s.id <> 17", .{ day * 20, day * 20 + 9000 }),
-            .evaluated = try std.fmt.bufPrint(&b, "s.customer_id + 0 * s.id BETWEEN {d} AND {d} AND s.quantity * 2 + 0 * s.id > 5 AND s.id + 0 * s.id <> 17", .{ day * 20, day * 20 + 9000 }),
+            .evaluated = try std.fmt.bufPrint(&b, "s.customer_id + 0 * (s.id / 1) BETWEEN {d} AND {d} AND s.quantity * 2 + 0 * (s.id / 1) > 5 AND s.id + 0 * (s.id / 1) <> 17", .{ day * 20, day * 20 + 9000 }),
             .expect = true,
         }, dense);
     }
     // An empty selection.
-    try shapes(facts, .{ .compact = "s.amount_cents < -1000", .evaluated = "s.amount_cents + 0 * s.id < -1000", .expect = false }, dense);
+    try shapes(facts, .{ .compact = "s.amount_cents < -1000", .evaluated = "s.amount_cents + 0 * (s.id / 1) < -1000", .expect = false }, dense);
 }
 
 pub fn main(init: std.process.Init) !void {

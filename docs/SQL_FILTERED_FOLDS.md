@@ -17,13 +17,34 @@ Taken by `streamGroup` after the existing single-table kernels decline, when:
 - there is no GROUP BY, or one integral key column whose conservative bounds
   span a dense domain within the workspace budget (one extra bucket holds NULL
   keys);
-- every aggregate is COUNT(*), COUNT(col), or SUM/AVG/MIN/MAX of an
-  integral column of the table (`foldItems`; no FILTER or DISTINCT), with the
-  same prefix proof as `typedMultiGroup` for int2/int4 SUMs;
-- the WHERE is a conjunction of compact predicates (`factorPredicates`:
-  comparisons of a column with an integer literal or parameter, IN/NOT IN
-  lists, linear forms below, and conjuncts the bounds already prove), with at
-  least one predicate left to apply.
+- every aggregate is COUNT(*), or COUNT/SUM/AVG/MIN/MAX of an integral
+  column or of a column expression below (`foldItems`; no FILTER or
+  DISTINCT), with the same prefix proof as `typedMultiGroup` for SUMs
+  (an expression's prefix proof uses its value interval);
+- the WHERE is a conjunction (`foldConjuncts`) of compact predicates
+  (`factorPredicates`: comparisons of a column with an integer literal or
+  parameter, IN/NOT IN lists, linear forms below, and conjuncts the bounds
+  already prove) and of `expression op constant` comparisons (either side),
+  with at least one predicate or expression left to apply.
+
+### Column expressions (`scan_expr.sig`)
+
+An integer expression over at most four integral columns of the table,
+literals and parameters, by `+`, `-`, `*` and unary `-`/`+` (for example
+`s.quantity * s.discount_pct` or `s.amount_cents - s.cost_cents`), compiles
+to a stack program of at most 16 steps. It is accepted only if, over the
+columns' conservative bounds (every version ever inserted, never narrowed),
+every node's value interval lies within that node's type, so evaluation can
+never raise and wrapping i64 arithmetic is exact; otherwise the statement
+keeps row evaluation and its overflow error. A fold holds up to eight
+programs; identical programs (the same expression in several aggregates)
+are evaluated once.
+
+Per 64-slot block, each program decodes its columns from the compact
+projection and evaluates column-wise; a row's value is NULL when any of its
+columns is (`scan_nonnull`). Comparisons AND `valid & compare` into the
+block mask after the compact predicates; aggregates read the value of each
+selected row.
 
 Each 64-slot block starts from its live mask and ANDs every predicate's mask
 (`predicateMask`: offset-space compares at the column's stored width, block
@@ -104,6 +125,10 @@ answer).
   against a database without the compact projection; rounding at exact and
   inexact multiples; constant forms; targets beyond i64; overflow cases that
   must keep raising (including bounds widened by an aborted insert).
+  160 rounds of multi-column expressions (as aggregate arguments, WHERE
+  comparisons on either side, grouped and ungrouped, NULLs included) must
+  take the filtered fold; possible overflows (`s*id*1000000`,
+  `SUM(g*2147483647)`) keep raising.
 - `contract-sql-parallel-scan`: 150,000 rows; every filtered fold (MIN/MAX
   included; measure
   ranges, date windows, IN lists with linear forms, nullable keys and

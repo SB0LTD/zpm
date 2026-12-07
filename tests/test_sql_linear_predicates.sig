@@ -67,6 +67,20 @@ pub fn main() !void {
         try both("SELECT COUNT(*) FROM facts WHERE {s} {s} {d} AND k<{d}",.{e,op,@divTrunc(k,3),k});
     }
     try check(used_compact>0);
+    // Expressions of several columns (scan_expr.sig): comparisons and
+    // aggregate arguments, NULLs included (v is nullable).
+    var expression_folds:usize=0;
+    const multi=[_][]const u8{"k*g","v-s","(s+g)*3","v*s","g*s-k","-(id+v)*2","k-id*g","s*s+v"};
+    for(0..160) |round| {
+        const e=multi[round%multi.len];const a=multi[(round/multi.len)%multi.len];
+        const op=ops[round%ops.len];const k=rng.random().intRangeAtMost(i64,-3000,3000);
+        try both("SELECT COUNT(*),SUM({s}),MIN({s}),MAX({s}),COUNT({s}),AVG({s}) FROM facts WHERE {s} {s} {d}",.{a,a,a,a,a,e,op,k});
+        expression_folds+=fast.workspace.query.stream_stats.filtered_fold_plans;
+        try both("SELECT g,COUNT(*),SUM({s}) FROM facts WHERE {s} {s} {d} AND id>{d} GROUP BY g ORDER BY g",.{a,e,op,k,@mod(k,700)});
+        try both("SELECT SUM({s}) FROM facts WHERE {d} {s} {s}",.{a,k,op,e});
+    }
+    if(expression_folds<150) std.debug.print("expression folds {d}\n",.{expression_folds});
+    try check(expression_folds>=150);
     // The probe shape the summaries decline.
     for([_]i64{-1,-5,0,7,1999}) |k| try both("SELECT g,COUNT(*),SUM(v) FROM facts WHERE id + 0 <> {d} GROUP BY g ORDER BY g",.{k});
     // Rounding at exact and inexact multiples, with negative scales.
@@ -81,6 +95,8 @@ pub fn main() !void {
     try both("SELECT COUNT(*) FROM facts WHERE g*2147483647 > 0",.{});
     try both("SELECT COUNT(*) FROM facts WHERE s*1000 > 0",.{});
     try both("SELECT COUNT(*) FROM facts WHERE id+2147483000 > 0",.{});
+    try both("SELECT COUNT(*) FROM facts WHERE s*id*1000000 > 0",.{});
+    try both("SELECT SUM(g*2147483647) FROM facts WHERE id>3",.{});
     try execute("UPDATE facts SET s=32000 WHERE id=5");try both("SELECT COUNT(*) FROM facts WHERE s+1000 > 0",.{});try both("SELECT COUNT(*) FROM facts WHERE s+767 > 0",.{});
     // Bounds include aborted inserts and never narrow: still exact afterwards.
     {const tx=try fast.begin();try fast.statement(tx,"INSERT INTO facts VALUES(5000,9223372036854775000,0,0,0,DATE '2024-01-01')",&fr,.{});fast.abort(tx);}
@@ -89,5 +105,5 @@ pub fn main() !void {
         const e=try expression(&buffer,columns[round%columns.len],round%10);
         try both("SELECT g,COUNT(*),SUM(v) FROM facts WHERE {s} {s} {d} GROUP BY g ORDER BY g",.{e,ops[round%ops.len],rng.random().intRangeAtMost(i64,-900,900)});
     }
-    std.debug.print("PASS SQL linear predicates: {d} assertions, {d} compact-path rounds\n",.{assertions,used_compact});
+    std.debug.print("PASS SQL linear predicates: {d} assertions, {d} compact-path rounds, {d} expression folds\n",.{assertions,used_compact,expression_folds});
 }
