@@ -11,6 +11,7 @@ const expr = @import("expr.sig");
 const binder = @import("binder.sig");
 const value_module = @import("value.sig");
 const sort_module = @import("sort.sig");
+const top_n = @import("top_n.sig");
 const stack_guard = @import("stack_guard.sig");
 const catalog = @import("catalog.sig");
 const aggregate_stats = @import("aggregates_stat.sig");
@@ -51,7 +52,13 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Row handles in Work.refs: cell offsets of materialized rows, or
         /// version indices of a base table's visible rows.
-        pub const List = struct { start: u32 = 0, count: u32 = 0 };
+        pub const List = struct {
+            start: u32 = 0,
+            count: u32 = 0,
+            /// A grouped top-N heap (top_n.sig): the spare row's cells; the
+            /// handles are then in heap order until finish sorts them.
+            heap_spare: u32 = absent,
+        };
 
         const Tuples = struct { start: u32, count: u32, width: u32 };
         // A tuple keeps its sources live together while expressions evaluate.
@@ -214,6 +221,13 @@ pub fn Exec(comptime config: types.Config) type {
             scan_bytes: usize = 0,
             /// ORDER BY ... LIMIT k finished through a k-row heap.
             top_rows: usize = 0,
+            /// Grouped ORDER BY ... LIMIT blocks kept in a heap, and the groups offered to it.
+            top_group_plans: usize = 0,
+            top_group_offers: usize = 0,
+            /// Joined top-N rows rejected on their ORDER BY columns alone.
+            late_rejected_rows: usize = 0,
+            /// Fact rows of a joined top-N that skipped their dimension probes.
+            late_probe_skips: usize = 0,
             /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
             compact_folds: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
@@ -2274,7 +2288,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const scratch = try self.refs(groups.count);
                 const tickets = self.work.refs[groups.tickets..][0..groups.count];
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
                 const states_at: u32 = @intCast(p.key_count + p.agg_count);
                 for (tickets) |at| try self.projectGroup(p, at, self.accumulators(at + states_at, p.agg_count), outer, &out);
                 self.work.stream_stats.groups += groups.count;
@@ -4447,7 +4461,70 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var ctx = self.context(outer);
                 ctx.tuple[group_relation] = self.row(at);ctx.grouping_mask=mask;
-                if (try keep(&ctx, p.having, null)) try self.projectRow(p, &ctx, out);
+                if (try keep(&ctx, p.having, null)) {
+                    if (self.topGroupRows(p)) |wanted| try self.offerGroupRow(p, &ctx, at, out, wanted) else try self.projectRow(p, &ctx, out);
+                }
+            }
+
+            // ---- grouped top-N (top_n.sig) --------------------------------
+
+            /// OFFSET + LIMIT when a grouped block's ORDER BY rows can be
+            /// kept in a heap instead of projecting and sorting every group;
+            /// null when the written operator runs. The answer depends only
+            /// on the plan, so the operators that skip their group-key sort
+            /// and projectGroupMask always agree.
+            fn topGroupRows(self: *const Query, p: *const B.Plan) ?usize {
+                _ = self;
+                if (!p.grouped or p.correlated or p.key_count == 0 or p.order_count == 0 or p.distinct != .none or p.with_ties or
+                    p.unnest_column != none or p.window_count != 0 or p.grouping_sets != none or p.rollup or p.limit == 0) return null;
+                const wanted = p.offset +| p.limit;
+                if (wanted > top_n.group_capacity) return null;
+                // DISTINCT aggregates may be completed late on the result
+                // rows (completeLateDistinct), which needs stable handles.
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return null;
+                return @intCast(wanted);
+            }
+
+            const TopGroupSorter = top_n.TieBroken(RowSorter, V.Cell, V.compare);
+
+            fn topGroupSorter(self: *const Query, p: *const B.Plan) TopGroupSorter {
+                return .{ .base = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                    .cells = self.cellBase(), .tie_column = p.width, .tie_width = p.key_count };
+            }
+
+            /// Projects group `record` (HAVING passed) into the spare row of
+            /// heap list `out`, its key cells after the projection, and
+            /// offers it. The heap's refs and the spare are taken on the
+            /// first row; the list never grows past `wanted` handles.
+            fn offerGroupRow(self: *Query, p: *const B.Plan, ctx: *E.Context, record: u32, out: *List, wanted: usize) Error!void {
+                const stride = p.width + p.key_count;
+                if (out.heap_spare == absent) {
+                    if (out.count != 0) return error.InternalError;
+                    out.start = try self.refs(wanted);
+                    out.heap_spare = try self.cells(stride);
+                }
+                const candidate = out.heap_spare;
+                try self.writeProjection(p, ctx, candidate);
+                for (0..p.key_count) |column| self.work.cells[candidate + p.width + column] = self.work.cells[record + column];
+                var used: usize = out.count;
+                const full = used == wanted;
+                const sorter = self.topGroupSorter(p);
+                const free = try top_n.offer(self.work.refs[out.start..][0..wanted], &used, candidate, &sorter);
+                out.count = @intCast(used);
+                out.heap_spare = if (full) free else try self.cells(stride);
+                self.work.stream_stats.top_group_offers += 1;
+            }
+
+            /// The kept rows of a heap list in ORDER BY order, ties in
+            /// group-key order: what the full stable sort would yield first.
+            fn sortTopGroups(self: *Query, p: *const B.Plan, list: List) Error!void {
+                self.work.stream_stats.top_group_plans += 1;
+                if (list.count < 2) return;
+                const at = self.mark();
+                defer self.release(at);
+                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
+                const sorter = self.topGroupSorter(p);
+                try top_n.sortKept(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
             }
 
             const GroupSorter = struct {
@@ -4751,7 +4828,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (groups == 0) return self.finish(p, out);
                 const scratch = try self.refs(groups);
                 const sorter: GroupSorter = .{ .query = self, .width = 1 };
-                _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 for (self.work.refs[tickets..][0..groups]) |at|
                     try self.projectGroup(p, at, self.accumulators(at + @as(u32, @intCast(1 + p.agg_count)), p.agg_count), outer, &out);
                 self.work.stream_stats.groups += groups;
@@ -5265,7 +5342,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.key_count != 0) {
                     const scratch = try self.refs(groups);
                     const sorter: GroupSorter = .{ .query = self, .width = 1 };
-                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                    if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 }
                 for (self.work.refs[tickets..][0..groups]) |at| {
                     const bucket: usize = @intCast(self.work.cells[at + p.key_count + p.agg_count].integer);
@@ -5294,6 +5371,9 @@ pub fn Exec(comptime config: types.Config) type {
                 all_live:bool=false,
                 all_nonnull:bool=false,
                 row:if(S.compact_enabled) [config.columns]V.Cell else [0]V.Cell=undefined,
+                /// A joined top-N whose ORDER BY reads the fact row only:
+                /// rows that cannot enter its heap skip the dimension probes.
+                top:?*const TopGate=null,
             };
 
             fn prefixOperandSafe(self:*const Query,id:u16) bool {
@@ -5535,6 +5615,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(cursor.prefix==null and cursor.complete_filter.len==0) self.work.stream_stats.rows+=1;
                     ctx.row=null;ctx.tuple[0]=fact_cells;
                     if(p.source_count>1 and early and !try self.earlyKeep(ctx,p.where,0,require_infallible)) continue;
+                    if(cursor.top) |top| if(!try self.topGateKeep(p,ctx,top)) continue;
                     for(p.sources[1..p.source_count],1..) |*source,stage| {
                         try self.session.checkpoint();
                         var key_value:V.Cell=undefined;
@@ -6598,7 +6679,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if(groups!=0) {
                     const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
-                    _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
+                    if(self.topGroupRows(p)==null) _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
                 }
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
@@ -7287,7 +7368,7 @@ pub fn Exec(comptime config: types.Config) type {
                         state.count+=1;
                     }
                 }}
-                if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};_=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
+                if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};if(self.topGroupRows(p)==null) _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
                     const bytes:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.columns]Accumulator=undefined;
@@ -11091,7 +11172,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records = self.work.refs[handles_at..][0..entries];
                 const scratch = try self.refs(entries);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..entries], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..entries], &sorter);
                 var output: List = .{};
                 var states: [config.columns]Accumulator = undefined;
                 for (records) |record| {
@@ -11306,7 +11387,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records = self.work.refs[group_handles..][0..entries];
                 const sort_scratch = try self.refs(entries);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
                 var output: List = .{};
                 var states: [config.columns]Accumulator = undefined;
                 for (records) |record| {
@@ -11506,7 +11587,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // sorting touches G handles, never N input ordinals or Cells.
                 const scratch = try self.refs(groups);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 for (self.work.refs[tickets..][0..groups]) |at| {
                     try self.projectGroup(p, at, self.accumulators(at + @as(u32, @intCast(p.key_count + p.agg_count)), p.agg_count), outer, &out);
                 }
@@ -12022,6 +12103,48 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
 
+            /// The heap of a running joined top-N, read before a fact row's
+            /// dimension probes (StreamCursor.top).
+            const TopGate = struct {
+                heap: []const u32,
+                kept: *const usize,
+                candidate: *const u32,
+                ordinal: *const i64,
+                sorter: *const JoinedTopSorter,
+            };
+
+            /// Every ORDER BY column is a column of the fact row: inner and
+            /// outer joins only drop or extend a row, so a row that loses on
+            /// those columns loses whatever its dimensions hold.
+            fn topGateEligible(self: *const Query, p: *const B.Plan) bool {
+                for (p.order[0..p.order_count]) |key| {
+                    if (!p.required[key.column]) return false;
+                    const node = self.pool.nodes[p.targets[key.column]];
+                    if (node.kind != .column or node.level != 0 or node.relation != 0) return false;
+                }
+                return p.order_count != 0;
+            }
+
+            /// Whether the fact row in `ctx` could still enter a full heap
+            /// (it takes the next scan ordinal, so a tie loses).
+            fn topGateKeep(self: *Query, p: *const B.Plan, ctx: *E.Context, top: *const TopGate) Error!bool {
+                if (top.kept.* < top.heap.len) return true;
+                const candidate = top.candidate.*;
+                self.work.cells[candidate + p.width] = .{ .integer = top.ordinal.* };
+                try self.writeOrderColumns(p, ctx, candidate);
+                if (try top_n.beats(top.heap, top.kept.*, candidate, top.sorter)) return true;
+                self.work.stream_stats.late_probe_skips += 1;
+                return false;
+            }
+
+            /// The ORDER BY columns of the current tuple's projection only.
+            fn writeOrderColumns(self: *Query, p: *const B.Plan, ctx: *E.Context, at: u32) Error!void {
+                for (p.order[0..p.order_count]) |key| {
+                    const id = p.targets[key.column];
+                    self.work.cells[at + key.column] = if (p.required[key.column]) try E.eval(ctx, id) else .null_value;
+                }
+            }
+
             /// Keep OFFSET+LIMIT rows and one spare in caller-owned storage.
             /// The existing sorter orders SQL values and all NULL modes.
             fn topJoinedProjection(self: *Query, p: *const B.Plan, ctx: *E.Context, cursor: *StreamCursor, wanted: u64) Error!?List {
@@ -12039,11 +12162,26 @@ pub fn Exec(comptime config: types.Config) type {
                 const heap = self.work.refs[heap_start..][0..capacity];
                 var kept: usize = 0;
                 var ordinal: i64 = 0;
+                const gate: TopGate = .{ .heap = heap, .kept = &kept, .candidate = &candidate, .ordinal = &ordinal, .sorter = &sorter };
+                const saved_top = cursor.top;
+                defer cursor.top = saved_top;
+                if (self.topGateEligible(p)) cursor.top = &gate;
                 while (try self.nextStreamTuple(p, ctx, cursor, true, true)) {
-                    try self.writeProjection(p, ctx, candidate);
                     self.work.cells[candidate + p.width] = .{ .integer = ordinal };
                     ordinal += 1;
                     const full = kept == capacity;
+                    // Late materialisation: once the heap is full, a row
+                    // that cannot beat its worst row needs only its ORDER
+                    // BY columns (targets here are columns or constants,
+                    // so skipping the others changes no result or error).
+                    if (full) {
+                        try self.writeOrderColumns(p, ctx, candidate);
+                        if (!try top_n.beats(heap, kept, candidate, &sorter)) {
+                            self.work.stream_stats.late_rejected_rows += 1;
+                            continue;
+                        }
+                    }
+                    try self.writeProjection(p, ctx, candidate);
                     const reusable = try sort_module.offerTopKSlot(heap, &kept, candidate, &sorter);
                     candidate = if (full) reusable else candidate + @as(u32, @intCast(stride));
                 }
@@ -12117,6 +12255,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
+                if (list.heap_spare != absent) try self.sortTopGroups(p, list) else
                 if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted))))
                     try self.sortRows(list, p.order[0..p.order_count]);
                 if (p.distinct != .none and list.count > 1) {
@@ -14600,7 +14739,8 @@ pub fn Exec(comptime config: types.Config) type {
         /// heap is full a 64-slot block keeps only the slots that beat its
         /// root before any rank is built.
         fn projectedTopK(comptime T: type, ctx: *E.Context, table: *const S.Table, column: S.ScanColumn, descending: bool, nulls_first: bool,
-            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats) Error!void {
+            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats,
+            predicates: []const Query.CompactPredicate) Error!void {
             const stored: [*]const T = @ptrCast(@alignCast(column.bytes));
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
             stats.scan_bytes += table.row_high * @sizeOf(T);
@@ -14625,6 +14765,9 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     live &= better;
                 }
+                // A WHERE of compact comparisons (top_n.sig): judged on the
+                // stored columns of the rows still in the running only.
+                if (live != 0) live = topKFilterMask(table, block, block_count, live, predicates);
                 while (live != 0) {
                     const slot = block + @ctz(live);
                     live &= live - 1;
@@ -14663,15 +14806,18 @@ pub fn Exec(comptime config: types.Config) type {
             var spare: u32 = @intCast(count);
             const sorter: IntegerSorter = .{ .entries = &entries, .count = query.order_count, .session = ctx.session };
             const projected_values: S.ScanColumn = if (projected) S.scanColumn(table, keys[0].column) else undefined;
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            var predicate_count: usize = 0;
+            if (projected and !Query.compactPredicates(ctx.pool, query.where, table, &predicates, &predicate_count, ctx.session)) return error.InternalError;
             if (projected) {
                 stats.projected_topk_scans += 1;
                 const descending = keys[0].descending;
                 const nulls_first = keys[0].nulls_first;
                 switch (projected_values.width) {
-                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count]),
                 }
             }
             // The projected scan ran above; the row loop serves the version path.
@@ -14729,15 +14875,38 @@ pub fn Exec(comptime config: types.Config) type {
             return used;
         }
 
+        /// No WHERE, or one made only of comparisons the compact masks
+        /// decide exactly (non-NULL integer columns against constants).
+        fn topKFilterable(pool: *const Ast.Pool, table: *const S.Table, where: u16, session: *const value_module.Session) bool {
+            if (where == none) return true;
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            var count: usize = 0;
+            if (!Query.compactPredicates(pool, where, table, &predicates, &count, session)) return false;
+            for (predicates[0..count]) |predicate| if (!predicate.nonnull or predicate.membership != null) return false;
+            return true;
+        }
+
+        /// The rows of `live` (a block of 64 slots from `block`) that every
+        /// predicate keeps.
+        fn topKFilterMask(table: *const S.Table, block: usize, count: usize, live: u64, predicates: []const Query.CompactPredicate) u64 {
+            var mask = live;
+            for (predicates) |predicate| {
+                if (mask == 0) break;
+                var rejected: usize = 0;
+                mask = if (@popCount(mask) <= 8) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &rejected);
+            }
+            return mask;
+        }
+
         fn canProjectIntegerTopK(table: *const S.Table, pool: *const Ast.Pool, query: *const B.Select,
-            snap: storage.Snapshot, committed_only: bool) bool {
+            snap: storage.Snapshot, committed_only: bool, session: *const value_module.Session) bool {
             if (comptime !S.compact_enabled) return false;
             // The published live map agrees with visibility at this
             // snapshot. Resolve versions only for the retained slots.
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or
                 table.summary.csn > snap.csn or table.scan_high != table.row_high or
                 table.truncate_csn > snap.csn or snap.own(table.pending_truncate.owner) or
-                query.where != none or query.order_count != 1) return false;
+                query.order_count != 1 or !topKFilterable(pool, table, query.where, session)) return false;
             const column = pool.nodes[query.order[0].expr].column;
             return table.columns[column].not_null or table.summary.columns[column].nonnull == table.summary.rows;
         }
@@ -15530,7 +15699,7 @@ pub fn Exec(comptime config: types.Config) type {
                   };
                   if (top_k and query.limit <= integer_topk_capacity and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
-                    found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only))
+                    found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only, session))
                         try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true)
                     else
                         try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false);
