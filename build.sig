@@ -1551,7 +1551,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     //    XInput and HID) that a user32, xinput and hid.dll answer from ──
     const test_wininput = try ctx.addStep("test-wininput", "Windows input models: raw input, XInput and HID layouts and rules", &noopStep);
     try ctx.addDependency(test_all, test_wininput);
-    _ = try addTest(ctx, test_wininput, "test-wininput-module", "src/wininput/wininput.sig", &.{});
+    _ = try addTest(ctx, test_wininput, "test-wininput-module", "src/wininput/wininput.sig", &.{
+        importEntry("hid", "src/hid/hid.sig"),
+    });
+    // ── hid: HID report descriptors and game controllers (HID, Xbox 360 and
+    //    GIP pads), for kernels' USB drivers and Windows' hid.dll/xinput ──
+    const test_hid = try ctx.addStep("test-hid", "HID descriptors and game controllers: fields, reports, pads", &noopStep);
+    try ctx.addDependency(test_all, test_hid);
+    _ = try addTest(ctx, test_hid, "test-hid-module", "src/hid/hid.sig", &.{});
     // ── hlsl: the HLSL compiler (HLSL to DXBC, as d3dcompiler_47 does), its
     //    own tests, and the oracle comparison with Microsoft's compiler
     //    (Windows hosts only: skipped elsewhere) ──
