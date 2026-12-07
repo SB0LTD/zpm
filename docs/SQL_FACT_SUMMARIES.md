@@ -175,7 +175,8 @@ prior sequence and row count takes the delta and moves to the new sequence:
 | count and sum planes | exact add | exact subtract |
 | prefix planes | add to the row's cell and every later cell of its row | subtract likewise |
 | minimum and maximum planes | exact (`min`/`max` with the value) | exact unless the value is the cell's extreme: then that plane is dropped |
-| presence bits (`COUNT(DISTINCT)`) | exact (set the bit) | the entry is dropped |
+| presence bits (`COUNT(DISTINCT)`), per first ordinal or per cell of two | exact (set the bit) | the entry is dropped |
+| `dropped` (rows no cell counts) | +1 when the row's key has no ordinal | -1 likewise |
 | held dictionary | kept if the value has an ordinal, else dropped | kept (the value's ordinal may keep empty cells) |
 
 An update is a removal and an addition (the addition first, so a changed value
@@ -188,7 +189,11 @@ they are not kept.
 
 A key with no dimension row has no ordinal in a dimension dictionary: the row
 is not counted, exactly as the build and the inner join leave it out, and
-nothing is rebuilt; a later dimension commit that adds the row moves the
+nothing is rebuilt; `dropped` counts it, so a roll-up to an axis of all keys
+(which requires `dropped == 0`) declines that summary as a source. Roll-ups
+need nothing else from writers: a rolled-up summary is an ordinary entry,
+maintained on its own from the change, and a source is used only while
+current. A later dimension commit that adds the row moves the
 dimension's sequence and rebuilds the dictionary and its summaries. A value an
 entry cannot place drops the entry: a key outside the dictionary's span, NULL
 or a non-integral value in a column the entry reads, a fact value a held

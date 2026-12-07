@@ -11,7 +11,8 @@
 //! reader that needs it rebuilds it. A value a dictionary has no place for
 //! (outside its span, NULL, or a fact value a held dictionary lacks) drops
 //! the entry too. A key without a dimension row has no ordinal: the row is
-//! not counted, exactly as the build leaves it out.
+//! not counted, exactly as the build leaves it out, and `dropped` counts it
+//! (a roll-up to an axis of all keys trusts that count).
 //!
 //! Nothing waits. A writer takes an entry only with the builder's try-lock;
 //! an entry it cannot take is left at its old commit sequence, which no
@@ -118,7 +119,7 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
             var keys: [3]?*Dictionary = .{ null, null, null };
             const wanted = [3]struct { index: usize, generation: u64 }{
                 .{ .index = entry.dictionaries[0], .generation = entry.generations[0] },
-                .{ .index = if (entry.presence) F.no_dictionary else entry.dictionaries[1], .generation = entry.generations[1] },
+                .{ .index = if (entry.presence and !pairedPresence(entry)) F.no_dictionary else entry.dictionaries[1], .generation = entry.generations[1] },
                 .{ .index = entry.third, .generation = entry.third_generation },
             };
             for (wanted, &keys) |want, *key| {
@@ -128,7 +129,7 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
                 pin_count += 1;
             }
             if (change.removed) |old| if (change.added) |new| if (unchanged(entry, keys, old, new)) return true;
-            if (entry.presence) return presence(entry, keys[0].?, change);
+            if (entry.presence) return presence(entry, keys, change);
             const budget = @max(table.scan_high, prefix_work) * entry.planes;
             // Add first: a removal is then less often a cell's extreme.
             if (change.added) |cells| place(entry, keys, cells, true, work, budget) catch return false;
@@ -158,7 +159,11 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
             const a = try ordinal(keys[0].?, cells);
             const b = try ordinal(keys[1].?, cells);
             const code = if (keys[2]) |third| try ordinal(third, cells) else 0;
-            if (a == absent or b == absent or code == absent) return;
+            if (a == absent or b == absent or code == absent) {
+                // No cell counts the row: the build's `dropped` does.
+                entry.dropped += if (add) 1 else -1;
+                return;
+            }
             const width = entry.counts[1];
             if (a >= entry.counts[0] or b >= width or code >= entry.depth) return error.Stale;
             const cell = (@as(usize, a) * width + b) * entry.depth + code;
@@ -200,17 +205,34 @@ pub fn Writer(comptime F: type, comptime S: type, comptime V: type, comptime ide
             }
         }
 
+        /// Presence rows keyed by a second dictionary too (one row per
+        /// cell of both); otherwise one row per first ordinal.
+        fn pairedPresence(entry: *const Summary) bool {
+            return entry.dictionaries[1] != entry.dictionaries[0] or entry.counts[1] != 1;
+        }
+
+        /// The presence row of `cells`, or `absent` when no row holds it.
+        fn presenceRow(entry: *const Summary, keys: [3]?*Dictionary, cells: []const V.Cell) Stale!u32 {
+            const a = try ordinal(keys[0].?, cells);
+            if (a == absent) return absent;
+            if (a >= entry.counts[0]) return error.Stale;
+            const second = keys[1] orelse return a;
+            const b = try ordinal(second, cells);
+            if (b == absent) return absent;
+            if (b >= entry.counts[1]) return error.Stale;
+            return @intCast(@as(usize, a) * entry.counts[1] + b);
+        }
+
         /// Presence bits only grow: a removal another row may share drops
         /// the entry.
-        fn presence(entry: *Summary, first: *Dictionary, change: S.FactChange) bool {
+        fn presence(entry: *Summary, keys: [3]?*Dictionary, change: S.FactChange) bool {
             if (change.removed) |cells| {
-                const at = ordinal(first, cells) catch return false;
+                const at = presenceRow(entry, keys, cells) catch return false;
                 if (at != absent) return false;
             }
             const cells = change.added orelse return true;
-            const at = ordinal(first, cells) catch return false;
+            const at = presenceRow(entry, keys, cells) catch return false;
             if (at == absent) return true;
-            if (at >= entry.counts[0]) return false;
             const value = integral(&cells[entry.presence_column]) orelse return false;
             const relative = @as(u64, @bitCast(value)) -% @as(u64, @bitCast(entry.presence_base));
             if (relative >= entry.presence_span) return false;

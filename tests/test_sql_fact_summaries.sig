@@ -341,6 +341,27 @@ fn refill() !void {
     try check(table.row_used == table.rows.len and table.row_free == 0 and table.summary.rows == @as(i64, @intCast(table.scan_high)));
 }
 
+/// A committed fact row whose key has no dimension row is counted by no cell
+/// of a summary over that dimension: writers must count it in
+/// `Summary.dropped`, or a total rolled up from that summary misses it.
+fn droppedRows() !void {
+    try exec("UPDATE sales SET customer_id = 8 WHERE customer_id = 7");
+    try exec("DELETE FROM customers WHERE id = 7");
+    // The only summary: segment x region, built while every row has a customer.
+    try exec(comptime fill(cases[17], "s.id <> -1"));
+    try check(db.workspace.query.stream_stats.fact_summary_plans != 0);
+    try exec("INSERT INTO sales VALUES (800001, 7, 9, 7, 20250105, 2, 5, 4321)");
+    const total = "SELECT COUNT(*), SUM(s.amount_cents) FROM sales s WHERE ";
+    try exec(total ++ "s.id + 0 <> -1");
+    try check(result.row_count == 1);
+    const want = result.rows[0].cells[0..2].*;
+    try exec(total ++ "s.id <> -1");
+    try check(result.row_count == 1);
+    if (Db.compareCells(&want[0], &result.rows[0].cells[0]) != 0)
+        std.debug.print("fact summaries: total {d} rows, expected {d}\n", .{ result.rows[0].cells[0].integer, want[0].integer });
+    for (&want, result.rows[0].cells[0..2]) |*a, *b| try check(Db.compareCells(a, b) == 0);
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = init;
     var budgets: [config.tables]Db.TableBudget = @splat(.{ .rows = dims, .versions = dims * 2 });
@@ -377,6 +398,7 @@ pub fn main(init: std.process.Init) !void {
         try exec(try std.fmt.bufPrint(&text, sales_sql, .{ low, high }));
     }
 
+    try droppedRows();
     const first = try compare();
     for (used_cases, 0..) |used, index| if (!used) std.debug.print("fact summaries: case {d} scanned\n", .{index});
     try check(first >= cases.len - 1);
