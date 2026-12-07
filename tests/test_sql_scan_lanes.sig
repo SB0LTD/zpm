@@ -15,7 +15,9 @@ const config: sql.Config = .{
     .integer_bits = 32, .work_rows = 32768, .result_rows = 8192, .tx_writes = 16384,
     .compact_integral_scans = true, .block_presence_filters = true, .factorized_aggregates = true,
     .typed_grouped_aggregates = true, .dimension_group_ids = true, .dimension_distinct_groups = true,
-    .summary_groups = 64, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
+    // Fewer summary groups than the 60 stores: exact store rollups would
+    // answer the unfiltered store joins without a scan (0e192209).
+    .summary_groups = 48, .nulls_first_ascending = false, .relations = 8, .expr_nodes = 4096,
 };
 const Db = sql.Database(config);
 const Pool = lanes_module.LanePool(7);

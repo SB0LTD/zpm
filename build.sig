@@ -152,6 +152,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-factor-join", "tests/test_sql_factor_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-factor-cte", "tests/test_sql_factor_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-block-presence", "tests/test_sql_block_presence.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-zone-maps", "tests/test_sql_zone_maps.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-linear-predicates", "tests/test_sql_linear_predicates.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-dense", "tests/test_sql_wide_dense.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-typed-multi-group", "tests/test_sql_typed_multi_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dimension-group-ids", "tests/test_sql_dimension_group_ids.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -192,6 +194,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-compact-scan", "tests/test_sql_compact_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-top-n", "tests/test_sql_top_n.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-runtime-workspace", "tests/test_sql_runtime_workspace.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -226,6 +230,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try ctx.addModule("mysql", "src/db/mysql.sig");
     _ = try ctx.addModule("tds", "src/db/tds.sig");
     _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
+    _ = try ctx.addModule("pg_client", "src/db/pg_client.sig");
+    const test_pg_client = try ctx.addStep("test-pg-client", "Execute the PostgreSQL frontend contract against a scripted backend", &noopStep);
+    try ctx.addDependency(test_all, test_pg_client);
+    _ = try addContract(ctx, test_pg_client, "contract-pg-client", "tests/test_pg_client.sig", &.{importEntry("pg_client", "src/db/pg_client.sig")});
     _ = try ctx.addCompileStep(.{
         .source_path = "tools/tcp_loopback_probe.sig",
         .output_name = "tcp-loopback-probe",
@@ -262,6 +270,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _=try addContract(ctx,test_parallel,"contract-parallel-read","tests/test_sql_parallel_read.sig",&.{
         importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
     _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-parallel-scan", "tests/test_sql_parallel_scan.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-filtered-dimensions", "tests/test_sql_filtered_dimensions.sig", &.{
         importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
     // Integration (bench/integration): the planner lane's stored-order filter
     // scan keeps its order when the scan lane splits it across lanes.

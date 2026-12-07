@@ -118,7 +118,8 @@ fn same(source: []const u8) !void {
 fn scanBudget() !void {
     const full_bytes = try DB.backingBytesFor(normal, refs);
     const lean_bytes = try DB.backingBytesFor(reduced, refs);
-    try check(full_bytes - lean_bytes == 128 * (8 * 8 + 8 + 1) + 2 * 8 * 4 * 8);
+    // Zone maps (docs/SQL_ZONE_MAPS.md) are sized with the compact projection.
+    try check(full_bytes - lean_bytes == 128 * (8 * 8 + 8 + 1) + 2 * 8 * 4 * 8 + (try DB.zoneWords(128)) * 8);
     if (comptime @bitSizeOf(usize) >= 64) {
         var large = normal;
         large[0].rows = 100000000;
@@ -126,7 +127,7 @@ fn scanBudget() !void {
         const with_scan = try DB.backingBytesFor(large, refs);
         large[0].omit_compact_scan = true;
         const without_scan = try DB.backingBytesFor(large, refs);
-        try check(with_scan - without_scan == 7700000000);
+        try check(with_scan - without_scan == 7700000000 + (try DB.zoneWords(100000000)) * 8);
     }
     @memset(&memory[0], 0xa5);
     @memset(&memory[1], 0xa5);
@@ -147,12 +148,15 @@ fn scanBudget() !void {
     try check(!manual.valid());
 }
 
-const filtered = "SELECT g,COUNT(*),SUM(v) FROM facts WHERE id>=0 GROUP BY g ORDER BY g";
-const joined = "SELECT d.label,COUNT(*),SUM(f.v) FROM facts f JOIN dims d ON d.id=f.g WHERE f.g>=1 GROUP BY d.label ORDER BY d.label";
+// Not proven by the bounds (ids 0..131), so summaries cannot answer it.
+const filtered = "SELECT g,COUNT(*),SUM(v) FROM facts WHERE id>=64 GROUP BY g ORDER BY g";
+const joined = "SELECT d.label,COUNT(*),SUM(f.v) FROM facts f JOIN dims d ON d.id=f.g WHERE f.g>=2 GROUP BY d.label ORDER BY d.label";
 
 fn queries() !void {
-    try same("SELECT COUNT(*) FROM dims WHERE id>=1");
-    try check(lean.workspace.query.stream_stats.compact_plans == 1);
+    // dims keeps its compact projection in the lean layout. (Its COUNT under
+    // an `id` predicate is answered by the key rollup, `filteredSummary`.)
+    try same("SELECT id FROM dims WHERE id>=2");
+    try check(lean.workspace.query.read_stats.projected_filter_scans == 1);
     try same("SELECT id FROM facts WHERE id>=125");
     try check(lean.workspace.query.read_stats.projected_filter_scans == 0);
     try check(backed.workspace.query.read_stats.projected_filter_scans == 1);

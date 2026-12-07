@@ -114,7 +114,7 @@ pub fn main() !void {
     try execute("SELECT cu.segment,f.discount,COUNT(*),SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer AND cu.enabled=f.discount GROUP BY cu.segment,f.discount");
     try check(fast.workspace.query.stream_stats.dimension_group_plans==0);
     try execute("SELECT cu.segment,f.discount,COUNT(DISTINCT f.customer),SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer GROUP BY cu.segment,f.discount");try check(fast.workspace.query.stream_stats.dimension_group_plans==0);
-    try execute("SELECT cu.segment,f.discount,SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer WHERE f.id<100 GROUP BY cu.segment,f.discount");try check(fast.workspace.query.stream_stats.dimension_group_plans==0);
+    try execute("SELECT cu.segment,f.discount,SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer WHERE f.id<100 GROUP BY cu.segment,f.discount");try check(fast.workspace.query.stream_stats.dimension_group_plans==1 and fast.workspace.query.stream_stats.selected_dimension_plans==1);
     try execute("SELECT cu.segment,f.discount,SUM(f.amount) FROM fact f JOIN customers cu ON cu.enabled=f.customer WHERE f.id<20 GROUP BY cu.segment,f.discount");try check(fast.workspace.query.stream_stats.dimension_group_plans==0);
     try execute(query);try reject("SELECT cu.segment,f.discount,SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer AND 1/(cu.enabled-cu.enabled)=0 GROUP BY cu.segment,f.discount",error.DivisionByZero);
     try reject("SELECT cu.segment,f.discount,SUM(f.amount) FROM fact f JOIN customers cu ON cu.id=f.customer GROUP BY cu.segment,f.discount HAVING 1/(COUNT(*)-COUNT(*))>0",error.DivisionByZero);

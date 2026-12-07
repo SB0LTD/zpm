@@ -59,7 +59,10 @@ fn model() !void {
     // (it is not on either lane alone).
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g=7 OR g=8",true);
     try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE g IN (7,8)",true);
-    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0>=0",false);
+    // A linear form of one column is the column comparison it equals
+    // (docs/SQL_FILTERED_FOLDS.md); other computed predicates keep evaluation.
+    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0>=0",true);
+    try paired(&db,"SELECT COUNT(*),SUM(v) FROM t WHERE id+0*(g/1)>=0",false);
 }
 fn insert(id:usize,item:Item) !void {
     var a:[32]u8=undefined;var b:[32]u8=undefined;var text:[256]u8=undefined;

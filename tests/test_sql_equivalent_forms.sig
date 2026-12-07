@@ -694,7 +694,18 @@ pub fn main(init: std.process.Init) !void {
     // lies and searched: the same answers for the work of the subquery
     // plus a search per outer row, not the list per outer row (400 x 1030).
     phase = "sorted in list";
-    for ([_][]const u8{ "SELECT count(*) FROM d4 WHERE id IN (SELECT x FROM jl)", "SELECT count(*) FROM d4 WHERE id NOT IN (SELECT x FROM jl)", "SELECT count(*), min(id) FROM d4 WHERE id * 3 + 3000 IN (SELECT x FROM jl)" }) |shape| {
+    // A plain integer column against an uncorrelated list compiles to a
+    // membership bitmap over the column's values instead (no list is
+    // searched at all); `id + 0` keeps those statements on the list.
+    const Sorted = struct { sql: []const u8, list: bool };
+    for ([_]Sorted{
+        .{ .sql = "SELECT count(*) FROM d4 WHERE id IN (SELECT x FROM jl)", .list = false },
+        .{ .sql = "SELECT count(*) FROM d4 WHERE id NOT IN (SELECT x FROM jl)", .list = false },
+        .{ .sql = "SELECT count(*) FROM d4 WHERE id + 0 IN (SELECT x FROM jl)", .list = true },
+        .{ .sql = "SELECT count(*) FROM d4 WHERE id + 0 NOT IN (SELECT x FROM jl)", .list = true },
+        .{ .sql = "SELECT count(*), min(id) FROM d4 WHERE id * 3 + 3000 IN (SELECT x FROM jl)", .list = true },
+    }) |case| {
+        const shape = case.sql;
         const roomy = try run(shape);
         active = &tight;
         const narrow = run(shape);
@@ -702,8 +713,9 @@ pub fn main(init: std.process.Init) !void {
         const answer = try narrow;
         if (verbose) std.debug.print("{s}\t{d}\t{d}\n", .{ shape, roomy.work, answer.work });
         try check(answer.rows == 1 and answer.sequence == roomy.sequence);
-        if (answer.path.sorted_in_lists != 1 or answer.work > 60000) std.debug.print("{s}: {d} sorted lists, work {d}\n", .{ shape, answer.path.sorted_in_lists, answer.work });
-        try check(answer.path.sorted_in_lists == 1 and answer.work <= 60000);
+        const lists: usize = if (case.list) 1 else 0;
+        if (answer.path.sorted_in_lists != lists or answer.path.hashed_in_lists != 0 or answer.work > 60000) std.debug.print("{s}: {d} sorted lists, {d} hashed, work {d}\n", .{ shape, answer.path.sorted_in_lists, answer.path.hashed_in_lists, answer.work });
+        try check(answer.path.sorted_in_lists == lists and answer.path.hashed_in_lists == 0 and answer.work <= 60000);
     }
     var buffer: [128]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-equivalent-forms\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});

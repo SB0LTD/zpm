@@ -28,6 +28,7 @@ const types = @import("types.sig");
 const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
+const scan_zones = @import("scan_zones.sig");
 const mem = @import("std").mem;
 const Error = types.Error;
 
@@ -133,6 +134,10 @@ pub fn Storage(comptime config: types.Config) type {
         pub const reclaim_budget: usize = 64;
         pub const compact_enabled = config.compact_integral_scans and config.external_storage and config.columns <= 64;
         pub const presence_enabled = compact_enabled and config.block_presence_filters;
+        /// Per-zone value hulls of the projection (scan_zones.sig).
+        pub const zones_enabled = presence_enabled and config.block_zone_maps;
+        pub const zone_rows = scan_zones.zone_rows;
+        pub const ZoneCompare = scan_zones.Compare;
         pub const split_versions = config.split_external_versions and config.external_storage;
         pub const integral_enabled = split_versions and config.integral_external_versions;
         const compact_stamps = config.compact_external_version_stamps;
@@ -406,6 +411,7 @@ pub fn Storage(comptime config: types.Config) type {
             scan_nonnull: []u64 = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
+            scan_zones: []i64 = &.{},
             /// Explicitly request MVCC scan fallback with all scan spans empty.
             omit_compact_scan: bool = false,
             /// Secondary index entry hashes: one run of key_index.len slots
@@ -418,12 +424,13 @@ pub fn Storage(comptime config: types.Config) type {
             pub fn valid(self: Backing) bool {
                 if (self.omit_compact_scan) {
                     if (self.scan_values.len != 0 or self.scan_nonnull.len != 0 or
-                        self.scan_live.len != 0 or self.scan_presence.len != 0) return false;
+                        self.scan_live.len != 0 or self.scan_presence.len != 0 or self.scan_zones.len != 0) return false;
                 } else if (comptime compact_enabled) {
                     const scan_cells = @mulWithOverflow(self.rows.len, config.columns);
                     if (scan_cells[1] != 0 or self.scan_values.len < scan_cells[0] or
                         self.scan_nonnull.len < self.rows.len or self.scan_live.len < self.rows.len) return false;
                     if (comptime presence_enabled) if (self.scan_presence.len < (presenceWords(self.rows.len) catch return false)) return false;
+                    if (comptime zones_enabled) if (self.scan_zones.len < (zoneWords(self.rows.len) catch return false)) return false;
                 }
                 if (comptime integral_enabled) {
                     if (self.mixed_version_rows and self.integral_row_words == 0) return false;
@@ -812,6 +819,8 @@ pub fn Storage(comptime config: types.Config) type {
             scan_nonnull: []u64 = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
+            /// Value hull per zone and column (scan_zones.sig).
+            scan_zones: []i64 = &.{},
             /// Narrow encoding of each column's region of scan_values (ScanCodec).
             scan_codec: [config.columns]ScanCodec = @splat(.{}),
             rows: if (config.external_storage) []RowSlot else [config.rows_per_table]RowSlot = if (config.external_storage) &.{} else @splat(.{}),
@@ -896,6 +905,7 @@ pub fn Storage(comptime config: types.Config) type {
                 .scan_nonnull = table.scan_nonnull,
                 .scan_live = table.scan_live,
                 .scan_presence = table.scan_presence,
+                .scan_zones = table.scan_zones,
                 .index_slots = table.index_slots,
                 .scan_index_limit = table.scan_index_limit,
             };
@@ -918,6 +928,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.scan_nonnull = backing.scan_nonnull;
             table.scan_live = backing.scan_live;
             table.scan_presence = backing.scan_presence;
+            table.scan_zones = backing.scan_zones;
             table.index_slots = backing.index_slots;
             table.scan_index_limit = backing.scan_index_limit;
             table.index_stride = backing.indexStride();
@@ -2743,6 +2754,7 @@ pub fn Storage(comptime config: types.Config) type {
                     const blocks=(source.scan_high+63)/64;
                     for(0..config.columns) |column| @memcpy(destination.scan_presence[presenceAt(destination,column,0)..][0..blocks*4],source.scan_presence[presenceAt(source,column,0)..][0..blocks*4]);
                 }
+                if (comptime zones_enabled) scan_zones.copy(destination.scan_zones, destination.rows.len, source.scan_zones, source.rows.len, config.columns, scan_zones.zoneCount(source.scan_high));
             }
             @memcpy(destination.rows[0..source.row_high], source.rows[0..source.row_high]);
             @memcpy(destination.versions[0..source.version_high], source.versions[0..source.version_high]);
@@ -2792,6 +2804,8 @@ pub fn Storage(comptime config: types.Config) type {
                 const first=(table.scan_high+63)/64;const end=(high+63)/64;
                 for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,first)..][0..(end-first)*4],0);
             }
+            if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns,
+                scan_zones.zoneCount(table.scan_high), scan_zones.zoneCount(high));
             @memset(table.scan_live[table.scan_high..high], 0);
             @memset(table.scan_nonnull[table.scan_high..high], 0);
             for (0..config.columns) |column| {
@@ -3157,6 +3171,28 @@ pub fn Storage(comptime config: types.Config) type {
             codec.* = next;
         }
 
+        pub fn zoneWords(rows: usize) Error!usize {
+            return scan_zones.words(rows, config.columns) orelse error.InvalidParameterValue;
+        }
+
+        /// What a zone's hull proves about `column op literal` over the
+        /// block [start, start + count). Snapshot-safe projection only.
+        pub inline fn zoneOutcome(table: *const Table, column: usize, start: usize, count: usize, op: ZoneCompare, literal: i64) scan_zones.Outcome {
+            if (comptime !zones_enabled) return .compare;
+            const result = scan_zones.outcome(table.scan_zones, table.rows.len, table.scan_high, column, start, count, op, literal);
+            if (comptime config.path_stats) if (result != .compare) {
+                zone_decided[@intFromBool(result == .all)] += 1;
+            };
+            return result;
+        }
+        /// Blocks this thread's comparisons decided from zone hulls alone:
+        /// [rejected, accepted] (config.path_stats). Helper lanes count their own.
+        pub threadlocal var zone_decided: if (config.path_stats) [2]usize else void = if (config.path_stats) .{ 0, 0 } else {};
+        pub fn zoneDecided() *[2]usize {
+            if (comptime !config.path_stats) @compileError("zone counters require path_stats");
+            return &zone_decided;
+        }
+
         fn presenceAt(table:*const Table,column:usize,block:usize) usize {
             return (column*((table.rows.len+63)/64)+block)*4;
         }
@@ -3178,12 +3214,17 @@ pub fn Storage(comptime config: types.Config) type {
                 if (table.scan_presence.len == 0) return;
                 const blocks=(table.scan_high+63)/64;
                 for(0..config.columns) |column| @memset(table.scan_presence[presenceAt(table,column,0)..][0..blocks*4],0);
+                if (comptime zones_enabled) scan_zones.clear(table.scan_zones, table.rows.len, config.columns, 0, scan_zones.zoneCount(table.scan_high));
                 for(0..table.scan_high) |slot| {
                     if(table.scan_live[slot]==0) continue;
                     for(0..table.column_count) |column| {
                         const ty=table.columns[column].data_type;
                         if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.oid and ty!=.date) continue;
-                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) presenceAdd(table,slot,column,scanValue(table,column,slot));
+                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) {
+                            const value=scanValue(table,column,slot);
+                            presenceAdd(table,slot,column,value);
+                            if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
+                        }
                     }
                 }
             }
@@ -3208,7 +3249,11 @@ pub fn Storage(comptime config: types.Config) type {
                         .text => |*text| if (dictColumn(table, column)) scanStoreText(table, column, slot, text) else scanStoreNull(table, column, slot),
                         else => scanStoreNull(table, column, slot),
                     }
-                    if(comptime presence_enabled) if(live and (cell.*==.integer or cell.*==.date)) presenceAdd(table,slot,column,scanValue(table,column,slot));
+                    if(comptime presence_enabled) if(live and (cell.*==.integer or cell.*==.date)) {
+                        const value=scanValue(table,column,slot);
+                        presenceAdd(table,slot,column,value);
+                        if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
+                    };
                 }
                 table.scan_nonnull[slot] = mask;
             }
@@ -3738,8 +3783,44 @@ pub fn Storage(comptime config: types.Config) type {
             removeAt(table, table.row_index[0..], position, rowHome);
         }
 
+        /// A published change of one row: the committed values it removes
+        /// and adds, with the table summary's commit sequence and row count
+        /// before the change (`valid` false: the summary is being rebuilt).
+        pub const FactChange = struct {
+            removed: ?[]const V.Cell,
+            added: ?[]const V.Cell,
+            valid: bool,
+            prior_csn: u64,
+            prior_rows: i64,
+            csn: u64,
+        };
+        /// The executor's fact-summary maintenance (docs/SQL_FACT_SUMMARIES.md),
+        /// installed when it first builds a summary. Publication and replay
+        /// call it for every row change, before the table summary moves.
+        /// Held as the function's address (0: none): the native SB0
+        /// backend has no atomics on optional pointers.
+        pub const FactObserver = *const fn (table: *const Table, change: FactChange) void;
+        pub var fact_observer: usize = 0;
+
+        fn observeFact(table: *const Table, removed: ?u32, added: ?u32, csn: u64) void {
+            const address = @atomicLoad(usize, &fact_observer, .acquire);
+            if (address == 0) return;
+            const observer: FactObserver = @ptrFromInt(address);
+            var removed_scratch: VersionRowScratch = undefined;
+            var added_scratch: VersionRowScratch = undefined;
+            observer(table, .{
+                .removed = if (removed) |version| versionValues(table, version, &removed_scratch) else null,
+                .added = if (added) |version| versionValues(table, version, &added_scratch) else null,
+                .valid = table.summary.valid,
+                .prior_csn = table.summary.csn,
+                .prior_rows = table.summary.rows,
+                .csn = csn,
+            });
+        }
+
         /// Called only at durable publication or validated change-record replay.
         pub fn summarize(table: *Table, version: u32, add: bool, csn: u64) void {
+            observeFact(table, if (add) null else version, if (add) version else null, csn);
             changeSummary(table, version, add, csn);
             if (table.summary.valid and table.summary.rows == 0) {
                 resetRollups(table);
@@ -3749,6 +3830,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn summarizeUpdate(table: *Table, old: u32, new: u32, csn: u64) void {
             // An update does not empty/reinitialize the table's summaries.
+            observeFact(table, old, new, csn);
             changeSummary(table, old, false, csn);
             changeSummary(table, new, true, csn);
         }

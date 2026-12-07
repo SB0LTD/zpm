@@ -11,6 +11,7 @@ const expr = @import("expr.sig");
 const binder = @import("binder.sig");
 const value_module = @import("value.sig");
 const sort_module = @import("sort.sig");
+const top_n = @import("top_n.sig");
 const stack_guard = @import("stack_guard.sig");
 const catalog = @import("catalog.sig");
 const aggregate_stats = @import("aggregates_stat.sig");
@@ -25,6 +26,10 @@ const regex_eval = @import("regex_eval.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
 const join_hash = @import("join_hash.sig");
+const join_radix = @import("join_radix.sig");
+const scan_linear = @import("scan_linear.sig");
+const lattice = @import("fact_lattice.sig");
+const scan_expr = @import("scan_expr.sig");
 const builtin = @import("builtin");
 const Error = types.Error;
 const none = ast.none;
@@ -38,6 +43,7 @@ pub fn Exec(comptime config: types.Config) type {
     const Io = value_module.Io(config);
     const JH = join_hash;
     const JHP = join_hash.Probes(config);
+    const JR = join_radix.Radix(config);
     return struct {
         pub const work_rows = types.workRows(config);
         pub const work_cells = work_rows * 2 * config.columns;
@@ -51,7 +57,13 @@ pub fn Exec(comptime config: types.Config) type {
 
         /// Row handles in Work.refs: cell offsets of materialized rows, or
         /// version indices of a base table's visible rows.
-        pub const List = struct { start: u32 = 0, count: u32 = 0 };
+        pub const List = struct {
+            start: u32 = 0,
+            count: u32 = 0,
+            /// A grouped top-N heap (top_n.sig): the spare row's cells; the
+            /// handles are then in heap order until finish sorts them.
+            heap_spare: u32 = absent,
+        };
 
         const Tuples = struct { start: u32, count: u32, width: u32 };
         // A tuple keeps its sources live together while expressions evaluate.
@@ -152,6 +164,12 @@ pub fn Exec(comptime config: types.Config) type {
             independent_dimension_plans: usize = 0,
             fact_summary_plans: usize = 0,
             fact_summary_cells: usize = 0,
+            /// Summaries and dictionaries built by readers (not kept current by writers).
+            fact_summary_builds: usize = 0,
+            /// Summaries derived from finer ones without a fact scan.
+            fact_summary_rollups: usize = 0,
+            /// Dimension maps evaluated once per class representative.
+            fact_class_maps: usize = 0,
             independent_sparse_plans: usize = 0,
             dimension_pivot_plans: usize = 0,
             dimension_group_keys:usize=0,
@@ -166,6 +184,10 @@ pub fn Exec(comptime config: types.Config) type {
             nested_factor_plans: usize = 0,
             nested_factor_keys: usize = 0,
             presence_rejected_blocks:usize=0,
+            /// Filtered single-table folds (filteredFold).
+            filtered_fold_plans:usize=0,
+            /// Dimension kernels over a selected-rows view (selectedDimensionGroups).
+            selected_dimension_plans:usize=0,
             gathered_rows: usize = 0,
             distinct_bitmap_bytes: usize = 0,
             groups: usize = 0,
@@ -214,6 +236,15 @@ pub fn Exec(comptime config: types.Config) type {
             scan_bytes: usize = 0,
             /// ORDER BY ... LIMIT k finished through a k-row heap.
             top_rows: usize = 0,
+            /// Grouped ORDER BY ... LIMIT blocks kept in a heap, and the groups offered to it.
+            top_group_plans: usize = 0,
+            top_group_offers: usize = 0,
+            /// Groups a full grouped heap dropped on their ORDER BY columns alone.
+            top_group_late: usize = 0,
+            /// Joined top-N rows rejected on their ORDER BY columns alone.
+            late_rejected_rows: usize = 0,
+            /// Fact rows of a joined top-N that skipped their dimension probes.
+            late_probe_skips: usize = 0,
             /// Dense folds into per-lane arrays by group ordinal (flushed after the scan).
             compact_folds: usize = 0,
             /// Decorrelated blocks (planner lane): keyed results built,
@@ -246,6 +277,14 @@ pub fn Exec(comptime config: types.Config) type {
             /// fit (planner lane).
             partition_joins: usize = 0,
             partition_passes: usize = 0,
+            /// Grouped blocks joined over the committed projections
+            /// (join_radix.sig): inner/LEFT joins, semi/anti joins, their
+            /// partitions and the rows hashed and probed.
+            radix_joins: usize = 0,
+            radix_semi_joins: usize = 0,
+            radix_partitions: usize = 0,
+            radix_build_rows: usize = 0,
+            radix_probe_rows: usize = 0,
             sorted_in_lists: usize = 0,
             /// Correlated blocks answered from their key memo, and their
             /// runs with a memo open.
@@ -581,6 +620,9 @@ pub fn Exec(comptime config: types.Config) type {
             session: *const value_module.Session,
             work: *Work,
             committed_only: bool = false,
+            /// A fact table view whose live slots are the rows selected by
+            /// the WHERE (selectedDimensionGroups): proven for that view.
+            selected_view: ?*const S.Table = null,
             hook: E.Hook = undefined,
             /// Correlated subqueries may keep a per-statement hash memo of
             /// their table (PERF-02): only for a query statement, whose rows
@@ -2274,7 +2316,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const scratch = try self.refs(groups.count);
                 const tickets = self.work.refs[groups.tickets..][0..groups.count];
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(tickets, self.work.refs[scratch..][0..groups.count], &sorter);
                 const states_at: u32 = @intCast(p.key_count + p.agg_count);
                 for (tickets) |at| try self.projectGroup(p, at, self.accumulators(at + states_at, p.agg_count), outer, &out);
                 self.work.stream_stats.groups += groups.count;
@@ -2440,6 +2482,111 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 self.work.stream_stats.fold_groups += 1;
                 return self.finish(p, try self.groupsRows(p, &groups, outer));
+            }
+
+            // ---- radix joins over the projections (join_radix.sig) ------
+
+            /// A grouped block joining two large base tables on equality
+            /// keys (or one with a subquery's table: EXISTS, NOT EXISTS, IN,
+            /// NOT IN), answered over their committed projections with the
+            /// aggregates folded during the probe. Null when the block is
+            /// not of that shape or its state does not fit: the written
+            /// join runs. Decides no error the written join would not.
+            noinline fn radixJoin(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
+                if (outer != null or !p.grouped or self.work.written_only or !self.committed_only or self.collectingPlan(p)) return null;
+                if (comptime config.numeric_digits < 39) return null;
+                if (self.session.control) |control| if (control.max_work != 0) return null;
+                var shape = (if (p.source_count == 2) JR.joinShape(self.pool, self.tables, self.session, p) else JR.semiShape(self.pool, self.plans, self.tables, self.session, p)) orelse return null;
+                for (shape.sides) |side| if (!self.currentProjection(side.table)) return null;
+                const at = self.mark();
+                const stats = self.work.stream_stats;
+                const work = self.work;
+                // The join's state takes half of the free cells, from the
+                // top; the groups' rows are kept below it.
+                const taken = (work.cell_high - work.cell_low) / 2;
+                const high = work.cell_high;
+                work.cell_high -= taken;
+                defer work.cell_high = high;
+                const region: [*]u8 = @ptrCast(&work.cells[work.cell_high]);
+                var arena: JR.Arena = .{ .bytes = region[0 .. taken * @sizeOf(V.Cell)] };
+                var joined: JR.Stats = .{};
+                var groups = JR.groupTable(&shape, &arena) catch return null;
+                JR.run(&shape, &arena, &groups, self.session, &joined) catch |err| switch (err) {
+                    error.Declined => return null,
+                    else => |other| return @as(Error, @errorCast(other)),
+                };
+                const rows = self.radixGroups(p, &shape, &groups, outer) catch |err| switch (err) {
+                    error.Declined, error.WorkspaceCapacity => {
+                        self.release(at);
+                        self.work.stream_stats = stats;
+                        return null;
+                    },
+                    else => |other| return @as(Error, @errorCast(other)),
+                };
+                const counters = &self.work.stream_stats;
+                if (p.source_count == 2) counters.radix_joins += 1 else counters.radix_semi_joins += 1;
+                counters.radix_partitions += joined.partitions;
+                counters.radix_build_rows += joined.build_rows;
+                counters.radix_probe_rows += joined.probe_rows;
+                counters.groups += groups.used;
+                return rows;
+            }
+
+            /// The groups of a radix join as the grouping operators leave
+            /// them: sorted by key, each through HAVING and the select list.
+            fn radixGroups(self: *Query, p: *const B.Plan, shape: *const JR.Shape, groups: *const JR.Groups, outer: ?*const E.Context) join_radix.Error!List {
+                const width = p.key_count + p.agg_count;
+                // Aggregates without GROUP BY yield their row over no input.
+                const scalar = p.key_count == 0;
+                const count: usize = if (scalar) 1 else groups.used;
+                const rows_at = try self.cells(@max(count * width, 1));
+                const tickets = try self.refs(count);
+                const indexes = try self.refs(count);
+                var found: usize = 0;
+                if (scalar) {
+                    self.work.refs[tickets] = rows_at;
+                    self.work.refs[indexes] = if (groups.used != 0) 0 else absent;
+                    found = 1;
+                } else for (0..groups.capacity) |index| {
+                    if (!groups.inUse(index)) continue;
+                    const row_at = rows_at + found * width;
+                    for (0..p.key_count) |key| {
+                        self.work.cells[row_at + key] = if (groups.isNull(index, key)) .null_value else .{ .integer = groups.value(index, key) };
+                    }
+                    self.work.refs[tickets + found] = @intCast(row_at);
+                    self.work.refs[indexes + found] = @intCast(index);
+                    found += 1;
+                }
+                if (found > 1) {
+                    const scratch = try self.refs(found);
+                    const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..found], self.work.refs[scratch..][0..found], &sorter);
+                }
+                var out: List = .{};
+                var states: [config.columns]Accumulator = undefined;
+                for (self.work.refs[tickets..][0..found]) |ticket| {
+                    const index = self.work.refs[indexes + (ticket - rows_at) / @max(width, 1)];
+                    for (shape.aggs[0..shape.agg_count], 0..) |agg, i| {
+                        states[i] = .{};
+                        if (index == absent) continue;
+                        const state = &groups.statesOf(index)[i];
+                        states[i].count = state.count;
+                        switch (agg.kind) {
+                            .count_star, .count => {},
+                            .sum_integer => {
+                                // The written SUM checks every partial sum.
+                                if (!state.partialsFit()) return error.Declined;
+                                states[i].integer = @intCast(state.total());
+                                states[i].wide = state.total();
+                            },
+                            .sum_wide => states[i].wide = state.total(),
+                            .min => states[i].value = if (state.count != 0) .{ .integer = state.low } else .null_value,
+                            .max => states[i].value = if (state.count != 0) .{ .integer = state.high } else .null_value,
+                        }
+                    }
+                    try self.projectGroup(p, ticket, states[0..shape.agg_count], outer, &out);
+                }
+                return try self.finish(p, out);
             }
 
             // ---- hash joins and subquery memos (PERF-01/02) --------------
@@ -4442,12 +4589,132 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.projectGroupMask(p,at,states,outer,out,0);
             }
             fn projectGroupMask(self:*Query,p:*const B.Plan,at:u32,states:[]const Accumulator,outer:?*const E.Context,out:*List,mask:u64) Error!void {
+                // Late materialisation: a group that cannot enter a full heap
+                // finishes only the aggregates its ORDER BY columns read.
+                if (out.heap_spare != absent) if (self.topGroupRows(p)) |wanted| {
+                    if (out.count == wanted and self.topGroupLate(p) and !try self.groupBeats(p, at, states, out)) return;
+                };
                 for (p.aggs[0..p.agg_count], states, 0..) |*agg, *acc, index| {
                     self.work.cells[at + p.key_count + index] = if(p.aggregate_required[index]) try self.finishAggregate(agg, acc) else .null_value;
                 }
                 var ctx = self.context(outer);
                 ctx.tuple[group_relation] = self.row(at);ctx.grouping_mask=mask;
-                if (try keep(&ctx, p.having, null)) try self.projectRow(p, &ctx, out);
+                if (try keep(&ctx, p.having, null)) {
+                    if (self.topGroupRows(p)) |wanted| try self.offerGroupRow(p, &ctx, at, out, wanted) else try self.projectRow(p, &ctx, out);
+                }
+            }
+
+            // ---- grouped top-N (top_n.sig) --------------------------------
+
+            /// OFFSET + LIMIT when a grouped block's ORDER BY rows can be
+            /// kept in a heap instead of projecting and sorting every group;
+            /// null when the written operator runs. The answer depends only
+            /// on the plan, so the operators that skip their group-key sort
+            /// and projectGroupMask always agree.
+            fn topGroupRows(self: *const Query, p: *const B.Plan) ?usize {
+                _ = self;
+                if (!p.grouped or p.correlated or p.key_count == 0 or p.order_count == 0 or p.distinct != .none or p.with_ties or
+                    p.unnest_column != none or p.window_count != 0 or p.grouping_sets != none or p.rollup or p.limit == 0) return null;
+                const wanted = p.offset +| p.limit;
+                if (wanted > top_n.group_capacity) return null;
+                // DISTINCT aggregates may be completed late on the result
+                // rows (completeLateDistinct), which needs stable handles.
+                for (p.aggs[0..p.agg_count], 0..) |agg, index| if (p.aggregate_required[index] and agg.distinct) return null;
+                return @intCast(wanted);
+            }
+
+            /// Whether a grouped heap may judge a group on its ORDER BY
+            /// columns alone: no HAVING, every output column a group key, an
+            /// aggregate or a constant, and every aggregate one whose finish
+            /// cannot fail, so a group dropped early raises nothing a full
+            /// projection would have raised.
+            fn topGroupLate(self: *const Query, p: *const B.Plan) bool {
+                if (p.having != none) return false;
+                for (p.targets[0..p.width], p.required[0..p.width]) |id, required| {
+                    if (!required) continue;
+                    const node = self.pool.nodes[id];
+                    switch (node.kind) {
+                        .column => if (node.level != 0 or node.relation != group_relation or node.column >= @as(usize, p.key_count) + p.agg_count) return false,
+                        .null_literal, .bool_literal, .int_literal => {},
+                        else => return false,
+                    }
+                }
+                for (p.order[0..p.order_count]) |key| if (!p.required[key.column] or self.pool.nodes[p.targets[key.column]].kind != .column) return false;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, index| if (p.aggregate_required[index] and !finishInfallible(agg)) return false;
+                return true;
+            }
+
+            /// Aggregates whose finishAggregate returns a value for every
+            /// state (no numeric parse, division or capacity check).
+            fn finishInfallible(agg: *const B.Agg) bool {
+                if (ast.collectingAggregate(agg.kind)) return false;
+                return switch (agg.kind) {
+                    .count, .count_star, .regr_count, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor, .min, .max, .any_value => true,
+                    .sum => value_module.integral(agg.arg_ty) and agg.arg_ty != .mysql_bigint_unsigned and (agg.ty == .int8 or config.numeric_digits >= 39),
+                    else => false,
+                };
+            }
+
+            /// Writes group `record`'s ORDER BY columns and key cells into
+            /// the spare row of full heap `out` (finishing only the
+            /// aggregates they name) and says whether it beats the root.
+            fn groupBeats(self: *Query, p: *const B.Plan, record: u32, states: []const Accumulator, out: *const List) Error!bool {
+                const candidate = out.heap_spare;
+                for (p.order[0..p.order_count]) |key| {
+                    const column = self.pool.nodes[p.targets[key.column]].column;
+                    if (column >= p.key_count) {
+                        const index = column - p.key_count;
+                        self.work.cells[record + column] = try self.finishAggregate(&p.aggs[index], &states[index]);
+                    }
+                    self.work.cells[candidate + key.column] = self.work.cells[record + column];
+                }
+                for (0..p.key_count) |column| self.work.cells[candidate + p.width + column] = self.work.cells[record + column];
+                const sorter = self.topGroupSorter(p);
+                if (try top_n.beats(self.work.refs[out.start..][0..out.count], out.count, candidate, &sorter)) return true;
+                self.work.stream_stats.top_group_late += 1;
+                return false;
+            }
+
+            const TopGroupSorter = top_n.TieBroken(RowSorter, V.Cell, V.compare);
+
+            fn topGroupSorter(self: *const Query, p: *const B.Plan) TopGroupSorter {
+                return .{ .base = .{ .query = self, .keys = &p.order, .key_count = p.order_count },
+                    .cells = self.cellBase(), .tie_column = p.width, .tie_width = p.key_count };
+            }
+
+            /// Projects group `record` (HAVING passed) into the spare row of
+            /// heap list `out`, its key cells after the projection, and
+            /// offers it. The heap's refs and the spare are taken on the
+            /// first row; the list never grows past `wanted` handles.
+            fn offerGroupRow(self: *Query, p: *const B.Plan, ctx: *E.Context, record: u32, out: *List, wanted: usize) Error!void {
+                const stride = p.width + p.key_count;
+                if (out.heap_spare == absent) {
+                    if (out.count != 0) return error.InternalError;
+                    out.start = try self.refs(wanted);
+                    out.heap_spare = try self.cells(stride);
+                }
+                const candidate = out.heap_spare;
+                try self.writeProjection(p, ctx, candidate);
+                for (0..p.key_count) |column| self.work.cells[candidate + p.width + column] = self.work.cells[record + column];
+                var used: usize = out.count;
+                const full = used == wanted;
+                const sorter = self.topGroupSorter(p);
+                const free = try top_n.offer(self.work.refs[out.start..][0..wanted], &used, candidate, &sorter);
+                out.count = @intCast(used);
+                out.heap_spare = if (full) free else try self.cells(stride);
+                self.work.stream_stats.top_group_offers += 1;
+            }
+
+            /// The kept rows of a heap list in ORDER BY order, ties in
+            /// group-key order: what the full stable sort would yield first.
+            fn sortTopGroups(self: *Query, p: *const B.Plan, list: List) Error!void {
+                self.work.stream_stats.top_group_plans += 1;
+                if (list.count < 2) return;
+                const at = self.mark();
+                defer self.release(at);
+                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
+                const sorter = self.topGroupSorter(p);
+                try top_n.sortKept(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
             }
 
             const GroupSorter = struct {
@@ -4751,7 +5018,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (groups == 0) return self.finish(p, out);
                 const scratch = try self.refs(groups);
                 const sorter: GroupSorter = .{ .query = self, .width = 1 };
-                _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 for (self.work.refs[tickets..][0..groups]) |at|
                     try self.projectGroup(p, at, self.accumulators(at + @as(u32, @intCast(1 + p.agg_count)), p.agg_count), outer, &out);
                 self.work.stream_stats.groups += groups;
@@ -4854,11 +5121,38 @@ pub fn Exec(comptime config: types.Config) type {
                     op = switch (op) { .lt => .gt, .le => .ge, .gt => .lt, .ge => .le, else => op };
                 }
                 // Computed, volatile, nullable literal and correlated inputs
-                // retain expression evaluation and its normal error behavior.
-                if (a.kind != .column or a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
+                // retain expression evaluation and its normal error behavior,
+                // except exact linear forms of one column (scan_linear.sig).
+                if (a.kind != .column) return linearPredicate(pool, node, table, out, used, session);
+                if (a.level != 0 or a.relation != 0 or !value_module.integral(a.ty)) return false;
                 const literal = integerOperand(b, session) orelse return false;
                 out[used.*] = .{ .column = a.column, .op = op, .value = literal,
                     .nonnull = table.summary.columns[a.column].nonnull == table.summary.rows };
+                used.* += 1;
+                return true;
+            }
+
+            /// `s * column + o op k` (one column, integer constants) as the
+            /// column comparison it equals, when no row can make it raise.
+            fn linearPredicate(pool: *const Ast.Pool, node: *const ast.Node, table: *const S.Table, out: []CompactPredicate, used: *usize,
+                session: ?*const value_module.Session) bool {
+                const Source = struct {
+                    nodes: []const ast.Node, table: *const S.Table, session: ?*const value_module.Session,
+                    pub fn constant(source: @This(), item: *const ast.Node) ?i64 { return integerOperand(item, source.session); }
+                    pub fn bounds(source: @This(), column: u16) ?[2]i64 {
+                        if (column >= source.table.column_count) return null;
+                        const known = source.table.integer_bounds[column];
+                        return if (known.known) .{ known.low, known.high } else null;
+                    }
+                };
+                const source: Source = .{ .nodes = pool.nodes[0..], .table = table, .session = session };
+                const left_operand = integerOperand(&pool.nodes[node.a], session);
+                const expression = if (left_operand == null) node.a else node.b;
+                const k = left_operand orelse (integerOperand(&pool.nodes[node.b], session) orelse return false);
+                const op = if (left_operand == null) node.op else switch (node.op) { .lt => ast.Op.gt, .le => .ge, .gt => .lt, .ge => .le, else => node.op };
+                const r = scan_linear.rewrite(source, expression, op, k) orelse return false;
+                out[used.*] = .{ .column = r.column, .op = r.op, .value = r.value,
+                    .nonnull = table.summary.columns[r.column].nonnull == table.summary.rows };
                 used.* += 1;
                 return true;
             }
@@ -4868,7 +5162,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// Pending writes, older snapshots and possibly raising expressions
             /// retain the original predicate and its three-valued semantics.
             fn factPredicateProven(self: *const Query, id: u16, table: *const S.Table) bool {
-                if (id == none) return true;
+                if (id == none or self.selected_view == table) return true;
                 return self.committed_only and committedPredicateProven(self.pool, id, table, self.snap, self.session);
             }
 
@@ -4882,6 +5176,8 @@ pub fn Exec(comptime config: types.Config) type {
                 if (node.kind != .binary) return false;
                 var leaf: [1]CompactPredicate = undefined;
                 var count: usize = 0;
+                // Proofs stay syntactic: a linear form still scans.
+                if (pool.nodes[node.a].kind != .column and pool.nodes[node.b].kind != .column) return false;
                 if (!compactPredicates(pool, id, table, &leaf, &count, session) or !leaf[0].nonnull) return false;
                 const predicate = leaf[0];
                 const bounds = table.integer_bounds[predicate.column];
@@ -4992,6 +5288,10 @@ pub fn Exec(comptime config: types.Config) type {
                 return mask;
             }
 
+            fn zoneCompare(comptime op: ast.Op) S.ZoneCompare {
+                return switch (op) { .eq => .eq, .ne => .ne, .lt => .lt, .le => .le, .gt => .gt, .ge => .ge, else => unreachable };
+            }
+
             fn nonnullMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
                 var mask: u64 = 0;
                 const bit = @as(u64, 1) << @intCast(column);
@@ -5004,9 +5304,12 @@ pub fn Exec(comptime config: types.Config) type {
                     if(rejected) |value| value.*+=1;
                     return 0;
                 };
+                const zone = S.zoneOutcome(table, predicate.column, start, count, comptime zoneCompare(op), predicate.value);
+                if (zone == .none) return 0;
                 const column = S.scanColumn(table, predicate.column);
                 const valid: u64 = if (predicate.nonnull) (if (count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(count)) - 1)
                     else nonnullMask(table, start, count, predicate.column);
+                if (zone == .all) return valid;
                 const t = offsetTest(column, op, predicate.value);
                 return valid & switch (t.outcome) {
                     .none => 0,
@@ -5265,7 +5568,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.key_count != 0) {
                     const scratch = try self.refs(groups);
                     const sorter: GroupSorter = .{ .query = self, .width = 1 };
-                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                    if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 }
                 for (self.work.refs[tickets..][0..groups]) |at| {
                     const bucket: usize = @intCast(self.work.cells[at + p.key_count + p.agg_count].integer);
@@ -5294,6 +5597,9 @@ pub fn Exec(comptime config: types.Config) type {
                 all_live:bool=false,
                 all_nonnull:bool=false,
                 row:if(S.compact_enabled) [config.columns]V.Cell else [0]V.Cell=undefined,
+                /// A joined top-N whose ORDER BY reads the fact row only:
+                /// rows that cannot enter its heap skip the dimension probes.
+                top:?*const TopGate=null,
             };
 
             fn prefixOperandSafe(self:*const Query,id:u16) bool {
@@ -5491,7 +5797,7 @@ pub fn Exec(comptime config: types.Config) type {
                 scan: while(cursor.next<cursor.high or cursor.prefix_mask!=0) {
                     var current:usize=undefined;
                     if(comptime S.compact_enabled) {
-                      if(cursor.prefix!=null or cursor.complete_filter.len!=0) {
+                      if(cursor.prefix!=null or cursor.complete_filter.len!=0 or (cursor.top!=null and cursor.top.?.block)) {
                         while(cursor.prefix_mask==0 and cursor.next<cursor.high) {
                             const start=cursor.next;const count=@min(@as(usize,64),cursor.high-start);
                             try self.session.checkpoints(count);
@@ -5510,6 +5816,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 self.work.stream_stats.presence_rejected_blocks += lane_stats.rejected;
                             }
                             self.work.stream_stats.prefix_rejected+=visible-@popCount(mask);
+                            if(cursor.top) |top| if(top.block) {mask=self.topBlockMask(table,start,mask,top);};
                             for(cursor.cascade[0..cursor.cascade_count]) |extra| {
                                 if(mask==0) break;
                                 const before=@popCount(mask);try self.session.checkpoints(before);
@@ -5535,6 +5842,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(cursor.prefix==null and cursor.complete_filter.len==0) self.work.stream_stats.rows+=1;
                     ctx.row=null;ctx.tuple[0]=fact_cells;
                     if(p.source_count>1 and early and !try self.earlyKeep(ctx,p.where,0,require_infallible)) continue;
+                    if(cursor.top) |top| if(!try self.topGateKeep(p,ctx,top)) continue;
                     for(p.sources[1..p.source_count],1..) |*source,stage| {
                         try self.session.checkpoint();
                         var key_value:V.Cell=undefined;
@@ -5593,13 +5901,21 @@ pub fn Exec(comptime config: types.Config) type {
             /// building a SQL result row for each matching dimension row.
             noinline fn projectMembership(self: *Query, plan: *const B.Plan, bitmap: []u64, origin: i64, track_nulls: bool) Error!?bool {
                 try stack_guard.check();
-                if (!partable(plan) or plan.source_count != 1 or plan.grouped or plan.correlated or plan.set_call_count != 0 or
-                    plan.order_count != 0 or plan.distinct != .none or plan.limit != 0xffffffffffffffff or
+                // DISTINCT over the one output, or GROUP BY that output
+                // alone with no aggregate (a plain EXISTS block keeps its
+                // distinct keys this way), keeps the same set of keys.
+                if (!partable(plan) or plan.source_count != 1 or plan.correlated or plan.set_call_count != 0 or
+                    plan.order_count != 0 or plan.distinct == .on or plan.limit != 0xffffffffffffffff or
                     plan.offset != 0 or plan.with_ties or plan.planned_error != null) return null;
                 const source = plan.sources[0];
                 if (source.sample_method != 0 or source.expansion) return null;
                 const table = &self.tables[source.table orelse return null];
-                const target = &self.pool.nodes[plan.targets[0]];
+                const output = &self.pool.nodes[plan.targets[0]];
+                const target = if (!plan.grouped) output else blk: {
+                    if (plan.key_count != 1 or plan.agg_count != 0 or plan.having != none or plan.grouping_sets != none or
+                        output.kind != .column or output.relation != B.group_relation or output.column != 0) return null;
+                    break :blk &self.pool.nodes[plan.keys[0]];
+                };
                 if (target.kind != .column or target.level != 0 or target.relation != 0 or
                     !keyColumn(table, target.column) or !self.currentProjection(table)) return null;
 
@@ -5611,6 +5927,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const keys = S.scanColumn(table, target.column);
                 const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
                 const nonnull = table.summary.columns[target.column].nonnull == table.summary.rows;
+                if (dense and nonnull and try self.membershipSummary(table, target.column, predicates[0..used], bitmap, origin)) return false;
                 const base: u64 = @bitCast(origin);
                 var lane_stats: FactLaneStats = .{};
                 var has_null = false;
@@ -5645,12 +5962,41 @@ pub fn Exec(comptime config: types.Config) type {
             fn factorMembership(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
                 if (node.op != .eq or node.input_ctype == .indeterminate) return null;
                 const column = &self.pool.nodes[node.a];
-                if (column.kind != .column or column.level != 0 or column.relation != 0 or !value_module.integral(column.ty)) return null;
-                const nonnull = table.summary.columns[column.column].nonnull == table.summary.rows;
-                if (node.negated and !nonnull) return null;
+                if (column.kind != .column or column.level != 0 or column.relation != 0) return null;
                 const plan_id: u16 = @intCast(node.integer);
                 const plan = &self.plans.items[plan_id];
-                if (plan.correlated or plan.decor.count != 0 or plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
+                if (plan.correlated or plan.decor.count != 0) return null;
+                return self.membershipPredicate(column, plan_id, node.negated, table);
+            }
+
+            /// The outer key of a positive EXISTS that the binder
+            /// decorrelated on one `inner column = outer column` pair
+            /// (Plan.decor) and that keeps only its distinct keys: in a
+            /// WHERE conjunct it holds exactly when that fact column is IN
+            /// the block's keys (a NULL on either side matches nothing,
+            /// and FALSE and UNKNOWN both reject the row).
+            fn existsKey(self: *const Query, node: *const ast.Node) ?*const ast.Node {
+                if (node.kind != .exists_subquery or node.negated) return null;
+                const plan = &self.plans.items[@as(u16, @intCast(node.integer))];
+                if (plan.correlated or plan.decor.count != 1 or plan.decor.column != 0 or plan.decor.empty_group) return null;
+                const outer = &self.pool.nodes[plan.decor.outer[0]];
+                if (outer.kind != .column or outer.level != 1 or outer.relation != 0) return null;
+                return outer;
+            }
+
+            fn factorExists(self: *Query, node: *const ast.Node, table: *const S.Table) Error!?CompactPredicate {
+                const column = self.existsKey(node) orelse return null;
+                return self.membershipPredicate(column, @intCast(node.integer), false, table);
+            }
+
+            /// Integral membership of fact column `column` in the single
+            /// output column of uncorrelated block `plan_id`.
+            fn membershipPredicate(self: *Query, column: *const ast.Node, plan_id: u16, negated: bool, table: *const S.Table) Error!?CompactPredicate {
+                if (!value_module.integral(column.ty)) return null;
+                const nonnull = table.summary.columns[column.column].nonnull == table.summary.rows;
+                if (negated and !nonnull) return null;
+                const plan = &self.plans.items[plan_id];
+                if (plan.count != 1 or !value_module.integral(plan.tys[0])) return null;
                 const bounds = table.integer_bounds[column.column];
                 if (!bounds.known) return null;
                 const span = @as(i128, bounds.high) - bounds.low + 1;
@@ -5665,7 +6011,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const temporary = self.mark();
                 defer self.release(temporary);
                 var has_null = false;
-                if (try self.projectMembership(plan, bitmap[0..words], bounds.low, node.negated)) |projected_null| {
+                if (try self.projectMembership(plan, bitmap[0..words], bounds.low, negated)) |projected_null| {
                     has_null = projected_null;
                 } else {
                     const rows = try self.run(plan_id, null);
@@ -5683,7 +6029,7 @@ pub fn Exec(comptime config: types.Config) type {
                         bitmap[index / 64] |= @as(u64, 1) << @intCast(index % 64);
                     }
                 }
-                if (node.negated) {
+                if (negated) {
                     if (has_null) {
                         @memset(bitmap[0..words], 0);
                     } else {
@@ -5707,6 +6053,12 @@ pub fn Exec(comptime config: types.Config) type {
                     used.* += 1;
                     return true;
                 }
+                if (node.kind == .exists_subquery and self.existsKey(&node) != null) {
+                    if (!allow_membership or used.* == out.len) return false;
+                    out[used.*] = (try self.factorExists(&node, table)) orelse return false;
+                    used.* += 1;
+                    return true;
+                }
                 var leaf:[2]CompactPredicate=undefined;var count:usize=0;
                 if(!compactPredicates(self.pool,id,table,&leaf,&count,self.session)) {
                     count=0;if(!self.datePredicates(id,table,&leaf,&count)) return false;
@@ -5721,6 +6073,7 @@ pub fn Exec(comptime config: types.Config) type {
                 return switch (node.kind) {
                     .and_op => self.hasFactMembership(node.a) or self.hasFactMembership(node.b),
                     .in_subquery => node.op == .eq and self.pool.nodes[node.a].kind == .column,
+                    .exists_subquery => self.existsKey(node) != null,
                     else => false,
                 };
             }
@@ -6598,7 +6951,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if(groups!=0) {
                     const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
-                    _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
+                    if(self.topGroupRows(p)==null) _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
                 }
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
@@ -7287,7 +7640,7 @@ pub fn Exec(comptime config: types.Config) type {
                         state.count+=1;
                     }
                 }}
-                if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};_=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
+                if(groups!=0) {const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};if(self.topGroupRows(p)==null) _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);}
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
                     const bytes:[*]u8=@ptrCast(&self.work.cells[at+p.key_count+p.agg_count]);var states:[config.columns]Accumulator=undefined;
@@ -7657,6 +8010,344 @@ pub fn Exec(comptime config: types.Config) type {
                 self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,state_cells+groups*(1+p.agg_count+p.width));
                 self.work.stream_stats.scratch_refs=@max(self.work.stream_stats.scratch_refs,groups*2);
                 return try self.finish(p,out);
+            }
+
+            /// Filtered single-table folds (docs/SQL_FILTERED_FOLDS.md): one
+            /// optional integral key over a dense domain, COUNT/SUM/AVG of
+            /// integral columns, and a WHERE of compact predicates the
+            /// summaries cannot prove. Blocks are filtered by predicate masks
+            /// (zone maps and presence filters skip whole blocks), and the
+            /// scan is split across idle helper lanes, each folding into
+            /// private buckets that are added after the scan.
+            noinline fn filteredFold(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
+                if(!self.committed_only or !table.summary.valid or table.summary.rows<0 or table.summary.csn>self.snap.csn or
+                    table.scan_high!=table.row_high or p.key_count>1 or p.agg_count==0 or p.agg_count>config.columns) return null;
+                if(comptime config.numeric_digits<39) return null;
+                var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
+                var programs:FoldPrograms=.{};
+                if(!try self.foldConjuncts(p.where,table,&predicates,&predicate_count,&programs)) return null;
+                for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
+                var transitions:[config.columns]FoldItem=undefined;
+                if(!self.foldItems(p,table,transitions[0..p.agg_count],&programs)) return null;
+                // Without a filter or an expression, the proven-WHERE kernels apply.
+                if(predicate_count==0 and programs.count==0) return null;
+                // Canonical checked-i64 SUM: every accumulation prefix of every
+                // row subset fits (the same proof as typedMultiGroup).
+                for(transitions[0..p.agg_count]) |item| if(item.kind==.sum_integer) {
+                    var amounts:[2]i128=undefined;
+                    if(item.program!=FoldItem.no_program) {
+                        amounts=.{programs.items[item.program].low,programs.items[item.program].high};
+                    } else {
+                        if(table.summary.columns[item.column].nonnull==0) continue;
+                        const known=table.integer_bounds[item.column];if(!known.known) return null;
+                        amounts=.{known.low,known.high};
+                    }
+                    const rows=@as(i128,table.summary.rows);
+                    if(rows*@min(amounts[0],0) < -9223372036854775808 or rows*@max(amounts[1],0)>9223372036854775807) return null;
+                };
+                var key_column:u16=0;var low:i64=0;var span:usize=0;
+                if(p.key_count==1) {
+                    const key=self.pool.nodes[p.keys[0]];
+                    if(key.kind!=.column or key.level!=0 or key.relation!=0 or !value_module.integral(key.ty)) return null;
+                    const bounds=table.integer_bounds[key.column];if(!bounds.known) return null;
+                    const span128=@as(i128,bounds.high)-bounds.low+1;
+                    if(span128<=0 or span128>0x7fffffff) return null;
+                    key_column=key.column;low=bounds.low;span=@intCast(span128);
+                }
+                const size=span+1; // the last bucket holds NULL keys (or the only group)
+                const stride=factor_header+p.agg_count*@sizeOf(FactorAggregate);
+                const per_bucket=(stride+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell)+1+p.agg_count+p.width;
+                const budget=@min((self.work.cell_high-self.work.cell_low)/per_bucket,(self.work.ref_high-self.work.ref_low)/2);
+                if(size>=budget) return null;
+                const bytes=size*stride;
+                const at=try self.cells((bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell));
+                const partial:[*]u8=@ptrCast(&self.work.cells[at]);@memset(partial[0..bytes],0);
+                var nonnull:[config.columns]bool=undefined;
+                for(transitions[0..p.agg_count],0..) |item,index| nonnull[index]=item.kind==.count_star or (item.program==FoldItem.no_program and
+                    table.summary.columns[item.column].nonnull==table.summary.rows);
+                const Fold=struct {
+                    table:*const S.Table,predicates:[]const CompactPredicate,transitions:[]const FoldItem,nonnull:[]const bool,
+                    programs:*const FoldPrograms,
+                    keyed:bool,key_column:u16,key_nonnull:bool,low:i64,span:usize,dense:bool,
+                    main:[*]u8,shadow:[*]u8,stride:usize,bytes:usize,
+                    fn lane(fold:*const @This(),index:usize) [*]u8 {return if(index==0) fold.main else fold.shadow+(index-1)*laneStride(fold.bytes);}
+                    pub fn begin(fold:*@This(),index:usize) void {@memset(fold.lane(index)[0..fold.bytes],0);}
+                    pub fn range(fold:*@This(),index:usize,_:usize,start:usize,end:usize) bool {
+                        const buckets=fold.lane(index);const t=fold.table;
+                        var keys:[64]i64=undefined;var block=start;
+                        while(block<end):(block+=64) {
+                            const count=@min(@as(usize,64),end-block);
+                            var mask=liveMask(t,block,count,fold.dense);
+                            for(fold.predicates) |predicate| {
+                                if(mask==0) break;
+                                mask&=predicateMask(t,block,count,predicate,null);
+                            }
+                            if(mask==0) continue;
+                            // Expression values and their non-NULL rows, then
+                            // the expression comparisons.
+                            var values:[FoldPrograms.capacity][scan_expr.block]i64=undefined;
+                            var valid:[FoldPrograms.capacity]u64=undefined;
+                            fold.programs.evaluate(t,block,count,&values,&valid);
+                            for(fold.programs.comparisons[0..fold.programs.comparison_count]) |comparison| {
+                                mask&=valid[comparison.program]&compareBlock(&values[comparison.program],count,comparison.op,comparison.value);
+                            }
+                            if(mask==0) continue;
+                            const key_values:[]const i64=if(fold.keyed) S.scanColumn(t,fold.key_column).block(block,keys[0..count]) else keys[0..0];
+                            while(mask!=0) {
+                                const bit=@ctz(mask);mask&=mask-1;const slot=block+bit;
+                                const flags=t.scan_nonnull[slot];
+                                const bucket:usize=if(!fold.keyed or (!fold.key_nonnull and flags&(@as(u64,1)<<@intCast(fold.key_column))==0)) fold.span
+                                    else @intCast(@as(u64,@bitCast(key_values[bit]))-%@as(u64,@bitCast(fold.low)));
+                                const state=buckets+bucket*fold.stride;factorRows(state).*+=1;
+                                for(fold.transitions,factorStates(state,fold.transitions.len),fold.nonnull) |item,*channel,present| {
+                                    if(item.kind==.count_star) {channel.count+=1;continue;}
+                                    if(item.program!=FoldItem.no_program) {
+                                        if((valid[item.program]>>@intCast(bit))&1==0) continue;
+                                        foldValue(item.kind,channel,values[item.program][bit]);
+                                        continue;
+                                    }
+                                    if(!present and flags&(@as(u64,1)<<@intCast(item.column))==0) continue;
+                                    foldValue(item.kind,channel,S.scanValue(t,item.column,slot));
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                };
+                const helpers=self.laneHelpersFor(table.scan_high,laneStride(bytes));
+                var fold:Fold=.{.table=table,.predicates=predicates[0..predicate_count],.transitions=transitions[0..p.agg_count],.nonnull=nonnull[0..p.agg_count],.programs=&programs,
+                    .keyed=p.key_count==1,.key_column=key_column,.key_nonnull=p.key_count==0 or table.summary.columns[key_column].nonnull==table.summary.rows,
+                    .low=low,.span=span,.dense=table.summary.rows==@as(i64,@intCast(table.scan_high)),
+                    .main=partial,.shadow=try self.laneStates(helpers,laneStride(bytes)),.stride=stride,.bytes=bytes};
+                const lanes=try self.runLanes(Fold,&fold,table.scan_high,helpers);
+                for(1..lanes) |index| {
+                    const from=fold.lane(index);
+                    for(0..size) |bucket| {
+                        const into=partial+bucket*stride;const source=from+bucket*stride;
+                        factorRows(into).*+=factorRows(source).*;
+                        for(transitions[0..p.agg_count],factorStates(into,p.agg_count),factorStates(source,p.agg_count)) |item,*channel,add| foldMerge(item.kind,channel,add);
+                    }
+                }
+                self.work.stream_stats.rows+=table.scan_high;self.work.stream_stats.compact_rows+=table.scan_high;
+                var out:List=.{};var groups:usize=0;
+                // Canonical group order is NULL, then increasing keys; a query
+                // without GROUP BY has exactly one group.
+                for(0..size) |index| {
+                    const bucket=if(index==0) span else index-1;const state=partial+bucket*stride;
+                    if(p.key_count==1 and factorRows(state).*==0) continue;
+                    if(p.key_count==0 and bucket!=span) continue;
+                    try self.session.checkpoint();const group_at=try self.cells(p.key_count+p.agg_count);
+                    if(p.key_count==1) self.work.cells[group_at]=if(bucket==span) .null_value else .{.integer=@intCast(@as(i128,low)+bucket)};
+                    var values:[config.columns]Accumulator=undefined;
+                    for(transitions[0..p.agg_count],factorStates(state,p.agg_count),values[0..p.agg_count]) |item,channel,*value| {
+                        value.*=.{.count=channel.count,.wide=channel.total};
+                        if(item.kind==.sum_integer) value.integer=@intCast(channel.total);
+                        if(item.kind==.min or item.kind==.max) value.value=if(channel.count==0) .null_value else .{.integer=@intCast(channel.total)};
+                    }
+                    try self.projectGroup(p,group_at,values[0..p.agg_count],outer,&out);groups+=1;
+                }
+                self.work.stream_stats.filtered_fold_plans+=1;
+                self.work.stream_stats.groups+=groups;
+                self.work.stream_stats.scratch_cells=@max(self.work.stream_stats.scratch_cells,(bytes+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell)+groups*(p.key_count+p.agg_count+p.width));
+                self.work.stream_stats.scratch_refs=@max(self.work.stream_stats.scratch_refs,groups*2);
+                return try self.finish(p,out);
+            }
+
+            /// filteredFold's aggregates: COUNT(*), COUNT, SUM/AVG and MIN/MAX
+            /// of one integral column of the scanned table.
+            /// The argument is a column, or `program` indexes a FoldPrograms
+            /// expression of integral columns (scan_expr.sig).
+            const FoldItem=struct {
+                kind:enum {count_star,count,sum_integer,sum_wide,min,max},column:u16=0,program:u8=no_program,
+                const no_program:u8=0xff;
+            };
+            fn foldItems(self:*const Query,p:*const B.Plan,table:*const S.Table,output:[]FoldItem,programs:*FoldPrograms) bool {
+                for(p.aggs[0..p.agg_count],output,0..) |agg,*item,index| {
+                    if(!p.aggregate_required[index] or agg.filter!=none or agg.distinct) return false;
+                    if(agg.kind==.count_star) {item.*=.{.kind=.count_star};continue;}
+                    const integral=value_module.integral(agg.arg_ty);
+                    if(agg.kind!=.count and !(integral and (agg.kind==.sum or agg.kind==.avg or agg.kind==.min or agg.kind==.max))) return false;
+                    const node=&self.pool.nodes[agg.arg];
+                    item.*=.{.kind=switch(agg.kind) {
+                        .count=>.count,.min=>.min,.max=>.max,
+                        else=>if(agg.kind==.sum and agg.ty==.int8) .sum_integer else .sum_wide,
+                    }};
+                    if(node.kind==.column and node.level==0 and node.relation==0) {item.column=node.column;continue;}
+                    if(!integral) return false;
+                    item.program=programs.add(self.foldSource(table),agg.arg) orelse return false;
+                }
+                return true;
+            }
+            /// Expressions of a filtered fold: aggregate arguments and
+            /// `expression op constant` conjuncts, evaluated per 64-row block.
+            const FoldPrograms=struct {
+                const capacity=8;
+                items:[capacity]scan_expr.Program=undefined,count:u8=0,
+                comparisons:[capacity]struct {program:u8,op:ast.Op,value:i64}=undefined,comparison_count:u8=0,
+                fn add(programs:*FoldPrograms,source:anytype,expression:u16) ?u8 {
+                    if(programs.count==capacity) return null;
+                    const program=scan_expr.compile(source,expression) orelse return null;
+                    // The same expression in several aggregates is evaluated once.
+                    for(programs.items[0..programs.count],0..) |*known,index| if(known.same(&program)) return @intCast(index);
+                    programs.items[programs.count]=program;
+                    programs.count+=1;
+                    return programs.count-1;
+                }
+                fn evaluate(programs:*const FoldPrograms,t:*const S.Table,start:usize,count:usize,
+                    values:*[capacity][scan_expr.block]i64,valid:*[capacity]u64) void {
+                    for(programs.items[0..programs.count],0..) |*program,index| {
+                        var inputs:[scan_expr.max_columns][scan_expr.block]i64=undefined;
+                        var need:u64=0;
+                        for(program.columns[0..program.column_count],0..) |column,slot| {
+                            S.scanColumn(t,column).decode(start,inputs[slot][0..count]);
+                            need|=@as(u64,1)<<@intCast(column);
+                        }
+                        program.eval(&inputs,count,&values[index]);
+                        var rows:u64=0;
+                        for(t.scan_nonnull[start..][0..count],0..) |flags,position| rows|=@as(u64,@intFromBool(flags&need==need))<<@intCast(position);
+                        valid[index]=rows;
+                    }
+                }
+            };
+            fn foldSource(self:*const Query,table:*const S.Table) LinearSource {
+                return .{.nodes=self.pool.nodes[0..],.table=table,.session=self.session};
+            }
+            const LinearSource=struct {
+                nodes:[]const ast.Node,table:*const S.Table,session:?*const value_module.Session,
+                pub fn constant(source:@This(),item:*const ast.Node) ?i64 {return integerOperand(item,source.session);}
+                pub fn bounds(source:@This(),column:u16) ?[2]i64 {
+                    if(column>=source.table.column_count) return null;
+                    const known=source.table.integer_bounds[column];
+                    return if(known.known) .{known.low,known.high} else null;
+                }
+            };
+            /// The WHERE as compact predicates plus expression comparisons.
+            fn foldConjuncts(self:*Query,id:u16,table:*const S.Table,out:[]CompactPredicate,used:*usize,programs:*FoldPrograms) Error!bool {
+                if(id==none) return true;
+                const node=&self.pool.nodes[id];
+                if(node.kind==.and_op) return (try self.foldConjuncts(node.a,table,out,used,programs)) and (try self.foldConjuncts(node.b,table,out,used,programs));
+                const before=used.*;
+                if(try self.factorPredicates(id,table,out,used,false)) return true;
+                used.*=before;
+                if(node.kind!=.binary or programs.comparison_count==FoldPrograms.capacity) return false;
+                switch(node.op) {.eq,.ne,.lt,.le,.gt,.ge=>{},else=>return false}
+                const left=integerOperand(&self.pool.nodes[node.a],self.session);
+                const right=integerOperand(&self.pool.nodes[node.b],self.session);
+                if((left==null)==(right==null)) return false;
+                const op:ast.Op=if(left==null) node.op else switch(node.op) {.lt=>.gt,.le=>.ge,.gt=>.lt,.ge=>.le,else=>node.op};
+                const program=programs.add(self.foldSource(table),if(left==null) node.a else node.b) orelse return false;
+                programs.comparisons[programs.comparison_count]=.{.program=program,.op=op,.value=left orelse right.?};
+                programs.comparison_count+=1;
+                return true;
+            }
+            fn compareBlock(values:*const [scan_expr.block]i64,count:usize,op:ast.Op,k:i64) u64 {
+                var mask:u64=0;
+                for(values[0..count],0..) |value,position| {
+                    const holds=switch(op) {.eq=>value==k,.ne=>value!=k,.lt=>value<k,.le=>value<=k,.gt=>value>k,else=>value>=k};
+                    mask|=@as(u64,@intFromBool(holds))<<@intCast(position);
+                }
+                return mask;
+            }
+            /// One non-NULL value into a channel; MIN/MAX keep the extreme in
+            /// `total` (meaningful once `count` is non-zero).
+            inline fn foldValue(kind:@FieldType(FoldItem,"kind"),channel:*FactorAggregate,value:i64) void {
+                switch(kind) {
+                    .count_star,.count=>{},
+                    .sum_integer,.sum_wide=>channel.total+=value,
+                    .min=>channel.total=if(channel.count==0) value else @min(channel.total,value),
+                    .max=>channel.total=if(channel.count==0) value else @max(channel.total,value),
+                }
+                channel.count+=1;
+            }
+            inline fn foldMerge(kind:@FieldType(FoldItem,"kind"),into:*FactorAggregate,add:FactorAggregate) void {
+                if(add.count==0) return;
+                switch(kind) {
+                    .min=>into.total=if(into.count==0) add.total else @min(into.total,add.total),
+                    .max=>into.total=if(into.count==0) add.total else @max(into.total,add.total),
+                    else=>into.total+=add.total,
+                }
+                into.count+=add.count;
+            }
+
+            /// A selected-rows view of the fact table: no fact summary may
+            /// describe it (summaries describe every row of the table).
+            fn selectedPartial(self: *const Query, table: *const S.Table) bool {
+                return self.selected_view == table and !self.ownTable(table);
+            }
+            fn ownTable(self: *const Query, table: *const S.Table) bool {
+                for (self.tables) |*candidate| if (candidate == table) return true;
+                return false;
+            }
+            /// Dimension kernels for a WHERE they cannot prove
+            /// (docs/SQL_FILTERED_FOLDS.md): when every conjunct is a compact
+            /// predicate of the fact table, the selected slots are marked once
+            /// in a private live map, and the dimension kernels run on a view
+            /// of the fact table whose live slots are exactly those rows. The
+            /// view shares the committed projection; its summary counts only
+            /// the selected rows and keeps no column totals, so no kernel can
+            /// answer from whole-table metadata. When the bounds prove every
+            /// conjunct the view is the table's projection as it is.
+            noinline fn selectedDimensionGroups(self:*Query,p:*const B.Plan,outer:?*const E.Context,table:*const S.Table) Error!?List {
+                if(outer!=null or p.correlated or p.source_count<2 or p.key_count==0 or p.agg_count==0 or !self.committed_only or
+                    !table.summary.valid or table.summary.rows<=0 or table.summary.csn>self.snap.csn or table.scan_high!=table.row_high) return null;
+                if(self.factPredicateProven(p.where,table)) return null;
+                var predicates:[config.predicates*2]CompactPredicate=undefined;var predicate_count:usize=0;
+                // No predicate left: the bounds prove every conjunct.
+                if(!try self.factorPredicates(p.where,table,&predicates,&predicate_count,false)) return null;
+                for(predicates[0..predicate_count]) |predicate| if(predicate.membership!=null) return null;
+                const at=self.mark();const stats=self.work.stream_stats;
+                // The kernels always see a view, even of every live row: its
+                // address differs from the table's, so no fact summary of the
+                // table answers for it (proofs stay syntactic).
+                const view_cells=(@sizeOf(S.Table)+@alignOf(S.Table)+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                const live_cells=if(predicate_count==0) 0 else (table.scan_live.len+@sizeOf(V.Cell)-1)/@sizeOf(V.Cell);
+                if(self.work.cell_high-self.work.cell_low<live_cells+view_cells) return null;
+                const view_address=@import("std").mem.alignForward(usize,@intFromPtr(&self.work.cells[try self.cells(view_cells)]),@alignOf(S.Table));
+                const view:*S.Table=@ptrFromInt(view_address);
+                view.*=table.*;
+                if(predicate_count==0) return self.selectedKernels(p,outer,view,at,stats);
+                const live:[*]u8=@ptrCast(&self.work.cells[try self.cells(live_cells)]);
+                @memset(live[0..table.scan_live.len],0);
+                const dense=table.summary.rows==@as(i64,@intCast(table.scan_high));
+                var selected:usize=0;var block:usize=0;
+                while(block<table.scan_high):(block+=64) {
+                    const count=@min(@as(usize,64),table.scan_high-block);
+                    try self.session.checkpoints(count);
+                    var mask=liveMask(table,block,count,dense);
+                    for(predicates[0..predicate_count]) |predicate| {
+                        if(mask==0) break;
+                        mask&=predicateMask(table,block,count,predicate,&self.work.stream_stats.presence_rejected_blocks);
+                    }
+                    selected+=@popCount(mask);
+                    while(mask!=0) {const bit=@ctz(mask);mask&=mask-1;live[block+bit]=1;}
+                }
+                if(selected!=@as(usize,@intCast(table.summary.rows))) {
+                    view.scan_live=live[0..table.scan_live.len];
+                    view.summary.rows=@intCast(selected);
+                    // Whole-table NULL counts only say whether a column has no
+                    // NULLs; -1 marks "some" (neither none nor all selected).
+                    for(&view.summary.columns,table.summary.columns) |*column,full|
+                        column.*=.{.nonnull=if(full.nonnull==table.summary.rows) view.summary.rows else if(full.nonnull==0) 0 else -1};
+                }
+                return self.selectedKernels(p,outer,view,at,stats);
+            }
+            fn selectedKernels(self:*Query,p:*const B.Plan,outer:?*const E.Context,chosen:*const S.Table,at:Mark,stats:StreamStats) Error!?List {
+                self.selected_view=chosen;
+                defer self.selected_view=null;
+                const kernels_at=self.mark();const kernel_stats=self.work.stream_stats;
+                if(comptime config.dimension_distinct_groups) {
+                    if(self.dimensionDistinctGroup(p,outer,chosen)) |result| {if(result) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}} else |err| {
+                        if(err!=error.WorkspaceCapacity) return err;
+                        self.release(kernels_at);self.work.stream_stats=kernel_stats;
+                    }
+                }
+                if(comptime config.dimension_group_ids) {
+                    if (comptime config.relations >= 3) if (try self.tryIndependentDimensionGroups(p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;};
+                    if (try self.tryDimensionGroup(.numeric, p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}
+                    if (try self.tryDimensionGroup(.date_format, p, outer, chosen)) |rows| {self.work.stream_stats.selected_dimension_plans+=1;return rows;}
+                }
+                self.release(at);self.work.stream_stats=stats;
+                return null;
             }
 
             const DimensionMap=struct {mapping:u32,dictionary:u32,groups:usize,first_record:usize};
@@ -8234,10 +8925,16 @@ pub fn Exec(comptime config: types.Config) type {
                 var ctx=self.context(null);var fact:[config.columns]V.Cell=undefined;ctx.row=null;ctx.tuple[0]=&fact;
                 var tuple_rows: TupleRows = undefined;
                 var values: [config.columns]*const V.Cell = undefined;
-                for(0..key_span) |index| {
+                // With a proven class dictionary only class representatives
+                // are evaluated; spreadClasses maps the other keys after.
+                const class_dictionary = try self.dimensionClassDictionary(p, labels, join_column, keys.low, key_span, branch);
+                defer if (class_dictionary) |held| self.releaseClassDictionary(held);
+                for(0..if (class_dictionary) |held| held.count else key_span) |pass| {
+                    const index: usize = if (class_dictionary) |held| @intCast(@as(u64, @bitCast(held.representatives()[pass])) -% @as(u64, @bitCast(keys.low))) else pass;
                     try self.session.checkpoint();self.work.stream_stats.dimension_group_keys+=1;
                     const root_key: i64 = @intCast(@as(i128, keys.low) + index);
-                    if (branch) |selected| {
+                    if (class_dictionary == null and branch != null) {
+                        const selected = branch.?;
                         const keep_key = for (selected.predicates) |item| {
                             if (item.column == join_column and !compactValueKeeps(root_key, item)) break false;
                         } else true;
@@ -8302,6 +8999,10 @@ pub fn Exec(comptime config: types.Config) type {
                         if (equal) {self.work.refs[mapping+index]=found;break;}
                         bucket=(bucket+1)&(slots-1);
                     }
+                }
+                if (class_dictionary) |held| {
+                    try self.spreadClasses(held, keys.low, self.work.refs[mapping..][0..key_span], join_column, branch.?.predicates);
+                    self.work.stream_stats.fact_class_maps += 1;
                 }
                 return .{.mapping=mapping,.dictionary=dictionary,.groups=group_ids,.first_record=first_record};
             }
@@ -9588,8 +10289,8 @@ pub fn Exec(comptime config: types.Config) type {
             };
 
             /// Exact summaries of a committed fact projection, built by the
-            /// first reader that needs one and retained until the table's
-            /// commit sequence moves. A dictionary assigns each fact key a
+            /// first reader that needs one and kept current by every later
+            /// commit (fact_summary_writer.sig). A dictionary assigns each fact key a
             /// dense ordinal: its dimension row, or the class of dimension
             /// rows that agree on every low-cardinality column. A summary
             /// holds one cell of row count, sums and extremes per ordinal
@@ -9614,7 +10315,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const full_mask: u16 = 0xffff;
                 /// Class dictionaries this small are used whole.
                 const keep_classes = 16;
-                const no_dictionary: usize = math.maxInt(usize);
+                pub const no_dictionary: usize = math.maxInt(usize);
 
                 /// The class code restricted to the columns in `mask`.
                 fn maskedClass(digits: *const [max_class_columns]u8, count: usize, mask: u16) u64 {
@@ -9625,7 +10326,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return key;
                 }
 
-                const Dictionary = struct {
+                pub const Dictionary = struct {
                     fact: usize,
                     column: u16,
                     low: i64,
@@ -9643,7 +10344,7 @@ pub fn Exec(comptime config: types.Config) type {
                     count: usize,
                     bytes: [dictionary_bytes]u8 align(64),
 
-                    fn ordinals(self: *Dictionary) []u32 {
+                    pub fn ordinals(self: *Dictionary) []u32 {
                         const words: [*]u32 = @ptrCast(@alignCast(&self.bytes));
                         return words[0..self.span];
                     }
@@ -9669,7 +10370,7 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 };
 
-                const Summary = struct {
+                pub const Summary = struct {
                     fact: usize,
                     csn: u64,
                     rows: i64,
@@ -9690,66 +10391,103 @@ pub fn Exec(comptime config: types.Config) type {
                     presence_column: u16,
                     presence_base: i64,
                     presence_span: usize,
+                    /// Fact rows no cell counts (a key without an ordinal).
+                    dropped: i64,
                     /// Plane number of each column's sum, minimum and maximum; 0: not held.
                     sum: [config.columns]u8,
                     min: [config.columns]u8,
                     max: [config.columns]u8,
                     bytes: [summary_bytes]u8 align(64),
 
-                    fn bits(self: *Summary, ordinal: usize) []u64 {
+                    pub fn bits(self: *Summary, ordinal: usize) []u64 {
                         const row_words = (self.presence_span + 63) / 64;
                         const words: [*]u64 = @ptrCast(@alignCast(&self.bytes));
                         return words[ordinal * row_words ..][0..row_words];
                     }
-                    fn plane(self: *Summary, number: usize) []i64 {
+                    /// The cell layout every fold reads (fact_lattice.sig).
+                    fn shape(self: *const Summary) lattice.Shape {
+                        return .{ .counts = .{ self.counts[0], self.counts[1], self.depth } };
+                    }
+                    /// Every presence row, `presenceWords` per cell.
+                    fn presenceRows(self: *Summary) []const u64 {
+                        const words: [*]u64 = @ptrCast(@alignCast(&self.bytes));
+                        return words[0 .. self.counts[0] * self.counts[1] * self.presenceWords()];
+                    }
+                    fn presenceWords(self: *const Summary) usize {
+                        return (self.presence_span + 63) / 64;
+                    }
+                    pub fn plane(self: *Summary, number: usize) []i64 {
                         const words: [*]i64 = @ptrCast(@alignCast(&self.bytes));
                         return words[number * self.cells ..][0..self.cells];
                     }
                 };
 
-                var dictionary_state: [dictionary_count]u32 = @splat(0);
-                var dictionary_ready: [dictionary_count]bool = @splat(false);
+                pub var dictionary_state: [dictionary_count]u32 = @splat(0);
+                pub var dictionary_ready: [dictionary_count]bool = @splat(false);
                 /// Zeroed storage, not `undefined`: a Debug build fills undefined
                 /// globals with 0xaa, which moves these ~1.4 GiB out of .bss into
                 /// the executable file itself.
-                var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
-                const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
-                var summary_state: [summary_count]u32 = @splat(0);
-                var summary_ready: [summary_count]bool = @splat(false);
-                var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
-                const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
+                pub var dictionary_memory: [@sizeOf([dictionary_count]Dictionary)]u8 align(@alignOf(Dictionary)) = @splat(0);
+                pub const dictionaries: *[dictionary_count]Dictionary = @ptrCast(&dictionary_memory);
+                pub var summary_state: [summary_count]u32 = @splat(0);
+                pub var summary_ready: [summary_count]bool = @splat(false);
+                pub var summary_memory: [@sizeOf([summary_count]Summary)]u8 align(@alignOf(Summary)) = @splat(0);
+                pub const summaries: *[summary_count]Summary = @ptrCast(&summary_memory);
                 var generation: u64 = 0;
                 var clock: usize = 0;
                 /// One reader builds at a time. Another reader that would
                 /// build keeps its ordinary scan instead of repeating the
                 /// work or waiting for it.
                 var building: u32 = 0;
+                /// Signatures of dictionaries whose build failed for good
+                /// (too many classes, no room): not attempted again while
+                /// their inputs are unchanged. A collision only costs a scan.
+                var declined: [16]u64 = @splat(0);
+                var declined_clock: usize = 0;
+
+                fn declinedHas(signature: u64) bool {
+                    for (&declined) |*held| if (@atomicLoad(u64, held, .monotonic) == signature) return true;
+                    return false;
+                }
+                fn decline(signature: u64) void {
+                    const at = @atomicRmw(usize, &declined_clock, .Add, 1, .monotonic) % declined.len;
+                    @atomicStore(u64, &declined[at], signature, .monotonic);
+                }
+                fn signatureOf(parts: []const u64) u64 {
+                    var hash: u64 = 0xcbf29ce484222325;
+                    for (parts) |part| hash = (hash ^ part) *% 0x100000001b3;
+                    return hash | 1;
+                }
+
+                /// Writers keep built summaries current (fact_summary_writer.sig).
+                const maintenance = @import("fact_summary_writer.sig").Writer(@This(), S, V, factIdentity, absent, none);
 
                 fn beginBuild() bool {
+                    maintenance.install();
                     return @cmpxchgStrong(u32, &building, 0, 1, .acq_rel, .acquire) == null;
                 }
                 fn endBuild() void {
                     @atomicStore(u32, &building, 0, .release);
                 }
 
-                fn pin(state: *u32) bool {
+                pub fn pin(state: *u32) bool {
                     var seen = @atomicLoad(u32, state, .acquire);
                     while (seen & writer == 0) {
                         seen = @cmpxchgWeak(u32, state, seen, seen + 1, .acq_rel, .acquire) orelse return true;
                     }
                     return false;
                 }
-                fn unpin(state: *u32) void {
+                pub fn unpin(state: *u32) void {
                     _ = @atomicRmw(u32, state, .Sub, 1, .release);
                 }
-                fn lock(state: *u32) bool {
+                pub fn lock(state: *u32) bool {
                     return @cmpxchgStrong(u32, state, 0, writer, .acq_rel, .acquire) == null;
                 }
                 /// The builder keeps the entry as its first reader.
                 fn publish(state: *u32) void {
                     @atomicStore(u32, state, 1, .release);
                 }
-                fn abandon(state: *u32) void {
+                pub fn abandon(state: *u32) void {
                     @atomicStore(u32, state, 0, .release);
                 }
                 fn victim(states: []u32, ready: []const bool) ?usize {
@@ -9778,7 +10516,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn factDictionary(self: *Query, table: *const S.Table, column: u16, low: i64, span: usize,
                 dimension: ?*const S.Table, classes: bool, mask: u16) Error!?usize {
                 const F = FactSummaries;
-                if (span == 0 or span > F.max_span) return null;
+                if (span == 0 or span > F.max_span or self.selectedPartial(table)) return null;
                 if (dimension) |source| if (!source.summary.valid or source.summary.csn > self.snap.csn) return null;
                 const fact = factIdentity(table);
                 const origin = if (dimension) |source| factIdentity(source) else 0;
@@ -9791,11 +10529,14 @@ pub fn Exec(comptime config: types.Config) type {
                         entry.mask == mask) return index;
                     F.unpin(state);
                 }
+                const signature = F.signatureOf(&.{ fact, column, @bitCast(low), span, origin, csn, @intFromBool(classes), mask });
+                if (F.declinedHas(signature)) return null;
                 var parent: ?usize = null;
                 if (mask != F.full_mask) parent = (try self.factDictionary(table, column, low, span, dimension, classes, F.full_mask)) orelse return null;
                 defer if (parent) |held| F.unpin(&F.dictionary_state[held]);
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = F.victim(&F.dictionary_state, &F.dictionary_ready) orelse return null;
                 const state = &F.dictionary_state[index];
                 F.dictionary_ready[index] = false;
@@ -9817,6 +10558,7 @@ pub fn Exec(comptime config: types.Config) type {
                     return err;
                 };
                 if (!built or (dimension != null and dimension.?.summary.csn != csn) or (dimension == null and classes and table.summary.csn != csn)) {
+                    if (!built) F.decline(signature);
                     F.abandon(state);
                     return null;
                 }
@@ -10065,6 +10807,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// A pinned summary of `table` over two pinned dictionaries, or null.
             fn factSummary(self: *Query, table: *const S.Table, chosen: [2]usize, third: ?usize, channels: []const IndependentAggregate, prefix: bool) Error!?usize {
                 const F = FactSummaries;
+                if (self.selectedPartial(table)) return null;
                 const fact = factIdentity(table);
                 const csn = table.summary.csn;
                 const first = &F.dictionaries[chosen[0]];
@@ -10091,6 +10834,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = if (upgrade) |held| (if (F.lock(&F.summary_state[held])) held else return null) else
                     F.victim(&F.summary_state, &F.summary_ready) orelse return null;
                 const state = &F.summary_state[index];
@@ -10104,7 +10848,8 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.third = innermost;
                 entry.third_generation = innermost_generation;
                 entry.depth = depth;
-                const built = self.buildFactSummary(entry, table, chosen, channels, extend) catch |err| {
+                const attempt = if (extend) self.buildFactSummary(entry, table, chosen, channels, true) else self.deriveFactSummary(entry, table, chosen, channels);
+                const built = attempt catch |err| {
                     F.abandon(state);
                     return err;
                 };
@@ -10190,6 +10935,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var deep: [block_rows]u32 = undefined;
                 var input: [block_rows]i64 = undefined;
                 var block: usize = 0;
+                var kept: i64 = 0;
                 while (block < table.scan_high) : (block += block_rows) {
                     const count = @min(@as(usize, block_rows), table.scan_high - block);
                     try self.session.checkpoints(count);
@@ -10214,6 +10960,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                         target.* = @intCast((@as(usize, a) * width + b) * depth + code);
                         counts[target.*] += 1;
+                        kept += 1;
                     }
                     for (0..table.column_count) |column| {
                         if (entry.sum[column] == 0 and entry.min[column] == 0 and entry.max[column] == 0) continue;
@@ -10238,6 +10985,7 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                 }
+                entry.dropped = @as(i64, @intCast(table.scan_high)) - kept;
                 if (entry.prefix) {
                     for (0..table.column_count) |column| if (entry.min[column] != 0 or entry.max[column] != 0) return false;
                     for (0..planes) |number| {
@@ -10257,24 +11005,32 @@ pub fn Exec(comptime config: types.Config) type {
             }
 
             /// A pinned record of which values of `column` the committed
-            /// fact holds for each ordinal of a pinned dictionary, or null.
-            fn factPresence(self: *Query, table: *const S.Table, first: usize, column: u16, base: i64, span: usize) Error!?usize {
+            /// fact holds for each ordinal of a pinned dictionary, or for
+            /// each cell of two (`second` innermost), or null.
+            fn factPresence(self: *Query, table: *const S.Table, first: usize, second: ?usize, column: u16, base: i64, span: usize) Error!?usize {
                 const F = FactSummaries;
+                if (self.selectedPartial(table)) return null;
                 const fact = factIdentity(table);
                 const csn = table.summary.csn;
                 const dictionary = &F.dictionaries[first];
+                const inner = second orelse first;
+                const inner_generation = F.dictionaries[inner].generation;
+                const width = if (second) |held| F.dictionaries[held].count else 1;
                 const row_words = (span + 63) / 64;
-                if (span == 0 or dictionary.count == 0 or row_words > F.summary_bytes / @sizeOf(u64) / dictionary.count) return null;
+                if (span == 0 or dictionary.count == 0 or width == 0 or dictionary.count > F.summary_bytes / @sizeOf(u64) / width or
+                    row_words > F.summary_bytes / @sizeOf(u64) / (dictionary.count * width)) return null;
                 for (&F.summary_state, 0..) |*state, index| {
                     if (!F.pin(state)) continue;
                     const entry = &F.summaries[index];
                     if (F.summary_ready[index] and entry.presence and entry.fact == fact and entry.csn == csn and entry.rows == table.summary.rows and
                         entry.dictionaries[0] == first and entry.generations[0] == dictionary.generation and
+                        entry.dictionaries[1] == inner and entry.generations[1] == inner_generation and entry.counts[1] == width and
                         entry.presence_column == column and entry.presence_base == base and entry.presence_span == span) return index;
                     F.unpin(state);
                 }
                 if (!F.beginBuild()) return null;
                 defer F.endBuild();
+                self.work.stream_stats.fact_summary_builds += 1;
                 const index = F.victim(&F.summary_state, &F.summary_ready) orelse return null;
                 const state = &F.summary_state[index];
                 const entry = &F.summaries[index];
@@ -10285,9 +11041,10 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.fact = fact;
                 entry.csn = csn;
                 entry.rows = table.summary.rows;
-                entry.dictionaries = .{ first, first };
-                entry.generations = .{ dictionary.generation, dictionary.generation };
-                entry.counts = .{ dictionary.count, 1 };
+                entry.dictionaries = .{ first, inner };
+                entry.generations = .{ dictionary.generation, inner_generation };
+                entry.counts = .{ dictionary.count, width };
+                entry.dropped = 0;
                 entry.cells = 0;
                 entry.planes = 0;
                 entry.prefix = false;
@@ -10295,7 +11052,7 @@ pub fn Exec(comptime config: types.Config) type {
                 entry.presence_column = column;
                 entry.presence_base = base;
                 entry.presence_span = span;
-                const built = self.buildFactPresence(entry, table, dictionary) catch |err| {
+                const built = self.buildFactPresence(entry, table, dictionary, if (second) |held| &F.dictionaries[held] else null) catch |err| {
                     F.abandon(state);
                     return err;
                 };
@@ -10308,27 +11065,39 @@ pub fn Exec(comptime config: types.Config) type {
                 return index;
             }
 
-            fn buildFactPresence(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, dictionary: *FactSummaries.Dictionary) Error!bool {
+            fn buildFactPresence(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, dictionary: *FactSummaries.Dictionary,
+                second: ?*FactSummaries.Dictionary) Error!bool {
                 const row_words = (entry.presence_span + 63) / 64;
                 const words: [*]u64 = @ptrCast(@alignCast(&entry.bytes));
-                const all = words[0 .. dictionary.count * row_words];
+                const width = entry.counts[1];
+                const all = words[0 .. dictionary.count * width * row_words];
                 @memset(all, 0);
                 const keys = S.scanColumn(table, dictionary.column);
                 const source = S.scanColumn(table, entry.presence_column);
                 const ordinals = dictionary.ordinals();
+                const inner_ordinals: []const u32 = if (second) |inner| inner.ordinals() else &.{};
                 const base: u64 = @bitCast(entry.presence_base);
                 const block_rows = 256;
                 var offsets: [block_rows]u32 = undefined;
+                var inner_offsets: [block_rows]u32 = @splat(0);
                 var input: [block_rows]i64 = undefined;
                 var block: usize = 0;
                 while (block < table.scan_high) : (block += block_rows) {
                     const count = @min(@as(usize, block_rows), table.scan_high - block);
                     try self.session.checkpoints(count);
                     keys.indexes(block, dictionary.low, offsets[0..count]);
-                    for (offsets[0..count], source.block(block, input[0..count])) |offset, value| {
+                    if (second) |inner| S.scanColumn(table, inner.column).indexes(block, inner.low, inner_offsets[0..count]);
+                    for (offsets[0..count], inner_offsets[0..count], source.block(block, input[0..count])) |offset, inner_offset, value| {
                         if (offset >= ordinals.len) return false;
-                        const ordinal = ordinals[offset];
-                        if (ordinal == absent) continue;
+                        const outer_ordinal = ordinals[offset];
+                        if (outer_ordinal == absent) continue;
+                        var ordinal: usize = outer_ordinal;
+                        if (second != null) {
+                            if (inner_offset >= inner_ordinals.len) return false;
+                            const inner_ordinal = inner_ordinals[inner_offset];
+                            if (inner_ordinal == absent) continue;
+                            ordinal = ordinal * width + inner_ordinal;
+                        }
                         const relative = @as(u64, @bitCast(value)) -% base;
                         if (relative >= entry.presence_span) return false;
                         all[@as(usize, ordinal) * row_words + @as(usize, @intCast(relative / 64))] |= @as(u64, 1) << @as(u6, @truncate(relative));
@@ -10370,7 +11139,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (!agg.distinct) continue;
                     const domain = layout.domains[index];
                     if (domain.words != (domain.span + 63) / 64) return false;
-                    presences[presence_count] = (try self.factPresence(table, first, item.column, domain.base, domain.span)) orelse return false;
+                    presences[presence_count] = (try self.factPresence(table, first, null, item.column, domain.base, domain.span)) orelse return false;
                     presence_domains[presence_count] = domain;
                     presence_count += 1;
                 };
@@ -10418,7 +11187,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const domain = layout.domains[channel];
                     const input = &self.pool.nodes[p.aggs[channel].arg];
                     if (domain.words != (domain.span + 63) / 64 or table.summary.columns[input.column].nonnull != table.summary.rows) return false;
-                    presences[presence_count] = (try self.factPresence(table, first, input.column, domain.base, domain.span)) orelse return false;
+                    presences[presence_count] = (try self.factPresence(table, first, null, input.column, domain.base, domain.span)) orelse return false;
                     presence_count += 1;
                 }
                 const outer = &F.dictionaries[first];
@@ -10621,21 +11390,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const held = (try self.factSummary(table, .{ first, second }, null, channels, false)) orelse return false;
                 defer F.unpin(&F.summary_state[held]);
                 const entry = &F.summaries[held];
-                const outer = &F.dictionaries[first];
-                const inner = &F.dictionaries[second];
                 const scratch_mark = self.mark();
                 defer self.release(scratch_mark);
-                const inner_groups = self.work.refs[try self.refs(inner.count)..][0..inner.count];
-                for (inner_groups, inner.representatives()[0..inner.count]) |*slot_group, key| {
-                    slot_group.* = maps[1][@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(lows[1])))];
-                }
-                const Plane = struct { kind: IndependentAggregate.Kind, out: []i64, value: []const i64, subtract: ?[]const i64 };
-                var folded: [config.columns]Plane = undefined;
-                var folded_count: usize = 0;
+                const outer_groups = try self.ordinalGroups(&F.dictionaries[first], lows[0], maps[0]);
+                const inner_groups = try self.ordinalGroups(&F.dictionaries[second], lows[1], maps[1]);
+                var measures: [config.columns]lattice.Measure = undefined;
+                var measure_count: usize = 0;
                 for (channels, 1..) |channel, at| {
                     if (channel.kind == .count) continue;
-                    folded[folded_count] = .{
-                        .kind = channel.kind,
+                    measures[measure_count] = .{
+                        .kind = switch (channel.kind) { .sum => .sum, .min => .min, .max => .max, .count => unreachable },
                         .out = totals[at * groups ..][0..groups],
                         .value = entry.plane(switch (channel.kind) {
                             .sum => entry.sum[channel.column],
@@ -10645,30 +11409,368 @@ pub fn Exec(comptime config: types.Config) type {
                         }),
                         .subtract = if (channel.subtract == none) null else entry.plane(entry.sum[channel.subtract]),
                     };
-                    folded_count += 1;
+                    measure_count += 1;
                 }
-                const counts = entry.plane(0);
-                for (outer.representatives()[0..outer.count], 0..) |key, ordinal| {
-                    try self.session.checkpoint();
-                    const slot_group = maps[0][@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(lows[0])))];
-                    if (slot_group == absent) continue;
-                    const base = @as(usize, slot_group) * right_groups;
-                    const fact_row = ordinal * inner.count;
-                    for (inner_groups, 0..) |inner_group, offset| {
-                        const cell = fact_row + offset;
-                        const rows = counts[cell];
-                        if (rows == 0 or inner_group == absent) continue;
-                        const target = base + inner_group;
-                        totals[target] += rows;
-                        for (folded[0..folded_count]) |item| {
-                            const value = if (item.subtract) |other| item.value[cell] - other[cell] else item.value[cell];
-                            item.out[target] = IndependentAggregate.merge(item.kind, item.out[target], value);
+                try self.session.checkpoint();
+                _ = lattice.fold(entry.shape(), entry.plane(0), .{
+                    .{ .groups = outer_groups, .stride = right_groups }, .{ .groups = inner_groups, .stride = 1 }, .{},
+                }, totals[0..groups], measures[0..measure_count]);
+                self.work.stream_stats.fact_summary_plans += 1;
+                self.work.stream_stats.fact_summary_cells += entry.cells;
+                return true;
+            }
+
+            // The summary lattice (docs/SQL_FACT_SUMMARIES.md, "Lattice"):
+            // coarser summaries rolled up from finer ones, and the consumers
+            // that fold any class-column grouping, CASE pivot or membership
+            // through fact_lattice.sig.
+
+            /// `entry` rolled up from a finer ready summary when one
+            /// coarsens to it, else built from the fact projection.
+            fn deriveFactSummary(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, chosen: [2]usize,
+                channels: []const IndependentAggregate) Error!bool {
+                if (try self.rollUpFactSummary(entry, table, chosen, channels)) {
+                    self.work.stream_stats.fact_summary_rollups += 1;
+                    return true;
+                }
+                return self.buildFactSummary(entry, table, chosen, channels, false);
+            }
+
+            /// Writes each `source` ordinal's `target` ordinal into `map`.
+            /// False unless every key of a source ordinal has that target
+            /// ordinal and every key without a source ordinal has none: a
+            /// target cell then counts exactly the rows of its source cells.
+            /// A unit target takes every ordinal to 0.
+            fn factCoarsens(self: *Query, source: *FactSummaries.Dictionary, target: *FactSummaries.Dictionary, map: []u32) Error!bool {
+                if (target.column == none) {
+                    @memset(map, 0);
+                    return target.count == 1;
+                }
+                if (source.column != target.column or source.low != target.low or source.span != target.span) return false;
+                const low: u64 = @bitCast(source.low);
+                const target_ordinals = target.ordinals();
+                for (map, source.representatives()[0..source.count]) |*into, key| into.* = target_ordinals[@intCast(@as(u64, @bitCast(key)) -% low)];
+                for (source.ordinals(), target_ordinals, 0..) |from, to, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (from == absent) {
+                        if (to != absent) return false;
+                    } else if (map[from] != to) return false;
+                }
+                return true;
+            }
+
+            /// Fills `entry` (locked by the caller, its dictionaries pinned)
+            /// by folding the smallest finer ready summary of the same
+            /// committed fact through `factCoarsens` maps. No fact row is read.
+            fn rollUpFactSummary(self: *Query, entry: *FactSummaries.Summary, table: *const S.Table, chosen: [2]usize,
+                channels: []const IndependentAggregate) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (entry.prefix or entry.third != F.no_dictionary) return false;
+                const targets = [2]*F.Dictionary{ &F.dictionaries[chosen[0]], &F.dictionaries[chosen[1]] };
+                const cell_count = targets[0].count * targets[1].count;
+                const fact = factIdentity(table);
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                for (F.summaries, &F.summary_state, 0..) |*source, *state, index| {
+                    if (source == entry or !F.pin(state)) continue;
+                    defer F.unpin(state);
+                    if (!F.summary_ready[index] or source.presence or source.prefix or source.third != F.no_dictionary or source.fact != fact or
+                        source.csn != table.summary.csn or source.rows != table.summary.rows or source.cells <= cell_count or
+                        !factSummaryCovers(source, channels)) continue;
+                    var held: [2]usize = undefined;
+                    var pinned: usize = 0;
+                    defer for (held[0..pinned]) |dictionary| F.unpin(&F.dictionary_state[dictionary]);
+                    const current = for (source.dictionaries, source.generations, source.counts) |dictionary, generation, count| {
+                        if (!F.pin(&F.dictionary_state[dictionary])) break false;
+                        held[pinned] = dictionary;
+                        pinned += 1;
+                        if (!F.dictionary_ready[dictionary] or F.dictionaries[dictionary].generation != generation or
+                            F.dictionaries[dictionary].count != count) break false;
+                    } else true;
+                    if (!current) continue;
+                    // A unit target counts rows the source may have dropped.
+                    const widens = for (targets, held) |target, dictionary| {
+                        if (target.column == none and F.dictionaries[dictionary].column != none) break true;
+                    } else false;
+                    if (widens and source.dropped != 0) continue;
+                    var maps: [2][]u32 = undefined;
+                    const coarsens = for (&maps, held, targets) |*map, dictionary, target| {
+                        const source_dictionary = &F.dictionaries[dictionary];
+                        map.* = self.work.refs[try self.refs(source_dictionary.count)..][0..source_dictionary.count];
+                        if (!try self.factCoarsens(source_dictionary, target, map.*)) break false;
+                    } else true;
+                    if (!coarsens) continue;
+                    entry.fact = fact;
+                    entry.csn = source.csn;
+                    entry.rows = source.rows;
+                    entry.dictionaries = chosen;
+                    entry.generations = .{ targets[0].generation, targets[1].generation };
+                    entry.counts = .{ targets[0].count, targets[1].count };
+                    entry.depth = 1;
+                    entry.cells = cell_count;
+                    entry.planes = source.planes;
+                    entry.sum = source.sum;
+                    entry.min = source.min;
+                    entry.max = source.max;
+                    var measures: [3 * config.columns]lattice.Measure = undefined;
+                    var measure_count: usize = 0;
+                    @memset(entry.plane(0), 0);
+                    for (0..config.columns) |column| {
+                        for ([_]lattice.Kind{ .sum, .min, .max }, [_]u8{ entry.sum[column], entry.min[column], entry.max[column] }) |kind, number| {
+                            if (number == 0) continue;
+                            @memset(entry.plane(number), lattice.identity(kind));
+                            measures[measure_count] = .{ .kind = kind, .value = source.plane(number), .out = entry.plane(number) };
+                            measure_count += 1;
                         }
                     }
+                    try self.session.checkpoint();
+                    const folded = lattice.fold(source.shape(), source.plane(0), .{
+                        .{ .groups = maps[0], .stride = targets[1].count }, .{ .groups = maps[1], .stride = 1 }, .{},
+                    }, entry.plane(0), measures[0..measure_count]);
+                    entry.dropped = entry.rows - folded;
+                    return true;
+                }
+                return false;
+            }
+
+            /// Each ordinal's group in a query's map over the dictionary's keys.
+            fn ordinalGroups(self: *Query, dictionary: *FactSummaries.Dictionary, low: i64, mapping: []const u32) Error![]u32 {
+                const groups = self.work.refs[try self.refs(dictionary.count)..][0..dictionary.count];
+                for (groups, dictionary.representatives()[0..dictionary.count]) |*slot_group, key| {
+                    slot_group.* = mapping[@intCast(@as(u64, @bitCast(key)) -% @as(u64, @bitCast(low)))];
+                }
+                return groups;
+            }
+
+            /// The keys of `key_column` with a fact row that passes range
+            /// filters on one other column, from per-key minimum and maximum
+            /// planes: a key holds a value <= `to` iff its minimum does, and
+            /// one >= `from` iff its maximum does. A range bounded on both
+            /// sides inside the column's values is declined. False leaves
+            /// `bitmap` untouched.
+            fn membershipSummary(self: *Query, table: *const S.Table, key_column: u16, predicates: []const CompactPredicate,
+                bitmap: []u64, origin: i64) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (table.scan_high < F.minimum_rows or !self.currentProjection(table) or
+                    table.summary.rows != @as(i64, @intCast(table.scan_high))) return false;
+                const keys = table.integer_bounds[key_column];
+                if (!keys.known) return false;
+                const span128 = @as(i128, keys.high) - keys.low + 1;
+                if (span128 <= 0 or span128 > F.max_span) return false;
+                const span: usize = @intCast(span128);
+                var column: u16 = none;
+                var low: i64 = 0;
+                var high: i64 = 0;
+                var from: i128 = 0;
+                var to: i128 = 0;
+                for (predicates) |predicate| {
+                    if (predicate.membership != null or predicate.list_count != 0 or predicate.column == key_column) return false;
+                    if (column == none) {
+                        column = predicate.column;
+                        if (!keyColumn(table, column) or table.summary.columns[column].nonnull != table.summary.rows) return false;
+                        const bounds = table.integer_bounds[column];
+                        if (!bounds.known) return false;
+                        low = bounds.low;
+                        high = bounds.high;
+                        from = low;
+                        to = high;
+                    } else if (predicate.column != column) return false;
+                    switch (predicate.op) {
+                        .eq => {
+                            from = @max(from, predicate.value);
+                            to = @min(to, predicate.value);
+                        },
+                        .lt => to = @min(to, @as(i128, predicate.value) - 1),
+                        .le => to = @min(to, predicate.value),
+                        .gt => from = @max(from, @as(i128, predicate.value) + 1),
+                        .ge => from = @max(from, predicate.value),
+                        else => return false,
+                    }
+                }
+                // No row passes: the membership is empty.
+                if (from > to) return true;
+                const need_min = column != none and to < high;
+                const need_max = column != none and from > low;
+                if (need_min and need_max) return false;
+                var channels: [2]IndependentAggregate = undefined;
+                var channel_count: usize = 0;
+                if (column != none) {
+                    channels = .{ .{ .kind = .min, .column = column }, .{ .kind = .max, .column = column } };
+                    channel_count = 2;
+                }
+                const first = (try self.factDictionary(table, key_column, keys.low, span, null, false, F.full_mask)) orelse return false;
+                defer F.unpin(&F.dictionary_state[first]);
+                const unit = (try self.factDictionary(table, none, 0, 1, null, false, F.full_mask)) orelse return false;
+                defer F.unpin(&F.dictionary_state[unit]);
+                const held = (try self.factSummary(table, .{ first, unit }, null, channels[0..channel_count], false)) orelse return false;
+                defer F.unpin(&F.summary_state[held]);
+                const entry = &F.summaries[held];
+                const counts = entry.plane(0);
+                const minimum = if (need_min) entry.plane(entry.min[column]) else counts;
+                const maximum = if (need_max) entry.plane(entry.max[column]) else counts;
+                const base: u64 = @bitCast(origin);
+                for (counts[0..span], 0..) |rows, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (rows == 0 or (need_min and minimum[offset] > to) or (need_max and maximum[offset] < from)) continue;
+                    const index = @as(u64, @bitCast(keys.low +% @as(i64, @intCast(offset)))) -% base;
+                    if (index / 64 >= bitmap.len) continue;
+                    bitmap[@intCast(index / 64)] |= @as(u64, 1) << @intCast(index % 64);
                 }
                 self.work.stream_stats.fact_summary_plans += 1;
                 self.work.stream_stats.fact_summary_cells += entry.cells;
                 return true;
+            }
+
+            /// PivotFold's group rows from a summary over both roots'
+            /// dictionaries, with DISTINCT presence per cell. False leaves
+            /// `out` untouched for the scan.
+            fn foldPivotSummary(self: *Query, table: *const S.Table, plan: *const PivotPlan, axis: usize, roots: [2]u16,
+                dimensions: [2]*const S.Table, lows: [2]i64, indexes: [2][]const u32, out: lattice.PivotRows) Error!bool {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return false;
+                if (table.scan_high < F.minimum_rows) return false;
+                var chosen: [2]usize = undefined;
+                var pinned: usize = 0;
+                defer for (chosen[0..pinned]) |index| F.unpin(&F.dictionary_state[index]);
+                for (&chosen, roots, lows, indexes, dimensions) |*into, root, low, mapping, dimension| {
+                    into.* = (try self.chooseFactDictionary(table, root, low, mapping, dimension)) orelse return false;
+                    pinned += 1;
+                }
+                const channels = [_]IndependentAggregate{.{ .kind = .sum, .column = plan.amount }};
+                const held = (try self.factSummary(table, chosen, null, &channels, false)) orelse return false;
+                defer F.unpin(&F.summary_state[held]);
+                var presence: ?usize = null;
+                defer if (presence) |index| F.unpin(&F.summary_state[index]);
+                if (plan.member != none) {
+                    if (plan.members.words != (plan.members.span + 63) / 64 or out.row_words != out.sum_words + plan.members.words) return false;
+                    presence = (try self.factPresence(table, chosen[0], chosen[1], plan.member, plan.members.base, plan.members.span)) orelse return false;
+                }
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                var groups: [2][]u32 = undefined;
+                for (&groups, chosen, lows, indexes) |*into, index, low, mapping| into.* = try self.ordinalGroups(&F.dictionaries[index], low, mapping);
+                const entry = &F.summaries[held];
+                try self.session.checkpoint();
+                _ = lattice.foldPivot(entry.shape(), entry.plane(0), entry.plane(entry.sum[plan.amount]), 1 - axis, groups[1 - axis], groups[axis], out,
+                    if (presence) |index| F.summaries[index].presenceRows() else null, plan.members.words);
+                self.work.stream_stats.fact_summary_plans += 1;
+                self.work.stream_stats.fact_summary_cells += entry.cells;
+                return true;
+            }
+
+            /// The class dictionary of a branch's root dimension, pinned,
+            /// when the branch's labels, filters and later probes read only
+            /// class columns of that dimension and columns of the rows they
+            /// lead to (`classDependent`): every key of a class then maps
+            /// alike, so the map is evaluated once per class representative.
+            fn dimensionClasses(self: *Query, p: *const B.Plan, labels: []const u16, join_column: u16, low: i64, key_span: usize,
+                branch: DimensionBranch) Error!?usize {
+                const F = FactSummaries;
+                if (comptime !F.enabled) return null;
+                if (!self.committed_only or key_span > F.max_span or key_span < 256) return null;
+                const fact = &self.tables[p.sources[0].table orelse return null];
+                if (fact.scan_high < F.minimum_rows or !self.currentProjection(fact)) return null;
+                var first_stage: usize = 0;
+                for (p.sources[1..p.source_count], 1..) |source, stage| {
+                    if (branch.stage_roots[stage] != branch.root) continue;
+                    // Each stage's row is the one its probe's key finds.
+                    const stage_table = &self.tables[source.table orelse return null];
+                    if (source.join != .inner or source.probe == none or
+                        !self.onIsProbe(source, stage_table.primary_column orelse return null, stage)) return null;
+                    const probe = &self.pool.nodes[source.probe];
+                    if (probe.relation != 0) continue;
+                    if (first_stage != 0 or probe.column != join_column) return null;
+                    first_stage = stage;
+                }
+                if (first_stage == 0) return null;
+                const dimension = &self.tables[p.sources[first_stage].table orelse return null];
+                const index = (try self.factDictionary(fact, join_column, low, key_span, dimension, true, F.full_mask)) orelse return null;
+                const dictionary = &F.dictionaries[index];
+                const proven = proof: {
+                    if (dictionary.count * 4 > key_span) break :proof false;
+                    for (labels) |id| if (!self.classDependent(id, dictionary, first_stage, branch, 0)) break :proof false;
+                    for (branch.dimension_filters) |id| if (!self.classDependent(id, dictionary, first_stage, branch, 0)) break :proof false;
+                    for (p.sources[1..p.source_count], 1..) |source, stage| {
+                        if (stage == first_stage or branch.stage_roots[stage] != branch.root) continue;
+                        if (!self.classDependent(source.probe, dictionary, first_stage, branch, 0)) break :proof false;
+                    }
+                    break :proof true;
+                };
+                if (!proven) {
+                    F.unpin(&F.dictionary_state[index]);
+                    return null;
+                }
+                return index;
+            }
+
+            /// `dimensionClasses` as the pinned dictionary itself.
+            fn dimensionClassDictionary(self: *Query, p: *const B.Plan, labels: []const u16, join_column: u16, low: i64, key_span: usize,
+                branch: ?DimensionBranch) Error!?*FactSummaries.Dictionary {
+                if (comptime !FactSummaries.enabled) return null;
+                const selected = branch orelse return null;
+                const index = (try self.dimensionClasses(p, labels, join_column, low, key_span, selected)) orelse return null;
+                return &FactSummaries.dictionaries[index];
+            }
+
+            fn releaseClassDictionary(_: *Query, dictionary: *FactSummaries.Dictionary) void {
+                if (comptime !FactSummaries.enabled) return;
+                const index = (@intFromPtr(dictionary) - @intFromPtr(FactSummaries.dictionaries)) / @sizeOf(FactSummaries.Dictionary);
+                FactSummaries.unpin(&FactSummaries.dictionary_state[index]);
+            }
+
+            /// A syntactic proof that `id` reads nothing a class of
+            /// `dictionary` leaves free: columns of the first stage must be
+            /// class columns, columns of later stages of the branch follow
+            /// from them by key lookups, and every operator is a pure
+            /// function of its operands.
+            fn classDependent(self: *const Query, id: u16, dictionary: *const FactSummaries.Dictionary, first_stage: usize,
+                branch: DimensionBranch, depth: usize) bool {
+                if (id == none) return true;
+                if (depth > 48) return false;
+                const node = &self.pool.nodes[id];
+                switch (node.kind) {
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param => {},
+                    .column => {
+                        if (node.level != 0 or node.relation == 0 or node.relation >= branch.stage_roots.len or
+                            branch.stage_roots[node.relation] != branch.root) return false;
+                        if (node.relation == first_stage) {
+                            const held = for (dictionary.class_columns[0..dictionary.class_count]) |column| {
+                                if (column == node.column) break true;
+                            } else false;
+                            if (!held) return false;
+                        }
+                    },
+                    .unary, .binary, .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like, .case_expr, .when_arm,
+                    .coalesce, .nullif, .cast => {},
+                    else => return false,
+                }
+                return self.classDependent(node.a, dictionary, first_stage, branch, depth + 1) and
+                    self.classDependent(node.b, dictionary, first_stage, branch, depth + 1) and
+                    self.classDependent(node.c, dictionary, first_stage, branch, depth + 1) and
+                    (depth == 0 or self.classDependent(node.next, dictionary, first_stage, branch, depth + 1));
+            }
+
+            /// Copies each class representative's map entry to every key of
+            /// its class, applying the branch's own key filters per key.
+            fn spreadClasses(self: *Query, dictionary: *FactSummaries.Dictionary, low: i64, mapping: []u32, join_column: u16,
+                predicates: []const CompactPredicate) Error!void {
+                const scratch_mark = self.mark();
+                defer self.release(scratch_mark);
+                const by_class = try self.ordinalGroups(dictionary, low, mapping);
+                for (mapping, dictionary.ordinals(), 0..) |*entry, ordinal, offset| {
+                    if (offset % 4096 == 0) try self.session.checkpoint();
+                    if (ordinal == absent) {
+                        entry.* = absent;
+                        continue;
+                    }
+                    const key: i64 = low +% @as(i64, @intCast(offset));
+                    const kept_key = for (predicates) |item| {
+                        if (item.column == join_column and !compactValueKeeps(key, item)) break false;
+                    } else true;
+                    entry.* = if (kept_key) by_class[ordinal] else absent;
+                }
             }
 
             const IndependentFold = struct {
@@ -11053,7 +12155,8 @@ pub fn Exec(comptime config: types.Config) type {
             /// DISTINCT membership belongs to the final output group, so a
             /// customer present under several axis keys is counted once.
             noinline fn runDimensionPivot(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table,
-                axis: usize, plan: *const PivotPlan, roots: [2]u16, maps: [2]DimensionMap, indexes: [2][]const u32, lows: [2]i64) Error!?List {
+                axis: usize, plan: *const PivotPlan, roots: [2]u16, maps: [2]DimensionMap, indexes: [2][]const u32, lows: [2]i64,
+                dimensions: [2]*const S.Table) Error!?List {
                 const group_root = 1 - axis;
                 const groups = maps[group_root].groups;
                 const sum_words = plan.condition_count + 2;
@@ -11069,10 +12172,12 @@ pub fn Exec(comptime config: types.Config) type {
                     .group_low = lows[group_root], .axis_low = lows[axis], .groups = indexes[group_root], .masks = indexes[axis],
                     .group_count = groups, .sum_words = sum_words, .row_words = row_words, .lane_bytes = laneStride(bytes), .main = @ptrCast(&self.work.cells[state]),
                 };
-                const helpers = self.laneHelpersFor(table.scan_high, scan.lane_bytes);
-                scan.shadow = try self.laneStates(helpers, scan.lane_bytes);
                 scan.begin(0);
-                const lanes = try self.runLanes(PivotFold, &scan, table.scan_high, helpers);
+                const summarized = try self.foldPivotSummary(table, plan, axis, roots, dimensions, lows, indexes,
+                    .{ .words = scan.lane(0), .row_words = row_words, .sum_words = sum_words });
+                const helpers = if (summarized) 0 else self.laneHelpersFor(table.scan_high, scan.lane_bytes);
+                scan.shadow = try self.laneStates(helpers, scan.lane_bytes);
+                const lanes = if (summarized) 1 else try self.runLanes(PivotFold, &scan, table.scan_high, helpers);
                 for (scan.scan_bytes[0..lanes]) |read| self.work.stream_stats.scan_bytes += read;
                 const totals = scan.lane(0);
                 const group_size = @as(usize, p.key_count) + p.agg_count;
@@ -11096,7 +12201,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records = self.work.refs[handles_at..][0..entries];
                 const scratch = try self.refs(entries);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..entries], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..entries], &sorter);
                 var output: List = .{};
                 var states: [config.columns]Accumulator = undefined;
                 for (records) |record| {
@@ -11233,7 +12338,7 @@ pub fn Exec(comptime config: types.Config) type {
                     index.* = mapping;
                     low.* = bounds.low;
                 }
-                if (pivot_axis) |axis| return self.runDimensionPivot(p, outer, table, axis, &pivot, roots, maps, indexes, lows);
+                if (pivot_axis) |axis| return self.runDimensionPivot(p, outer, table, axis, &pivot, roots, maps, indexes, lows, root_dimensions);
                 const product = @mulWithOverflow(maps[0].groups, maps[1].groups);
                 if (product[1] != 0) return null;
                 const groups = product[0];
@@ -11311,7 +12416,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const records = self.work.refs[group_handles..][0..entries];
                 const sort_scratch = try self.refs(entries);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(records, self.work.refs[sort_scratch..][0..entries], &sorter);
                 var output: List = .{};
                 var states: [config.columns]Accumulator = undefined;
                 for (records) |record| {
@@ -11376,6 +12481,10 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.tryDimensionGroup(.date_format, p, outer, table)) |rows| return rows;
                     }
                    if(comptime config.factorized_aggregates and S.compact_enabled and config.relations>=2) if(try self.factorGroup(p,outer,table,false)) |rows| return rows;
+                    // After every kernel that may answer from fact summaries: a
+                    // selected-rows view marks each slot of the table and no
+                    // summary may describe it (selectedPartial).
+                    if(comptime (config.dimension_distinct_groups or config.dimension_group_ids) and S.compact_enabled) if(try self.selectedDimensionGroups(p,outer,table)) |rows| return rows;
                 }
                 const distinct=self.distinctLayout(p) orelse return error.WorkspaceCapacity;
                 var ctx = self.context(outer);
@@ -11395,6 +12504,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (try self.compactGroup(p, outer, table)) |rows| return rows;
                     }
                     if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.typedMultiGroup(p,outer,table)) |rows| return rows;
+                    if(comptime config.typed_grouped_aggregates) if(p.source_count==1) if(try self.filteredFold(p,outer,table)) |rows| return rows;
                 }
                 // WHERE is judged on the complete row of an outer join.
                 const early=!outer_stream and p.source_count>1 and self.earlyAvailable(p.where,p.source_count-1) and self.prefixJoinsSafe(p);
@@ -11511,7 +12621,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // sorting touches G handles, never N input ordinals or Cells.
                 const scratch = try self.refs(groups);
                 const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                if (self.topGroupRows(p) == null) _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
                 for (self.work.refs[tickets..][0..groups]) |at| {
                     try self.projectGroup(p, at, self.accumulators(at + @as(u32, @intCast(p.key_count + p.agg_count)), p.agg_count), outer, &out);
                 }
@@ -12027,6 +13137,94 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
 
+            /// The heap of a running joined top-N, read before a fact row's
+            /// dimension probes (StreamCursor.top).
+            const TopGate = struct {
+                heap: []const u32,
+                kept: *const usize,
+                candidate: *const u32,
+                ordinal: *const i64,
+                sorter: *const JoinedTopSorter,
+                /// The first ORDER BY key is a NOT NULL integer column of the
+                /// current compact fact projection: whole 64-row blocks are
+                /// compared with the heap root before rows are gathered.
+                block: bool = false,
+                column: u16 = 0,
+                target: u16 = 0,
+                descending: bool = false,
+                /// The only key: a row equal to the root loses (scan order).
+                strict: bool = false,
+            };
+
+            /// The rows of `mask` (64 slots from `start`) whose first ORDER BY
+            /// key is not worse than the heap root's, the root's ties kept
+            /// unless that key decides alone.
+            fn topBlockMask(self: *Query, table: *const S.Table, start: usize, mask: u64, top: *const TopGate) u64 {
+                if (mask == 0 or top.kept.* < top.heap.len) return mask;
+                const root = self.work.cells[top.heap[0] + top.target];
+                if (root != .integer) return mask;
+                const worst = root.integer;
+                const column = S.scanColumn(table, top.column);
+                var kept = mask;
+                var bits = mask;
+                while (bits != 0) {
+                    const bit = @ctz(bits);
+                    bits &= bits - 1;
+                    const value = column.get(start + bit);
+                    const stays = if (top.descending)
+                        (if (top.strict) value > worst else value >= worst)
+                    else if (top.strict) value < worst else value <= worst;
+                    if (!stays) kept &= ~(@as(u64, 1) << @intCast(bit));
+                }
+                self.work.stream_stats.late_probe_skips += @popCount(mask) - @popCount(kept);
+                return kept;
+            }
+
+            /// Whether the joined top-N may compare blocks (TopGate.block).
+            fn topBlockEligible(self: *const Query, p: *const B.Plan, cursor: *const StreamCursor, gate: *TopGate) void {
+                if (comptime !S.compact_enabled) return;
+                if (cursor.columns == null or p.order_count == 0) return;
+                const key = p.order[0];
+                const node = self.pool.nodes[p.targets[key.column]];
+                const table = &self.tables[p.sources[0].table.?];
+                if (!value_module.integral(node.ty) or table.columns[node.column].data_type == .date or
+                    table.summary.columns[node.column].nonnull != table.summary.rows) return;
+                gate.* = .{ .heap = gate.heap, .kept = gate.kept, .candidate = gate.candidate, .ordinal = gate.ordinal, .sorter = gate.sorter,
+                    .block = true, .column = node.column, .target = key.column, .descending = key.descending, .strict = p.order_count == 1 };
+            }
+
+            /// Every ORDER BY column is a column of the fact row: inner and
+            /// outer joins only drop or extend a row, so a row that loses on
+            /// those columns loses whatever its dimensions hold.
+            fn topGateEligible(self: *const Query, p: *const B.Plan) bool {
+                for (p.order[0..p.order_count]) |key| {
+                    if (!p.required[key.column]) return false;
+                    const node = self.pool.nodes[p.targets[key.column]];
+                    if (node.kind != .column or node.level != 0 or node.relation != 0) return false;
+                }
+                return p.order_count != 0;
+            }
+
+            /// Whether the fact row in `ctx` could still enter a full heap
+            /// (it takes the next scan ordinal, so a tie loses).
+            fn topGateKeep(self: *Query, p: *const B.Plan, ctx: *E.Context, top: *const TopGate) Error!bool {
+                if (top.kept.* < top.heap.len) return true;
+                const candidate = top.candidate.*;
+                self.work.cells[candidate + p.width] = .{ .integer = top.ordinal.* };
+                try self.writeOrderColumns(p, ctx, candidate);
+                if (try top_n.beats(top.heap, top.kept.*, candidate, top.sorter)) return true;
+                self.work.stream_stats.late_probe_skips += 1;
+                return false;
+            }
+
+            /// The ORDER BY columns of the current tuple's projection only.
+            fn writeOrderColumns(self: *Query, p: *const B.Plan, ctx: *E.Context, at: u32) Error!void {
+                for (p.order[0..p.order_count]) |key| {
+                    const id = p.targets[key.column];
+                    self.work.cells[at + key.column] = if (p.required[key.column]) try E.eval(ctx, id) else .null_value;
+                }
+            }
+
             /// Keep OFFSET+LIMIT rows and one spare in caller-owned storage.
             /// The existing sorter orders SQL values and all NULL modes.
             fn topJoinedProjection(self: *Query, p: *const B.Plan, ctx: *E.Context, cursor: *StreamCursor, wanted: u64) Error!?List {
@@ -12044,11 +13242,29 @@ pub fn Exec(comptime config: types.Config) type {
                 const heap = self.work.refs[heap_start..][0..capacity];
                 var kept: usize = 0;
                 var ordinal: i64 = 0;
+                var gate: TopGate = .{ .heap = heap, .kept = &kept, .candidate = &candidate, .ordinal = &ordinal, .sorter = &sorter };
+                const saved_top = cursor.top;
+                defer cursor.top = saved_top;
+                if (self.topGateEligible(p)) {
+                    self.topBlockEligible(p, cursor, &gate);
+                    cursor.top = &gate;
+                }
                 while (try self.nextStreamTuple(p, ctx, cursor, true, true)) {
-                    try self.writeProjection(p, ctx, candidate);
                     self.work.cells[candidate + p.width] = .{ .integer = ordinal };
                     ordinal += 1;
                     const full = kept == capacity;
+                    // Late materialisation: once the heap is full, a row
+                    // that cannot beat its worst row needs only its ORDER
+                    // BY columns (targets here are columns or constants,
+                    // so skipping the others changes no result or error).
+                    if (full) {
+                        try self.writeOrderColumns(p, ctx, candidate);
+                        if (!try top_n.beats(heap, kept, candidate, &sorter)) {
+                            self.work.stream_stats.late_rejected_rows += 1;
+                            continue;
+                        }
+                    }
+                    try self.writeProjection(p, ctx, candidate);
                     const reusable = try sort_module.offerTopKSlot(heap, &kept, candidate, &sorter);
                     candidate = if (full) reusable else candidate + @as(u32, @intCast(stride));
                 }
@@ -12122,6 +13338,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn finish(self: *Query, p: *const B.Plan, input: List) Error!List {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
+                if (list.heap_spare != absent) try self.sortTopGroups(p, list) else
                 if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted))))
                     try self.sortRows(list, p.order[0..p.order_count]);
                 if (p.distinct != .none and list.count > 1) {
@@ -13085,6 +14302,7 @@ pub fn Exec(comptime config: types.Config) type {
                         self.release(at);self.work.stream_stats=stats;
                     }
                 };
+                if (comptime S.compact_enabled) if (try self.radixJoin(p, outer)) |rows| return rows;
                 // A grouped join on the first table's primary key folds its
                 // rows into their groups while the second table is read
                 // (planner lane). It decides no error: the written join
@@ -14600,12 +15818,22 @@ pub fn Exec(comptime config: types.Config) type {
             return if (descending) value > root else value < root;
         }
 
+        /// Whether `entry` (NOT NULL keys, a later slot) beats heap root
+        /// `worst` on its first `width` keys; a full tie loses on slot order.
+        fn laterBeats(entry: *const IntegerEntry, worst: *const IntegerEntry, width: usize) bool {
+            for (entry.keys[0..width], worst.keys[0..width]) |a, b| {
+                if (a.rank != b.rank) return a.rank < b.rank;
+            }
+            return false;
+        }
+
         /// The projected integer top-K over a committed, current, NOT NULL key:
         /// the key column is read in place at its stored width, and once the
         /// heap is full a 64-slot block keeps only the slots that beat its
         /// root before any rank is built.
         fn projectedTopK(comptime T: type, ctx: *E.Context, table: *const S.Table, column: S.ScanColumn, descending: bool, nulls_first: bool,
-            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats) Error!void {
+            count: usize, entries: []IntegerEntry, indices: []u32, used: *usize, spare: *u32, sorter: *const IntegerSorter, stats: *ReadStats,
+            predicates: []const Query.CompactPredicate, rest: []const LaterKey) Error!void {
             const stored: [*]const T = @ptrCast(@alignCast(column.bytes));
             const dense = table.summary.rows == @as(i64, @intCast(table.scan_high));
             stats.scan_bytes += table.row_high * @sizeOf(T);
@@ -14622,20 +15850,26 @@ pub fn Exec(comptime config: types.Config) type {
                         const Lane = if (T == u64) i64 else T;
                         const keys: @Vector(64, Lane) = @bitCast(@as(@Vector(64, T), stored[block..][0..64].*));
                         const worst: @Vector(64, Lane) = @splat(@as(Lane, @bitCast(root)));
-                        const beats: @Vector(64, bool) = if (descending) keys > worst else keys < worst;
+                        // With later keys a tie on the first one may still win.
+                        const beats: @Vector(64, bool) = if (rest.len == 0)
+                            (if (descending) keys > worst else keys < worst)
+                        else if (descending) keys >= worst else keys <= worst;
                         better = @bitCast(beats);
                         if (comptime builtin.cpu.arch.endian() == .big) better = @bitReverse(better);
                     } else for (stored[block..][0..block_count], 0..) |value, bit| {
-                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending))) << @intCast(bit);
+                        better |= @as(u64, @intFromBool(topKBeats(T, value, root, descending) or (rest.len != 0 and value == root))) << @intCast(bit);
                     }
                     live &= better;
                 }
+                // A WHERE of compact comparisons (top_n.sig): judged on the
+                // stored columns of the rows still in the running only.
+                if (live != 0) live = topKFilterMask(table, block, block_count, live, predicates);
                 while (live != 0) {
                     const slot = block + @ctz(live);
                     live &= live - 1;
                     const value = stored[slot];
                     const full = used.* == count;
-                    if (full and !topKBeats(T, value, root, descending)) continue;
+                    if (full and !topKBeats(T, value, root, descending) and (rest.len == 0 or value != root)) continue;
                     const decoded: i64 = if (T == u64) @bitCast(value) else column.base +% @as(i64, @intCast(value));
                     var rank = @as(u64, @bitCast(decoded)) ^ 0x8000000000000000;
                     if (descending) rank = ~rank;
@@ -14644,6 +15878,16 @@ pub fn Exec(comptime config: types.Config) type {
                     entry.version = @intCast(slot);
                     entry.ordinal = @intCast(slot + 1);
                     entry.keys[0] = .{ .rank = rank, .null_rank = nulls_first };
+                    for (rest, 1..) |later, position| {
+                        var later_rank = @as(u64, @bitCast(later.column.get(slot))) ^ 0x8000000000000000;
+                        if (later.descending) later_rank = ~later_rank;
+                        entry.keys[position] = .{ .rank = later_rank, .null_rank = later.nulls_first };
+                    }
+                    // A first-key tie with the root: decided on the later
+                    // keys, a full tie by slot order (this slot is later).
+                    // Compared inline like the scalar executor's rejection,
+                    // so work accounting matches it (no sorter checkpoint).
+                    if (full and rest.len != 0 and !laterBeats(entry, &entries[indices[0]], rest.len + 1)) continue;
                     const removed = try sort_module.offerTopKSlot(indices[0..count], used, candidate, sorter);
                     if (full) spare.* = removed;
                     if (used.* == count) root = stored[entries[indices[0]].version];
@@ -14651,8 +15895,30 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
 
-        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool) Error!usize {
-            var entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
+        /// Integer top-K entries for OFFSET + LIMIT past the inline capacity,
+        /// taken from the free workspace cells (the caller restores
+        /// cell_low): empty when they do not fit or the workspace is inline.
+        fn integerTopKSpill(work: *Work, limit: u64) []IntegerEntry {
+            if (comptime !config.external_workspace) return &.{};
+            const free = work.cell_high -| work.cell_low;
+            const wanted: usize = @intCast(@min(limit, @as(u64, free)) + 1);
+            const bytes = wanted * @sizeOf(IntegerEntry);
+            const needed = (bytes + @sizeOf(V.Cell) - 1) / @sizeOf(V.Cell);
+            if (limit >= free or needed > free) return &.{};
+            const base: [*]IntegerEntry = @ptrCast(@alignCast(&work.cells[work.cell_low]));
+            work.cell_low += needed;
+            return base[0..wanted];
+        }
+
+        /// A NOT NULL integer sort key after the first, read in place.
+        const LaterKey = struct { column: S.ScanColumn, descending: bool, nulls_first: bool };
+
+        noinline fn integerTopK(ctx: *E.Context, table: *const S.Table, row_scratch: *S.VersionRowScratch, query: *const B.Select, snap: storage.Snapshot, indices: []u32, committed_only: bool, stats: *ReadStats, comptime projected: bool,
+            spill: []IntegerEntry) Error!usize {
+            var inline_entries: [integer_topk_capacity + 1]IntegerEntry = undefined;
+            // Past the inline capacity the caller lends workspace storage.
+            const entries: []IntegerEntry = if (query.limit <= integer_topk_capacity) inline_entries[0..] else spill;
+            if (query.limit > integer_topk_capacity and spill.len < query.limit + 1) return error.InternalError;
             var keys: [config.columns]IntegerOrder = undefined;
             const current = committed_only and table.summary.valid and table.summary.csn <= snap.csn;
             for (query.order[0..query.order_count], 0..) |key, column| {
@@ -14666,17 +15932,23 @@ pub fn Exec(comptime config: types.Config) type {
             if (count == 0) return 0;
             var used: usize = 0;
             var spare: u32 = @intCast(count);
-            const sorter: IntegerSorter = .{ .entries = &entries, .count = query.order_count, .session = ctx.session };
+            const sorter: IntegerSorter = .{ .entries = entries, .count = query.order_count, .session = ctx.session };
             const projected_values: S.ScanColumn = if (projected) S.scanColumn(table, keys[0].column) else undefined;
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            var predicate_count: usize = 0;
+            if (projected and !Query.compactPredicates(ctx.pool, query.where, table, &predicates, &predicate_count, ctx.session)) return error.InternalError;
+            var later: [config.columns]LaterKey = undefined;
+            const later_count: usize = if (projected) query.order_count - 1 else 0;
+            for (keys[1..][0..later_count], later[0..later_count]) |key, *item| item.* = .{ .column = S.scanColumn(table, key.column), .descending = key.descending, .nulls_first = key.nulls_first };
             if (projected) {
                 stats.projected_topk_scans += 1;
                 const descending = keys[0].descending;
                 const nulls_first = keys[0].nulls_first;
                 switch (projected_values.width) {
-                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
-                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, &entries, indices, &used, &spare, &sorter, stats),
+                    1 => try projectedTopK(u8, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    2 => try projectedTopK(u16, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    4 => try projectedTopK(u32, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
+                    else => try projectedTopK(u64, ctx, table, projected_values, descending, nulls_first, count, entries, indices, &used, &spare, &sorter, stats, predicates[0..predicate_count], later[0..later_count]),
                 }
             }
             // The projected scan ran above; the row loop serves the version path.
@@ -14734,17 +16006,43 @@ pub fn Exec(comptime config: types.Config) type {
             return used;
         }
 
+        /// No WHERE, or one made only of comparisons the compact masks
+        /// decide exactly (non-NULL integer columns against constants).
+        fn topKFilterable(pool: *const Ast.Pool, table: *const S.Table, where: u16, session: *const value_module.Session) bool {
+            if (where == none) return true;
+            var predicates: [config.predicates]Query.CompactPredicate = undefined;
+            var count: usize = 0;
+            if (!Query.compactPredicates(pool, where, table, &predicates, &count, session)) return false;
+            for (predicates[0..count]) |predicate| if (!predicate.nonnull or predicate.membership != null) return false;
+            return true;
+        }
+
+        /// The rows of `live` (a block of 64 slots from `block`) that every
+        /// predicate keeps.
+        fn topKFilterMask(table: *const S.Table, block: usize, count: usize, live: u64, predicates: []const Query.CompactPredicate) u64 {
+            var mask = live;
+            for (predicates) |predicate| {
+                if (mask == 0) break;
+                var rejected: usize = 0;
+                mask = if (@popCount(mask) <= 8) Query.sparseComparisonMask(table, block, mask, predicate) else mask & Query.predicateMask(table, block, count, predicate, &rejected);
+            }
+            return mask;
+        }
+
         fn canProjectIntegerTopK(table: *const S.Table, pool: *const Ast.Pool, query: *const B.Select,
-            snap: storage.Snapshot, committed_only: bool) bool {
+            snap: storage.Snapshot, committed_only: bool, session: *const value_module.Session) bool {
             if (comptime !S.compact_enabled) return false;
             // The published live map agrees with visibility at this
             // snapshot. Resolve versions only for the retained slots.
             if (!S.hasCompactScan(table) or !committed_only or !table.summary.valid or
                 table.summary.csn > snap.csn or table.scan_high != table.row_high or
                 table.truncate_csn > snap.csn or snap.own(table.pending_truncate.owner) or
-                query.where != none or query.order_count != 1) return false;
-            const column = pool.nodes[query.order[0].expr].column;
-            return table.columns[column].not_null or table.summary.columns[column].nonnull == table.summary.rows;
+                query.order_count == 0 or query.order_count > config.columns or !topKFilterable(pool, table, query.where, session)) return false;
+            for (query.order[0..query.order_count]) |key| {
+                const column = pool.nodes[key.expr].column;
+                if (!table.columns[column].not_null and table.summary.columns[column].nonnull != table.summary.rows) return false;
+            }
+            return true;
         }
 
         const KeyInterval = struct { low: i128, high: i128, exact: bool = true };
@@ -15533,12 +16831,15 @@ pub fn Exec(comptime config: types.Config) type {
                     if (comptime observing) observation.operation = .compact_filter;
                     found=count;slot_rows=use_slots;break :scan;
                   };
-                  if (top_k and query.limit <= integer_topk_capacity and integerOrder(pool, query)) {
+                  const spill_mark = work.cell_low;
+                  defer work.cell_low = spill_mark;
+                  const spill: []IntegerEntry = if (top_k and query.limit > integer_topk_capacity) integerTopKSpill(work, query.limit) else &.{};
+                  if (top_k and (query.limit <= integer_topk_capacity or spill.len != 0) and integerOrder(pool, query)) {
                     if (comptime observing) observation.operation = .integer_top_k;
-                    found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only))
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true)
+                    found = if (canProjectIntegerTopK(table, pool, query, snap, committed_only, session))
+                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, true, spill)
                     else
-                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false);
+                        try integerTopK(&ctx, table, &row_scratch, query, snap, indices, committed_only, stats, false, spill);
                   } else {
                     var physical = S.PhysicalScan.init(table, synchronize_scan);
                     ranges: while (physical.next(table, table.row_high)) |range| {
