@@ -357,6 +357,8 @@ pub fn Session(comptime DB: type) type {
                     .null_value => try writer.byte(0xfb),
                     .integer => |value| try writer.decimal(value),
                     .numeric => |*value| {
+                        // textify() refuses long values (TypeMismatch).
+                        if (value.long) return error.InvalidState;
                         const raw = value.coef();
                         if (raw > ~@as(u128, 0)) return error.InvalidState;
                         const coefficient: u128 = @intCast(raw);

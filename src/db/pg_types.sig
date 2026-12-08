@@ -89,7 +89,8 @@ pub fn Types(comptime Result: type) type {
             if (comptime !@hasDecl(Io.Text, "indirect")) return false;
             return (cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
                 (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
-                (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect());
+                (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()) or
+                (cell.* == .numeric and cell.numeric.long);
         }
 
         pub fn sendText(cell: *const Cell, session: *const Session, out: []u8) Error!usize {
@@ -203,7 +204,18 @@ pub fn Types(comptime Result: type) type {
                 },
                 .float4 => |value| try putInt(u32, out, &at, @bitCast(value)),
                 .float8 => |value| try putInt(u64, out, &at, @bitCast(value)),
-                .numeric => |*value| {
+                .numeric => |*value| if (value.long) {
+                    // numeric_send for a long value: every base-10000 digit,
+                    // most significant first (ndigits is read as uint16).
+                    const groups = N.Groups.of(value);
+                    const count = groups.count();
+                    try putInt(u16, out, &at, @intCast(count));
+                    try putInt(i16, out, &at, @intCast(groups.weight));
+                    try putInt(u16, out, &at, if (value.negative) 0x4000 else 0);
+                    try putInt(u16, out, &at, value.dscale);
+                    if (out.len - at < count * 2) return error.BufferTooSmall;
+                    for (0..count) |index| try putInt(u16, out, &at, groups.group(index));
+                } else {
                     const groups = N.toBase10000(value);
                     try putInt(i16, out, &at, @intCast(groups.ndigits));
                     try putInt(i16, out, &at, groups.weight);
@@ -395,6 +407,73 @@ pub fn Types(comptime Result: type) type {
             try put(out, at, "'");
         }
 
+        /// numeric_recv for a value past the inline coefficient, rendered
+        /// as the decimal text its input function accepts: digits hidden
+        /// by dscale are truncated away, as numeric_recv's trunc_var does.
+        /// Range limits are left to numeric input.
+        fn numericRecvText(bytes: []const u8, out: []u8) Error![]const u8 {
+            if (bytes.len < 8) return error.ProtocolViolation;
+            const ndigits: usize = getInt(u16, bytes[0..2]);
+            const weight: i64 = getInt(i16, bytes[2..4]);
+            const sign = getInt(u16, bytes[4..6]);
+            const dscale: usize = getInt(u16, bytes[6..8]);
+            if (bytes.len != 8 + ndigits * 2) return error.ProtocolViolation;
+            var at: usize = 0;
+            switch (sign) {
+                0xc000 => try put(out, &at, "NaN"),
+                0xd000 => try put(out, &at, "Infinity"),
+                0xf000 => try put(out, &at, "-Infinity"),
+                0, 0x4000 => {},
+                else => return error.InvalidBinaryRepresentation,
+            }
+            if (at != 0) return out[0..at];
+            if (dscale > 0x3fff) return error.InvalidBinaryRepresentation;
+            for (0..ndigits) |index| if (getInt(u16, bytes[8 + index * 2 ..][0..2]) >= 10000) return error.InvalidBinaryRepresentation;
+            const Group = struct {
+                fn get(data: []const u8, count: usize, index: i64) u16 {
+                    if (index < 0 or index >= @as(i64, @intCast(count))) return 0;
+                    return getInt(u16, data[8 + @as(usize, @intCast(index)) * 2 ..][0..2]);
+                }
+            };
+            if (sign == 0x4000) try put(out, &at, "-");
+            const start = at;
+            var index: i64 = 0;
+            while (index <= weight) : (index += 1) {
+                const group = Group.get(bytes, ndigits, index);
+                var digits: [4]u8 = undefined;
+                var rest = group;
+                var position: usize = 4;
+                while (position > 0) {
+                    position -= 1;
+                    digits[position] = '0' + @as(u8, @intCast(rest % 10));
+                    rest /= 10;
+                }
+                if (at == start) {
+                    if (group == 0) continue;
+                    var skip: usize = 0;
+                    while (digits[skip] == '0') skip += 1;
+                    try put(out, &at, digits[skip..]);
+                } else try put(out, &at, &digits);
+            }
+            if (at == start) try put(out, &at, "0");
+            if (dscale > 0) {
+                try put(out, &at, ".");
+                if (out.len - at < dscale) return error.BufferTooSmall;
+                for (0..dscale) |k| {
+                    const group = Group.get(bytes, ndigits, weight + 1 + @as(i64, @intCast(k / 4)));
+                    const divisor: u16 = switch (k % 4) {
+                        0 => 1000,
+                        1 => 100,
+                        2 => 10,
+                        else => 1,
+                    };
+                    out[at] = '0' + @as(u8, @intCast(group / divisor % 10));
+                    at += 1;
+                }
+            }
+            return out[0..at];
+        }
+
         fn binaryInputText(cell: *const Cell, out: []u8) Error![]const u8 {
             // Keep the original OID across binary input. A printed name
             // could resolve to a different routine or be ambiguous.
@@ -435,7 +514,16 @@ pub fn Types(comptime Result: type) type {
                 try quote(out, &at, input);
             } else {
                 var text: [Io.format_bytes]u8 = undefined;
-                const cell = try decodeBinary(bytes, Io.typeFromOid(type_oid).?);
+                const cell = decodeBinary(bytes, Io.typeFromOid(type_oid).?) catch |err| {
+                    if (err != error.NumericCapacity or type_oid != 1700) return err;
+                    // Past the inline coefficient: numeric_recv's text,
+                    // written in place (digits never need quoting).
+                    try put(out, &at, "'");
+                    at += (try numericRecvText(bytes, out[at..])).len;
+                    try put(out, &at, "'::");
+                    try put(out, &at, name);
+                    return at;
+                };
                 const rendered = try binaryInputText(&cell, &text);
                 try quote(out, &at, rendered);
             }
@@ -470,7 +558,10 @@ pub fn Types(comptime Result: type) type {
                     if (bytes.len != 8) return error.ProtocolViolation;
                     break :blk .{ .integer = getInt(i64, bytes) };
                 },
-                else => try decodeBinary(bytes, data_type),
+                else => decodeBinary(bytes, data_type) catch |err| {
+                    if (err != error.NumericCapacity or data_type != .numeric) return err;
+                    return numericRecvText(bytes, out);
+                },
             };
             var text: [Io.format_bytes]u8 = undefined;
             const rendered = try binaryInputText(&cell, &text);
