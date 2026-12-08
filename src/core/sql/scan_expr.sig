@@ -87,6 +87,36 @@ pub const Program = struct {
         }
         @memcpy(out[0..count], stack[0][0..count]);
     }
+
+    /// The expression for one row from its column values `inputs[slot]`
+    /// (the same wrapping arithmetic as `eval`).
+    pub fn evalRow(program: *const Program, inputs: *const [max_columns]i64) i64 {
+        var stack: [max_depth]i64 = undefined;
+        var top: usize = 0;
+        for (program.steps[0..program.step_count]) |step| {
+            switch (step.kind) {
+                .column => {
+                    stack[top] = inputs[step.slot];
+                    top += 1;
+                },
+                .constant => {
+                    stack[top] = step.value;
+                    top += 1;
+                },
+                .neg => stack[top - 1] = 0 -% stack[top - 1],
+                .add, .sub, .mul => {
+                    top -= 1;
+                    const right = stack[top];
+                    stack[top - 1] = switch (step.kind) {
+                        .add => stack[top - 1] +% right,
+                        .sub => stack[top - 1] -% right,
+                        else => stack[top - 1] *% right,
+                    };
+                },
+            }
+        }
+        return stack[0];
+    }
 };
 
 const i64_min: i128 = -0x8000000000000000;
