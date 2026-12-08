@@ -571,6 +571,10 @@ fn typedSlots() !void {
         // Whole-row text and a long bytea inside JSON.
         try execute(store, "SELECT arrs::text LIKE '(1,' || repeat('a', 300) || ',%' , length(to_json(decode(repeat('ab', 200), 'hex'))::text) FROM arrs WHERE id = 1");
         try check(row[0].boolean and row[1].integer == 405);
+        // json (text) operators extract strings longer than a cell.
+        try execute(store, "SELECT length(('{\"k\": \"' || a || '\"}')::json ->> 'k'), length((('{\"k\": \"' || a || '\"}')::json -> 'k')::text), " ++
+            "length(('{\"a\": {\"b\": \"' || a || '\"}}')::json #>> '{a,b}') FROM arrs WHERE id = 1");
+        try check(row[0].integer == 300 and row[1].integer == 302 and row[2].integer == 300);
         try execute(store, "SELECT length(ARRAY(SELECT a FROM arrs ORDER BY id)::text)");
         try check(row[0].integer == 307);
     }

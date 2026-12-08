@@ -1579,6 +1579,24 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .timestamptz = us };
         }
 
+        /// The text a `->` / `->>` / `#>` on json extracted: inline when it
+        /// fits a cell, else kept where it was written in the statement value
+        /// region (out.wide).
+        fn extractedJson(ctx: *const Context, out: *J.Buffer) Error!V.Text {
+            const bytes = out.written();
+            if (bytes.len <= config.text_bytes) {
+                var value: V.Text = .{};
+                @memcpy(value.bytes[0..bytes.len], bytes);
+                value.len = bytes.len;
+                return value;
+            }
+            if (out.wide.len == 0) return error.TextCapacity;
+            if (bytes.len > Io.outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            region.used += bytes.len;
+            return V.Text.fromValueBytes(bytes);
+        }
+
         fn jsonResult(ctx: *const Context, bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
             const position = at orelse return .null_value;
             if (as_text) {
@@ -1701,12 +1719,10 @@ pub fn Eval(comptime config: types.Config) type {
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
+                        if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
                         if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
-                        var value: V.Text = .{};
-                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
-                        value.len = out.len;
-                        return .{ .text = value };
+                        return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
                     const at = if (right == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
@@ -1718,11 +1734,9 @@ pub fn Eval(comptime config: types.Config) type {
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
+                        if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
-                        var value: V.Text = .{};
-                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
-                        value.len = out.len;
-                        return .{ .text = value };
+                        return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
                     return jsonResult(ctx, bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);

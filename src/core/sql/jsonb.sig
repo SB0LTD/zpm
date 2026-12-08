@@ -854,7 +854,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
             } else try out.append(text[span.start..span.end]);
             return true;
@@ -928,7 +929,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
                 return true;
             }
@@ -1218,7 +1220,8 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
                 var parser: Parser = .{ .text = text, .at = span.start + 1, .out = out, .control = control };
                 try parser.string(true);
                 const length = out.len - 2;
-                for (0..length) |i| out.bytes[i] = out.bytes[i + 2];
+                const data = out.data();
+                for (0..length) |i| data[i] = data[i + 2];
                 out.len = length;
             } else try out.append(text[span.start..span.end]);
             return true;
