@@ -206,7 +206,10 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 .jsonb_minus_op => {
                     if (args.any_null) return .null_value;
                     const target = args.cells[0].jsonb.slice();
-                    var out: J.Buffer = .{};
+                    // A long document stays long (value-heap lane).
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out = claimedBuffer(&claim, ctx.session, 2);
                     switch (args.cells[1]) {
                         .integer => |index| try J.deleteIndex(target, index, &out, control),
                         .text => |*key| {
@@ -221,7 +224,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                             try J.deleteKeys(target, keys[0..@min(count, keys.len)], &out, control);
                         },
                     }
-                    return jsonbCell(&out);
+                    return jsonbResult(out.written(), ctx.session);
                 },
                 .jsonb_exists_any, .jsonb_exists_all, .jsonb_exists_any_op, .jsonb_exists_all_op => {
                     if (args.any_null) return .null_value;
@@ -240,17 +243,21 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .jsonb_strip_nulls => {
                     if (args.any_null) return .null_value;
-                    var out: J.Buffer = .{};
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out = claimedBuffer(&claim, ctx.session, 2);
                     try J.stripNulls(args.cells[0].jsonb.slice(), 0, args.count > 1 and args.cells[1].boolean, &out, control);
-                    return jsonbCell(&out);
+                    return jsonbResult(out.written(), ctx.session);
                 },
                 .jsonb_pretty => {
                     if (args.any_null) return .null_value;
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    const memory = claim.take(ctx.session, 2);
                     var text: V.Text = .{};
-                    var out: J.Text = .{ .bytes = &text.bytes };
+                    var out: J.Text = .{ .bytes = if (memory.len != 0) memory else &text.bytes };
                     try J.pretty(args.cells[0].jsonb.slice(), 0, &out, 0, false, control);
-                    text.len = out.len;
-                    return .{ .text = text };
+                    return .{ .text = try Io.textIn(out.bytes[0..out.len], ctx.session) };
                 },
                 .row_to_json => {
                     if (args.cells[0] == .null_value) return .null_value;

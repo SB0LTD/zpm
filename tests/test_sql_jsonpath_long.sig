@@ -175,6 +175,11 @@ fn longDocuments() !void {
     try rows("SELECT jt.* FROM docs, JSON_TABLE(body, '$.keyvalue() ? (@.key starts with \"k19\")' COLUMNS (n FOR ORDINALITY, k TEXT PATH '$.key', v TEXT PATH '$.value', j JSONB PATH '$', z TEXT PATH '$.none' DEFAULT 'a default longer than one cell' ON EMPTY)) AS jt WHERE n = 3", "3|k192|value-192-abcdefghijklmnopqrstuvwxyz|{\"id\": 0, \"key\": \"k192\", \"value\": \"value-192-abcdefghijklmnopqrstuvwxyz\"}|a default longer than one cell");
     try check(try integer("SELECT count(*) FROM docs, JSON_TABLE(body, '$.keyvalue()' COLUMNS (v TEXT PATH '$.value')) AS jt WHERE v LIKE 'value-%-abcdefghijklmnopqrstuvwxyz'") == 200, @src());
     try rows("SELECT * FROM JSON_TABLE(jsonb '[{\"name\": \"a name longer than one cell of text\", \"tags\": [\"the first tag beyond thirty-two bytes\", \"t2\"]}]', '$[*]' COLUMNS (name TEXT PATH '$.name', NESTED PATH '$.tags[*]' COLUMNS (tag TEXT PATH '$')))", "a name longer than one cell of text|the first tag beyond thirty-two bytes;a name longer than one cell of text|t2");
+    // jsonb - key, jsonb_strip_nulls and jsonb_pretty of a long document.
+    try check(try integer("SELECT length((body - 'k000')::text) FROM docs") == doc.len - 48, @src());
+    try check(try integer("SELECT length((jsonb_path_query_array(body, '$.*') - 0)::text) FROM docs") == 200 * 38 + 199 * 2 + 2 - 40, @src());
+    try check(try integer("SELECT length(jsonb_strip_nulls(body)::text) FROM docs") == doc.len, @src());
+    try check(try integer("SELECT length(jsonb_pretty(body)) FROM docs") == 2 + 200 * 50 + 199 * 2 + 2, @src());
     // A long jsonb subscript.
     try rows("SELECT body['k099'] FROM docs", "\"value-099-abcdefghijklmnopqrstuvwxyz\"");
     try rows("SELECT jsonb_path_query_tz('[\"2000-01-15 12:00:00+02\", \"2000-01-16 12:00:00+02\"]', '$[*].timestamp_tz() ? (@ > \"2000-01-15 13:00:00+02\".timestamp_tz())')", "\"2000-01-16T12:00:00+02:00\"");
