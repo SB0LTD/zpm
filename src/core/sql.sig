@@ -3501,7 +3501,7 @@ pub fn Database(comptime config: Config) type {
                 offsets[3] = try appendLayout(&cursor, u32, ki);
                 const scan_rows = if (S.compact_enabled and !budget.omit_compact_scan) rows else 0;
                 // Schema-sized slots take their per-column arrays at CREATE.
-                const lane_rows = if (budget.typed_rows) 0 else scan_rows;
+                const lane_rows: usize = if (budget.typed_rows) 0 else scan_rows;
                 const scan_cells = @mulWithOverflow(lane_rows, config.columns);
                 if (scan_cells[1] != 0) return error.InvalidParameterValue;
                 offsets[4] = try appendLayout(&cursor, i64, scan_cells[0]);
@@ -3761,7 +3761,7 @@ pub fn Database(comptime config: Config) type {
             for (&backings, layout.offsets, layout.row_index, layout.key_index, budgets) |*backing, offsets, ri, ki, budget| {
                 const hashes = budget.secondary_hashes orelse S.bound_indexes;
                 const scan_rows = if (S.compact_enabled and !budget.omit_compact_scan) budget.rows else 0;
-                const lane_rows = if (budget.typed_rows) 0 else scan_rows;
+                const lane_rows: usize = if (budget.typed_rows) 0 else scan_rows;
                 backing.* = .{
                     .rows = try storageView(S.RowSlot, bytes, offsets[0], budget.rows),
                     .versions = try storageView(S.Version, bytes, offsets[1], budget.versions),
