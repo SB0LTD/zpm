@@ -24,6 +24,7 @@ const bit_string = @import("bit_string.sig");
 const money = @import("money.sig");
 const catalog_ids = @import("catalog_ids.sig");
 const array_text = @import("array_text.sig");
+const array_module = @import("array.sig");
 const range_text = @import("range_text.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
@@ -1007,8 +1008,8 @@ pub fn Io(comptime config: types.Config) type {
                     return .{ .record = V.Records.retyped(bytes, @intCast(typmod)) };
                 }
                 if (!characterType(to)) return error.CannotCoerce;
-                var buffer: [format_bytes]u8 = undefined;
-                return cast(try textCell(try format(&cell, false, session, &buffer)), .text, to, typmod, session);
+                // Text longer than a cell renders out of line (toText).
+                return cast(try toText(&cell, false, session), .text, to, typmod, session);
             }
             return switch (cell) {
                 .text => |*value| parse(.record, typmod, value.slice(), session),
@@ -1361,6 +1362,29 @@ pub fn Io(comptime config: types.Config) type {
                 return .{ .jsonb = V.Text.fromValueBytes(to) };
             }
         };
+
+        /// An array writer whose result may outgrow a cell (value-heap
+        /// lane): with a statement value region it writes there and
+        /// finishArray keeps a result longer than a cell out of line;
+        /// without one it is the inline writer (TextCapacity beyond).
+        pub fn arrayWriter(out: *V.Text, layout: *const array_module.Shape, session: *const Session) Error!V.Arrays.Writer {
+            return V.Arrays.Writer.beginIn(out, layout, spillRegion(session));
+        }
+
+        /// Completes an arrayWriter's result into its output Text.
+        pub fn finishArray(writer: *V.Arrays.Writer, session: *const Session) Error!void {
+            return writer.finish(outOfLineLimit(session));
+        }
+
+        /// A record builder whose result may outgrow a cell (value-heap
+        /// lane), as arrayWriter.
+        pub fn recordBuilder(out: *V.Text, type_oid: u32, session: *const Session) Error!V.Records.Builder {
+            return V.Records.Builder.beginIn(out, type_oid, spillRegion(session));
+        }
+
+        pub fn finishRecord(builder: *V.Records.Builder, session: *const Session) Error!void {
+            return builder.finish(outOfLineLimit(session));
+        }
 
         /// bytea_in with the statement value region (value-heap lane).
         fn byteaIn(input: []const u8, session: *const Session) Error!V.Cell {

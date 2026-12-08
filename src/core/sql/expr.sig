@@ -1657,7 +1657,7 @@ pub fn Eval(comptime config: types.Config) type {
                         const left_array = types.isArray(node(ctx, n.a).ty);
                         const right_array = types.isArray(node(ctx, n.b).ty);
                         const kind: array_eval.ArrayEval(config, @This()).Concat = if (left_array and right_array) .cat else if (left_array) .append else .prepend;
-                        return array_eval.ArrayEval(config, @This()).concat(kind, &left, &right, n.ty);
+                        return array_eval.ArrayEval(config, @This()).concat(kind, &left, &right, n.ty, ctx.session);
                     }
                     if (left == .null_value or right == .null_value) return .null_value;
                     if (n.ty == .tsvector) {
@@ -2377,12 +2377,17 @@ pub fn Eval(comptime config: types.Config) type {
         /// binder's field casts); an untyped field is text.
         fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             if (n.ty != .record) return error.UnsupportedStatement;
+            // A record longer than a cell is out of line (value-heap lane);
+            // a field may spill while it is written (held).
             var out: V.Text = .{};
-            var builder = try V.Records.Builder.begin(&out, types.recordTypeOid(n.typmod));
+            var builder = try Io.recordBuilder(&out, types.recordTypeOid(n.typmod), ctx.session);
+            errdefer builder.discard();
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 const field = node(ctx, item);
+                builder.hold();
                 const cell = try eval(ctx, item);
+                try builder.rejoin();
                 // A record field keeps its composite type (records lane).
                 const typmod: i32 = if (field.ty == .record) field.typmod else switch (field.kind) {
                     .cast, .column => field.typmod,
@@ -2390,6 +2395,7 @@ pub fn Eval(comptime config: types.Config) type {
                 };
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
+            try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
         }
 

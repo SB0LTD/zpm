@@ -1,7 +1,9 @@
 //! PostgreSQL arrays (Layer 0), after arrayfuncs.c.
 //!
-//! Stored arrays live inline in one cell. Catalog queries can stage larger
-//! arrays in caller-owned query and result storage. Both use this layout:
+//! An array lives inline in one cell, or (value-heap lane) out of line when
+//! it is longer: built in the statement value region (Writer.beginIn) and
+//! stored in the value heap. Catalog queries can stage larger arrays in
+//! caller-owned query and result storage. All use this layout:
 //!   [0] element DataType ordinal, [1] ndim (0..6), [2] flags (bit 0: some
 //!   element is NULL), [3] 0, then ndim x {dim u32, lbound i32} (native
 //!   byte order), then every element in row-major order: 0 for NULL, or 1
@@ -196,15 +198,32 @@ pub fn Arrays(comptime V: type) type {
             return len;
         }
 
-        fn put(out: *Text, bytes: []const u8) Error!void {
-            if (bytes.len > capacity - out.len) return error.TextCapacity;
+        /// The bytes an array, record or range payload is written into: a
+        /// cell's inline bytes, or (value-heap lane) the free space of a
+        /// statement value region, where running out is WorkspaceCapacity.
+        pub const Out = struct {
+            bytes: []u8,
+            len: usize = 0,
+            wide: bool = false,
+
+            pub fn of(text: *Text) Out {
+                return .{ .bytes = &text.bytes, .len = text.len };
+            }
+
+            pub fn slice(self: *const Out) []u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+
+        fn put(out: *Out, bytes: []const u8) Error!void {
+            if (bytes.len > out.bytes.len - out.len) return if (out.wide) error.WorkspaceCapacity else error.TextCapacity;
             @memcpy(out.bytes[out.len..][0..bytes.len], bytes);
             out.len += bytes.len;
         }
 
         /// Little-endian integer bytes by shifts (no array bit casts: the
         /// native SB0 compiler rejects them).
-        fn putInt(out: *Text, comptime T: type, value: T) Error!void {
+        fn putInt(out: *Out, comptime T: type, value: T) Error!void {
             const Bits = Unsigned(T);
             const bits: Bits = @bitCast(value);
             var raw: [@sizeOf(T)]u8 = undefined;
@@ -222,31 +241,115 @@ pub fn Arrays(comptime V: type) type {
 
         /// Builds an array of `shape` into `out`; elements follow with
         /// append() in row-major order.
+        ///
+        /// begin() writes into the cell (TextCapacity beyond it). beginIn()
+        /// with a statement value region (value-heap lane) writes straight
+        /// into the region's free space instead, and finish() copies a
+        /// result that fits a cell inline (giving the region bytes back) or
+        /// keeps a longer one there out of line. A builder that evaluates
+        /// an element while it writes brackets the evaluation with hold()
+        /// and rejoin(), as value.Io.Growing does: a value the evaluation
+        /// spills lands below the bytes written so far, not over them.
         pub const Writer = struct {
             out: *Text,
+            buf: Out,
             element: DataType,
             expected: usize,
             written: usize = 0,
+            region: ?*types.ValueBytes = null,
+            start: usize = 0,
 
             pub fn begin(out: *Text, layout: *const Shape) Error!Writer {
                 const total = try layout.checkedCount();
                 out.len = try writeHeader(&out.bytes, layout);
-                return .{ .out = out, .element = layout.element, .expected = total };
+                return .{ .out = out, .buf = Out.of(out), .element = layout.element, .expected = total };
+            }
+
+            /// begin() that may outgrow a cell into `region` (null, or a
+            /// nearly full region: the inline behaviour). Call finish().
+            pub fn beginIn(out: *Text, layout: *const Shape, region: ?*types.ValueBytes) Error!Writer {
+                if (comptime capacity >= @sizeOf(usize)) if (region) |values| if (values.available().len > capacity) {
+                    const total = try layout.checkedCount();
+                    const space = values.available();
+                    const len = try writeHeader(space, layout);
+                    out.len = 0;
+                    return .{ .out = out, .buf = .{ .bytes = space, .len = len, .wide = true }, .element = layout.element, .expected = total, .region = values, .start = values.used };
+                };
+                return begin(out, layout);
+            }
+
+            /// The bytes written so far.
+            pub fn bytes(self: *const Writer) []const u8 {
+                return self.buf.bytes[0..self.buf.len];
+            }
+
+            /// Claims the bytes written so far before an element is evaluated.
+            pub fn hold(self: *Writer) void {
+                if (self.region) |values| values.used = self.start + self.buf.len;
+            }
+
+            /// After the evaluation: whatever it spilled into the region sits
+            /// at the claimed end, so the written bytes move above it.
+            pub fn rejoin(self: *Writer) Error!void {
+                const values = self.region orelse return;
+                const end = self.start + self.buf.len;
+                if (values.used <= end) return;
+                const to = values.used;
+                if (self.buf.len > values.bytes.len - to) return error.WorkspaceCapacity;
+                @memcpy(values.bytes[to..][0..self.buf.len], values.bytes[self.start..end]);
+                self.start = to;
+                self.buf.bytes = values.bytes[to..];
+            }
+
+            /// Gives the region bytes back (a failed build).
+            pub fn discard(self: *const Writer) void {
+                if (self.region) |values| values.used = self.start;
+            }
+
+            /// The result into `out`: inline when it fits a cell, else out
+            /// of line in the region (ProgramLimitExceeded past `limit`).
+            pub fn finish(self: *Writer, limit: usize) Error!void {
+                const values = self.region orelse {
+                    self.out.len = self.buf.len;
+                    return;
+                };
+                const result = self.buf.bytes[0..self.buf.len];
+                values.used = self.start;
+                if (result.len > capacity) {
+                    if (result.len > limit) return error.ProgramLimitExceeded;
+                    values.used = self.start + result.len;
+                }
+                self.out.* = Text.fromValueBytes(result);
+            }
+
+            /// Element bytes copied as they are (`count` elements in this
+            /// array's layout; `nulls` when one of them is NULL).
+            pub fn appendRaw(self: *Writer, raw: []const u8, count: usize, nulls: bool) Error!void {
+                if (count > self.expected - self.written) return error.InvalidChangeRecord;
+                self.written += count;
+                if (nulls) self.buf.bytes[2] |= 1;
+                try put(&self.buf, raw);
+                if (self.region == null) self.out.len = self.buf.len;
             }
 
             pub fn append(self: *Writer, cell: *const Cell) Error!void {
+                try self.appendCell(cell);
+                if (self.region == null) self.out.len = self.buf.len;
+            }
+
+            fn appendCell(self: *Writer, cell: *const Cell) Error!void {
                 if (self.written == self.expected) return error.InvalidChangeRecord;
                 self.written += 1;
                 if (cell.* == .null_value) {
-                    self.out.bytes[2] |= 1;
-                    return put(self.out, &.{0});
+                    self.buf.bytes[2] |= 1;
+                    return put(&self.buf, &.{0});
                 }
                 if (@as(V.CellTag, cell.*) != V.cellTag(self.element)) return error.TypeMismatch;
                 if (self.element == .text) {
-                    if (role_defaults.symbol(cell.text.slice())) |code| return put(self.out, &.{code});
+                    if (role_defaults.symbol(cell.text.slice())) |code| return put(&self.buf, &.{code});
                 }
-                try put(self.out, &.{1});
-                try encode(self.out, self.element, cell);
+                try put(&self.buf, &.{1});
+                try encode(&self.buf, self.element, cell);
             }
 
             /// Every element of the shape was appended.
@@ -257,6 +360,13 @@ pub fn Arrays(comptime V: type) type {
 
         /// Element payloads for other in-cell layouts (range bounds).
         pub fn encodeElement(out: *Text, element: DataType, cell: *const Cell) Error!void {
+            var sink = Out.of(out);
+            defer out.len = sink.len;
+            return encode(&sink, element, cell);
+        }
+
+        /// encodeElement into any Out (records out of line).
+        pub fn encodeElementOut(out: *Out, element: DataType, cell: *const Cell) Error!void {
             return encode(out, element, cell);
         }
 
@@ -265,16 +375,22 @@ pub fn Arrays(comptime V: type) type {
         }
 
         pub fn putBytes(out: *Text, bytes: []const u8) Error!void {
+            var sink = Out.of(out);
+            defer out.len = sink.len;
+            return put(&sink, bytes);
+        }
+
+        pub fn putBytesOut(out: *Out, bytes: []const u8) Error!void {
             return put(out, bytes);
         }
 
-        fn putText(out: *Text, bytes: []const u8) Error!void {
+        fn putText(out: *Out, bytes: []const u8) Error!void {
             if (bytes.len > 0xffff) return error.TextCapacity;
             try putInt(out, u16, @intCast(bytes.len));
             try put(out, bytes);
         }
 
-        fn encode(out: *Text, element: DataType, cell: *const Cell) Error!void {
+        fn encode(out: *Out, element: DataType, cell: *const Cell) Error!void {
             switch (cell.*) {
                 .null_value => unreachable,
                 .integer => |value| switch (element) {

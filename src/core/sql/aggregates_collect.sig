@@ -60,11 +60,13 @@ pub fn Collect(comptime config: types.Config) type {
                 var layout: array_module.Shape = .{ .element = element, .ndim = 1 };
                 if (rows.handles.len > 0x7ffffff) return error.ProgramLimitExceeded;
                 layout.dims[0] = @intCast(rows.handles.len);
-                var writer = try A.Writer.begin(&text, &layout);
+                // A result longer than a cell is out of line (Io.arrayWriter).
+                var writer = try Io.arrayWriter(&text, &layout, session);
                 for (0..rows.handles.len) |index| {
                     try poll(session);
                     try writer.append(rows.at(index, 0));
                 }
+                try Io.finishArray(&writer, session);
                 return .{ .array = text };
             }
             const first = rows.at(0, 0);
@@ -87,13 +89,14 @@ pub fn Collect(comptime config: types.Config) type {
                 if (shape.ndim != inner.ndim) return error.ArraySubscriptError;
                 for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return error.ArraySubscriptError;
             }
-            var writer = try A.Writer.begin(&text, &layout);
+            var writer = try Io.arrayWriter(&text, &layout, session);
             var element: V.Cell = undefined;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 var reader = A.Reader.init(rows.at(index, 0).array.slice());
                 while (reader.next(&element)) try writer.append(&element);
             }
+            try Io.finishArray(&writer, session);
             return .{ .array = text };
         }
 

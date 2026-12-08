@@ -16322,8 +16322,9 @@ pub fn Exec(comptime config: types.Config) type {
                         @memcpy(layout.lbounds[1..layout.ndim], inner.lbounds[0..inner.ndim]);
                     }
                 }
+                // An array longer than a cell is out of line (value-heap lane).
                 var result: V.Text = .{};
-                var writer = try V.Arrays.Writer.begin(&result, &layout);
+                var writer = try Io.arrayWriter(&result, &layout, self.session);
                 for (offsets) |offset| {
                     try self.session.checkpoint();
                     const cell = &self.work.cells[offset];
@@ -16341,6 +16342,7 @@ pub fn Exec(comptime config: types.Config) type {
                         while (reader.next(&value)) try writer.append(&value);
                     }
                 }
+                try Io.finishArray(&writer, self.session);
                 return .{ .array = result };
             }
 
