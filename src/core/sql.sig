@@ -412,11 +412,18 @@ pub fn Database(comptime config: Config) type {
         /// Text I/O, casts and JSONB/NUMERIC helpers for this configuration.
         pub const Io = value_module.Io(config);
 
-        /// Caller-owned continuation for a direct base-table projection.
+        /// Caller-owned continuation of a streamed single-table SELECT.
         /// It owns column indices and a pinned statement snapshot, never AST,
         /// SQL, workspace, result or borrowed row pointers.
+        /// `.columns`: a direct base-table projection (nextResultScan).
+        /// `.query`: any WHERE and targets, LIMIT and ORDER BY; each batch
+        /// binds the statement again from its source (nextResultScanFor),
+        /// which the scan only fingerprints. With ORDER BY, `order` holds
+        /// the sorted row slots in ResultOrderMemory until the scan closes.
         pub const ResultScan = struct {
+            pub const Kind = enum { columns, query };
             active: bool = false,
+            kind: Kind = .columns,
             table: usize = 0,
             oid: u32 = 0,
             snapshot: Snapshot = .{ .csn = 0 },
@@ -426,10 +433,30 @@ pub fn Database(comptime config: Config) type {
             high: usize = 0,
             remaining: u64 = 0,
             total: usize = 0,
+            /// `.query`: the statement's length and hash, and its output
+            /// columns' types (a batch binding anything else is refused).
+            source_len: usize = 0,
+            source_hash: u64 = 0,
+            signature: u64 = 0,
+            /// `.query` with ORDER BY: sorted row slots [0, high).
+            ordered: bool = false,
+            order: []u32 = &.{},
+            order_memory: ?*const ResultOrderMemory = null,
 
             pub fn exhausted(self: *const ResultScan) bool {
                 return self.next >= self.high or self.remaining == 0;
             }
+        };
+
+        /// Embedder memory for the sorted row list of a streamed ORDER BY
+        /// (bindResultOrderMemory): `acquire` returns `count` entries or
+        /// null to refuse (the statement then runs bounded and keeps its
+        /// work_rows refusal); every acquired slice goes back through
+        /// `release`. Charge it to the embedder's memory ledger.
+        pub const ResultOrderMemory = struct {
+            context: ?*anyopaque = null,
+            acquire: *const fn (context: ?*anyopaque, count: usize) ?[]u32,
+            release: *const fn (context: ?*anyopaque, entries: []u32) void,
         };
 
         pub const Result = struct {
@@ -3349,6 +3376,12 @@ pub fn Database(comptime config: Config) type {
         value_heap: value_store_module.Heap = .{},
         value_row: V.Row = .{},
         result_scan_capture: ?*ResultScan = null,
+        /// A `.query` result scan's batch: the statement bound again diverts
+        /// its SELECT to the scan (runBoundSelect) instead of running it.
+        result_scan_resume: ?*ResultScan = null,
+        result_scan_maximum: usize = 0,
+        result_scan_resumed: bool = false,
+        result_order_memory: ?*const ResultOrderMemory = null,
 
         /// Binds out-of-line value memory (value-heap lane): `heap` holds
         /// stored text, json, jsonb and bytea values longer than
@@ -4899,6 +4932,10 @@ pub fn Database(comptime config: Config) type {
             defer self.result_scan_capture = null;
             errdefer self.closeResultScan(scan);
             try self.statement(slot, source, result, options);
+            if (scan.active and scan.kind == .query) {
+                scan.source_len = source.len;
+                scan.source_hash = std.hash.Wyhash.hash(0, source);
+            }
         }
 
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -5653,6 +5690,28 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// A single-table SELECT a `.query` result scan can stream: any
+        /// WHERE and targets, LIMIT and ORDER BY; not a key lookup or a
+        /// locking read, and only when its rows can outgrow `capacity`.
+        fn queryStreamable(tables: *const [config.tables]S.Table, select: *const B.Select, capacity: usize) bool {
+            const index = select.table orelse return false;
+            const table = &tables[index];
+            if (select.key != ast.none or select.lock.strength != .none or select.has_nominal_types or select.limit <= capacity or
+                table.row_high <= capacity or (table.relkind != 'r' and table.relkind != 'm')) return false;
+            for (select.types[0..select.count]) |ty| {
+                if (ty == .record or ty == .enum_value or types.elementData(ty) == .record or types.elementData(ty) == .enum_value) return false;
+            }
+            return true;
+        }
+
+        /// The output columns a `.query` scan's batches must bind again.
+        fn selectSignature(select: *const B.Select) u64 {
+            var hash = std.hash.Wyhash.init(select.count);
+            hash.update(std.mem.sliceAsBytes(select.types[0..select.count]));
+            hash.update(std.mem.sliceAsBytes(select.typmods[0..select.count]));
+            return hash.final();
+        }
+
         fn streamableSelect(tables: *const [config.tables]S.Table, pool: *const A.Pool, select: *const B.Select, capacity: usize) bool {
             const index = select.table orelse return false;
             const table = &tables[index];
@@ -5715,17 +5774,121 @@ pub fn Database(comptime config: Config) type {
             return scan.exhausted();
         }
 
+        /// The next batch of any result scan. A `.query` scan binds
+        /// `source`, the statement statementStreaming ran (the same text),
+        /// again in its transaction and reads its next rows at the scan's
+        /// snapshot; a `.columns` scan ignores `source`.
+        pub fn nextResultScanFor(self: *Self, scan: *ResultScan, source: []const u8, result: *Result, maximum: usize) Error!bool {
+            if (scan.kind == .columns) return self.nextResultScan(scan, result, maximum);
+            if (!scan.active or !self.active(scan.snapshot.slot)) return error.NoActiveTransaction;
+            const slot = scan.snapshot.slot;
+            const tx = &self.txs[slot];
+            const hold = tx.result_scan orelse return error.ObjectNotInPrerequisiteState;
+            if (tx.epoch != scan.snapshot.epoch or hold.table != scan.table) return error.ObjectNotInPrerequisiteState;
+            if (source.len != scan.source_len or std.hash.Wyhash.hash(0, source) != scan.source_hash) return error.ObjectNotInPrerequisiteState;
+            if (@min(result.rows.len, maximum) == 0) return error.InvalidParameterValue;
+            if (self.result_scan_capture != null or self.result_scan_resume != null) return error.ObjectNotInPrerequisiteState;
+            self.result_scan_resume = scan;
+            self.result_scan_maximum = maximum;
+            self.result_scan_resumed = false;
+            defer self.result_scan_resume = null;
+            self.statement(slot, source, result, .{ .hold_result = true }) catch |err| {
+                if (err == error.WouldBlock) {
+                    // A batch has no resume point: a wait ends the scan.
+                    self.dropStatement(slot);
+                    tx.pin = null;
+                    tx.fresh = false;
+                    tx.waiting_for = .{};
+                    self.setTableWait(slot, null);
+                    self.setRowWait(slot, null);
+                    return error.UnsupportedStatement;
+                }
+                return err;
+            };
+            if (!self.result_scan_resumed) return error.ObjectNotInPrerequisiteState;
+            return scan.exhausted();
+        }
+
         pub fn closeResultScan(self: *Self, scan: *ResultScan) void {
             if (!scan.active) return;
             if (self.active(scan.snapshot.slot)) {
                 const tx = &self.txs[scan.snapshot.slot];
                 if (tx.epoch == scan.snapshot.epoch) tx.result_scan = null;
             }
+            if (scan.order_memory) |memory| if (scan.order.len != 0) memory.release(memory.context, scan.order);
+            scan.order = &.{};
+            scan.order_memory = null;
             scan.active = false;
         }
 
+        /// Memory for the sorted row list of a streamed ORDER BY; null
+        /// keeps every ORDER BY bounded by work_rows. Bind it before
+        /// statements run; open scans keep the memory they were given.
+        pub fn bindResultOrderMemory(self: *Self, memory: ?*const ResultOrderMemory) void {
+            self.result_order_memory = memory;
+        }
+
+        /// Starts a `.query` result scan for `select` (queryStreamable):
+        /// with ORDER BY its matching row slots are collected and sorted in
+        /// ResultOrderMemory first. False: no memory for them, the statement
+        /// runs bounded instead.
+        fn captureQueryScan(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, scan: *ResultScan, output: *Result) Error!bool {
+            const table_index = select.table.?;
+            const table = &self.tables[table_index];
+            var high = table.row_high;
+            var order: []u32 = &.{};
+            var memory: ?*const ResultOrderMemory = null;
+            if (select.order_count != 0) {
+                const granted = self.result_order_memory orelse return false;
+                const list = granted.acquire(granted.context, table.row_high) orelse return false;
+                errdefer granted.release(granted.context, list);
+                if (list.len < table.row_high) return error.InvalidParameterValue;
+                const pool = &self.workspace.nodes;
+                const found = (try X.collectMatches(&self.tables, source, pool, select, snap, &self.session, list)) orelse return error.InvalidParameterValue;
+                if (found > 1) {
+                    const scratch = granted.acquire(granted.context, found) orelse {
+                        granted.release(granted.context, list);
+                        return false;
+                    };
+                    defer granted.release(granted.context, scratch);
+                    if (scratch.len < found) return error.InvalidParameterValue;
+                    try X.sortMatches(&self.tables, source, pool, select, &self.session, list[0..found], scratch);
+                } else try X.sortMatches(&self.tables, source, pool, select, &self.session, list[0..found], &.{});
+                high = found;
+                order = list;
+                memory = granted;
+            }
+            scan.* = .{ .active = true, .kind = .query, .table = table_index, .oid = table.oid, .snapshot = snap,
+                .width = select.count, .high = high, .remaining = select.limit, .signature = selectSignature(select),
+                .ordered = select.order_count != 0, .order = order, .order_memory = memory };
+            self.txs[slot].result_scan = .{ .table = table_index, .snapshot = snap };
+            X.writeHeader(select, output);
+            return true;
+        }
+
+        /// One batch of a `.query` scan, its statement bound again.
+        fn resumeQueryScan(self: *Self, slot: u16, source: []const u8, select: *const B.Select, scan: *ResultScan, output: *Result) Error!void {
+            const table_index = select.table orelse return error.ObjectNotInPrerequisiteState;
+            const table = &self.tables[table_index];
+            if (scan.kind != .query or slot != scan.snapshot.slot or table_index != scan.table or !table.live or table.oid != scan.oid or
+                select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.ordered)
+                return error.ObjectNotInPrerequisiteState;
+            self.result_scan_resumed = true;
+            try X.selectBatch(&self.tables, source, &self.workspace.nodes, select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+        }
+
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
+            if (comptime @TypeOf(output) == *Result) if (self.result_scan_resume) |scan| {
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null)
+                    return self.resumeQueryScan(slot, source, select, scan, output);
+            };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
+                    !streamableSelect(&self.tables, &self.workspace.nodes, select, output.rows.len) and
+                    queryStreamable(&self.tables, select, output.rows.len))
+                {
+                    if (try self.captureQueryScan(slot, source, select, snap, scan, output)) return;
+                }
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
                     streamableSelect(&self.tables, &self.workspace.nodes, select, output.rows.len))
                 {

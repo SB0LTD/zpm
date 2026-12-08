@@ -3001,6 +3001,17 @@ pub fn Store(comptime Raw: type) type {
             }
 
             pub fn nextResultBatch(self: *Connection, result: *Result, maximum: usize) !bool {
+                return self.nextResultBatchIn(null, result, maximum);
+            }
+
+            /// The next batch of the open result stream; `source` is the
+            /// exact statement text executeStreaming ran (a statement-bound
+            /// scan binds it again for each batch).
+            pub fn nextResultBatchFor(self: *Connection, source: []const u8, result: *Result, maximum: usize) !bool {
+                return self.nextResultBatchIn(source, result, maximum);
+            }
+
+            fn nextResultBatchIn(self: *Connection, source: ?[]const u8, result: *Result, maximum: usize) !bool {
                 if (comptime !has_result_scans) return error.UnsupportedStatement;
                 if (self.result_scan_error) |err| {
                     self.result_scan_error = null;
@@ -3016,7 +3027,11 @@ pub fn Store(comptime Raw: type) type {
                     self.abortResultStream();
                     return err;
                 };
-                return self.db().nextResultScan(&self.result_scan, result, maximum) catch |err| {
+                const batch = if (comptime @hasDecl(Raw, "nextResultScanFor")) (if (source) |text|
+                    self.db().nextResultScanFor(&self.result_scan, text, result, maximum)
+                else
+                    self.db().nextResultScan(&self.result_scan, result, maximum)) else self.db().nextResultScan(&self.result_scan, result, maximum);
+                return batch catch |err| {
                     self.abortResultStream();
                     return err;
                 };

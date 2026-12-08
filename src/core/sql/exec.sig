@@ -18054,6 +18054,101 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
 
+        /// The versions of a streamed single-table SELECT with ORDER BY
+        /// (result scans, Database.ResultOrderMemory) that `snap` sees and
+        /// WHERE keeps, in heap order, in `list`. Null: more rows matched
+        /// than `list` holds.
+        pub fn collectMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, session: *const value_module.Session, list: []u32) Error!?usize {
+            try session.checkpoint();
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            var found: usize = 0;
+            for (0..table.row_high) |slot| {
+                try session.checkpoint();
+                const version = S.visibleAt(table, slot, snap) orelse continue;
+                if (!try keep(&ctx, query.where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (found == list.len) return null;
+                list[found] = version;
+                found += 1;
+            }
+            return found;
+        }
+
+        /// Sorts collectMatches' versions by the statement's ORDER BY (ties
+        /// keep heap order) and turns them into row slots. `scratch` holds
+        /// as many entries as `items`. Sort keys are evaluated for every
+        /// row first, as the bounded executor does, so a failing key fails
+        /// the statement.
+        pub fn sortMatches(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, session: *const value_module.Session, items: []u32, scratch: []u32) Error!void {
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (query.order[0..query.order_count]) |*key| if (!simple(pool, key.expr)) {
+                for (items) |version| {
+                    ctx.row = S.borrowVersionRow(table, version, &row_scratch);
+                    _ = try E.eval(&ctx, key.expr);
+                }
+            };
+            if (items.len > 1) {
+                const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch };
+                const stable: StableSorter = .{ .base = &sorter };
+                _ = try sort_module.mergeSort(items, scratch, &stable);
+            }
+            // Slots, not versions: the scan's pinned snapshot keeps every
+            // listed slot's visible version, and slots never move under an
+            // open scan (placeInsert), while version storage may compact.
+            for (items) |*entry| entry.* = table.versions[entry.*].rowSlot();
+        }
+
+        /// One batch of a streamed single-table SELECT (result scans): its
+        /// rows from `cursor.next` on, read at `snap`, until `result` holds
+        /// `maximum` rows, LIMIT (`cursor.remaining`) is spent or the input
+        /// ends. Without `ordered` the input is every row slot in heap order
+        /// and WHERE filters it; with it the input is `order`, the slots
+        /// orderedSlots kept and sorted. Every target is evaluated once per
+        /// returned row and its values copied into `result`; a row whose
+        /// values do not fit there ends the batch before it (the next batch
+        /// evaluates it again), unless it is the batch's first.
+        pub fn selectBatch(tables: *const [config.tables]S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, session: *const value_module.Session, cursor: anytype, ordered: bool, order: []const u32, maximum: usize) Error!void {
+            try session.checkpoint();
+            var ctx: E.Context = .{ .source = source, .pool = pool, .session = session };
+            const table = &tables[query.table.?];
+            var row_scratch: S.VersionRowScratch = undefined;
+            const width = query.count;
+            const count = @min(result.rows.len, maximum);
+            writeHeader(query, result);
+            var staged: E.Row = undefined;
+            while (cursor.next < cursor.high and cursor.remaining != 0 and result.row_count < count) {
+                try session.checkpoint();
+                const slot: usize = if (ordered) order[cursor.next] else cursor.next;
+                const version = S.visibleAt(table, slot, snap) orelse {
+                    cursor.next += 1;
+                    continue;
+                };
+                const cells = S.borrowVersionRow(table, version, &row_scratch);
+                if (!ordered and !try keep(&ctx, query.where, cells)) {
+                    cursor.next += 1;
+                    continue;
+                }
+                ctx.row = cells;
+                for (query.targets[0..width], 0..) |id, column| {
+                    const n = &pool.nodes[id];
+                    staged[column] = if (n.kind == .column and n.level == 0 and n.relation == 0) cells[n.column] else try E.eval(&ctx, id);
+                }
+                const values_start = result.values.used;
+                result.copyCells(result.rows[result.row_count].cells[0..width], staged[0..width]) catch |err| {
+                    result.values.used = values_start;
+                    if (err == error.WorkspaceCapacity and result.row_count != 0) return;
+                    return err;
+                };
+                cursor.next += 1;
+                cursor.remaining -= 1;
+                cursor.total += 1;
+                result.row_count += 1;
+            }
+        }
+
         /// The binder proved a single integral primary-key equality and
         /// direct output columns. A NULL key never matches.
         pub fn selectPrimaryKey(table: *const S.Table, query: *const B.Select, columns: []const u16, key: *const V.Cell, snap: storage.Snapshot, result: anytype, session: *const value_module.Session) Error!void {
