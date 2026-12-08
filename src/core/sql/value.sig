@@ -9,6 +9,7 @@
 //! TIMESTAMPTZ), a zone-name resolver, transaction/statement start times and
 //! the wall clock. Without a clock, now() and friends fail with 0A000.
 const types = @import("types.sig");
+const strings = @import("functions_string.sig");
 const numeric = @import("numeric.sig");
 const float_text = @import("float_text.sig");
 const temporal = @import("temporal.sig");
@@ -1235,6 +1236,131 @@ pub fn Io(comptime config: types.Config) type {
             if (region.bytes.len != 0 and at >= base and at - base + bytes.len <= region.used) return V.Text.fromValueBytes(bytes);
             return V.Text.fromValueBytes(try region.copy(bytes));
         }
+
+        /// The output of a function whose text result may outgrow a cell
+        /// (value-heap lane). With a statement value region it is written
+        /// straight into the region's free space; a result that fits a cell
+        /// is copied inline at the end and its region bytes are given back,
+        /// a longer one stays there out of line. Without a region it is the
+        /// inline cell (TextCapacity beyond, as before).
+        ///
+        /// A builder that evaluates an argument while it writes (concat,
+        /// format, json_build_object) brackets the evaluation with hold() and
+        /// rejoin(): an argument may itself spill into the region, and the
+        /// bytes written so far move above it rather than under it.
+        ///
+        /// Initialise in place (`var g: Growing = undefined; g.init(...)`):
+        /// the inline output points into the value itself.
+        pub const Growing = struct {
+            out: strings.Out,
+            region: ?*types.ValueBytes,
+            start: usize,
+            text: V.Text,
+
+            pub fn init(self: *Growing, session: *const Session) void {
+                self.region = null;
+                self.start = 0;
+                self.text = .{};
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (spillRegion(session)) |region| {
+                    // A nearly full region keeps the inline behaviour.
+                    if (region.available().len > config.text_bytes) {
+                        self.region = region;
+                        self.start = region.used;
+                        self.out = .{ .bytes = region.available() };
+                        return;
+                    }
+                };
+                self.out = .{ .bytes = &self.text.bytes };
+            }
+
+            /// Claims the bytes written so far before an argument is evaluated.
+            pub fn hold(self: *Growing) void {
+                if (self.region) |region| region.used = self.start + self.out.len;
+            }
+
+            /// After the evaluation: whatever it spilled into the region sits
+            /// at the claimed end, so the written bytes move above it.
+            pub fn rejoin(self: *Growing) Error!void {
+                const region = self.region orelse return;
+                const end = self.start + self.out.len;
+                if (region.used <= end) return;
+                const to = region.used;
+                if (self.out.len > region.bytes.len - to) return error.WorkspaceCapacity;
+                @memcpy(region.bytes[to..][0..self.out.len], region.bytes[self.start..end]);
+                self.start = to;
+                self.out.bytes = region.bytes[to..];
+            }
+
+            /// Gives the region bytes back (a NULL or failed result).
+            pub fn discard(self: *const Growing) void {
+                if (self.region) |region| region.used = self.start;
+            }
+
+            /// A failed build: a write that found no room in the region is
+            /// a full region (WorkspaceCapacity); inline it is a full cell
+            /// (TextCapacity). Other errors pass through.
+            pub fn failure(self: *const Growing, err: Error) Error {
+                self.discard();
+                if (self.region != null and self.out.full and err == error.TextCapacity) return error.WorkspaceCapacity;
+                return err;
+            }
+
+            /// Appends a value's text output (appendCell).
+            pub fn appendCell(self: *Growing, cell: *const V.Cell, verbose: bool, session: *const Session) Error!void {
+                switch (cell.*) {
+                    .null_value => {},
+                    .text => |*value| try self.out.append(value.slice()),
+                    else => self.out.len += (format(cell, verbose, session, self.out.bytes[self.out.len..]) catch |err|
+                        return if (err == error.TextCapacity) self.out.overflow() else err).len,
+                }
+            }
+
+            /// The bytes written so far.
+            pub fn slice(self: *const Growing) []const u8 {
+                return self.out.slice();
+            }
+
+            /// The result's Text: inline when it fits a cell, else out of
+            /// line in the region.
+            pub fn finish(self: *Growing, session: *const Session) Error!V.Text {
+                const region = self.region orelse {
+                    self.text.len = self.out.len;
+                    return self.text;
+                };
+                const bytes = self.out.slice();
+                if (bytes.len <= config.text_bytes) {
+                    region.used = self.start;
+                    return V.Text.fromValueBytes(bytes);
+                }
+                if (bytes.len > outOfLineLimit(session)) {
+                    region.used = self.start;
+                    return error.ProgramLimitExceeded;
+                }
+                region.used = self.start + bytes.len;
+                return V.Text.fromValueBytes(bytes);
+            }
+
+            /// A jsonb result of the JSON text written: parsed after the text,
+            /// then moved down over it.
+            pub fn finishJsonb(self: *Growing, session: *const Session) Error!V.Cell {
+                const region = self.region orelse return jsonbCellControlled(self.out.slice(), session.control);
+                const len = self.out.len;
+                region.used = self.start + len;
+                const cell = jsonbCellIn(region.bytes[self.start..][0..len], session) catch |err| {
+                    region.used = self.start;
+                    return err;
+                };
+                const bytes = V.outOfLine(&cell) orelse {
+                    region.used = self.start;
+                    return cell;
+                };
+                // The document follows the text (to > from): copy forwards.
+                const to = region.bytes[self.start..][0..bytes.len];
+                for (to, bytes) |*target, byte| target.* = byte;
+                region.used = self.start + bytes.len;
+                return .{ .jsonb = V.Text.fromValueBytes(to) };
+            }
+        };
 
         /// bytea_in with the statement value region (value-heap lane).
         fn byteaIn(input: []const u8, session: *const Session) Error!V.Cell {

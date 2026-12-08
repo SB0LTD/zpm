@@ -467,6 +467,57 @@ fn typedSlots() !void {
     } else return error.TinyTableMissing;
     try check(Fixtures.pools[1].charged == try DB.typedRowWords(tiny, tiny.columns[0..1]));
     try check(pool.acquired - pool.released <= 2);
+
+    // Functions whose result is longer than a cell holds inline keep it
+    // out of line in the statement value region.
+    const long_a = "(SELECT repeat('q', 150) AS a, decode(repeat('ab', 100), 'hex') AS x) t";
+    const long_cases = [_]struct { sql: []const u8, len: i64 }{
+        .{ .sql = "SELECT length(concat(a, 'b')) FROM " ++ long_a, .len = 151 },
+        .{ .sql = "SELECT length(concat_ws(',', a, a)) FROM " ++ long_a, .len = 301 },
+        .{ .sql = "SELECT length(encode(x, 'hex')) FROM " ++ long_a, .len = 200 },
+        .{ .sql = "SELECT length(replace(encode(x, 'base64'), chr(10), '')) FROM " ++ long_a, .len = 136 },
+        .{ .sql = "SELECT length(encode(x, 'escape')) FROM " ++ long_a, .len = 400 },
+        .{ .sql = "SELECT length(to_json(a)::text) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(to_jsonb(a)::text) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(jsonb_build_object('a', a)::text) FROM " ++ long_a, .len = 159 },
+        .{ .sql = "SELECT length(json_build_object('a', a)::text) FROM " ++ long_a, .len = 160 },
+        .{ .sql = "SELECT length(jsonb_set('{\"k\": 1}', '{k2}', to_jsonb(a))::text) FROM " ++ long_a, .len = 168 },
+        .{ .sql = "SELECT length(json_agg(a)::text) FROM (VALUES (repeat('q', 150)), (repeat('r', 150))) v(a)", .len = 308 },
+        .{ .sql = "SELECT length(jsonb_agg(a)::text) FROM (VALUES (repeat('q', 150)), (repeat('r', 150))) v(a)", .len = 308 },
+        .{ .sql = "SELECT length(xmlelement(name e, a)::text) FROM " ++ long_a, .len = 157 },
+        .{ .sql = "SELECT length(format('%s-%s', a, a)) FROM " ++ long_a, .len = 301 },
+        .{ .sql = "SELECT length(regexp_replace(a, 'q', 'rr', 'g')) FROM " ++ long_a, .len = 300 },
+        .{ .sql = "SELECT length(translate(a, 'q', 'z')) FROM " ++ long_a, .len = 150 },
+        // Arguments that spill themselves while the result is being built.
+        .{ .sql = "SELECT length(concat(a || '1', 'mid', a || '2')) FROM " ++ long_a, .len = 305 },
+        .{ .sql = "SELECT length(format('%s|%s|%5L', a || '1', a || '2', 'ab')) FROM " ++ long_a, .len = 309 },
+        .{ .sql = "SELECT length(json_build_object('k', a || '1', 'j', a || '2')::text) FROM " ++ long_a, .len = 322 },
+        .{ .sql = "SELECT length(jsonb_build_array(a || '1', a || '2')::text) FROM " ++ long_a, .len = 310 },
+        .{ .sql = "SELECT length(xmlelement(name e, a || '1', a)::text) FROM " ++ long_a, .len = 308 },
+        .{ .sql = "SELECT length(regexp_substr(a || 'z', 'q+z')) FROM " ++ long_a, .len = 151 },
+        .{ .sql = "SELECT length(json_agg(a)::text) FROM (VALUES (repeat('q', 700)), (repeat('r', 700))) v(a)", .len = 1408 },
+        .{ .sql = "SELECT length(jsonb_agg(a)::text) FROM (VALUES (repeat('q', 700)), (repeat('r', 700))) v(a)", .len = 1408 },
+        .{ .sql = "SELECT length(json_object_agg(k, a)::text) FROM (VALUES ('x', repeat('q', 700)), ('y', repeat('r', 700))) v(k, a)", .len = 1422 },
+        .{ .sql = "SELECT length(to_json(repeat('q', 700))::text)", .len = 702 },
+        .{ .sql = "SELECT length(quote_nullable(a)) FROM " ++ long_a, .len = 152 },
+        .{ .sql = "SELECT length(encode(decode(encode(x, 'base64'), 'base64'), 'hex')) FROM " ++ long_a, .len = 200 },
+        .{ .sql = "SELECT length(jsonb_extract_path_text(jsonb_build_object('k', a), 'k')) FROM " ++ long_a, .len = 150 },
+        .{ .sql = "SELECT length(jsonb_extract_path(jsonb_build_object('k', a), 'k')::text) FROM " ++ long_a, .len = 152 },
+        // Set-returning functions' long values.
+        .{ .sql = "SELECT length(e.value) FROM jsonb_each_text(jsonb_build_object('k', repeat('q', 150))) e", .len = 150 },
+        .{ .sql = "SELECT length(e::text) FROM jsonb_array_elements(jsonb_build_array(repeat('q', 150))) e", .len = 152 },
+        .{ .sql = "SELECT length(x) FROM string_to_table(repeat('q', 150) || ',b', ',') x LIMIT 1", .len = 150 },
+        // A row that fits a cell whose JSON does not.
+        .{ .sql = "SELECT length(row_to_json(w)::text) FROM wide_numbers w", .len = 67 },
+    };
+    try execute(primary, "CREATE TABLE wide_numbers (a BIGINT, b BIGINT, c BIGINT)");
+    try execute(primary, "INSERT INTO wide_numbers VALUES (12345678901234567, 22345678901234567, 32345678901234567)");
+    for (long_cases) |case| {
+        try execute(primary, case.sql);
+        if (result.rows[0].cells[0] != .integer or result.rows[0].cells[0].integer != case.len)
+            std.debug.print("{s}: {any}\n", .{ case.sql, result.rows[0].cells[0] });
+        try check(result.rows[0].cells[0] == .integer and result.rows[0].cells[0].integer == case.len);
+    }
 }
 
 fn mixedPayloads() !void {

@@ -889,25 +889,36 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
         /// concat/concat_ws: NULL arguments are skipped; each value prints
         /// through its output function (booleans as t/f). concat_ws with a
         /// NULL separator is NULL.
+        /// A result longer than a cell is out of line (Io.Growing).
         fn concat(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
-            var result: V.Text = .{};
             var separator: V.Cell = .null_value;
             var item = n.b;
             if (n.func == .concat_ws) {
                 separator = try E.eval(ctx, item);
                 item = node(ctx, item).next;
             }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
             // Every argument is evaluated before the (non-strict) call.
             const null_separator = n.func == .concat_ws and separator == .null_value;
             var first = true;
             while (item != none) : (item = node(ctx, item).next) {
-                const cell = try E.eval(ctx, item);
+                result.hold();
+                const cell = E.eval(ctx, item) catch |err| {
+                    result.discard();
+                    return err;
+                };
+                result.rejoin() catch |err| return result.failure(err);
                 if (cell == .null_value or null_separator) continue;
-                if (!first and n.func == .concat_ws) try E.appendCell(&result, &separator, false, ctx.session);
-                try E.appendCell(&result, &cell, false, ctx.session);
+                if (!first and n.func == .concat_ws) result.appendCell(&separator, false, ctx.session) catch |err| return result.failure(err);
+                result.appendCell(&cell, false, ctx.session) catch |err| return result.failure(err);
                 first = false;
             }
-            return if (null_separator) .null_value else .{ .text = result };
+            if (null_separator) {
+                result.discard();
+                return .null_value;
+            }
+            return .{ .text = try result.finish(ctx.session) };
         }
     };
 }

@@ -1803,11 +1803,26 @@ pub fn Eval(comptime config: types.Config) type {
         /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
         /// a NULL key is 22004.
         noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
-            const JB = @import("json_build.sig").JsonBuild(config);
             const object = n.func == .json_build_object or n.func == .jsonb_build_object;
             const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
-            var buffer: [JB.buffer_bytes]u8 = undefined;
-            var out: @import("json_build.sig").Out = .{ .bytes = &buffer };
+            // A result longer than a cell is out of line (Io.Growing).
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            var evaluating = false;
+            jsonBuildInto(ctx, n, object, jsonb_result, &result, &evaluating) catch |err| {
+                if (evaluating) {
+                    result.discard();
+                    return err;
+                }
+                return result.failure(err);
+            };
+            if (jsonb_result) return result.finishJsonb(ctx.session);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        fn jsonBuildInto(ctx: *const Context, n: *const ast.Node, object: bool, jsonb_result: bool, result: *Io.Growing, evaluating: *bool) Error!void {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const out = &result.out;
             try out.byte(if (object) '{' else '[');
             var item = n.b;
             var position: usize = 0;
@@ -1815,14 +1830,17 @@ pub fn Eval(comptime config: types.Config) type {
                 item = node(ctx, item).next;
                 position += 1;
             }) {
+                result.hold();
+                evaluating.* = true;
                 const cell = try eval(ctx, item);
+                evaluating.* = false;
+                try result.rejoin();
                 const key = object and position % 2 == 0;
                 if (position != 0) try out.append(if (object and !key) " : " else ", ");
                 if (key and cell == .null_value) return error.NullValueNotAllowed;
-                try JB.append(&out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+                try JB.append(out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
             }
             try out.byte(if (object) '}' else ']');
-            return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
         }
 
         fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
