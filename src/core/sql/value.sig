@@ -1139,7 +1139,18 @@ pub fn Io(comptime config: types.Config) type {
                 }
             }
             var text: V.Text = .{};
-            try appendCell(&text, cell, verbose, session);
+            appendCell(&text, cell, verbose, session) catch |err| {
+                // Any value whose text is longer than a cell holds inline
+                // (a jsonb document, a long array or numeric) renders into
+                // the statement value region and is kept out of line.
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (err == error.TextCapacity) if (session.value_bytes) |arena| {
+                    const rendered = try format(cell, verbose, session, arena.available());
+                    if (rendered.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    if (rendered.len > config.text_bytes) arena.used += rendered.len;
+                    return .{ .text = V.Text.fromValueBytes(rendered) };
+                };
+                return err;
+            };
             return .{ .text = text };
         }
 
@@ -1758,9 +1769,10 @@ pub fn Io(comptime config: types.Config) type {
                         const bytes = cell.text.slice();
                         break :blk try textCell(if (to == .name) clipName(bytes) else bytes);
                     }
-                    var buffer: [format_bytes]u8 = undefined;
-                    const bytes = try format(&cell, true, session, &buffer);
-                    break :blk try textCell(if (to == .name) clipName(bytes) else bytes);
+                    // toText keeps a text longer than a cell holds inline
+                    // (a jsonb document, a long array) out of line.
+                    const text = try toText(&cell, true, session);
+                    break :blk if (to == .name) try textCell(clipName(text.text.slice())) else text;
                 },
                 .json => switch (cell) {
                     .text => |*value| blk: {
@@ -1769,8 +1781,7 @@ pub fn Io(comptime config: types.Config) type {
                     },
                     .jsonb => blk: {
                         if (V.outOfLine(&cell) != null) break :blk V.Cell{ .text = try renderIn(&cell, true, session) };
-                        var buffer: [format_bytes]u8 = undefined;
-                        break :blk try textCell(try format(&cell, true, session, &buffer));
+                        break :blk try toText(&cell, true, session);
                     },
                     else => return error.CannotCoerce,
                 },

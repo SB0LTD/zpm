@@ -426,6 +426,10 @@ fn typedSlots() !void {
     try check(pool.charged == charge and Fixtures.pools[1].charged == charge);
     try changeOn(primary, replica, "INSERT INTO orders VALUES (1, 10.50, 'first', DATE '2026-01-02'), (2, NULL, '" ++ ("n" ** 90) ++ "', NULL)");
     try changeOn(primary, replica, "UPDATE orders SET total = total + 1 WHERE id = 1");
+    // A jsonb document whose text is longer than a cell holds inline
+    // casts to text out of line.
+    try execute(primary, "SELECT length(('{\"pad\": \"" ++ ("q" ** 150) ++ "\"}'::jsonb)::text), ('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::text LIKE '[1, 1, %, 2]', length(('[" ++ ("1, " ** 40) ++ "2]'::jsonb)::json::text)");
+    try check(result.rows[0].cells[0].integer == 161 and result.rows[0].cells[1].boolean and result.rows[0].cells[2].integer == 123);
 
     // ALTER: the live copy takes a second slot of the new width, the old
     // one is returned at reclamation; replay relayouts in place.
