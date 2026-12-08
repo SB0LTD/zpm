@@ -2279,6 +2279,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
+        /// The command tag of a streamed result: a FETCH whose rows
+        /// streamed reports FETCH n, any other stream SELECT n.
+        fn streamedCommand(source: []const u8) []const u8 {
+            return if (word(trim(source), "fetch")) "fetch" else "select";
+        }
+
         fn resultStreamActive(db: *const DB) bool {
             if (comptime has_result_streams) return db.resultStreamActive();
             return false;
@@ -2368,7 +2374,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (self.copy.mode == .in) return;
             const final = self.simple_batch.remaining == 0;
             if (final) try db.finishSimpleQueryBatch(true);
-            if (streamed) |count| try commandFor(w, command_source, "select", count, 0, false)
+            if (streamed) |count| try commandFor(w, command_source, streamedCommand(command_source), count, 0, false)
             else if (large) try largeCompletion(w) else if (!copying) try self.command(w, command_source);
             if (final) {
                 self.simple_batch = .{};
@@ -2393,7 +2399,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         if (try self.resultBatch(db, w, &.{}, streamed)) {
                             const count = self.result_response.emitted;
                             self.result_response = .{};
-                            try commandFor(w, streamed, "select", count, 0, false);
+                            try commandFor(w, streamed, streamedCommand(streamed), count, 0, false);
                             try self.ready(db, w);
                         }
                         return false;
@@ -2455,7 +2461,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             if (!try self.resultBatch(db, w, &.{}, source)) return false;
                             const count = self.result_response.emitted;
                             self.result_response = .{};
-                            try commandFor(w, source, "select", count, 0, false);
+                            try commandFor(w, source, streamedCommand(source), count, 0, false);
                         } else try self.command(w, source);
                     }
                     try self.ready(db, w);

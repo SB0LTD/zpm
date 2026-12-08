@@ -18142,6 +18142,10 @@ pub fn Exec(comptime config: types.Config) type {
                     if (err == error.WorkspaceCapacity and result.row_count != 0) return;
                     return err;
                 };
+                if (comptime @hasField(@TypeOf(cursor.*), "last_slot")) {
+                    if (result.row_count == 0) cursor.first_slot = slot;
+                    cursor.last_slot = slot;
+                }
                 cursor.next += 1;
                 cursor.remaining -= 1;
                 cursor.total += 1;

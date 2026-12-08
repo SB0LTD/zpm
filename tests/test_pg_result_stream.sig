@@ -241,7 +241,31 @@ fn statementScans() !void {
     try check(errors==0);
     try query("FETCH FORWARD 100 FROM \"c1\"");
     try check(errors==0 and rows==3 and completed("FETCH 3"));
+    // Its rows outgrow result_rows and the cursor row pool: the cursor
+    // streams its scan and each FETCH streams its rows (FETCH n tags).
+    resetCounters();
+    begin('P'); string(""); string("DECLARE \"c2\" NO SCROLL CURSOR WITHOUT HOLD FOR SELECT id,grp,val,name FROM t WHERE id > $1"); number(0,2); try send();
+    begin('B'); string(""); string(""); number(0,2); number(1,2); number(2,4); bytes("10"); number(0,2); try send();
+    try execute(0); try sync();
+    try check(errors==0 and completed("DECLARE CURSOR"));
+    resetCounters();
+    try query("FETCH FORWARD 50 FROM \"c2\"");
+    try check(errors==0 and rows==50 and completed("FETCH 50"));
+    try query("FETCH FORWARD ALL FROM \"c2\"");
+    try check(errors==0 and rows==118 and completed("FETCH 68"));
+    try query("FETCH NEXT FROM \"c2\"");
+    try check(errors==0 and rows==118 and completed("FETCH 0"));
+    // Extended FETCH of a sorted streamed cursor, suspended and resumed.
+    resetCounters(); row_order = .descending;
+    try query("DECLARE c3 NO SCROLL CURSOR FOR SELECT id,grp,val,name FROM t ORDER BY val DESC");
+    try prepareSql("FETCH ALL FROM c3");
+    try execute(7); try sync();
+    try check(errors==0 and rows==7 and suspended==1);
+    try execute(0); try sync();
+    row_order = .any;
+    try check(errors==0 and rows==128 and completed("FETCH 121"));
     try query("COMMIT");
+    try check(grants.charged == 0);
 }
 
 pub fn runTests() !void {

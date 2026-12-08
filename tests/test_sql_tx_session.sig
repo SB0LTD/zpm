@@ -618,13 +618,20 @@ fn cursors() !void {
     try expect(tx, "FETCH ALL FROM x", "1");
     try expect(tx, "CLOSE x", "");
     db.abort(tx);
-    // Capacities: one cursor, four rows.
+    // Capacities: one cursor, four rows. A query a scan reads streams past
+    // the row pool; one whose rows the cursor must keep is refused.
     small = .{};
     const c = try small.begin();
     try small.statement(c, "CREATE TABLE t(a INT)", &small_result, .{});
     try small.statement(c, "INSERT INTO t VALUES(1),(2),(3),(4),(5)", &small_result, .{});
-    if (small.statement(c, "DECLARE big CURSOR FOR SELECT a FROM t", &small_result, .{})) |_| return error.CapacityAccepted else |err| try check(err == error.SessionCapacity);
-    try small.statement(c, "DECLARE one CURSOR FOR SELECT a FROM t WHERE a < 5", &small_result, .{});
+    if (small.statement(c, "DECLARE big CURSOR FOR SELECT a FROM t ORDER BY a", &small_result, .{})) |_| return error.CapacityAccepted else |err| try check(err == error.SessionCapacity);
+    try small.statement(c, "DECLARE scan CURSOR FOR SELECT a FROM t", &small_result, .{});
+    try check(small.sessionUsage().cursors == 1 and small.sessionUsage().cursor_rows == 0);
+    try small.statement(c, "FETCH ALL FROM scan", &small_result, .{});
+    try check(small_result.row_count == 5);
+    try small.statement(c, "CLOSE scan", &small_result, .{});
+    try small.statement(c, "DECLARE one CURSOR FOR SELECT a FROM t WHERE a < 5 ORDER BY a", &small_result, .{});
+    try check(small.sessionUsage().cursor_rows == 4);
     if (small.statement(c, "DECLARE two CURSOR FOR SELECT 1", &small_result, .{})) |_| return error.CapacityAccepted else |err| try check(err == error.SessionCapacity);
     small.abort(c);
 }

@@ -420,8 +420,12 @@ pub fn Database(comptime config: Config) type {
         /// binds the statement again from its source (nextResultScanFor),
         /// which the scan only fingerprints. With ORDER BY, `order` holds
         /// the sorted row slots in ResultOrderMemory until the scan closes.
+        /// `.cursor`: a FETCH / FETCH ALL of an SQL cursor whose rows
+        /// outgrow the result; each batch runs the FETCH again
+        /// (nextResultScanFor) and continues it from the cursor's position
+        /// for at most `remaining` more rows.
         pub const ResultScan = struct {
-            pub const Kind = enum { columns, query };
+            pub const Kind = enum { columns, query, cursor };
             active: bool = false,
             kind: Kind = .columns,
             table: usize = 0,
@@ -442,6 +446,15 @@ pub fn Database(comptime config: Config) type {
             ordered: bool = false,
             order: []u32 = &.{},
             order_memory: ?*const ResultOrderMemory = null,
+            /// `.query`: its LIMIT (a cursor scan read again from the start
+            /// restores `remaining` from it), and the row slots of the first
+            /// and the last row the latest batch returned.
+            limit: u64 = 0,
+            first_slot: usize = 0,
+            last_slot: usize = 0,
+            /// `.cursor`: the cursor's slot and serial.
+            cursor: usize = 0,
+            cursor_serial: u64 = 0,
 
             pub fn exhausted(self: *const ResultScan) bool {
                 return self.next >= self.high or self.remaining == 0;
@@ -457,6 +470,32 @@ pub fn Database(comptime config: Config) type {
             context: ?*anyopaque = null,
             acquire: *const fn (context: ?*anyopaque, count: usize) ?[]u32,
             release: *const fn (context: ?*anyopaque, entries: []u32) void,
+        };
+
+        /// A streamed SQL cursor (DECLARE of a query a `.query` scan reads,
+        /// cursorStreams): the cursor keeps no rows, only this scan
+        /// continuation. Each read binds the cursor's query again from its
+        /// DECLARE text and continues the scan at the DECLARE snapshot,
+        /// which the stream pins (snapshotPoints) until the cursor closes;
+        /// an ORDER BY keeps its sorted row slots in ResultOrderMemory.
+        /// Backward and absolute moves read the scan again from its start.
+        pub const CursorStream = struct {
+            active: bool = false,
+            id: u64 = 0,
+            scan: ResultScan = .{},
+            mode: ParseMode = .standard,
+            /// The query's offset in the cursor's DECLARE text.
+            query_offset: usize = 0,
+            /// DECLARE only: NO SCROLL streams whatever its row count.
+            always: bool = false,
+            /// The query's row count, once the scan reached its end.
+            total: ?usize = null,
+            /// Rowids of the row at the scan's position (scan.total), of
+            /// the first row of the latest read, and of the row the cursor
+            /// is on (WHERE CURRENT OF).
+            last_rowid: ?u64 = null,
+            first_rowid: ?u64 = null,
+            current_rowid: ?u64 = null,
         };
 
         pub const Result = struct {
@@ -3420,6 +3459,12 @@ pub fn Database(comptime config: Config) type {
         result_scan_maximum: usize = 0,
         result_scan_resumed: bool = false,
         result_order_memory: ?*const ResultOrderMemory = null,
+        /// Streamed SQL cursors, parallel to cursors.slots (CursorStream).
+        cursor_streams: [config.cursors]CursorStream = @splat(.{}),
+        cursor_streams_open: usize = 0,
+        cursor_stream_serial: u64 = 0,
+        /// DECLARE: the stream its query may start (runBoundSelect).
+        cursor_stream_capture: ?*CursorStream = null,
 
         /// Binds out-of-line value memory (value-heap lane): `heap` holds
         /// stored text, json, jsonb and bytea values longer than
@@ -4148,6 +4193,10 @@ pub fn Database(comptime config: Config) type {
             self.result_scan_maximum = 0;
             self.result_scan_resumed = false;
             self.result_order_memory = null;
+            // A copy has no open cursors (below), so no cursor streams.
+            self.cursor_streams = @splat(.{});
+            self.cursor_streams_open = 0;
+            self.cursor_stream_capture = null;
             self.rule_active_len = 0;
             self.nested_tables = @splat(0);
             self.scan_tables = @splat(0);
@@ -4977,7 +5026,7 @@ pub fn Database(comptime config: Config) type {
             defer self.result_scan_capture = null;
             errdefer self.closeResultScan(scan);
             try self.statement(slot, source, result, options);
-            if (scan.active and scan.kind == .query) {
+            if (scan.active and scan.kind != .columns) {
                 scan.source_len = source.len;
                 scan.source_hash = std.hash.Wyhash.hash(0, source);
             }
@@ -5741,8 +5790,17 @@ pub fn Database(comptime config: Config) type {
         fn queryStreamable(tables: *const [config.tables]S.Table, select: *const B.Select, capacity: usize) bool {
             const index = select.table orelse return false;
             const table = &tables[index];
-            if (select.key != ast.none or select.lock.strength != .none or select.has_nominal_types or select.limit <= capacity or
-                table.row_high <= capacity or (table.relkind != 'r' and table.relkind != 'm')) return false;
+            if (select.limit <= capacity or table.row_high <= capacity) return false;
+            return scanStreamable(tables, select);
+        }
+
+        /// The shape a `.query` scan reads: one plain table or materialized
+        /// view, no key lookup, no row locks, built-in output types.
+        fn scanStreamable(tables: *const [config.tables]S.Table, select: *const B.Select) bool {
+            const index = select.table orelse return false;
+            const table = &tables[index];
+            if (select.key != ast.none or select.lock.strength != .none or select.has_nominal_types or
+                (table.relkind != 'r' and table.relkind != 'm')) return false;
             for (select.types[0..select.count]) |ty| {
                 if (ty == .record or ty == .enum_value or types.elementData(ty) == .record or types.elementData(ty) == .enum_value) return false;
             }
@@ -5828,8 +5886,12 @@ pub fn Database(comptime config: Config) type {
             if (!scan.active or !self.active(scan.snapshot.slot)) return error.NoActiveTransaction;
             const slot = scan.snapshot.slot;
             const tx = &self.txs[slot];
-            const hold = tx.result_scan orelse return error.ObjectNotInPrerequisiteState;
-            if (tx.epoch != scan.snapshot.epoch or hold.table != scan.table) return error.ObjectNotInPrerequisiteState;
+            // A `.cursor` scan pins nothing: the cursor's stream does.
+            if (scan.kind == .query) {
+                const hold = tx.result_scan orelse return error.ObjectNotInPrerequisiteState;
+                if (hold.table != scan.table) return error.ObjectNotInPrerequisiteState;
+            }
+            if (tx.epoch != scan.snapshot.epoch) return error.ObjectNotInPrerequisiteState;
             if (source.len != scan.source_len or std.hash.Wyhash.hash(0, source) != scan.source_hash) return error.ObjectNotInPrerequisiteState;
             if (@min(result.rows.len, maximum) == 0) return error.InvalidParameterValue;
             if (self.result_scan_capture != null or self.result_scan_resume != null) return error.ObjectNotInPrerequisiteState;
@@ -5856,7 +5918,7 @@ pub fn Database(comptime config: Config) type {
 
         pub fn closeResultScan(self: *Self, scan: *ResultScan) void {
             if (!scan.active) return;
-            if (self.active(scan.snapshot.slot)) {
+            if (scan.kind != .cursor and self.active(scan.snapshot.slot)) {
                 const tx = &self.txs[scan.snapshot.slot];
                 if (tx.epoch == scan.snapshot.epoch) tx.result_scan = null;
             }
@@ -5878,6 +5940,14 @@ pub fn Database(comptime config: Config) type {
         /// ResultOrderMemory first. False: no memory for them, the statement
         /// runs bounded instead.
         fn captureQueryScan(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, scan: *ResultScan, output: *Result) Error!bool {
+            if (!try self.startQueryScan(source, select, snap, scan, output)) return false;
+            self.txs[slot].result_scan = .{ .table = scan.table, .snapshot = snap };
+            return true;
+        }
+
+        /// captureQueryScan without the transaction's result-scan pin (a
+        /// cursor stream pins its own snapshot).
+        fn startQueryScan(self: *Self, source: []const u8, select: *const B.Select, snap: Snapshot, scan: *ResultScan, output: *Result) Error!bool {
             const table_index = select.table.?;
             const table = &self.tables[table_index];
             var high = table.row_high;
@@ -5904,9 +5974,8 @@ pub fn Database(comptime config: Config) type {
                 memory = granted;
             }
             scan.* = .{ .active = true, .kind = .query, .table = table_index, .oid = table.oid, .snapshot = snap,
-                .width = select.count, .high = high, .remaining = select.limit, .signature = selectSignature(select),
+                .width = select.count, .high = high, .remaining = select.limit, .limit = select.limit, .signature = selectSignature(select),
                 .ordered = select.order_count != 0, .order = order, .order_memory = memory };
-            self.txs[slot].result_scan = .{ .table = table_index, .snapshot = snap };
             X.writeHeader(select, output);
             return true;
         }
@@ -5923,6 +5992,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
+            if (comptime @TypeOf(output) == *Result) if (self.cursor_stream_capture) |stream| {
+                // DECLARE of a query a cursor can stream (cursorStreams).
+                self.cursor_stream_capture = null;
+                if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursorStreams(stream.always, select, output.rows.len)) {
+                    if (try self.startQueryScan(source, select, snap, &stream.scan, output)) return;
+                }
+            };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_resume) |scan| {
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null)
                     return self.resumeQueryScan(slot, source, select, scan, output);
@@ -6581,7 +6657,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Snapshot points of every live reader (capacity lane, B12 wave 7,
         /// RB-13), at most six per transaction slot plus the current csn.
-        const snapshot_point_capacity = config.transactions * 6 + 1;
+        const snapshot_point_capacity = config.transactions * 6 + 1 + config.cursors;
         pub const SnapshotPoints = struct {
             csns: [snapshot_point_capacity]u64 = undefined,
             len: usize = 0,
@@ -6617,6 +6693,10 @@ pub fn Database(comptime config: Config) type {
                 if (tx.copy_table != null) points.add(tx.copy_snap.csn);
                 if (transactionSnapshot(tx.isolation)) if (tx.snapshot_csn) |csn| points.add(csn);
                 if (!tx.fresh) if (tx.pin) |pin| points.add(pin.csn);
+            };
+            // Each streamed cursor reads at its DECLARE snapshot.
+            if (self.cursor_streams_open != 0) for (&self.cursor_streams) |*stream| {
+                if (stream.active) points.add(stream.scan.snapshot.csn);
             };
         }
 
@@ -21718,10 +21798,13 @@ pub fn Database(comptime config: Config) type {
             // A statement suspended under a nested one may be scanning this
             // table: its row slots must not move (B11 wave 4).
             if (self.nested_depth != 0 and table.row_high >= table.rows.len and self.suspendedTable(table_index)) return error.RowCapacity;
-            if (table.row_high >= table.rows.len) for (&self.txs) |*reader| {
-                if (reader.active) if (reader.result_scan) |scan| if (scan.table == table_index)
-                    return error.RowCapacity;
-            };
+            if (table.row_high >= table.rows.len) {
+                for (&self.txs) |*reader| {
+                    if (reader.active) if (reader.result_scan) |scan| if (scan.table == table_index)
+                        return error.RowCapacity;
+                }
+                if (self.cursorStreamOn(table_index, null)) return error.RowCapacity;
+            }
             const stored = try VS.ownedRow(self, cells);
             try self.ensureTableRowSlot(table);
             const row = S.allocRow(table, rowid);
@@ -22437,6 +22520,11 @@ pub fn Database(comptime config: Config) type {
             const cursor = &self.cursors.slots[index];
             if (cursor.committed) return error.InvalidCursorState;
             if (cursor.table == null or cursor.table_oid != self.tables[table_index].oid) return error.InvalidCursorState;
+            if (cursor.stream != 0) {
+                const stream = self.cursorStreamOf(index) orelse return error.InvalidCursorState;
+                const rowid = stream.current_rowid orelse return error.InvalidCursorState;
+                return S.findRow(&self.tables[table_index], rowid);
+            }
             if (cursor.position == 0 or cursor.position > cursor.count) return error.InvalidCursorState;
             return S.findRow(&self.tables[table_index], self.cursors.rowids[cursor.base + cursor.position - 1]);
         }
@@ -22915,6 +23003,7 @@ pub fn Database(comptime config: Config) type {
                 self.notify.publish(slot, tx.epoch);
             } else self.notify.discard(slot, tx.epoch, 0, null);
             self.cursors.endTransaction(slot, tx.epoch, committed);
+            self.syncCursorStreams();
             if (state) |owner| owner.endTransaction(committed);
             self.statement_settings_cid = null;
         }
@@ -22925,6 +23014,7 @@ pub fn Database(comptime config: Config) type {
         fn sessionRollback(self: *Self, slot: u16, min_depth: usize, fail: bool) void {
             const tx = &self.txs[slot];
             self.cursors.rollbackTo(slot, tx.epoch, min_depth);
+            self.syncCursorStreams();
             self.notify.discard(slot, tx.epoch, min_depth, null);
             if (self.ownSession(slot)) |state| {
                 state.discardListen(min_depth);
@@ -23842,6 +23932,7 @@ pub fn Database(comptime config: Config) type {
         pub fn endSession(self: *Self) void {
             const state = self.sessionState();
             self.cursors.closeSession(state.id);
+            self.syncCursorStreams();
             self.notify.removeListener(state.id);
             self.locks.releaseAdvisoryAll(state.id);
             self.releaseTemporarySchema(state);
@@ -24810,15 +24901,16 @@ pub fn Database(comptime config: Config) type {
                     self.outcome = .{ .command = .lock_table };
                 },
                 .declare => |*declare| try self.declareCursor(slot, source, declare, snap, result, mode),
-                .fetch => |*fetch| try self.fetchCursor(source, fetch, result),
+                .fetch => |*fetch| try self.fetchCursor(slot, source, fetch, result),
                 .close => |close| {
                     if (close.all) {
                         self.cursors.closeSession(state.id);
+                        self.syncCursorStreams();
                     } else {
                         var name: ControlText = .{};
                         try decodeIdent(source, close.name, &name);
                         const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
-                        self.cursors.close(index);
+                        self.closeCursor(index);
                     }
                     self.outcome = .{ .command = .close_cursor };
                 },
@@ -24889,6 +24981,7 @@ pub fn Database(comptime config: Config) type {
                     if (!self.statement_implicit and self.statement_control == null)
                         return self.raiseWith(error.ActiveSqlTransaction).message("DISCARD ALL cannot run inside a transaction block", .{}).raise();
                     self.cursors.closeSession(state.id);
+                    self.syncCursorStreams();
                     try self.resetSettings(slot);
                     state.values.authorization = 0;
                     state.values.role = 0;
@@ -25026,7 +25119,33 @@ pub fn Database(comptime config: Config) type {
             };
             if (updatable) self.cursor_capture = &capture;
             defer self.cursor_capture = null;
-            try self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode });
+            // A query a scan reads keeps a scan continuation instead of its
+            // rows (CursorStream): not WITH HOLD, not inside a routine or a
+            // nested statement, no parameter values outside its text.
+            const stream = &self.cursor_streams[index];
+            if (stream.active) self.releaseCursorStream(stream);
+            if (!declare.hold and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
+                self.active_params == null and self.session.params == null)
+            {
+                stream.* = .{ .always = !(declare.scroll orelse true), .mode = mode };
+                self.cursor_stream_capture = stream;
+            }
+            defer self.cursor_stream_capture = null;
+            // The query feeds the cursor, never the statement's result stream.
+            const saved_capture = self.result_scan_capture;
+            self.result_scan_capture = null;
+            defer self.result_scan_capture = saved_capture;
+            self.body(slot, inner_source, &inner, snap, result, .{ .mode = mode }) catch |err| {
+                self.releaseCursorStream(stream);
+                return err;
+            };
+            if (stream.scan.active) {
+                self.declareStreamed(slot, index, source, declare, name.slice(), result, stream) catch |err| {
+                    self.releaseCursorStream(stream);
+                    return err;
+                };
+                return;
+            }
             const rows = result.row_count;
             if (capture.table != null and capture.count != rows) capture.table = null;
             if (rows > self.cursors.rows.len - self.cursors.used_rows) return error.SessionCapacity;
@@ -25053,7 +25172,7 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = rows, .value_base = value_base, .value_len = values.used - value_base };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -25077,8 +25196,10 @@ pub fn Database(comptime config: Config) type {
         /// The rows a FETCH / MOVE step covers from the cursor's position
         /// (55000 for a backward step of a NO SCROLL cursor).
         fn cursorStep(cursor: *const Sess.Cursor, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
-            const total = cursor.count;
-            const position = cursor.position;
+            return cursorStepIn(cursor.scroll, cursor.position, cursor.count, direction, count, all);
+        }
+
+        fn cursorStepIn(scroll: bool, position: usize, total: usize, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
             const step: Sess.Move = switch (direction) {
                 .absolute => Sess.absoluteMove(total, count),
                 .relative => Sess.relativePosition(position, total, count),
@@ -25090,7 +25211,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk Sess.relativeMove(position, total, forward, @abs(count));
                 },
             };
-            if (!cursor.scroll and ((step.rows != 0 and step.first <= position) or step.position < position)) return error.ObjectNotInPrerequisiteState;
+            if (!scroll and ((step.rows != 0 and step.first <= position) or step.position < position)) return error.ObjectNotInPrerequisiteState;
             return step;
         }
 
@@ -25115,27 +25236,49 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
-        fn fetchCursor(self: *Self, source: []const u8, fetch: anytype, result: *Result) Error!void {
+        fn fetchCursor(self: *Self, slot: u16, source: []const u8, fetch: anytype, result: *Result) Error!void {
+            // The next batch of this FETCH's result stream (a `.cursor`
+            // scan's nextResultScanFor bound the FETCH again).
+            if (self.result_scan_resume) |scan| if (scan.kind == .cursor and self.nested_depth == 0 and self.routine_depth == 0)
+                return self.fetchCursorBatch(slot, scan, result);
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, fetch.name, &name);
             const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
             const cursor = &self.cursors.slots[index];
+            if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
             const step = try cursorStep(cursor, fetch.direction, fetch.count, fetch.all);
             if (fetch.move) {
                 cursor.position = step.position;
                 self.outcome = .{ .affected = step.rows, .command = .move };
                 return;
             }
-            if (step.rows > result.rows.len) return self.resultFull();
-            const columns = cursor.column_count;
+            if (step.rows > result.rows.len) {
+                // Forward rows past the result stream in batches.
+                if (!step.backward and self.streamingFetch()) return self.startFetchStream(slot, index, step.rows, result);
+                return self.resultFull();
+            }
             result.clear(0);
+            cursorColumns(cursor, result);
+            try self.copyCursorRows(cursor, step, result);
+            cursor.position = step.position;
+            self.outcome = .{ .command = .fetch };
+        }
+
+        /// A FETCH's result columns: the cursor's.
+        fn cursorColumns(cursor: *const Sess.Cursor, result: *Result) void {
+            const columns = cursor.column_count;
             result.command = .fetch;
             result.column_count = columns;
             @memcpy(result.column_names[0..columns], cursor.names[0..columns]);
             @memcpy(result.column_types[0..columns], cursor.column_types[0..columns]);
             @memcpy(result.column_typmods[0..columns], cursor.typmods[0..columns]);
             if (cursor.has_nominal_types) result.setNominalTypes(cursor.nominal_types[0..columns]);
+        }
+
+        /// The rows `step` covers of a cursor that keeps its rows.
+        fn copyCursorRows(self: *Self, cursor: *const Sess.Cursor, step: Sess.Move, result: *Result) Error!void {
+            const columns = cursor.column_count;
             for (0..step.rows) |row| {
                 const at = if (step.backward) step.first - row else step.first + row;
                 const output = result.rows[row].cells[0..columns];
@@ -25143,8 +25286,297 @@ pub fn Database(comptime config: Config) type {
                 if (cursor.value_len != 0) try result.copyCells(output, input) else @memcpy(output, input);
             }
             result.row_count = step.rows;
-            cursor.position = step.position;
+        }
+
+        /// This FETCH may return its rows as a result stream.
+        fn streamingFetch(self: *const Self) bool {
+            return self.result_scan_capture != null and self.nested_depth == 0 and self.routine_depth == 0;
+        }
+
+        /// A FETCH whose `rows` forward rows outgrow the result: its rows
+        /// come in batches (fetchCursorBatch), the cursor moving with each.
+        fn startFetchStream(self: *Self, slot: u16, index: usize, rows: usize, result: *Result) Error!void {
+            const scan = self.result_scan_capture orelse return self.resultFull();
+            const cursor = &self.cursors.slots[index];
+            scan.* = .{ .active = true, .kind = .cursor, .cursor = index, .cursor_serial = cursor.serial,
+                .snapshot = .{ .csn = self.csn, .slot = slot, .epoch = self.txs[slot].epoch },
+                .width = cursor.column_count, .high = 1, .remaining = rows };
+            result.clear(0);
+            cursorColumns(cursor, result);
             self.outcome = .{ .command = .fetch };
+        }
+
+        /// One batch of a streamed FETCH: at most `remaining` and the
+        /// batch's maximum forward rows from the cursor's position.
+        fn fetchCursorBatch(self: *Self, slot: u16, scan: *ResultScan, result: *Result) Error!void {
+            const state = self.sessionState();
+            if (slot != scan.snapshot.slot or scan.cursor >= config.cursors) return error.ObjectNotInPrerequisiteState;
+            const index = scan.cursor;
+            const cursor = &self.cursors.slots[index];
+            if (!cursor.used or cursor.session != state.id or cursor.serial != scan.cursor_serial) return error.PortalNotFound;
+            self.result_scan_resumed = true;
+            const want: usize = @intCast(@min(scan.remaining, @as(u64, @min(self.result_scan_maximum, result.rows.len))));
+            var got: usize = 0;
+            var ended = false;
+            if (self.cursorStreamOf(index)) |stream| {
+                if (stream.total) |total| ended = cursor.position >= total;
+                if (!ended and want != 0) {
+                    try self.seekStream(slot, index, stream, cursor.position, result);
+                    got = try self.streamRows(slot, index, stream, want, result);
+                    // A batch cut short by value bytes continues; the end
+                    // of the scan ends the FETCH.
+                    ended = got < want and stream.scan.exhausted();
+                }
+                if (got != 0) stream.current_rowid = stream.last_rowid;
+                cursor.position += got;
+                if (ended) {
+                    cursor.position = stream.total.? + 1;
+                    stream.current_rowid = null;
+                }
+                if (got == 0) result.clear(0);
+            } else {
+                const step = Sess.relativeMove(cursor.position, cursor.count, true, want);
+                result.clear(0);
+                try self.copyCursorRows(cursor, step, result);
+                got = step.rows;
+                cursor.position = step.position;
+                ended = got < want;
+            }
+            cursorColumns(cursor, result);
+            result.row_count = got;
+            scan.remaining -= got;
+            scan.total += got;
+            if (ended) scan.next = scan.high;
+            self.outcome = .{ .command = .fetch };
+        }
+
+        /// FETCH / MOVE of a streamed cursor. Forward steps continue the
+        /// scan; a step that looks back (or needs the row count before its
+        /// scan reached the end) reads the scan again from its start, as
+        /// far as it needs (NO SCROLL cursors never look back: 55000).
+        fn fetchStreamed(self: *Self, slot: u16, index: usize, stream: *CursorStream, fetch: anytype, result: *Result) Error!void {
+            const cursor = &self.cursors.slots[index];
+            const position = cursor.position;
+            const unknown: usize = std.math.maxInt(usize) / 4;
+            var step = try cursorStepIn(cursor.scroll, position, stream.total orelse unknown, fetch.direction, fetch.count, fetch.all);
+            if (stream.total == null and (step.backward or step.position < position or (step.rows != 0 and step.first <= position))) {
+                try self.seekStream(slot, index, stream, unknown, result);
+                step = try cursorStepIn(cursor.scroll, position, stream.total.?, fetch.direction, fetch.count, fetch.all);
+            }
+            var landed = step.position;
+            var rows: usize = 0;
+            var current: ?u64 = null;
+            if (step.rows == 0) {
+                // No row: the position only.
+            } else if (!step.backward) {
+                const start = step.first - 1;
+                if (fetch.move) {
+                    const goal = start + step.rows;
+                    try self.seekStream(slot, index, stream, goal, result);
+                    const reached = stream.scan.total;
+                    rows = if (reached > start) reached - start else 0;
+                    if (reached < goal) landed = stream.total.? + 1 else current = stream.last_rowid;
+                } else {
+                    try self.seekStream(slot, index, stream, start, result);
+                    if (stream.scan.total < start) {
+                        landed = stream.total.? + 1;
+                    } else if (step.rows > result.rows.len and self.streamingFetch()) {
+                        cursor.position = start;
+                        return self.startFetchStream(slot, index, step.rows, result);
+                    } else {
+                        const take = @min(step.rows, result.rows.len);
+                        rows = try self.streamRows(slot, index, stream, take, result);
+                        if (rows < take and !stream.scan.exhausted()) return error.WorkspaceCapacity;
+                        if (rows < step.rows) {
+                            if (!stream.scan.exhausted()) return self.resultFull();
+                            landed = stream.total.? + 1;
+                        } else current = stream.last_rowid;
+                    }
+                }
+            } else {
+                // Rows first, first - 1, ...: read forward, then reversed.
+                if (fetch.move) {
+                    rows = step.rows;
+                    if (landed >= 1) {
+                        try self.seekStream(slot, index, stream, landed, result);
+                        current = stream.last_rowid;
+                    }
+                } else {
+                    if (step.rows > result.rows.len) return self.resultFull();
+                    try self.seekStream(slot, index, stream, step.first - step.rows, result);
+                    rows = try self.streamRows(slot, index, stream, step.rows, result);
+                    if (rows != step.rows) return error.WorkspaceCapacity;
+                    std.mem.reverse(Result.ResultRow, result.rows[0..rows]);
+                    if (landed >= 1) current = stream.first_rowid;
+                }
+            }
+            cursor.position = landed;
+            const on_row = landed >= 1 and (if (stream.total) |total| landed <= total else true);
+            stream.current_rowid = if (on_row) current else null;
+            if (fetch.move) {
+                result.clear(0);
+                self.outcome = .{ .affected = rows, .command = .move };
+                return;
+            }
+            if (rows == 0) result.clear(0);
+            cursorColumns(cursor, result);
+            result.row_count = rows;
+            self.outcome = .{ .command = .fetch };
+        }
+
+        /// DECLARE of a streamed cursor: its name, columns and DECLARE text
+        /// (pg_cursors' statement and the query each read binds again).
+        fn declareStreamed(self: *Self, slot: u16, index: usize, source: []const u8, declare: anytype, name: []const u8, result: *Result, stream: *CursorStream) Error!void {
+            const tx = &self.txs[slot];
+            const state = self.sessionState();
+            if (!self.cursors.admit(state.id, 0)) return error.SessionCapacity;
+            var values: types.ValueBytes = .{ .bytes = self.cursors.value_backing[0..], .used = self.cursors.value_used };
+            const value_base = values.used;
+            _ = values.copy(source) catch return error.SessionCapacity;
+            const columns = result.column_count;
+            self.cursor_stream_serial +%= 1;
+            if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
+            const cursor = &self.cursors.slots[index];
+            self.cursors.occupy(index);
+            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
+            @memcpy(cursor.name.bytes[0..name.len], name);
+            cursor.name.len = name.len;
+            @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
+            @memcpy(cursor.column_types[0..columns], result.column_types[0..columns]);
+            @memcpy(cursor.typmods[0..columns], result.column_typmods[0..columns]);
+            cursor.has_nominal_types = result.has_nominal_types;
+            if (result.has_nominal_types) @memcpy(cursor.nominal_types[0..columns], result.nominal_types[0..columns]);
+            // An unsorted single-table scan is simply updatable.
+            if (!stream.scan.ordered) {
+                cursor.table = stream.scan.table;
+                cursor.table_oid = self.tables[stream.scan.table].oid;
+            }
+            cursor.statement_offset = 0;
+            cursor.statement_len = source.len;
+            cursor.created_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null;
+            self.cursors.value_used = values.used;
+            stream.active = true;
+            stream.id = self.cursor_stream_serial;
+            stream.query_offset = declare.body;
+            self.cursor_streams_open += 1;
+            result.clear(0);
+            self.outcome = .{ .command = .declare_cursor };
+        }
+
+        /// Whether a DECLAREd cursor streams `select` (its shape is one a
+        /// `.query` scan reads): NO SCROLL always, other cursors when their
+        /// rows could outgrow the result or the session's share of the
+        /// cursor row pool (RB-15), which then stays free for others.
+        fn cursorStreams(self: *Self, always: bool, select: *const B.Select, capacity: usize) bool {
+            if (!scanStreamable(&self.tables, select)) return false;
+            if (always) return true;
+            const bound: u64 = @min(@as(u64, self.tables[select.table.?].row_high), select.limit);
+            const rows: usize = @intCast(bound);
+            if (rows > capacity or rows > self.cursors.rows.len - @min(self.cursors.used_rows, self.cursors.rows.len)) return true;
+            return !self.cursors.admit(self.sessionState().id, rows);
+        }
+
+        /// The stream of open cursor `index`, if it streams.
+        fn cursorStreamOf(self: *Self, index: usize) ?*CursorStream {
+            const cursor = &self.cursors.slots[index];
+            if (!cursor.used or cursor.stream == 0) return null;
+            const stream = &self.cursor_streams[index];
+            if (!stream.active or stream.id != cursor.stream) return null;
+            return stream;
+        }
+
+        /// An open streamed cursor (of `session`, or of any) reads table
+        /// `table_index`: its row slots must not move.
+        fn cursorStreamOn(self: *const Self, table_index: usize, session: ?u64) bool {
+            if (self.cursor_streams_open == 0) return false;
+            for (&self.cursor_streams, 0..) |*stream, index| {
+                if (!stream.active or stream.scan.table != table_index) continue;
+                if (session) |id| if (self.cursors.slots[index].session != id) continue;
+                return true;
+            }
+            return false;
+        }
+
+        fn releaseCursorStream(self: *Self, stream: *CursorStream) void {
+            if (stream.scan.order_memory) |memory| if (stream.scan.order.len != 0) memory.release(memory.context, stream.scan.order);
+            if (stream.active) self.cursor_streams_open -= 1;
+            stream.* = .{};
+        }
+
+        /// Streams whose cursor closed give their scan (and its order
+        /// memory and snapshot pin) back.
+        fn syncCursorStreams(self: *Self) void {
+            if (self.cursor_streams_open == 0) return;
+            for (&self.cursor_streams, 0..) |*stream, index| if (stream.active) {
+                const cursor = &self.cursors.slots[index];
+                if (!cursor.used or cursor.stream != stream.id) self.releaseCursorStream(stream);
+            };
+        }
+
+        fn closeCursor(self: *Self, index: usize) void {
+            self.cursors.close(index);
+            self.syncCursorStreams();
+        }
+
+        fn streamedCursorRefused(self: *Self, cursor: *const Sess.Cursor) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("cursor \"{s}\" streams its rows: only top-level FETCH and MOVE statements read it", .{cursor.name.slice()}).raise();
+        }
+
+        /// Up to `count` rows of a streamed cursor's scan from its current
+        /// position into `result` (fewer at the end, or when their values
+        /// fill the result): the query bound again from the DECLARE text,
+        /// read at the DECLARE snapshot.
+        fn streamRows(self: *Self, slot: u16, index: usize, stream: *CursorStream, count: usize, result: *Result) Error!usize {
+            const cursor = &self.cursors.slots[index];
+            if (self.nested_depth != 0 or self.routine_depth != 0) return self.streamedCursorRefused(cursor);
+            if (!self.active(slot) or slot != stream.scan.snapshot.slot or self.txs[slot].epoch != stream.scan.snapshot.epoch) return error.InvalidCursorState;
+            const text = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len][stream.query_offset..];
+            var inner: A.Statement = undefined;
+            try P.parseInto(text, &self.workspace.nodes, .{ .mode = stream.mode, .dialect = self.dialect }, &inner);
+            const saved_resume = self.result_scan_resume;
+            const saved_capture = self.result_scan_capture;
+            const saved_maximum = self.result_scan_maximum;
+            const saved_resumed = self.result_scan_resumed;
+            const saved_snap = self.seq_snap;
+            self.result_scan_resume = &stream.scan;
+            self.result_scan_capture = null;
+            self.result_scan_maximum = count;
+            self.result_scan_resumed = false;
+            self.seq_snap = stream.scan.snapshot;
+            defer {
+                self.result_scan_resume = saved_resume;
+                self.result_scan_capture = saved_capture;
+                self.result_scan_maximum = saved_maximum;
+                self.result_scan_resumed = saved_resumed;
+                self.seq_snap = saved_snap;
+            }
+            try self.body(slot, text, &inner, stream.scan.snapshot, result, .{ .mode = stream.mode });
+            if (!self.result_scan_resumed) return error.ObjectNotInPrerequisiteState;
+            const got = result.row_count;
+            if (got != 0) {
+                const table = &self.tables[stream.scan.table];
+                stream.first_rowid = table.rows[stream.scan.first_slot].rowid;
+                stream.last_rowid = table.rows[stream.scan.last_slot].rowid;
+            }
+            if (stream.scan.exhausted()) stream.total = stream.scan.total;
+            return got;
+        }
+
+        /// Moves a streamed cursor's scan to `target` rows read (or its
+        /// end), reading again from the start to go back; `result` is
+        /// scratch.
+        fn seekStream(self: *Self, slot: u16, index: usize, stream: *CursorStream, goal: usize, result: *Result) Error!void {
+            if (goal < stream.scan.total) {
+                stream.scan.next = 0;
+                stream.scan.remaining = stream.scan.limit;
+                stream.scan.total = 0;
+                stream.last_rowid = null;
+            }
+            while (stream.scan.total < goal and !stream.scan.exhausted()) {
+                const got = try self.streamRows(slot, index, stream, @min(goal - stream.scan.total, result.rows.len), result);
+                if (got == 0 and !stream.scan.exhausted()) return error.WorkspaceCapacity;
+            }
+            if (stream.scan.exhausted()) stream.total = stream.scan.total;
         }
 
         fn prepareStatement(self: *Self, source: []const u8, prepare: anytype, snap: Snapshot, mode: ParseMode) Error!void {
@@ -25569,7 +26001,7 @@ pub fn Database(comptime config: Config) type {
             const session = self.sessionState().id;
             for (0..config.cursors) |index| {
                 const cursor = &self.cursors.slots[index];
-                if (cursor.used and cursor.session == session and cursor.sequence >= mark.cursors and cursor.sequence != 0) self.cursors.close(index);
+                if (cursor.used and cursor.session == session and cursor.sequence >= mark.cursors and cursor.sequence != 0) self.closeCursor(index);
             }
             self.wake_epoch +%= 1;
         }
@@ -30679,7 +31111,7 @@ pub fn Database(comptime config: Config) type {
             self.cursors.next_sequence += 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = scroll, .epoch = tx.epoch, .slot = self.routine_slot, .depth = tx.userSavepoints(), .column_count = width, .base = self.cursors.used_rows, .count = count, .value_base = value_base, .value_len = values.used - value_base, .sequence = sequence, .pinned = out.pinned, .serial = self.cursors.takeSerial() };
             @memcpy(cursor.name.bytes[0..out.name.len], out.name);
             cursor.name.len = out.name.len;
             for (0..width) |column| {
@@ -30743,6 +31175,7 @@ pub fn Database(comptime config: Config) type {
 
         fn portalStep(self: *Self, index: usize, direction: ast.FetchDirection, count: i64, all: bool, capture: ?*R.Capture) Error!usize {
             const cursor = &self.cursors.slots[index];
+            if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
             const step = try cursorStep(cursor, direction, count, all);
             cursor.position = step.position;
             if (capture) |out| {
@@ -30764,13 +31197,13 @@ pub fn Database(comptime config: Config) type {
         pub fn routineCursorClose(self: *Self, name: []const u8) Error!void {
             const state = self.sessionState();
             const index = self.cursors.find(state.id, name) orelse return error.PortalNotFound;
-            self.cursors.close(index);
+            self.closeCursor(index);
         }
 
         /// A loop's portal ends with the loop (if still open).
         pub fn routineCursorRelease(self: *Self, handle: R.PortalHandle) void {
             const cursor = &self.cursors.slots[handle.index];
-            if (cursor.used and cursor.sequence == handle.sequence) self.cursors.close(handle.index);
+            if (cursor.used and cursor.sequence == handle.sequence) self.closeCursor(handle.index);
         }
 
         /// The SQLSTATE of error.RaisedCondition: the code the last RAISE
@@ -30883,6 +31316,7 @@ pub fn Database(comptime config: Config) type {
             for (0..columns) |column| tys[column] = types.typeOfData(cursor.column_types[column]);
             try sink.columns(sink.context, columns, @ptrCast(&cursor.names), &tys, &cursor.typmods);
             if (!fetch) return;
+            if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
             const step: Sess.Move = if (count == 0) Sess.relativePosition(cursor.position, cursor.count, 0) else Sess.relativeMove(cursor.position, cursor.count, count > 0, @abs(count));
             if (!cursor.scroll and ((step.rows != 0 and step.first <= cursor.position) or step.position < cursor.position)) return error.ObjectNotInPrerequisiteState;
             for (0..step.rows) |row| {
@@ -31423,8 +31857,12 @@ pub fn Database(comptime config: Config) type {
         /// DDL on a table a suspended statement uses (55006, PostgreSQL's
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
-        fn checkNotInUse(self: *const Self, index: usize) Error!void {
-            if (self.nested_depth == 0 or index >= config.tables) return;
+        fn checkNotInUse(self: *Self, index: usize) Error!void {
+            if (index >= config.tables) return;
+            // An open streamed cursor of this session reads it (another
+            // session's waits for the table lock its transaction holds).
+            if (self.cursorStreamOn(index, self.sessionState().id)) return error.ObjectInUse;
+            if (self.nested_depth == 0) return;
             if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return error.ObjectInUse;
         }
 
