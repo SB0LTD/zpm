@@ -6,6 +6,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const tds = @import("tds");
+const scram = @import("scram");
 const db_store = @import("db_store");
 const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
@@ -953,7 +954,115 @@ fn malformedAndFuzz() !void {
     }
 }
 
+/// LOGIN7 with a SQL login: user (offset 40) and obfuscated password (44).
+fn passwordLogin(buffer: []u8, user: []const u8, password: []const u8) []const u8 {
+    const length = 94 + user.len * 2 + password.len * 2;
+    @memset(buffer[0..length], 0);
+    number(buffer[0..4], length);
+    number(buffer[4..8], 0x74000004);
+    number(buffer[8..12], 4096);
+    inline for (.{ 36, 40, 44, 48, 52, 60, 64, 68, 82, 86 }) |offset| number(buffer[offset..][0..2], 94);
+    number(buffer[40..42], 94);
+    number(buffer[42..44], user.len);
+    for (user, 0..) |byte, index| buffer[94 + index * 2] = byte;
+    const start = 94 + user.len * 2;
+    number(buffer[44..46], start);
+    number(buffer[46..48], password.len);
+    for (password, 0..) |byte, index| {
+        // Obfuscate: swap nibbles, then XOR 0xA5 (MS-TDS 2.2.6.4).
+        for ([_]u8{ byte, 0 }, 0..) |unit, half| {
+            const swapped = (unit << 4) | (unit >> 4);
+            buffer[start + index * 2 + half] = swapped ^ 0xa5;
+        }
+    }
+    return buffer[0..length];
+}
+
+fn preloginWith(encryption: u8) [18]u8 {
+    var bytes = prelogin;
+    bytes[17] = encryption;
+    return bytes;
+}
+
+fn passwordAuthentication() !void {
+    // Deobfuscation inverts the client's nibble swap and XOR.
+    var obfuscated: [4]u8 = undefined;
+    for ("aZ\x00\xff", 0..) |byte, index| obfuscated[index] = ((byte << 4) | (byte >> 4)) ^ 0xa5;
+    var plain: [4]u8 = undefined;
+    tds.deobfuscate(&obfuscated, &plain);
+    try same(&plain, "aZ\x00\xff");
+
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 1);
+    const verifiers = [_]scram.Verifier{ try scram.Verifier.fromPassword("app", "s3cret-pass", &salt, 4096) };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(7));
+    const auth: tds.Authentication = .{ .source = scram.Source.fromCredentials(&credentials) };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    var buffer: [512]u8 = undefined;
+    for ([_]struct { user: []const u8, password: []const u8, ok: bool }{
+        .{ .user = "app", .password = "s3cret-pass", .ok = true },
+        .{ .user = "app", .password = "wrong-pass", .ok = false },
+        .{ .user = "ghost", .password = "s3cret-pass", .ok = false },
+        .{ .user = "app", .password = "", .ok = false },
+    }) |case| {
+        store = .{};
+        db.* = .{ .store = &store, .id = 1 };
+        session.* = .{};
+        try session.configureAuthentication(auth);
+        try session.offerEncryption();
+        try check(session.awaitingPrelogin());
+        const pre = try session.handle(db, packet(0x12, 1, 0, &preloginWith(1)), &output);
+        const body = try flatten(pre);
+        try check(pre.start_tls and !pre.close and body[22] == 1 and session.encrypted);
+        const reply = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, case.user, case.password)), &output);
+        const answer = try flatten(reply);
+        try check(reply.close == !case.ok and !reply.start_tls);
+        if (case.ok) try check(answer[0] == 0xad) else try check(answer[0] == 0xaa and answer[3] == 0x18 and answer[4] == 0x48);
+    }
+    // ENCRYPT_OFF still encrypts the whole session (server ENCRYPT_REQ).
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const off = try session.handle(db, packet(0x12, 1, 0, &preloginWith(0)), &output);
+    try check(off.start_tls and (try flatten(off))[22] == 3);
+    // A client that cannot encrypt is refused before it sends a password.
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    const refused = try session.handle(db, packet(0x12, 1, 0, &preloginWith(2)), &output);
+    try check(refused.close and !refused.start_tls and (try flatten(refused))[22] == 3);
+    // Without TLS the password login itself is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const cleartext = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(cleartext.close and (try flatten(cleartext))[0] == 0xaa);
+    // TDS 8 strict: TLS came first; PRELOGIN negotiates nothing further.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    try session.configureAuthentication(auth);
+    try session.offerEncryption();
+    try session.enterStrict();
+    try check(!session.awaitingPrelogin());
+    const strict = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    try check(!strict.start_tls and !strict.close and (try flatten(strict))[22] == 2);
+    const strict_login = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(!strict_login.close and (try flatten(strict_login))[0] == 0xad);
+    // Local trust is unchanged: a password is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    _ = try session.handle(db, packet(0x12, 1, 0, &prelogin), &output);
+    const trust = try session.handle(db, packet(0x10, 1, 1, passwordLogin(&buffer, "app", "s3cret-pass")), &output);
+    try check(trust.close);
+}
+
 pub fn main(init: std.process.Init) !void {
+    try passwordAuthentication();
     try loginAndFragmentation();
     try typedRowsAndErrors();
     try dateResults();

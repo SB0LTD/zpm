@@ -6,6 +6,7 @@
 const std = @import("std");
 const sql = @import("sql");
 const mysql = @import("mysql");
+const scram = @import("scram");
 const db_store = @import("db_store");
 const Raw = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 4, .name_bytes = 63, .text_bytes = 64, .integer_bits = 32 });
 const Store = db_store.Store(Raw);
@@ -798,7 +799,162 @@ fn nativeBigintUnsigned() !void {
         try check(err == error.UndefinedObject);
 }
 
+/// HandshakeResponse41 for caching_sha2_password (or another plugin).
+fn shaResponse(buffer: []u8, user: []const u8, data: []const u8, plugin: []const u8, ssl: bool) []const u8 {
+    @memset(buffer[0..32], 0);
+    const flags: u32 = 0x200 | 0x8000 | 0x80000 | 8 | (if (ssl) @as(u32, 0x800) else 0);
+    for (0..4) |index| buffer[index] = @truncate(flags >> @intCast(index * 8));
+    buffer[8] = 45;
+    var position: usize = 32;
+    @memcpy(buffer[position..][0..user.len], user);
+    position += user.len;
+    buffer[position] = 0;
+    position += 1;
+    buffer[position] = @intCast(data.len);
+    position += 1;
+    @memcpy(buffer[position..][0..data.len], data);
+    position += data.len;
+    @memcpy(buffer[position..][0..7], "ramsql\x00");
+    position += 7;
+    @memcpy(buffer[position..][0..plugin.len], plugin);
+    position += plugin.len;
+    buffer[position] = 0;
+    return buffer[0 .. position + 1];
+}
+
+fn sslRequest(buffer: []u8) []const u8 {
+    @memset(buffer[0..32], 0);
+    const flags: u32 = 0x200 | 0x8000 | 0x80000 | 8 | 0x800;
+    for (0..4) |index| buffer[index] = @truncate(flags >> @intCast(index * 8));
+    buffer[8] = 45;
+    return buffer[0..32];
+}
+
+fn beginAuthenticated(session: *Session, db: *DB, login: mysql.Authentication, tls: bool, seed: u8) ![20]u8 {
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    var nonce: [20]u8 = undefined;
+    for (&nonce, 0..) |*byte, index| byte.* = @intCast(0x21 + (index * 7 + seed) % 90);
+    try session.configureAuthentication(login, &nonce);
+    if (tls) try session.offerTls();
+    const n = try session.begin(&output);
+    const greeting = output[4..n];
+    // Nonce halves in the greeting, CLIENT_SSL when offered, the plugin name.
+    try same(greeting[18..26], nonce[0..8]);
+    try check((greeting[28] & 0x08 != 0) == tls);
+    try same(greeting[greeting.len - 22 ..], "caching_sha2_password\x00");
+    return nonce;
+}
+
+fn sha2Authentication() !void {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index + 3);
+    const verifiers = [_]scram.Verifier{try scram.Verifier.fromPassword("app", "s3cret-pass", &salt, 4096)};
+    const credentials = try scram.Credentials.init(&verifiers, @splat(9));
+    var entries: [2]mysql.FastAuthEntry = undefined;
+    var cache = mysql.FastAuthCache.init(&entries);
+    const sha2: mysql.Authentication = .{ .source = scram.Source.fromCredentials(&credentials), .cache = &cache };
+    const db = &struct { var static_fixture: DB = undefined; }.static_fixture;
+    const session = &struct { var static_fixture: Session = undefined; }.static_fixture;
+    var scratch: [256]u8 = undefined;
+    var proof: [32]u8 = undefined;
+
+    // Cache miss over plain TCP: refused, the cleartext is never requested.
+    var nonce = try beginAuthenticated(session, db, sha2, true, 1);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    var reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[3] == 2 and output[4] == 0xff and !session.authenticated);
+
+    // SSLRequest, then full authentication over TLS fills the cache.
+    const Case = struct { user: []const u8, password: []const u8, ok: bool };
+    for ([_]Case{
+        .{ .user = "app", .password = "wrong-pass", .ok = false },
+        .{ .user = "ghost", .password = "s3cret-pass", .ok = false },
+        .{ .user = "app", .password = "s3cret-pass", .ok = true },
+    }) |case| {
+        nonce = try beginAuthenticated(session, db, sha2, true, 2);
+        reply = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+        try check(reply.start_tls and reply.written == 0 and !reply.close and reply.consumed == 36);
+        mysql.clientScramble(case.password, &nonce, &proof);
+        reply = try session.handle(db, packet(shaResponse(&scratch, case.user, &proof, "caching_sha2_password", true), 2), &output);
+        // perform_full_authentication: every miss takes this one path.
+        try check(!reply.close and reply.written == 6 and output[3] == 3 and output[4] == 1 and output[5] == 4);
+        @memcpy(scratch[0..case.password.len], case.password);
+        scratch[case.password.len] = 0;
+        reply = try session.handle(db, packet(scratch[0 .. case.password.len + 1], 4), &output);
+        try check(reply.close == !case.ok and output[3] == 5 and session.authenticated == case.ok);
+        try check(output[4] == (if (case.ok) @as(u8, 0) else 0xff));
+        try check(cache.count() == @intFromBool(case.ok));
+    }
+    _ = try command(session, db, "SELECT 1");
+    try check(output[4] == 1);
+
+    // Fast authentication: the scramble alone, with or without TLS.
+    for ([_]bool{ true, false }) |tls| {
+        nonce = try beginAuthenticated(session, db, sha2, tls, 3);
+        mysql.clientScramble("s3cret-pass", &nonce, &proof);
+        reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+        var reader: Reader = .{ .source = output[0..reply.written], .sequence = 2 };
+        try same(try reader.next(), &.{ 1, 3 });
+        try check((try reader.next())[0] == 0 and session.authenticated and !reply.close);
+    }
+    // A scramble for another nonce or password misses.
+    nonce = try beginAuthenticated(session, db, sha2, false, 4);
+    mysql.clientScramble("s3cret-pass", "another-nonce-twenty", &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff);
+    nonce = try beginAuthenticated(session, db, sha2, false, 4);
+    mysql.clientScramble("wrong-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff);
+
+    // mysql_native_password is switched to caching_sha2_password.
+    nonce = try beginAuthenticated(session, db, sha2, false, 5);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", "01234567890123456789", "mysql_native_password", false), 1), &output);
+    try check(!reply.close and output[3] == 2 and output[4] == 0xfe);
+    try same(output[5..][0..22], "caching_sha2_password\x00");
+    try same(output[27..][0..20], &nonce);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(&proof, 3), &output);
+    try check(!reply.close and output[3] == 4 and output[4] == 1 and output[5] == 3 and session.authenticated);
+
+    // A changed credential generation invalidates the entry.
+    const Bumped = struct {
+        fn lookup(context: *const anyopaque, username: []const u8, out: *scram.Lookup) void {
+            const inner: *const scram.Credentials = @ptrCast(@alignCast(context));
+            scram.Source.fromCredentials(inner).lookup(username, out);
+            out.generation = 1;
+        }
+    };
+    const bumped: mysql.Authentication = .{ .source = .{ .context = &credentials, .lookupFn = &Bumped.lookup }, .cache = &cache };
+    nonce = try beginAuthenticated(session, db, bumped, false, 6);
+    mysql.clientScramble("s3cret-pass", &nonce, &proof);
+    reply = try session.handle(db, packet(shaResponse(&scratch, "app", &proof, "caching_sha2_password", false), 1), &output);
+    try check(reply.close and output[4] == 0xff and cache.count() == 0);
+
+    // forget() and clear() drop entries.
+    var lookup: scram.Lookup = .{};
+    scram.Source.fromCredentials(&credentials).lookup("app", &lookup);
+    cache.remember(&lookup, "s3cret-pass");
+    try check(cache.count() == 1);
+    cache.forget("app");
+    try check(cache.count() == 0);
+    cache.remember(&lookup, "s3cret-pass");
+    cache.clear();
+    try check(cache.count() == 0);
+
+    // Local trust is unchanged: CLIENT_SSL without TLS offered is refused.
+    store = .{};
+    db.* = .{ .store = &store, .id = 1 };
+    session.* = .{};
+    _ = try session.begin(&output);
+    reply = try session.handle(db, packet(sslRequest(&scratch), 1), &output);
+    try check(reply.close and !reply.start_tls and output[4] == 0xff);
+}
+
 pub fn main(init: std.process.Init) !void {
+    try sha2Authentication();
     try handshakeAndFragmentation();
     try typedResultsAndErrors();
     try nativeIdentifierAndLimit();

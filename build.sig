@@ -231,8 +231,10 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const pg_module = try ctx.addModule("postgres", "src/db/postgres.sig");
     try wire(ctx, pg_module, "scram", "src/db/scram.sig");
     try wire(ctx, pg_module, "sql", "src/core/sql.sig");
-    _ = try ctx.addModule("mysql", "src/db/mysql.sig");
-    _ = try ctx.addModule("tds", "src/db/tds.sig");
+    const mysql_module = try ctx.addModule("mysql", "src/db/mysql.sig");
+    try wire(ctx, mysql_module, "scram", "src/db/scram.sig");
+    const tds_module = try ctx.addModule("tds", "src/db/tds.sig");
+    try wire(ctx, tds_module, "scram", "src/db/scram.sig");
     _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
     _ = try ctx.addModule("pg_client", "src/db/pg_client.sig");
     const test_pg_client = try ctx.addStep("test-pg-client", "Execute the PostgreSQL frontend contract against a scripted backend", &noopStep);

@@ -1,16 +1,33 @@
 //! Allocation-free MySQL protocol 10 / protocol 4.1 text-query endpoint.
 //!
 //! The owner supplies input/output storage and a serialized database adapter.
-//! This endpoint is for explicitly trusted local connections: TLS and password
-//! authentication are unavailable; nonempty password responses are rejected.
+//! Without configureAuthentication the endpoint is local trust: empty
+//! mysql_native_password responses only. With it, logins use
+//! caching_sha2_password against SCRAM-SHA-256 verifiers (scram.Source):
+//! - offerTls advertises CLIENT_SSL; an SSLRequest returns Reply.start_tls
+//!   and the owner switches the socket to TLS before delivering more bytes.
+//! - Fast authentication: the scramble XOR(SHA256(pw), SHA256(SHA256(
+//!   SHA256(pw)) || nonce)) is checked against FastAuthCache, filled only
+//!   after a successful full authentication and bound to the verifier and
+//!   its generation.
+//! - Full authentication (cache miss) requests the cleartext password (0x01
+//!   0x04) only over TLS and checks it with scram.verifyPassword. Without
+//!   TLS a cache miss is refused: there is no RSA key exchange.
+//! - mysql_native_password and other plugins get an AuthSwitchRequest.
+//! Unknown users and wrong passwords take the same path.
 //! Supports COM_QUERY, COM_INIT_DB, COM_PING and COM_QUIT. Prepared statements,
 //! compression, multiple statements/results and replication are not supported.
 //! Source: dev.mysql.com/doc/dev/mysql-server/latest/PAGE_PROTOCOL.html.
+const std = @import("std");
+const scram = @import("scram");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const max_request_bytes: usize = 65536;
 /// `blocked`: the statement is parked on a lock (consumed = written = 0);
 /// re-deliver the same bytes when the store reports progress.
-pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool = false, blocked: bool = false };
+/// `start_tls`: send the `written` plaintext bytes, then switch the socket to
+/// TLS before delivering any further input (MySQL SSLRequest).
+pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool = false, blocked: bool = false, start_tls: bool = false };
 pub const Error = error{ BufferTooSmall, MalformedPacket, RequestTooLarge, InvalidSequence, InvalidState };
 
 const protocol_41: u32 = 0x200;
@@ -19,6 +36,169 @@ const plugin_auth: u32 = 0x80000;
 const connect_attrs: u32 = 0x100000;
 const lenenc_auth: u32 = 0x200000;
 const capabilities: u32 = 1 | 4 | 8 | protocol_41 | 0x2000 | secure_connection | plugin_auth | connect_attrs | lenenc_auth;
+const client_ssl: u32 = 0x800;
+pub const nonce_bytes = 20;
+const caching_sha2 = "caching_sha2_password";
+const local_nonce = "RAMSQL01RAMSQLLOCAL1".*;
+
+/// One remembered SHA256(SHA256(password)), bound to the verifier (StoredKey)
+/// and the credential generation it was verified against.
+pub const FastAuthEntry = struct {
+    used: bool = false,
+    name: [64]u8 = @splat(0),
+    name_len: usize = 0,
+    generation: u64 = 0,
+    stored_key: [32]u8 = @splat(0),
+    digest: [32]u8 = @splat(0),
+    stamp: u64 = 0,
+};
+
+/// caching_sha2_password's server-side cache over caller-owned entries.
+/// Every session shares it; an internal spin lock serializes access. An entry
+/// is used only while the user's verifier and generation are unchanged, so a
+/// changed or dropped credential never fast-authenticates; the least
+/// recently filled entry is replaced when the storage is full.
+pub const FastAuthCache = struct {
+    entries: []FastAuthEntry,
+    lock: std.atomic.Value(bool) = .init(false),
+    clock: u64 = 0,
+
+    pub fn init(storage: []FastAuthEntry) FastAuthCache {
+        for (storage) |*entry| entry.* = .{};
+        return .{ .entries = storage };
+    }
+
+    fn acquire(self: *FastAuthCache) void {
+        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn release(self: *FastAuthCache) void {
+        self.lock.store(false, .release);
+    }
+
+    fn key(username: []const u8) ?[64]u8 {
+        if (username.len == 0 or username.len > 64) return null;
+        var name: [64]u8 = @splat(0);
+        @memcpy(name[0..username.len], username);
+        return name;
+    }
+
+    fn matches(entry: *const FastAuthEntry, name: *const [64]u8, length: usize) bool {
+        return entry.used and entry.name_len == length and std.crypto.timing_safe.eql([64]u8, entry.name, name.*);
+    }
+
+    fn wipe(entry: *FastAuthEntry) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(entry));
+        entry.* = .{};
+    }
+
+    /// Remember a password that has just passed full authentication.
+    pub fn remember(self: *FastAuthCache, lookup: *const scram.Lookup, password: []const u8) void {
+        if (!lookup.found or self.entries.len == 0) return;
+        const identity = lookup.verifier.identity();
+        const name = key(identity) orelse return;
+        var stage1: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &stage1);
+        Sha256.hash(password, &stage1, .{});
+        self.acquire();
+        defer self.release();
+        self.clock += 1;
+        var target: *FastAuthEntry = &self.entries[0];
+        for (self.entries) |*entry| {
+            if (matches(entry, &name, identity.len)) {
+                target = entry;
+                break;
+            }
+            if (!entry.used) {
+                if (target.used) target = entry;
+            } else if (target.used and entry.stamp < target.stamp) target = entry;
+        }
+        target.* = .{ .used = true, .name = name, .name_len = identity.len, .generation = lookup.generation,
+            .stored_key = lookup.verifier.stored_key, .stamp = self.clock };
+        Sha256.hash(&stage1, &target.digest, .{});
+    }
+
+    /// Check a caching_sha2_password scramble against the remembered digest.
+    /// A stale entry (other verifier or generation) is dropped and misses.
+    pub fn check(self: *FastAuthCache, lookup: *const scram.Lookup, nonce: []const u8, scramble: []const u8) bool {
+        if (scramble.len != 32 or !lookup.found) return false;
+        const identity = lookup.verifier.identity();
+        const name = key(identity) orelse return false;
+        var digest: [32]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &digest);
+        var present = false;
+        {
+            self.acquire();
+            defer self.release();
+            for (self.entries) |*entry| {
+                if (!matches(entry, &name, identity.len)) continue;
+                if (entry.generation != lookup.generation or
+                    !std.crypto.timing_safe.eql([32]u8, entry.stored_key, lookup.verifier.stored_key))
+                {
+                    wipe(entry);
+                    continue;
+                }
+                digest = entry.digest;
+                present = true;
+            }
+        }
+        var mask: [32]u8 = undefined;
+        var hash = Sha256.init(.{});
+        hash.update(&digest);
+        hash.update(nonce);
+        hash.final(&mask);
+        var stage1: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &stage1);
+        for (&stage1, scramble, mask) |*out, a, b| out.* = a ^ b;
+        var candidate: [32]u8 = undefined;
+        Sha256.hash(&stage1, &candidate, .{});
+        return std.crypto.timing_safe.eql([32]u8, candidate, digest) and present;
+    }
+
+    /// Drop one user's entry (credential changed, role dropped, login refused).
+    pub fn forget(self: *FastAuthCache, username: []const u8) void {
+        const name = key(username) orelse return;
+        self.acquire();
+        defer self.release();
+        for (self.entries) |*entry| if (matches(entry, &name, username.len)) wipe(entry);
+    }
+
+    pub fn clear(self: *FastAuthCache) void {
+        self.acquire();
+        defer self.release();
+        for (self.entries) |*entry| wipe(entry);
+    }
+
+    pub fn count(self: *FastAuthCache) usize {
+        self.acquire();
+        defer self.release();
+        var used: usize = 0;
+        for (self.entries) |*entry| used += @intFromBool(entry.used);
+        return used;
+    }
+};
+
+/// Password logins for a session: where verifiers come from, the shared
+/// fast-authentication cache, and whether the verified username must bind a
+/// SQL login role (DB.bindAuthenticatedRole), as PostgreSQL role logins do.
+pub const Authentication = struct {
+    source: scram.Source,
+    cache: ?*FastAuthCache = null,
+    bind_role: bool = false,
+};
+
+/// The client's scramble for `password` (fixtures and tests).
+pub fn clientScramble(password: []const u8, nonce: []const u8, out: *[32]u8) void {
+    var stage1: [32]u8 = undefined;
+    var stage2: [32]u8 = undefined;
+    Sha256.hash(password, &stage1, .{});
+    Sha256.hash(&stage1, &stage2, .{});
+    var hash = Sha256.init(.{});
+    hash.update(&stage2);
+    hash.update(nonce);
+    hash.final(out);
+    for (out, stage1) |*o, s| o.* ^= s;
+}
 
 fn readLe(source: []const u8) u64 {
     var value: u64 = 0;
@@ -167,10 +347,48 @@ const Writer = struct {
 pub fn Session(comptime DB: type) type {
     return struct {
         const Self = @This();
+        const Phase = enum { handshake, switched, full };
         authenticated: bool = false,
         greeted: bool = false,
         closed: bool = false,
+        /// Password authentication (null: local trust, empty passwords).
+        auth: ?Authentication = null,
+        nonce: [nonce_bytes]u8 = local_nonce,
+        tls_offered: bool = false,
+        tls: bool = false,
+        phase: Phase = .handshake,
+        /// The next client sequence number before authentication completes.
+        sequence: u8 = 1,
+        lookup: scram.Lookup = .{},
+        user: [64]u8 = @splat(0),
+        user_len: usize = 0,
+        database_ok: bool = true,
         result: DB.Result = .{},
+
+        /// Require caching_sha2_password logins against `auth.source`. The
+        /// nonce must come from a CSPRNG, be fresh per connection and hold no
+        /// zero byte. Call before begin().
+        pub fn configureAuthentication(self: *Self, auth: Authentication, nonce: *const [nonce_bytes]u8) Error!void {
+            if (self.greeted or self.auth != null) return error.InvalidState;
+            for (nonce) |byte| if (byte == 0) return error.InvalidState;
+            self.auth = auth;
+            self.nonce = nonce.*;
+        }
+
+        /// Advertise CLIENT_SSL; the owner can switch to TLS on start_tls.
+        pub fn offerTls(self: *Self) Error!void {
+            if (self.greeted) return error.InvalidState;
+            self.tls_offered = true;
+        }
+
+        fn serverCapabilities(self: *const Self) u32 {
+            return if (self.tls_offered) capabilities | client_ssl else capabilities;
+        }
+
+        fn clearSecrets(self: *Self) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.lookup));
+            self.lookup = .{};
+        }
 
         /// `self.* = .{}` without embedding the session's default image
         /// (DB.mem_init, the engine's sql.mem_init; doubles assign `.{}`).
@@ -205,17 +423,21 @@ pub fn Session(comptime DB: type) type {
             try writer.byte(10);
             try writer.bytes("8.0.0-RAMSQL\x00");
             try writer.number(1, 4);
-            try writer.bytes("RAMSQL01\x00");
-            try writer.number(capabilities & 0xffff, 2);
+            try writer.bytes(self.nonce[0..8]);
+            try writer.byte(0);
+            const flags = self.serverCapabilities();
+            try writer.number(flags & 0xffff, 2);
             try writer.byte(45); // utf8mb4_general_ci
             try writer.number(2, 2); // SERVER_STATUS_AUTOCOMMIT
-            try writer.number(capabilities >> 16, 2);
+            try writer.number(flags >> 16, 2);
             try writer.byte(21);
             try writer.bytes(&@as([10]u8, @splat(0)));
-            try writer.bytes("RAMSQLLOCAL1\x00");
-            try writer.bytes("mysql_native_password\x00");
+            try writer.bytes(self.nonce[8..]);
+            try writer.byte(0);
+            try writer.bytes(if (self.auth != null) caching_sha2 ++ "\x00" else "mysql_native_password\x00");
             try writer.finish(start);
             self.greeted = true;
+            self.sequence = 1;
             return writer.pos;
         }
 
@@ -228,15 +450,12 @@ pub fn Session(comptime DB: type) type {
             return flags;
         }
 
-        fn authenticate(self: *Self, payload: []const u8, writer: *Writer) Error!bool {
-            if (payload.len < 32) return error.MalformedPacket;
+        const Response = struct { client: u32, user: []const u8, auth: []const u8, database: []const u8 = "", plugin: ?[]const u8 = null };
+
+        fn parseResponse(payload: []const u8) Error!Response {
             const client: u32 = @intCast(readLe(payload[0..4]));
-            if (client & protocol_41 == 0 or client & (0x20 | 0x800) != 0) {
-                try writer.failure(1045, "28000", "RAMSQL requires uncompressed protocol 4.1; TLS is unavailable");
-                return false;
-            }
             var position: usize = 32;
-            _ = try terminated(payload, &position); // local trust username
+            const user = try terminated(payload, &position);
             var auth: []const u8 = undefined;
             if (client & lenenc_auth != 0) {
                 const count = try readLength(payload, &position);
@@ -251,24 +470,9 @@ pub fn Session(comptime DB: type) type {
                 auth = payload[position..][0..count];
                 position += count;
             } else auth = try terminated(payload, &position);
-            if (auth.len != 0) {
-                try writer.failure(1045, "28000", "RAMSQL local trust accepts empty passwords only");
-                return false;
-            }
-            if (client & 8 != 0) {
-                const database = try terminated(payload, &position);
-                if (database.len != 0 and !equal(database, "ramsql")) {
-                    try writer.failure(1049, "42000", "Unknown database; use ramsql");
-                    return false;
-                }
-            }
-            if (client & plugin_auth != 0) {
-                const plugin = try terminated(payload, &position);
-                if (plugin.len != 0 and !equal(plugin, "mysql_native_password")) {
-                    try writer.failure(1251, "08004", "Only mysql_native_password with an empty password is available");
-                    return false;
-                }
-            }
+            var response: Response = .{ .client = client, .user = user, .auth = auth };
+            if (client & 8 != 0) response.database = try terminated(payload, &position);
+            if (client & plugin_auth != 0) response.plugin = try terminated(payload, &position);
             if (client & connect_attrs != 0) {
                 const count = try readLength(payload, &position);
                 if (count > payload.len - position) return error.MalformedPacket;
@@ -283,8 +487,149 @@ pub fn Session(comptime DB: type) type {
                 }
             }
             if (position != payload.len) return error.MalformedPacket;
+            return response;
+        }
+
+        fn denied(writer: *Writer) Error!void {
+            try writer.failure(1045, "28000", "Access denied for user (using password: YES)");
+        }
+
+        fn authenticate(self: *Self, db: *DB, payload: []const u8, writer: *Writer, reply: *Reply) Error!bool {
+            switch (self.phase) {
+                .switched => return self.verifyScramble(db, payload, writer),
+                .full => return self.verifyCleartext(db, payload, writer),
+                .handshake => {},
+            }
+            if (payload.len < 32) return error.MalformedPacket;
+            const client: u32 = @intCast(readLe(payload[0..4]));
+            if (client & protocol_41 == 0 or client & 0x20 != 0) {
+                try writer.failure(1045, "28000", "RAMSQL requires uncompressed protocol 4.1");
+                return false;
+            }
+            if (client & client_ssl != 0) {
+                if (!self.tls_offered) {
+                    try writer.failure(1045, "28000", "RAMSQL requires uncompressed protocol 4.1; TLS is unavailable");
+                    return false;
+                }
+                if (!self.tls) {
+                    // SSLRequest: the short response, then the TLS handshake.
+                    if (payload.len != 32) return error.MalformedPacket;
+                    reply.start_tls = true;
+                    self.tls = true;
+                    return true;
+                }
+            }
+            const response = try parseResponse(payload);
+            const database_ok = response.database.len == 0 or equal(response.database, "ramsql");
+            const auth = self.auth orelse {
+                if (response.auth.len != 0) {
+                    try writer.failure(1045, "28000", "RAMSQL local trust accepts empty passwords only");
+                    return false;
+                }
+                if (!database_ok) {
+                    try writer.failure(1049, "42000", "Unknown database; use ramsql");
+                    return false;
+                }
+                if (response.plugin) |plugin| if (plugin.len != 0 and !equal(plugin, "mysql_native_password")) {
+                    try writer.failure(1251, "08004", "Only mysql_native_password with an empty password is available");
+                    return false;
+                };
+                try writer.ok(0, 0, 2);
+                self.authenticated = true;
+                return true;
+            };
+            if (client & plugin_auth == 0) {
+                try writer.failure(1251, "08004", "Client does not support authentication protocol requested by server; use caching_sha2_password");
+                return false;
+            }
+            // An unknown database is reported only after the password.
+            self.database_ok = database_ok;
+            const length = @min(response.user.len, self.user.len);
+            @memcpy(self.user[0..length], response.user[0..length]);
+            self.user_len = length;
+            auth.source.lookup(response.user, &self.lookup);
+            const plugin = response.plugin orelse "";
+            if (!equal(plugin, caching_sha2)) {
+                // AuthSwitchRequest: the client answers with a scramble.
+                const start = try writer.packet();
+                try writer.byte(0xfe);
+                try writer.bytes(caching_sha2 ++ "\x00");
+                try writer.bytes(&self.nonce);
+                try writer.byte(0);
+                try writer.finish(start);
+                self.phase = .switched;
+                return true;
+            }
+            return self.verifyScramble(db, response.auth, writer);
+        }
+
+        fn authMoreData(writer: *Writer, code: u8) Error!void {
+            const start = try writer.packet();
+            try writer.byte(0x01);
+            try writer.byte(code);
+            try writer.finish(start);
+        }
+
+        fn verifyScramble(self: *Self, db: *DB, data: []const u8, writer: *Writer) Error!bool {
+            const auth = self.auth.?;
+            if (auth.cache) |cache| {
+                if (cache.check(&self.lookup, &self.nonce, data)) {
+                    try authMoreData(writer, 0x03); // fast_auth_success
+                    return self.complete(db, writer);
+                }
+            }
+            if (data.len == 0) {
+                // An empty password: the same derivation, then refusal.
+                _ = scram.verifyPassword(&self.lookup, "");
+                try denied(writer);
+                return false;
+            }
+            if (!self.tls) {
+                // No RSA key exchange: the cleartext never crosses plain TCP.
+                try writer.failure(1045, "28000", "Access denied: caching_sha2_password full authentication requires TLS");
+                return false;
+            }
+            try authMoreData(writer, 0x04); // perform_full_authentication
+            self.phase = .full;
+            return true;
+        }
+
+        fn verifyCleartext(self: *Self, db: *DB, payload: []const u8, writer: *Writer) Error!bool {
+            if (!self.tls) return error.InvalidState;
+            const password = if (payload.len != 0 and payload[payload.len - 1] == 0) payload[0 .. payload.len - 1] else payload;
+            if (!scram.verifyPassword(&self.lookup, password)) {
+                try denied(writer);
+                return false;
+            }
+            if (self.auth.?.cache) |cache| cache.remember(&self.lookup, password);
+            return self.complete(db, writer);
+        }
+
+        fn complete(self: *Self, db: *DB, writer: *Writer) Error!bool {
+            const auth = self.auth.?;
+            if (!self.database_ok) {
+                try writer.failure(1049, "42000", "Unknown database; use ramsql");
+                return false;
+            }
+            if (auth.bind_role) {
+                if (comptime !@hasDecl(DB, "bindAuthenticatedRole")) {
+                    try denied(writer);
+                    return false;
+                } else {
+                    db.bindAuthenticatedRole(self.lookup.verifier.identity()) catch |err| {
+                        // The role was dropped or lost LOGIN: its entry goes too.
+                        if (auth.cache) |cache| cache.forget(self.lookup.verifier.identity());
+                        if (err == error.InsufficientPrivilege) {
+                            try writer.failure(1044, "42000", "Access denied for user to database 'ramsql'");
+                        } else try denied(writer);
+                        return false;
+                    };
+                    if (comptime @hasDecl(DB, "finalizePostgresLogin")) db.finalizePostgresLogin();
+                }
+            }
             try writer.ok(0, 0, 2);
             self.authenticated = true;
+            self.clearSecrets();
             return true;
         }
 
@@ -390,13 +735,16 @@ pub fn Session(comptime DB: type) type {
             const length: usize = @intCast(readLe(input[0..3]));
             if (length > max_request_bytes - 4) return error.RequestTooLarge;
             if (length > input.len - 4) return .{};
-            if (input[3] != (if (self.authenticated) @as(u8, 0) else @as(u8, 1))) return error.InvalidSequence;
+            const expected: u8 = if (self.authenticated) 0 else self.sequence;
+            if (input[3] != expected) return error.InvalidSequence;
             if (out.len < try self.requiredCapacity()) return error.BufferTooSmall;
-            var writer: Writer = .{ .output = out, .sequence = if (self.authenticated) 1 else 2 };
+            var writer: Writer = .{ .output = out, .sequence = expected +% 1 };
             const payload = input[4..][0..length];
             var reply: Reply = .{ .consumed = length + 4 };
             if (!self.authenticated) {
-                reply.close = !try self.authenticate(payload, &writer);
+                reply.close = !try self.authenticate(db, payload, &writer, &reply);
+                self.sequence = writer.sequence;
+                if (reply.close) self.clearSecrets();
             } else {
                 if (payload.len == 0) return error.MalformedPacket;
                 switch (payload[0]) {

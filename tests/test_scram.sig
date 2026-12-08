@@ -303,7 +303,45 @@ fn channelBinding() !void {
     try rejects(error.AuthenticationFailed, required.start(first, &output));
 }
 
+/// Cleartext passwords (MySQL, TDS over TLS) checked against verifiers.
+fn cleartextPasswords() !void {
+    const parsed = try scram.Verifier.parse("user", native_verifier);
+    const single = scram.Source.fromVerifier(&parsed);
+    var lookup: scram.Lookup = .{};
+    single.lookup("user", &lookup);
+    try check(lookup.found and scram.verifyPassword(&lookup, "pencil"));
+    try check(!scram.verifyPassword(&lookup, "pencil2") and !scram.verifyPassword(&lookup, ""));
+    // Another name derives with the same salt and rounds, then fails.
+    single.lookup("other", &lookup);
+    try check(!lookup.found and lookup.verifier.iterations == 4096 and !scram.verifyPassword(&lookup, "pencil"));
+    single.lookup("use", &lookup);
+    try check(!lookup.found);
+
+    var salt: [32]u8 = undefined;
+    for (&salt, 0..) |*byte, index| byte.* = @intCast(index * 3 + 1);
+    const verifiers = [_]scram.Verifier{
+        try scram.Verifier.fromPassword("alice", "alice-pass", &salt, 4096),
+        try scram.Verifier.fromPassword("bob", "bob-pass", &salt, 4096),
+    };
+    const credentials = try scram.Credentials.init(&verifiers, @splat(5));
+    const source = scram.Source.fromCredentials(&credentials);
+    source.lookup("bob", &lookup);
+    try check(lookup.found and eq(lookup.identity(), "bob") and lookup.generation == 0);
+    try check(scram.verifyPassword(&lookup, "bob-pass") and !scram.verifyPassword(&lookup, "alice-pass"));
+    // Unknown users get the mock verifier with the shared profile.
+    source.lookup("mallory", &lookup);
+    try check(!lookup.found and lookup.verifier.salt_len == 32 and lookup.verifier.iterations == 4096);
+    try check(!scram.verifyPassword(&lookup, "alice-pass") and eq(lookup.identity(), ""));
+    var again: scram.Lookup = .{};
+    source.lookup("mallory", &again);
+    try check(eq(&again.verifier.salt, &lookup.verifier.salt));
+    // An unset lookup never verifies.
+    const empty: scram.Lookup = .{};
+    try check(!scram.verifyPassword(&empty, "anything"));
+}
+
 pub fn main(init: std.process.Init) !void {
+    try cleartextPasswords();
     try channelBinding();
     try rfcVector();
     try positiveVariants();

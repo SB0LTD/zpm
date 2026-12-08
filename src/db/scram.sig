@@ -169,6 +169,91 @@ pub const Credentials = struct {
     }
 };
 
+/// One password login's verifier selection. `found` is false for an unknown
+/// user, whose stand-in verifier costs the same work (Credentials' mock or
+/// the single configured verifier) so both failures take one path.
+/// `generation` names the credential's version: a source whose verifiers can
+/// change at run time bumps it, and caches keyed on it (MySQL fast
+/// authentication) go stale.
+pub const Lookup = struct {
+    verifier: Verifier = .{},
+    found: bool = false,
+    generation: u64 = 0,
+
+    pub fn identity(self: *const Lookup) []const u8 {
+        return if (self.found) self.verifier.identity() else "";
+    }
+};
+
+/// Where password logins (MySQL, TDS: the cleartext arrives over TLS) find
+/// verifiers. The context is borrowed for the source's lifetime; lookups run
+/// under the caller's synchronization. Credentials and a single verifier
+/// adapt here; a catalog that stores verifiers supplies its own lookup and
+/// a per-role change counter as the generation.
+pub const Source = struct {
+    context: *const anyopaque,
+    lookupFn: *const fn (context: *const anyopaque, username: []const u8, out: *Lookup) void,
+
+    pub fn lookup(self: Source, username: []const u8, out: *Lookup) void {
+        out.* = .{};
+        self.lookupFn(self.context, username, out);
+    }
+
+    pub fn fromCredentials(credentials: *const Credentials) Source {
+        return .{ .context = credentials, .lookupFn = &credentialsLookup };
+    }
+
+    pub fn fromVerifier(verifier: *const Verifier) Source {
+        return .{ .context = verifier, .lookupFn = &verifierLookup };
+    }
+
+    fn credentialsLookup(context: *const anyopaque, username: []const u8, out: *Lookup) void {
+        const credentials: *const Credentials = @ptrCast(@alignCast(context));
+        const match = credentials.select(username);
+        out.* = .{ .verifier = match.verifier, .found = match.found };
+    }
+
+    fn verifierLookup(context: *const anyopaque, username: []const u8, out: *Lookup) void {
+        const verifier: *const Verifier = @ptrCast(@alignCast(context));
+        // A mismatched name still derives against the real salt and rounds.
+        out.* = .{ .verifier = verifier.*, .found = verifier.username_len == username.len and
+            std.crypto.timing_safe.eql([64]u8, verifier.username, padded(username)) };
+    }
+};
+
+fn padded(username: []const u8) [64]u8 {
+    var result: [64]u8 = @splat(0);
+    const length = @min(result.len, username.len);
+    @memcpy(result[0..length], username[0..length]);
+    return result;
+}
+
+/// Verify a cleartext password against a SCRAM-SHA-256 verifier: PBKDF2
+/// with the verifier's salt and rounds, then StoredKey and ServerKey are
+/// compared in constant time. An unknown user (lookup.found false) does the
+/// same work and fails. The password is used as given: printable ASCII is
+/// its own SASLprep form; other passwords must have been provisioned from
+/// the same bytes.
+pub fn verifyPassword(lookup: *const Lookup, password: []const u8) bool {
+    const verifier = &lookup.verifier;
+    if (verifier.salt_len == 0 or verifier.salt_len > verifier.salt.len or verifier.iterations == 0) return false;
+    var salted_password: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &salted_password);
+    std.crypto.pwhash.pbkdf2(&salted_password, password, verifier.salt[0..verifier.salt_len], verifier.iterations, Hmac) catch return false;
+    var client_key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &client_key);
+    Hmac.create(&client_key, "Client Key", &salted_password);
+    var stored_key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &stored_key);
+    Sha256.hash(&client_key, &stored_key, .{});
+    var server_key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &server_key);
+    Hmac.create(&server_key, "Server Key", &salted_password);
+    const stored_ok = std.crypto.timing_safe.eql([32]u8, stored_key, verifier.stored_key);
+    const server_ok = std.crypto.timing_safe.eql([32]u8, server_key, verifier.server_key);
+    return stored_ok and server_ok and lookup.found and password.len != 0;
+}
+
 const Field = struct { tag: u8, value: []const u8, begin: usize };
 const Fields = struct {
     fields: [32]Field = undefined,

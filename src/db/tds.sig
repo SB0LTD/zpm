@@ -3,15 +3,47 @@
 //! Implements PRELOGIN, LOGIN7, SQL_BATCH, sp_executesql RPC with native integer,
 //! boolean, NVARCHAR and NULL bindings, transaction manager requests and typed
 //! COLMETADATA/ROW/DONE responses. Other RPC/prepared statements, bulk copy,
-//! MARS, integrated authentication, TLS and TDS 8 are explicitly unsupported.
-//! Login is empty-password local trust; the server owner must restrict access.
+//! MARS and integrated/federated authentication are explicitly unsupported.
+//! Without configureAuthentication, login is empty-password local trust; the
+//! server owner must restrict access. With it, LOGIN7 passwords are checked
+//! against SCRAM-SHA-256 verifiers (scram.Source) and are accepted only on an
+//! encrypted connection:
+//! - offerEncryption: PRELOGIN answers ENCRYPT_ON/ENCRYPT_REQ (the whole
+//!   session is encrypted) and returns Reply.start_tls; the owner carries the
+//!   TLS handshake in PRELOGIN (0x12) packets, then TLS records directly.
+//! - enterStrict: TDS 8 strict, TLS was negotiated before the first packet.
+//! A client that cannot encrypt is refused before it sends a password.
 //! Source: Microsoft [MS-TDS], sections 2.2.4–2.2.7.
+const std = @import("std");
+const scram = @import("scram");
 
 pub const max_request_bytes: usize = 65536;
 pub const max_parameters: usize = 32;
 /// `blocked`: the statement is parked on a lock (consumed = written = 0);
 /// re-deliver the same packet when the store reports progress.
-pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool = false, blocked: bool = false };
+/// `start_tls`: send the `written` plaintext PRELOGIN response, then run the
+/// TLS handshake inside PRELOGIN packets before delivering further input.
+pub const Reply = struct { consumed: usize = 0, written: usize = 0, close: bool = false, blocked: bool = false, start_tls: bool = false };
+
+/// Password logins: where verifiers come from and whether the verified
+/// username must bind a SQL login role (DB.bindAuthenticatedRole).
+pub const Authentication = struct {
+    source: scram.Source,
+    bind_role: bool = false,
+};
+pub const Encryption = enum { unavailable, offered, strict };
+const encrypt_off = 0;
+const encrypt_on = 1;
+const encrypt_not_sup = 2;
+const encrypt_req = 3;
+
+/// LOGIN7 password obfuscation is reversible: XOR 0xA5, then swap nibbles.
+pub fn deobfuscate(source: []const u8, target: []u8) void {
+    for (source, target[0..source.len]) |byte, *out| {
+        const plain = byte ^ 0xa5;
+        out.* = (plain << 4) | (plain >> 4);
+    }
+}
 /// WouldBlock never leaves handle(); it becomes Reply.blocked.
 pub const Error = error{ BufferTooSmall, MalformedPacket, RequestTooLarge, InvalidSequence, InvalidState, InvalidUnicode, UnsupportedValue, UnsupportedRpc, WouldBlock };
 const DeclarationError = Error || error{ DuplicateVariable, DeclarationCapacity, IntegerOverflow, BadDeclaration };
@@ -280,6 +312,10 @@ pub fn Session(comptime DB: type) type {
         const Self = @This();
         const State = enum { prelogin, login, ready, closed };
         state: State = .prelogin,
+        auth: ?Authentication = null,
+        encryption: Encryption = .unavailable,
+        /// TLS protects this connection (negotiated in PRELOGIN or strict).
+        encrypted: bool = false,
         packet_size: usize = 4096,
         version: u32 = 0x74000004,
         message: [max_request_bytes]u8 = undefined,
@@ -321,7 +357,30 @@ pub fn Session(comptime DB: type) type {
             return 0;
         }
 
-        fn prelogin(self: *Self, source: []const u8, writer: *Writer) Error!bool {
+        /// Require LOGIN7 passwords checked against `auth.source`.
+        pub fn configureAuthentication(self: *Self, auth: Authentication) Error!void {
+            if (self.state != .prelogin or self.auth != null) return error.InvalidState;
+            self.auth = auth;
+        }
+
+        /// TLS is available: PRELOGIN negotiates it.
+        pub fn offerEncryption(self: *Self) Error!void {
+            if (self.state != .prelogin or self.message_len != 0) return error.InvalidState;
+            if (self.encryption == .unavailable) self.encryption = .offered;
+        }
+
+        /// TDS 8 strict: TLS was negotiated before the first TDS packet.
+        pub fn enterStrict(self: *Self) Error!void {
+            if (self.state != .prelogin or self.message_len != 0) return error.InvalidState;
+            self.encryption = .strict;
+            self.encrypted = true;
+        }
+
+        pub fn awaitingPrelogin(self: *const Self) bool {
+            return self.state == .prelogin and self.message_len == 0 and self.encryption == .offered;
+        }
+
+        fn prelogin(self: *Self, source: []const u8, writer: *Writer, reply: *Reply) Error!bool {
             var position: usize = 0;
             var encryption: u8 = 2;
             var found_encryption = false;
@@ -346,9 +405,28 @@ pub fn Session(comptime DB: type) type {
             var entry: usize = 0;
             while (entry < position) : (entry += 5) if (be16(source[entry + 1 ..][0..2]) < position + 1) return error.MalformedPacket;
             if (!found_encryption or encryption > 3) return error.MalformedPacket;
+            // Server ENCRYPTION per [MS-TDS] 2.2.6.5: ON/REQ encrypt the whole
+            // session. A client that cannot encrypt gets REQ and closes
+            // before sending a password; local trust keeps NOT_SUP.
+            var answer: u8 = encrypt_not_sup;
+            var close = false;
+            switch (self.encryption) {
+                .unavailable => close = encryption == encrypt_on or encryption == encrypt_req,
+                .offered => if (encryption == encrypt_not_sup) {
+                    if (self.auth != null) {
+                        answer = encrypt_req;
+                        close = true;
+                    }
+                } else {
+                    answer = if (encryption == encrypt_off) encrypt_req else encrypt_on;
+                    reply.start_tls = true;
+                },
+                // Already inside TLS: nothing further to negotiate.
+                .strict => answer = if (encryption == encrypt_not_sup) encrypt_not_sup else encrypt_on,
+            }
             try writer.bytes(&.{ 0, 0, 16, 0, 6, 1, 0, 22, 0, 1, 4, 0, 23, 0, 1, 0xff });
-            try writer.bytes(&.{ 16, 0, 0, 0, 0, 0, 2, 0 }); // version, ENCRYPT_NOT_SUP, MARS disabled
-            const close = encryption == 1 or encryption == 3;
+            try writer.bytes(&.{ 16, 0, 0, 0, 0, 0, answer, 0 }); // version, ENCRYPTION, MARS disabled
+            if (reply.start_tls) self.encrypted = true;
             self.state = if (close) .closed else .login;
             return close;
         }
@@ -361,7 +439,33 @@ pub fn Session(comptime DB: type) type {
             return source[start..][0 .. count * 2];
         }
 
-        fn login(self: *Self, source: []const u8, writer: *Writer) Error!bool {
+        /// Check the LOGIN7 SQL login against the configured verifiers and
+        /// bind its role. Unknown users and wrong passwords do the same work.
+        fn verifyLogin(self: *Self, db: *DB, auth: Authentication, user_field: []const u8, password_field: []const u8) Error!bool {
+            _ = self;
+            var user_buffer: [512]u8 = undefined;
+            const user = fromUtf16(user_field, &user_buffer) catch return false;
+            var obfuscated: [256]u8 = undefined;
+            defer std.crypto.secureZero(u8, &obfuscated);
+            var password_buffer: [512]u8 = undefined;
+            defer std.crypto.secureZero(u8, &password_buffer);
+            if (password_field.len > obfuscated.len) return false;
+            deobfuscate(password_field, &obfuscated);
+            const password = fromUtf16(obfuscated[0..password_field.len], &password_buffer) catch return false;
+            var lookup: scram.Lookup = .{};
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&lookup));
+            auth.source.lookup(user, &lookup);
+            if (!scram.verifyPassword(&lookup, password)) return false;
+            if (auth.bind_role) {
+                if (comptime !@hasDecl(DB, "bindAuthenticatedRole")) return false else {
+                    db.bindAuthenticatedRole(lookup.verifier.identity()) catch return false;
+                    if (comptime @hasDecl(DB, "finalizePostgresLogin")) db.finalizePostgresLogin();
+                }
+            }
+            return true;
+        }
+
+        fn login(self: *Self, db: *DB, source: []const u8, writer: *Writer) Error!bool {
             if (source.len < 94 or le(source[0..4]) != source.len) return error.MalformedPacket;
             const version: u32 = @intCast(le(source[4..8]));
             switch (version) {
@@ -373,10 +477,19 @@ pub fn Session(comptime DB: type) type {
             }
             // Bound every variable-length field before accessing any contents.
             inline for (.{ 36, 40, 44, 48, 52, 60, 64, 68, 82, 86 }) |offset| _ = try loginField(source, offset);
-            if (source[25] & 0x80 != 0 or source[27] & 0x11 != 0 or le(source[80..82]) != 0 or le(source[90..94]) != 0 or
-                (try loginField(source, 44)).len != 0 or (try loginField(source, 86)).len != 0)
-            {
+            const integrated = source[25] & 0x80 != 0 or source[27] & 0x11 != 0 or le(source[80..82]) != 0 or le(source[90..94]) != 0 or
+                (try loginField(source, 86)).len != 0;
+            const password = try loginField(source, 44);
+            if (self.auth == null and (integrated or password.len != 0)) {
                 try writer.failure(18456, "RAMSQL local trust requires empty password; integrated and federated authentication are unavailable");
+                return true;
+            }
+            if (integrated) {
+                try writer.failure(18456, "Login failed: integrated and federated authentication are unavailable; use a SQL login");
+                return true;
+            }
+            if (self.auth != null and !self.encrypted) {
+                try writer.failure(18456, "Login failed: RAMSQL accepts passwords only on an encrypted connection");
                 return true;
             }
             if ((try loginField(source, 82)).len != 0) {
@@ -384,6 +497,12 @@ pub fn Session(comptime DB: type) type {
                 return true;
             }
             const database = try loginField(source, 68);
+            if (self.auth) |auth| {
+                if (!try self.verifyLogin(db, auth, try loginField(source, 40), password)) {
+                    try writer.failure(18456, "Login failed for user");
+                    return true;
+                }
+            }
             if (database.len != 0 and !unicodeEqual(database, "ramsql")) {
                 try writer.failure(4060, "Unknown database; use ramsql");
                 return true;
@@ -1123,12 +1242,14 @@ pub fn Session(comptime DB: type) type {
             const outcome: Error!void = switch (self.state) {
                 .prelogin => blk: {
                     if (input[0] != 0x12) return error.InvalidState;
-                    reply.close = try self.prelogin(source, &writer);
+                    reply.close = try self.prelogin(source, &writer, &reply);
                     break :blk {};
                 },
                 .login => blk: {
                     if (input[0] != 0x10) return error.InvalidState;
-                    reply.close = try self.login(source, &writer);
+                    reply.close = try self.login(db, source, &writer);
+                    // A reassembled LOGIN7 held the obfuscated password.
+                    if (self.message_len != 0) std.crypto.secureZero(u8, self.message[0..self.message_len]);
                     break :blk {};
                 },
                 .ready => switch (input[0]) {
