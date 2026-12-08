@@ -3505,7 +3505,7 @@ pub fn Database(comptime config: Config) type {
                 const scan_cells = @mulWithOverflow(lane_rows, config.columns);
                 if (scan_cells[1] != 0) return error.InvalidParameterValue;
                 offsets[4] = try appendLayout(&cursor, i64, scan_cells[0]);
-                offsets[5] = try appendLayout(&cursor, u64, scan_rows);
+                offsets[5] = try appendLayout(&cursor, S.ColumnMask, scan_rows);
                 offsets[6] = try appendLayout(&cursor, u8, scan_rows);
                 offsets[7] = if (S.presence_enabled) try appendLayout(&cursor, u64, try S.presenceWords(lane_rows)) else cursor;
                 const hashes = budget.secondary_hashes orelse S.bound_indexes;
@@ -3775,7 +3775,7 @@ pub fn Database(comptime config: Config) type {
                     .hash_load = budget.hash_load,
                     .scan_values = try storageView(i64, bytes, offsets[4], lane_rows * config.columns),
                     .scan_columns = if (budget.typed_rows) 0 else config.columns,
-                    .scan_nonnull = try storageView(u64, bytes, offsets[5], scan_rows),
+                    .scan_nonnull = try storageView(S.ColumnMask, bytes, offsets[5], scan_rows),
                     .scan_live = try storageView(u8, bytes, offsets[6], scan_rows),
                     .scan_presence = if (S.presence_enabled) try storageView(u64, bytes, offsets[7], try S.presenceWords(lane_rows)) else &.{},
                     .scan_zones = if (S.zones_enabled) try storageView(i64, bytes, offsets[9], try S.zoneWords(lane_rows)) else &.{},

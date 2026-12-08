@@ -133,7 +133,13 @@ pub fn Storage(comptime config: types.Config) type {
         pub const key_index_capacity: usize = pow2(versions_capacity * 2);
         /// Opportunistic reclamation bound after a transaction publishes.
         pub const reclaim_budget: usize = 64;
-        pub const compact_enabled = config.compact_integral_scans and config.external_storage and config.columns <= 64;
+        pub const compact_enabled = config.compact_integral_scans and config.external_storage;
+        /// One bit per column of a row's scan_nonnull flags: a u64 up to 64
+        /// columns, wider (whole 64-bit words) for wider schemas.
+        pub const ColumnMask = if (config.columns <= 64) u64 else @Int(.unsigned, 64 * ((config.columns + 63) / 64));
+        pub inline fn columnBit(column: usize) ColumnMask {
+            return @as(ColumnMask, 1) << @intCast(column);
+        }
         pub const presence_enabled = compact_enabled and config.block_presence_filters;
         /// Per-zone value hulls of the projection (scan_zones.sig).
         pub const zones_enabled = presence_enabled and config.block_zone_maps;
@@ -383,7 +389,7 @@ pub fn Storage(comptime config: types.Config) type {
                             if (mixed) {
                                 layout.wide_columns[i] = true;
                                 layout.out_of_line = true;
-                                break :text @sizeOf(usize) + @max(config.text_bytes, @sizeOf(usize));
+                                break :text @sizeOf(usize) + @as(usize, @max(config.text_bytes, @sizeOf(usize)));
                             }
                             return null;
                         },
@@ -396,7 +402,7 @@ pub fn Storage(comptime config: types.Config) type {
                             if (width == 0) {
                                 layout.wide_columns[i] = true;
                                 layout.out_of_line = true;
-                                break :generic @sizeOf(usize) + @max(config.text_bytes, @sizeOf(usize));
+                                break :generic @sizeOf(usize) + @as(usize, @max(config.text_bytes, @sizeOf(usize)));
                             }
                             break :generic width;
                         },
@@ -452,7 +458,7 @@ pub fn Storage(comptime config: types.Config) type {
             key_index: []u32,
             hash_load: HashLoad = .half,
             scan_values: []i64 = &.{},
-            scan_nonnull: []u64 = &.{},
+            scan_nonnull: []ColumnMask = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             scan_zones: []i64 = &.{},
@@ -867,7 +873,7 @@ pub fn Storage(comptime config: types.Config) type {
             /// reader reconstructs the declared Cell tag before evaluation.
             scan_high: usize = 0,
             scan_values: []i64 = &.{},
-            scan_nonnull: []u64 = &.{},
+            scan_nonnull: []ColumnMask = &.{},
             scan_live: []u8 = &.{},
             scan_presence: []u64 = &.{},
             /// Value hull per zone and column (scan_zones.sig).
@@ -3324,7 +3330,7 @@ pub fn Storage(comptime config: types.Config) type {
                     for(0..table.column_count) |column| {
                         const ty=table.columns[column].data_type;
                         if(ty!=.integer and ty!=.integer32 and ty!=.smallint and ty!=.oid and ty!=.date) continue;
-                        if(table.scan_nonnull[slot]&(@as(u64,1)<<@intCast(column))!=0) {
+                        if(table.scan_nonnull[slot]&(columnBit(column))!=0) {
                             const value=scanValue(table,column,slot);
                             presenceAdd(table,slot,column,value);
                             if (comptime zones_enabled) scan_zones.add(table.scan_zones, table.rows.len, column, slot, value);
@@ -3344,9 +3350,9 @@ pub fn Storage(comptime config: types.Config) type {
                 const slot = entry.rowSlot();
                 scanEnsure(table, @as(usize, slot) + 1);
                 table.scan_live[slot] = @intFromBool(live);
-                var mask: u64 = 0;
+                var mask: ColumnMask = 0;
                 for (versionValues(table, version, &row_scratch), 0..) |*cell, column| {
-                    if (cell.* != .null_value) mask |= @as(u64, 1) << @intCast(column);
+                    if (cell.* != .null_value) mask |= columnBit(column);
                     switch (cell.*) {
                         .integer => scanStore(table, column, slot, cell.integer),
                         .date => scanStore(table, column, slot, cell.date),

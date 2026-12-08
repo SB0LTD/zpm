@@ -515,7 +515,7 @@ pub fn Radix(comptime config: types.Config) type {
 
         inline fn columnMask(table: *const S.Table, start: usize, count: usize, column: usize) u64 {
             var mask: u64 = 0;
-            const bit = @as(u64, 1) << @intCast(column);
+            const bit = S.columnBit(column);
             for (0..count) |i| mask |= @as(u64, @intFromBool(table.scan_nonnull[start + i] & bit != 0)) << @intCast(i);
             return mask;
         }
@@ -525,14 +525,14 @@ pub fn Radix(comptime config: types.Config) type {
             table: *const S.Table,
             dense: bool,
             /// Columns that may hold NULL among the filter and key columns.
-            nullable: u64,
+            nullable: S.ColumnMask,
         };
 
         fn readerOf(side: *const Side, shape: *const Shape) Reader {
             const table = side.table;
-            var nullable: u64 = 0;
+            var nullable: S.ColumnMask = 0;
             for (side.filters[0..side.filter_count]) |filter| if (table.summary.columns[filter.column].nonnull != table.summary.rows) {
-                nullable |= @as(u64, 1) << @intCast(filter.column);
+                nullable |= S.columnBit(filter.column);
             };
             _ = shape;
             return .{ .table = table, .dense = table.summary.rows == @as(i64, @intCast(table.scan_high)), .nullable = nullable };
@@ -550,7 +550,7 @@ pub fn Radix(comptime config: types.Config) type {
             var values: [64]i64 = undefined;
             for (side.filters[0..side.filter_count]) |filter| {
                 if (mask == 0) break;
-                if (reader.nullable & (@as(u64, 1) << @intCast(filter.column)) != 0) mask &= columnMask(table, start, count, filter.column);
+                if (reader.nullable & (S.columnBit(filter.column)) != 0) mask &= columnMask(table, start, count, filter.column);
                 S.scanColumn(table, filter.column).decode(start, values[0..count]);
                 var keep: u64 = 0;
                 if (filter.list_count == 0) {
@@ -586,7 +586,7 @@ pub fn Radix(comptime config: types.Config) type {
             /// Text keys of the probe side: build-side code of each code,
             /// or absent.
             maps: [key_capacity][]const u32,
-            nullable: u64,
+            nullable: S.ColumnMask,
             table: *const S.Table,
         };
 
@@ -594,7 +594,7 @@ pub fn Radix(comptime config: types.Config) type {
             var keys: Keys = .{ .count = shape.key_count, .kinds = shape.kinds, .columns = undefined, .codes = undefined, .maps = .{&[_]u32{}} ** key_capacity, .nullable = 0, .table = side.table };
             for (0..shape.key_count) |k| {
                 const column = side.keys[k];
-                if (side.table.summary.columns[column].nonnull != side.table.summary.rows) keys.nullable |= @as(u64, 1) << @intCast(column);
+                if (side.table.summary.columns[column].nonnull != side.table.summary.rows) keys.nullable |= S.columnBit(column);
                 if (shape.kinds[k] == .text) {
                     keys.codes[k] = S.textCodes(side.table, column).?.codes;
                 } else keys.columns[k] = S.scanColumn(side.table, column);
@@ -608,7 +608,7 @@ pub fn Radix(comptime config: types.Config) type {
             if (keys.nullable == 0) return mask;
             for (0..keys.count) |k| {
                 const column = side.keys[k];
-                if (keys.nullable & (@as(u64, 1) << @intCast(column)) != 0) mask &= columnMask(keys.table, start, count, column);
+                if (keys.nullable & (S.columnBit(column)) != 0) mask &= columnMask(keys.table, start, count, column);
             }
             return mask;
         }
@@ -710,13 +710,13 @@ pub fn Radix(comptime config: types.Config) type {
         /// A grouping key or aggregate argument as the fold reads it.
         const Column = struct {
             view: S.ScanColumn,
-            nonnull: [*]const u64,
-            bit: u64,
+            nonnull: [*]const S.ColumnMask,
+            bit: S.ColumnMask,
             nullable: bool,
         };
 
         fn columnOf(table: *const S.Table, column: u16) Column {
-            return .{ .view = S.scanColumn(table, column), .nonnull = table.scan_nonnull.ptr, .bit = @as(u64, 1) << @intCast(column),
+            return .{ .view = S.scanColumn(table, column), .nonnull = table.scan_nonnull.ptr, .bit = S.columnBit(column),
                 .nullable = table.summary.columns[column].nonnull != table.summary.rows };
         }
 
