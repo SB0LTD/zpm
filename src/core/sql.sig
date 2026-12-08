@@ -1924,6 +1924,12 @@ pub fn Database(comptime config: Config) type {
             session:value_module.Session=.{},
             /// Enum labels of a detached read (domains lane): read-only.
             domain_hook:value_module.DomainHook=undefined,
+            /// Row type layouts of a detached read: its own ring, as the
+            /// database is shared read-only (row_to_json(t) field names).
+            composite_hook:value_module.CompositeHook=undefined,
+            row_layouts:[row_layout_ring][row_layout_bytes]u8=undefined,
+            row_layout_oids:[row_layout_ring]u32=@splat(0),
+            row_layout_next:u8=0,
             dialect:Dialect=.postgres,
             prepared:?Plan=null,
             preparation_error:?Error=null,
@@ -2268,12 +2274,43 @@ pub fn Database(comptime config: Config) type {
                 // As prepareBody leaves them for run().
                 self.session.sequences = null;
                 self.session.domains = &self.domain_hook;
+                self.installComposites();
                 self.plan_reuses +%= 1;
                 return true;
             }
+            fn installComposites(self: *Context) void {
+                self.composite_hook = .{ .ptr = self, .layout = &readCompositeLayout };
+                self.session.composites = &self.composite_hook;
+            }
+
+            /// Table row types and composite types visible at the read's
+            /// snapshot; a table layout is written into this context's ring.
+            fn readCompositeLayout(ptr: *anyopaque, oid: u32) ?[]const u8 {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return null;
+                const snap = self.snapshot;
+                if (row_types.relationOfRowType(oid)) |relation| {
+                    const slot = db.visibleTableSlot(relation, snap) orelse return null;
+                    const table = &db.tables[slot];
+                    if (!row_types.hasRowType(table.relkind)) return null;
+                    const ring = for (self.row_layout_oids, 0..) |held, index| {
+                        if (held == oid) break index;
+                    } else blk: {
+                        const index = self.row_layout_next;
+                        self.row_layout_next = @intCast((index + 1) % row_layout_ring);
+                        break :blk index;
+                    };
+                    self.row_layout_oids[ring] = oid;
+                    return row_types.writeLayout(table.columns[0..table.column_count], &self.row_layouts[ring]) catch null;
+                }
+                const index = db.catalog_objects.byOid(.composite_type, oid, snap) orelse return null;
+                return db.catalog_objects.items[index].compositeFields().bytes;
+            }
+
             fn prepareBody(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
+                self.installComposites();
                 self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;

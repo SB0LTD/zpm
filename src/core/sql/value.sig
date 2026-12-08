@@ -127,6 +127,9 @@ pub const Session = struct {
     /// Domain coercion (domains lane, B11 wave 6; set by the Database for
     /// each statement); null rejects version-2 domains (0A000).
     domains: ?*const DomainHook = null,
+    /// Field layouts of composite and table row types for a context
+    /// without catalog hooks (a detached read): row_to_json, record output.
+    composites: ?*const CompositeHook = null,
     /// B11 wave 7 (functions lane). The operating system's cryptographic
     /// random source (gen_random_uuid, uuidv7, gen_random_bytes, gen_salt,
     /// and the first seed of random()): fills every byte and returns true,
@@ -279,10 +282,16 @@ pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
-    const hook = session.sequences orelse return null;
-    const layout = hook.composite_layout orelse return null;
-    return layout(hook.ptr, oid);
+    if (session.sequences) |hook| if (hook.composite_layout) |layout| return layout(hook.ptr, oid);
+    const composites = session.composites orelse return null;
+    return composites.layout(composites.ptr, oid);
 }
+
+/// Read-only composite layouts (Session.composites).
+pub const CompositeHook = struct {
+    ptr: *anyopaque,
+    layout: *const fn (ptr: *anyopaque, oid: u32) ?[]const u8,
+};
 
 /// The receiver of an xml_query (B11 wave 5 xml lane).
 pub const XmlQuerySink = struct {
